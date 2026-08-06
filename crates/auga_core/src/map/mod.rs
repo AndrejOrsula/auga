@@ -16,6 +16,7 @@ mod bounds;
 mod hash;
 mod index;
 mod pool;
+pub mod state_hash;
 
 pub use block::{
     BlockMeta, BlockState, SDF_FIXED_ONE, Voxel, VoxelBlock, sdf_from_fixed, sdf_to_fixed,
@@ -26,6 +27,7 @@ pub use index::{
     BlockId, VOXELS_PER_BLOCK, VOXELS_PER_SIDE, VoxelIndex, locate_point, voxel_center,
 };
 pub use pool::{BlockHandle, SlabPool};
+pub use state_hash::MapStateHash;
 
 use crate::time::Timestamp;
 

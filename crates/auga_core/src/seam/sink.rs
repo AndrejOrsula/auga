@@ -1,0 +1,111 @@
+//! The output seam: [`Sink`] and the product currency.
+
+use crate::support::{InvalidValue, PositiveFinite};
+use crate::time::Timestamp;
+
+/// The kinds of derived product a sink can accept.
+///
+/// `#[non_exhaustive]`: product kinds are added as their views land.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum ProductKind {
+    /// The digital elevation model — the primary product.
+    Dem,
+    /// A zero-crossing point cloud.
+    PointCloud,
+    /// A marching-cubes mesh.
+    Mesh,
+    /// An occupancy view for planning consumers.
+    Occupancy,
+    /// The health report.
+    Health,
+}
+
+/// A concrete derived product handed to [`Sink::emit`].
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum Product {}
+
+/// A sink's own emission rate in Hz, independent of the fusion rate. Strictly positive and finite by construction.
+///
+/// ```
+/// use auga_core::Rate;
+/// assert!(Rate::from_hz(10.0).is_ok());
+/// assert!(Rate::from_hz(0.0).is_err());
+/// assert!(Rate::from_hz(-1.0).is_err());
+/// assert!(Rate::from_hz(f64::NAN).is_err());
+/// ```
+#[derive(Debug, Clone, Copy, PartialEq, PartialOrd)]
+pub struct Rate(PositiveFinite<f64>);
+
+impl Rate {
+    /// Validates and wraps a rate in Hz.
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidValue`] for a zero, negative or non-finite rate.
+    pub fn from_hz(hz: f64) -> Result<Self, InvalidValue> {
+        PositiveFinite::new(hz).map(Self)
+    }
+
+    /// The rate in Hz. Guaranteed finite and `> 0`.
+    #[must_use]
+    pub fn hz(self) -> f64 {
+        self.0.get()
+    }
+}
+
+/// A sink-side failure.
+///
+/// `#[non_exhaustive]`.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SinkError {
+    /// The sink could not keep up and dropped its own update; the drop is
+    /// reported, never hidden.
+    #[error("sink dropped its update: {dropped} drop(s) so far")]
+    Dropped {
+        /// Total updates this sink has dropped so far.
+        dropped: u64,
+    },
+    /// The output transport failed (topic, log, file).
+    #[error("sink transport failure: {0}")]
+    Transport(String),
+}
+
+/// The output seam.
+///
+/// Independent rates and **non-blocking emission** are
+/// the contract. Sinks run at their own configured rates and never block
+/// the integrator; a slow sink drops its **own** updates and reports the
+/// drop ([`SinkError::Dropped`]) — backpressure never propagates into
+/// fusion. ROS 2 publication, visual logging and file export are all
+/// sinks; wiring one up is configuration, not code. No
+/// transport or container type appears in this trait.
+///
+/// Contract:
+///
+/// - [`emit`](Self::emit) **must not block** on the transport; buffering,
+///   threading and I/O live in the sink's own crate (`auga_io`), behind
+///   this synchronous call.
+/// - `t` is the product's session timestamp — sinks never read a
+///   wall clock.
+/// - A sink accepts one [`ProductKind`]; fan-out is composition, not a
+///   wider trait.
+pub trait Sink: Send {
+    /// The product kind this sink consumes.
+    fn accepts(&self) -> ProductKind;
+
+    /// The sink's own configured emission rate, independent of the fusion
+    /// rate.
+    fn rate(&self) -> Rate;
+
+    /// Emits `product` (stamped `t`) without blocking the caller.
+    ///
+    /// # Errors
+    ///
+    /// [`SinkError::Dropped`] when the sink sheds its own update under
+    /// load; [`SinkError::Transport`] on output failure. Neither stalls
+    /// the pipeline.
+    fn emit(&mut self, product: &Product, t: Timestamp) -> Result<(), SinkError>;
+}

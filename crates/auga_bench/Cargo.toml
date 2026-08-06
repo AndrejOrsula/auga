@@ -7,4 +7,8 @@ rust-version.workspace = true
 license.workspace = true
 publish = false
 
+[features]
+golden = []
+
 [dependencies]
+auga_core = { path = "../auga_core", version = "0.1.0" }

@@ -13,7 +13,7 @@
 //! - `serde` (default): `serde` derives on the plain-data types
 //!   (identifiers, time, [`FrameInstance`]).
 //! - `config` (default, implies `serde`): the [`config`] module and its
-//!   `auga_derive`/`toml`/`blake3` dependencies.
+//!   `auga_derive`/`toml` dependencies.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -26,23 +26,51 @@ extern crate self as auga_core;
 
 #[cfg(feature = "config")]
 pub mod config;
+mod descriptor;
 mod error;
 mod frame;
 mod id;
 pub mod map;
 mod pose;
+pub mod seam;
+pub mod seed;
+mod support;
 mod time;
 
 #[cfg(feature = "config")]
 pub use config::{ConfigError, ConfigHash, ConfigSchema, ParamSpec, Schema};
+pub use descriptor::{
+    CalibrationRef, Capability, CapabilitySet, DescriptorError, DeviceProvenance, IngestPath,
+    SourceDescriptor,
+};
 pub use error::{Error, Result};
 pub use frame::{Body, Frame, FrameInstance, Map, Sensor, World};
 pub use id::{BodyId, ProviderId, SourceId};
 // `map::Map` is deliberately not re-exported here: `Map` at the crate root
 // is the frame marker. Use `auga_core::map::Map` for the struct.
 pub use map::{
-    Aabb, BlockHandle, BlockHash, BlockId, BlockMeta, BlockState, MapError, MapParams, SlabPool,
-    Voxel, VoxelBlock, VoxelIndex,
+    Aabb, BlockHandle, BlockHash, BlockId, BlockMeta, BlockState, MapError, MapParams,
+    MapStateHash, SlabPool, Voxel, VoxelBlock, VoxelIndex,
 };
 pub use pose::{Pose, Rotation};
+pub use seam::change::{ChangeDetector, ChangeMask};
+pub use seam::derived::{DerivedView, DirtySet};
+pub use seam::dynamics::{DynCtx, DynamicsMask, DynamicsPolicy, ExclusionVolume};
+pub use seam::geometry::{
+    Demand, DepthUncertainty, FrameRef, FrameTransformUncertainty, GeometryEvidence, GeometryObs,
+    GeometryProvider, Intrinsics, NormalUncertainty, OrientedPointUncertainty, ProviderBatch,
+    ProviderError, ProviderManifest, RaySegment, RayUncertainty, ResolvedView,
+};
+pub use seam::ingest::{
+    DepthBuf, HealthState, IlluminationSample, ImageBuf, MarkerSample, Observation, Payload,
+    PixelFormat, Poll, SourceError, SourceHealth, StreamSource,
+};
+pub use seam::pose::{PoseBuffer, PoseError, PoseSample, PoseSource, RigidBodySample};
+pub use seam::session::{ClockModel, Recorder, Replayer, SessionError, SessionEvent};
+pub use seam::sink::{Product, ProductKind, Rate, Sink, SinkError};
+pub use seed::seed_for;
+pub use support::{
+    Buf, Covariance3, Covariance6, FloatScalar, InvalidValue, PositiveFinite, Probability,
+    ValidityMask,
+};
 pub use time::{Duration, Timestamp};
