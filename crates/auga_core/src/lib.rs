@@ -8,6 +8,8 @@
 //! The map struct itself stays at
 //!   [`map::Map`] because `auga_core::Map` is the map *frame* marker.
 //!
+//! The extraction that produces the DEM heights is `auga_fusion::dem`.
+//!
 //! # Features
 //!
 //! - `serde` (default): `serde` derives on the plain-data types
@@ -59,6 +61,7 @@ pub use map::{
 pub use map::{AttenuationFactor, MapProvenance, PersistError};
 pub use pose::{Pose, Rotation};
 pub use seam::change::{ChangeDetector, ChangeMask};
+pub use seam::dem::{DemCell, DemColumn, NonEmptySourceMask, SurfaceEstimate, UnobservedReason};
 pub use seam::derived::{DerivedView, DirtySet};
 pub use seam::dynamics::{DynCtx, DynamicsMask, DynamicsPolicy, ExclusionVolume};
 pub use seam::geometry::{

@@ -9,9 +9,16 @@
 //! stay explicit and conservative. `ChangeDetector` is a hint; it never writes geometry,
 //! and a missing measurement never becomes a height.
 //!
+//! [`dem`] defines [`DemCell`](dem::DemCell), [`SurfaceEstimate`](dem::SurfaceEstimate),
+//! and [`DemProduct`](dem::DemProduct), carried by fusion and output APIs.
+//!
 //! `auga_core` supplies no async runtime; implementations own I/O and concurrency.
 
+//! The extraction that produces these
+//! values lives in `auga_fusion::dem`.
+
 pub mod change;
+pub mod dem;
 pub mod derived;
 pub mod dynamics;
 pub mod geometry;
