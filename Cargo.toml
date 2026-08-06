@@ -17,4 +17,6 @@ rust-version = "1.92"
 license = "Apache-2.0 OR MIT"
 
 [workspace.dependencies]
+nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
+thiserror = "2"
