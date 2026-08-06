@@ -445,6 +445,30 @@ fn a_vertical_gap_is_never_interpolated_across() {
 }
 
 #[test]
+fn an_unallocated_block_gap_is_never_interpolated_across() {
+    // + at gz 16 (bottom face of block z=2), − at gz 7 (top face of
+    // block z=0), block z=1 NEVER ALLOCATED: the sign change straddles a
+    // whole missing block, so no voxel-level `weight == 0` reset ever
+    // runs between the pair — only the lattice-adjacency rule
+    // (`gz_upper == gz_lower + 1`) stands between this column and a
+    // fabricated surface inside the 8-voxel unmeasured span. It must
+    // report NoCrossing, never Observed.
+    let stamp = Timestamp::from_nanos(1_000);
+    let mut map = new_map();
+    set_voxel_at(&mut map, 4, 4, 16, 0.075, 0b1, stamp);
+    set_voxel_at(&mut map, 4, 4, 7, -0.075, 0b1, stamp);
+    assert_eq!(map.len(), 2, "the intervening block must not exist");
+    let mut view = new_view(zero_sigma(), Duration::from_secs(60), stamp);
+    let patch = view.update(&map, &all_dirty(&map));
+    assert_eq!(
+        patch.get(COLUMN),
+        Some(&DemCell::Unobserved {
+            reason: UnobservedReason::NoCrossing
+        })
+    );
+}
+
+#[test]
 fn all_free_column_reports_no_crossing() {
     let stamp = Timestamp::from_nanos(1_000);
     let mut map = new_map();

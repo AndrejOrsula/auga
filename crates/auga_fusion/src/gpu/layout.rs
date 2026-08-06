@@ -1,0 +1,247 @@
+//! Device block-image layout: the same bytes as
+//! [`VoxelBlock`]'s field-major arrays,
+//! packed into `u32` storage words.
+//!
+//! One *block image* is the five field arrays of one block, concatenated
+//! in declaration order, each field in x-fastest linear voxel order and
+//! **little-endian** within each word (both the host targets and WGSL
+//! storage buffers are little-endian; the ungated tests below pin the
+//! byte order against hand-written fixtures, in both directions):
+//!
+//! | field     | element    | bytes | words | word offset |
+//! |-----------|------------|-------|-------|-------------|
+//! | `sdf`     | `i16`      | 1024  | 256   | [`SDF_WORD_OFFSET`] = 0 |
+//! | `weight`  | `u16`      | 1024  | 256   | [`WEIGHT_WORD_OFFSET`] = 256 |
+//! | `m2`      | `u16`      | 1024  | 256   | [`M2_WORD_OFFSET`] = 512 |
+//! | `rgb`     | `[u8; 3]`  | 1536  | 384   | [`RGB_WORD_OFFSET`] = 768 |
+//! | `sources` | `u8`       | 512   | 128   | [`SOURCES_WORD_OFFSET`] = 1152 |
+//!
+//! Total [`WORDS_PER_BLOCK_IMAGE`] = 1280 words = 5120 bytes per block. A
+//! device buffer holds `n` block images back to back, in the sorted
+//! candidate order the update pass traverses.
+//!
+//! **Why the quad ownership unit** ([`geom`](super::geom)): 10 bytes per
+//! voxel do not tile `u32` words, but 4 consecutive voxels do — exactly
+//! 2 sdf words, 2 weight words, 2 m2 words, 3 rgb words and 1 sources
+//! word, with no word shared between quads. One thread per quad therefore
+//! owns whole words in every field and no write collision can exist.
+
+use auga_core::map::{VOXELS_PER_BLOCK, Voxel, VoxelBlock, VoxelIndex};
+
+/// `u32` words per device block image (5120 bytes).
+pub const WORDS_PER_BLOCK_IMAGE: usize = 1280;
+
+/// Word offset of the `i16` sdf array (256 words).
+pub const SDF_WORD_OFFSET: usize = 0;
+/// Word offset of the `u16` weight array (256 words).
+pub const WEIGHT_WORD_OFFSET: usize = 256;
+/// Word offset of the `u16` m2 array (256 words).
+pub const M2_WORD_OFFSET: usize = 512;
+/// Word offset of the `[u8; 3]` rgb array (384 words).
+pub const RGB_WORD_OFFSET: usize = 768;
+/// Word offset of the `u8` sources array (128 words).
+pub const SOURCES_WORD_OFFSET: usize = 1152;
+
+/// Packs one block's voxel state into a device block image —
+/// direction 1 of the asserted layout identity.
+///
+/// Pure byte re-arrangement: no interpretation, no scaling. The inverse
+/// is [`unpack_block`]; the ungated tests assert both compositions are
+/// the identity.
+pub fn pack_block(block: &VoxelBlock, out: &mut [u32; WORDS_PER_BLOCK_IMAGE]) {
+    let sdf = block.sdf();
+    let weight = block.weight();
+    let m2 = block.m2();
+    for w in 0..VOXELS_PER_BLOCK / 2 {
+        out[SDF_WORD_OFFSET + w] =
+            u32::from(sdf[2 * w] as u16) | (u32::from(sdf[2 * w + 1] as u16) << 16);
+        out[WEIGHT_WORD_OFFSET + w] =
+            u32::from(weight[2 * w]) | (u32::from(weight[2 * w + 1]) << 16);
+        out[M2_WORD_OFFSET + w] = u32::from(m2[2 * w]) | (u32::from(m2[2 * w + 1]) << 16);
+    }
+    let rgb = block.rgb();
+    let rgb_byte = |i: usize| rgb[i / 3][i % 3];
+    for w in 0..384 {
+        out[RGB_WORD_OFFSET + w] = u32::from_le_bytes([
+            rgb_byte(4 * w),
+            rgb_byte(4 * w + 1),
+            rgb_byte(4 * w + 2),
+            rgb_byte(4 * w + 3),
+        ]);
+    }
+    let sources = block.sources();
+    for w in 0..VOXELS_PER_BLOCK / 4 {
+        out[SOURCES_WORD_OFFSET + w] = u32::from_le_bytes([
+            sources[4 * w],
+            sources[4 * w + 1],
+            sources[4 * w + 2],
+            sources[4 * w + 3],
+        ]);
+    }
+}
+
+/// Unpacks a device block image back into a [`VoxelBlock`] —
+/// direction 2 of the asserted layout identity.
+#[must_use]
+pub fn unpack_block(words: &[u32; WORDS_PER_BLOCK_IMAGE]) -> VoxelBlock {
+    let mut block = VoxelBlock::default();
+    for linear in 0..VOXELS_PER_BLOCK {
+        let Some(vi) = VoxelIndex::from_linear(linear) else {
+            continue; // unreachable: linear < 512 by loop bound
+        };
+        let half =
+            |word: u32, hi: bool| -> u16 { if hi { (word >> 16) as u16 } else { word as u16 } };
+        let hi = linear % 2 == 1;
+        let sdf = half(words[SDF_WORD_OFFSET + linear / 2], hi) as i16;
+        let weight = half(words[WEIGHT_WORD_OFFSET + linear / 2], hi);
+        let m2 = half(words[M2_WORD_OFFSET + linear / 2], hi);
+        let byte =
+            |flat: usize| -> u8 { (words[RGB_WORD_OFFSET + flat / 4] >> ((flat % 4) * 8)) as u8 };
+        let rgb = [byte(3 * linear), byte(3 * linear + 1), byte(3 * linear + 2)];
+        let sources = (words[SOURCES_WORD_OFFSET + linear / 4] >> ((linear % 4) * 8)) as u8;
+        block.set_voxel(
+            vi,
+            Voxel {
+                sdf,
+                weight,
+                m2,
+                rgb,
+                sources,
+            },
+        );
+    }
+    block
+}
+
+/// Serialises words to the little-endian byte stream a device buffer
+/// holds (upload direction). Inverse of [`words_from_le_bytes`].
+#[must_use]
+pub fn words_to_le_bytes(words: &[u32]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(words.len() * 4);
+    for w in words {
+        out.extend_from_slice(&w.to_le_bytes());
+    }
+    out
+}
+
+/// Deserialises a device byte stream back to words (readback direction).
+/// Trailing bytes that do not fill a word are ignored (a well-formed
+/// readback never has any; tolerating them keeps the function total).
+#[must_use]
+pub fn words_from_le_bytes(bytes: &[u8]) -> Vec<u32> {
+    bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn fixture_block() -> VoxelBlock {
+        let mut b = VoxelBlock::default();
+        for linear in 0..VOXELS_PER_BLOCK {
+            let vi = VoxelIndex::from_linear(linear).expect("linear < 512");
+            b.set_voxel(
+                vi,
+                Voxel {
+                    sdf: (linear as i16).wrapping_mul(-131),
+                    weight: (linear as u16).wrapping_mul(257),
+                    m2: (linear as u16) ^ 0xA5A5,
+                    rgb: [linear as u8, (linear / 2) as u8, (255 - linear % 256) as u8],
+                    sources: (linear % 256) as u8,
+                },
+            );
+        }
+        b
+    }
+
+    #[test]
+    fn pack_then_unpack_is_the_identity_on_voxel_state() {
+        let b = fixture_block();
+        let mut words = [0_u32; WORDS_PER_BLOCK_IMAGE];
+        pack_block(&b, &mut words);
+        assert_eq!(
+            unpack_block(&words),
+            b,
+            "direction 1: block → image → block"
+        );
+    }
+
+    #[test]
+    fn unpack_then_pack_is_the_identity_on_device_words() {
+        // Direction 2: an arbitrary word image survives the round trip —
+        // proves no bit of device state is dropped or aliased.
+        let mut words = [0_u32; WORDS_PER_BLOCK_IMAGE];
+        let mut x = 0x1234_5678_u32;
+        for w in words.iter_mut() {
+            x = x.wrapping_mul(1_664_525).wrapping_add(1_013_904_223); // LCG
+            *w = x;
+        }
+        let mut repacked = [0_u32; WORDS_PER_BLOCK_IMAGE];
+        pack_block(&unpack_block(&words), &mut repacked);
+        assert_eq!(repacked, words, "direction 2: image → block → image");
+    }
+
+    #[test]
+    fn byte_order_is_little_endian_by_hand_fixture() {
+        // Voxel 0: sdf = 0x0201, voxel 1: sdf = 0x0403 → first sdf word
+        // must be 0x04030201 and its LE byte stream 01 02 03 04.
+        let mut b = VoxelBlock::default();
+        let v0 = VoxelIndex::from_linear(0).expect("0 < 512");
+        let v1 = VoxelIndex::from_linear(1).expect("1 < 512");
+        b.set_voxel(
+            v0,
+            Voxel {
+                sdf: 0x0201,
+                rgb: [0xAA, 0xBB, 0xCC],
+                ..Voxel::default()
+            },
+        );
+        b.set_voxel(
+            v1,
+            Voxel {
+                sdf: 0x0403,
+                rgb: [0xDD, 0, 0],
+                sources: 0x7F,
+                ..Voxel::default()
+            },
+        );
+        let mut words = [0_u32; WORDS_PER_BLOCK_IMAGE];
+        pack_block(&b, &mut words);
+        assert_eq!(words[SDF_WORD_OFFSET], 0x0403_0201);
+        // rgb flat bytes: v0 = AA BB CC, v1 = DD 00 00 → first rgb word
+        // holds AA BB CC DD (LE), i.e. 0xDDCCBBAA.
+        assert_eq!(words[RGB_WORD_OFFSET], 0xDDCC_BBAA);
+        // sources: voxel 1's 0x7F sits in byte 1 of the first word.
+        assert_eq!(words[SOURCES_WORD_OFFSET], 0x0000_7F00);
+        assert_eq!(&words_to_le_bytes(&words[..1]), &[0x01, 0x02, 0x03, 0x04]);
+        assert_eq!(
+            words_from_le_bytes(&[0x01, 0x02, 0x03, 0x04]),
+            vec![0x0403_0201]
+        );
+    }
+
+    #[test]
+    fn negative_sdf_survives_halfword_sign_extension() {
+        let mut b = VoxelBlock::default();
+        for (linear, sdf) in [(0_usize, -32767_i16), (1, -1), (2, 32767), (3, i16::MIN)] {
+            let vi = VoxelIndex::from_linear(linear).expect("linear < 512");
+            b.set_voxel(
+                vi,
+                Voxel {
+                    sdf,
+                    ..Voxel::default()
+                },
+            );
+        }
+        let mut words = [0_u32; WORDS_PER_BLOCK_IMAGE];
+        pack_block(&b, &mut words);
+        let back = unpack_block(&words);
+        for linear in 0..4 {
+            let vi = VoxelIndex::from_linear(linear).expect("linear < 512");
+            assert_eq!(back.voxel(vi).sdf, b.voxel(vi).sdf);
+        }
+    }
+}

@@ -34,3 +34,6 @@ proc-macro2 = "1"
 quote = "1"
 syn = "2"
 toml = "0.9"
+
+cubecl = { version = "0.10", default-features = false, features = ["wgpu"] }
+wgpu = { version = "29", default-features = false }

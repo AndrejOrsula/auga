@@ -1,0 +1,1497 @@
+//! Compiled only with the `gpu` feature.
+//!
+//! Everything numerical here implements the contract stated in the
+//! [`gpu` module docs](super): the integer fusion law is the verbatim
+//! `i64` arithmetic of [`crate::cpu::fuse_voxel`] (bit-exact by
+//! construction, `SHADER_INT64` required); geometry runs in `f32` with the
+//! Class-A/Class-B parity consequences derived there; iteration is
+//! parallel over voxels (one thread per voxel quad, exclusive word
+//! ownership, no atomics anywhere) and sequential over observations and
+//! over elements within a voxel; block allocation is host-side two-phase
+//! through [`BlockAllocator`] via the documented `mark_ids` seam.
+//!
+//! Safety: this crate keeps `#![forbid(unsafe_code)]`. Launch arguments
+//! are built through cubecl 0.10's safe surface —
+//! [`TensorBinding`] has public fields and
+//! a safe `into_array_arg` — with the length invariant discharged by
+//! construction: every binding's length is the element count of the very
+//! buffer uploaded two lines above it.
+
+use core::marker::PhantomData;
+
+use cubecl::prelude::*;
+use cubecl::server::Handle;
+use cubecl::wgpu::{WgpuDevice, WgpuRuntime};
+
+use auga_core::map::{BlockId, Map, VOXELS_PER_BLOCK, VOXELS_PER_SIDE};
+use auga_core::{
+    Buf, Frame, FrameInstance, FrameRef, GeometryEvidence, GeometryObs, Intrinsics, Pose,
+    RaySegment, Sensor, ValidityMask, World,
+};
+
+use crate::alloc::BlockAllocator;
+use crate::cpu::{
+    IntegrateError, IntegrateStats, IntegratorParams, MAX_MARK_SPAN_BLOCKS, source_bit,
+};
+use crate::gpu::{geom, layout};
+
+// Errors
+
+/// A failure of the GPU integrator. Everything is checked — no panics on
+/// any reachable path.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum GpuError {
+    /// No usable device: adapter absent or missing `SHADER_INT64` (the
+    /// recorded requirement — [`gpu` module docs](crate::gpu)). Tests use
+    /// this variant to SKIP with a printed reason on CPU-only machines.
+    Unavailable {
+        /// Why the device is unusable.
+        reason: String,
+    },
+    /// A device operation (readback) failed after launch.
+    Device {
+        /// The server error, stringified.
+        what: String,
+    },
+    /// The same validation failures the CPU integrator reports.
+    Integrate(IntegrateError),
+}
+
+impl core::fmt::Display for GpuError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::Unavailable { reason } => write!(f, "gpu unavailable: {reason}"),
+            Self::Device { what } => write!(f, "gpu device error: {what}"),
+            Self::Integrate(e) => write!(f, "{e}"),
+        }
+    }
+}
+
+impl core::error::Error for GpuError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Integrate(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<IntegrateError> for GpuError {
+    fn from(e: IntegrateError) -> Self {
+        Self::Integrate(e)
+    }
+}
+
+impl From<auga_core::map::MapError> for GpuError {
+    fn from(e: auga_core::map::MapError) -> Self {
+        Self::Integrate(IntegrateError::Map(e))
+    }
+}
+
+// Context (probe + client)
+
+/// A probed, validated GPU compute context.
+pub struct GpuContext {
+    client: ComputeClient<WgpuRuntime>,
+    adapter: String,
+}
+
+impl core::fmt::Debug for GpuContext {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GpuContext")
+            .field("adapter", &self.adapter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GpuContext {
+    /// Probes for a wgpu adapter with `SHADER_INT64` and initialises the
+    /// cubecl wgpu client on the default device.
+    ///
+    /// The probe goes through `wgpu::Instance::request_adapter` directly
+    /// because cubecl-wgpu 0.10's own init path panics when no adapter
+    /// exists (module docs, "Runtime choice").
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Unavailable`] when no adapter exists or the adapter
+    /// lacks `SHADER_INT64` (required — module docs).
+    pub fn new() -> Result<Self, GpuError> {
+        let instance = wgpu::Instance::default();
+        let adapter =
+            cubecl::future::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::HighPerformance,
+                ..Default::default()
+            }))
+            .map_err(|e| GpuError::Unavailable {
+                reason: format!("no wgpu adapter: {e}"),
+            })?;
+        let info = adapter.get_info();
+        if !adapter.features().contains(wgpu::Features::SHADER_INT64) {
+            return Err(GpuError::Unavailable {
+                reason: format!(
+                    "adapter '{}' ({:?}) lacks SHADER_INT64 (required by the i64 \
+                     fusion law — see the gpu module docs)",
+                    info.name, info.backend
+                ),
+            });
+        }
+        let client = WgpuRuntime::client(&WgpuDevice::default());
+        Ok(Self {
+            client,
+            adapter: format!(
+                "{} ({:?}, driver {})",
+                info.name, info.backend, info.driver_info
+            ),
+        })
+    }
+
+    /// Formatted name, backend, and driver information for the selected adapter.
+    #[must_use]
+    pub fn adapter(&self) -> &str {
+        &self.adapter
+    }
+
+    fn upload_words(&self, words: &[u32]) -> Handle {
+        self.client.create(cubecl::bytes::Bytes::from_bytes_vec(
+            layout::words_to_le_bytes(words),
+        ))
+    }
+
+    fn upload_f32s(&self, values: &[f32]) -> Handle {
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.client
+            .create(cubecl::bytes::Bytes::from_bytes_vec(bytes))
+    }
+
+    fn upload_i32s(&self, values: &[i32]) -> Handle {
+        let mut bytes = Vec::with_capacity(values.len() * 4);
+        for v in values {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        self.client
+            .create(cubecl::bytes::Bytes::from_bytes_vec(bytes))
+    }
+
+    fn read_words(&self, handle: Handle) -> Result<Vec<u32>, GpuError> {
+        let bytes = self.client.read_one(handle).map_err(|e| GpuError::Device {
+            what: format!("{e:?}"),
+        })?;
+        Ok(layout::words_from_le_bytes(&bytes))
+    }
+
+    fn read_f32s(&self, handle: Handle) -> Result<Vec<f32>, GpuError> {
+        let bytes = self.client.read_one(handle).map_err(|e| GpuError::Device {
+            what: format!("{e:?}"),
+        })?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+            .collect())
+    }
+}
+
+/// A safe `ArrayArg` for a buffer of `len` elements — the length is the
+/// element count of the uploaded slice, discharged by construction at
+/// every call site (module docs, "Safety").
+fn array_arg(handle: &Handle, len: usize) -> ArrayArg<WgpuRuntime> {
+    let binding: TensorBinding<WgpuRuntime> = TensorBinding {
+        handle: handle.clone().binding(),
+        strides: [1].into(),
+        shape: [len.max(1)].into(),
+        runtime: PhantomData,
+    };
+    binding.into_array_arg()
+}
+
+/// The 3×3 rotation (row-major) + translation of a pose, as the 12 `f32`
+/// values the kernels consume. Columns are extracted exactly (rotation of
+/// the basis vectors in `f64`), then cast — the single documented
+/// f64→f32 geometry boundary.
+fn pose_matrix<A: Frame, B: Frame>(pose: &Pose<A, B>) -> [f32; 12] {
+    let r = pose.rotation();
+    let c0 = r.rotate_vector([1.0, 0.0, 0.0]);
+    let c1 = r.rotate_vector([0.0, 1.0, 0.0]);
+    let c2 = r.rotate_vector([0.0, 0.0, 1.0]);
+    let t = pose.translation();
+    [
+        c0[0] as f32,
+        c1[0] as f32,
+        c2[0] as f32,
+        c0[1] as f32,
+        c1[1] as f32,
+        c2[1] as f32,
+        c0[2] as f32,
+        c1[2] as f32,
+        c2[2] as f32,
+        t[0] as f32,
+        t[1] as f32,
+        t[2] as f32,
+    ]
+}
+
+/// The validity mask as a device bitset (LSB-first within each word).
+fn validity_words(mask: &ValidityMask, len: usize) -> Vec<u32> {
+    let mut words = vec![0_u32; len.div_ceil(32).max(1)];
+    for i in 0..len {
+        if mask.get(i) == Some(true) {
+            words[i / 32] |= 1 << (i % 32);
+        }
+    }
+    words
+}
+
+// Device functions (#[cube]) — shared numeric helpers
+
+/// Round-half-away-from-zero integer division for `d > 0` — the verbatim
+/// law of `cpu::div_round_half_away`, with **branchless** sign handling:
+/// the 0.10 WGSL path miscompiles i64-valued selects (module docs), while
+/// shift/xor/sub are device-verified.
+#[cube]
+fn div_round_half_away_i64(n: i64, d: i64) -> i64 {
+    let m = n >> 63i64; // all-ones when n < 0, zero otherwise
+    let adj = (d ^ m) - m; // d when n >= 0, -d when n < 0
+    (2i64 * n + adj) / (2i64 * d)
+}
+
+/// `true` iff finite (NaN and ±inf fail `v - v == 0`; written with an
+/// intermediate so the identical-operand subtraction survives lints —
+/// the SUBTRACTION is the point: it maps NaN/±inf to NaN).
+#[cube]
+#[allow(clippy::eq_op)]
+fn is_finite_f32(v: f32) -> bool {
+    let probe = v - v;
+    probe == 0.0f32
+}
+
+/// Encodes a signed distance to fixed point — the `f32` mirror of
+/// `sdf_to_fixed`: `round(clamp(d/trunc, ±1)·32767)`, ties away from
+/// zero. The caller guarantees `d` finite and `trunc > 0`.
+#[cube]
+fn encode_sdf_fixed(d: f32, trunc: f32) -> i32 {
+    let n = min(max(d / trunc, -1.0f32), 1.0f32);
+    let scaled = n * 32767.0f32;
+    // Ties away from zero: floor(|x| + 0.5), then the sign. |x| ≤ 32767
+    // so +0.5 is exact in f32 and the floor is exact.
+    let mag = (scaled.abs() + 0.5f32).floor();
+    let mi = i32::cast_from(mag);
+    if scaled < 0.0f32 { -mi } else { mi }
+}
+
+/// The verbatim `cpu::fuse_voxel` integer law, one voxel, packed into a
+/// single non-negative `i64`:
+/// `(sdf+32767) + weight·2¹⁶ + m2·2³² + sources·2⁴⁸` (multiplication by
+/// power-of-two constants instead of unverified 64-bit left shifts —
+/// module docs). `w ≥ 1` is guaranteed by parameter validation.
+#[cube]
+fn fuse_packed(
+    prev_sdf: i32,
+    prev_weight: u32,
+    prev_m2: u32,
+    prev_sources: u32,
+    d_fixed: i32,
+    w: u32,
+    w_max: u32,
+    bit: u32,
+) -> i64 {
+    let w_old = i64::cast_from(prev_weight);
+    let w_obs = i64::cast_from(w);
+    // Step 2 — mean.
+    let den = w_old + w_obs;
+    let num = w_old * i64::cast_from(prev_sdf) + w_obs * i64::cast_from(d_fixed);
+    let sdf_new = i64::clamp(div_round_half_away_i64(num, den), -32767i64, 32767i64);
+    // Step 3 — weight.
+    let w_sum = prev_weight + w;
+    let weight_new = if w_sum < w_max { w_sum } else { w_max };
+    // Step 4 — Welford m2 (Q8.8, saturating).
+    let r0 = i64::cast_from(d_fixed) - i64::cast_from(prev_sdf);
+    let r1 = i64::cast_from(d_fixed) - sdf_new;
+    let inc = div_round_half_away_i64(w_obs * r0 * r1 * 256i64, 1073676289i64);
+    let m2_new = i64::clamp(i64::cast_from(prev_m2) + inc, 0i64, 65535i64);
+    // Step 5 — sources.
+    let sources_new = prev_sources | bit;
+    (sdf_new + 32767i64)
+        + i64::cast_from(weight_new) * 65536i64
+        + m2_new * 4294967296i64
+        + i64::cast_from(sources_new) * 281474976710656i64
+}
+
+/// One voxel's state loaded from its quad words (`k` = voxel within the
+/// quad): packed as `fuse_packed`'s output so load and store share one
+/// convention.
+#[cube]
+fn half_u16(w0: u32, w1: u32, k: u32) -> u32 {
+    let word = if k < 2u32 { w0 } else { w1 };
+    (word >> ((k % 2u32) * 16u32)) & 65535u32
+}
+
+/// Writes a 16-bit half back into its quad word pair, returning the new
+/// `(w0, w1)` packed as an i64 (`w0 + w1·2³²`) to keep the helper single-
+/// valued.
+#[cube]
+fn store_half_u16(w0: u32, w1: u32, k: u32, half: u32) -> i64 {
+    let shift = (k % 2u32) * 16u32;
+    let keep = 65535u32 << (16u32 - shift); // mask of the OTHER half
+    let mut nw0 = w0;
+    let mut nw1 = w1;
+    if k < 2u32 {
+        nw0 = (w0 & keep) | (half << shift);
+    } else {
+        nw1 = (w1 & keep) | (half << shift);
+    }
+    i64::cast_from(nw0) + i64::cast_from(nw1) * 4294967296i64
+}
+
+/// The signed value of a stored sdf halfword (two's complement 16-bit).
+#[cube]
+fn sdf_from_half(half: u32) -> i32 {
+    i32::cast_from(half) - i32::cast_from((half >> 15u32) & 1u32) * 65536i32
+}
+
+/// One bit of the validity bitset.
+#[cube]
+fn validity_bit(validity: &Array<u32>, i: u32) -> u32 {
+    (validity[(i / 32u32) as usize] >> (i % 32u32)) & 1u32
+}
+
+/// The voxel-centre coordinate along one axis: `(g + 0.5)·voxel_size` in
+/// `f32` for global voxel index `g` (the f32 mirror of
+/// `auga_core::map::voxel_center` — divergence bounded in the module
+/// docs' tolerance derivation).
+#[cube]
+fn centre_axis(block: i32, voxel: u32, voxel_size: f32) -> f32 {
+    let g = block * 8i32 + i32::cast_from(voxel);
+    (f32::cast_from(g) + 0.5f32) * voxel_size
+}
+
+// Mark kernels: one thread per element, fixed output slot of 8 f32s:
+// [flag, lo0, lo1, lo2, hi0, hi1, hi2, 0] — flag 0 = invalid (counted
+// skipped_invalid), 1 = valid AABB, 2 = degenerate (counted
+// skipped_degenerate). No atomics, no order dependence.
+
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+fn mark_points_kernel(
+    out: &mut Array<f32>,
+    xyz: &Array<f32>,
+    normals: &Array<f32>,
+    validity: &Array<u32>,
+    grid_x: u32,
+    count: u32,
+    trunc: f32,
+) {
+    let i = (CUBE_POS_Y * grid_x + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X;
+    if i < count {
+        let e = i as usize * 8;
+        let p0 = xyz[(i * 3u32) as usize];
+        let p1 = xyz[(i * 3u32 + 1u32) as usize];
+        let p2 = xyz[(i * 3u32 + 2u32) as usize];
+        let n0 = normals[(i * 3u32) as usize];
+        let n1 = normals[(i * 3u32 + 1u32) as usize];
+        let n2 = normals[(i * 3u32 + 2u32) as usize];
+        let finite = is_finite_f32(p0)
+            && is_finite_f32(p1)
+            && is_finite_f32(p2)
+            && is_finite_f32(n0)
+            && is_finite_f32(n1)
+            && is_finite_f32(n2);
+        if validity_bit(validity, i) == 1u32 && finite {
+            out[e] = 1.0f32;
+            out[e + 1] = p0 - trunc;
+            out[e + 2] = p1 - trunc;
+            out[e + 3] = p2 - trunc;
+            out[e + 4] = p0 + trunc;
+            out[e + 5] = p1 + trunc;
+            out[e + 6] = p2 + trunc;
+        } else {
+            // Mask-invalid and non-finite both count skipped_invalid for
+            // points — exactly the CPU rule.
+            out[e] = 0.0f32;
+        }
+    }
+}
+
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+fn mark_rays_kernel(
+    out: &mut Array<f32>,
+    rays: &Array<f32>,
+    validity: &Array<u32>,
+    grid_x: u32,
+    count: u32,
+    trunc: f32,
+    half_voxel: f32,
+) {
+    let i = (CUBE_POS_Y * grid_x + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X;
+    if i < count {
+        let e = i as usize * 8;
+        if validity_bit(validity, i) == 0u32 {
+            out[e] = 0.0f32; // mask-invalid: skipped_invalid
+        } else {
+            let o0 = rays[(i * 6u32) as usize];
+            let o1 = rays[(i * 6u32 + 1u32) as usize];
+            let o2 = rays[(i * 6u32 + 2u32) as usize];
+            let e0 = rays[(i * 6u32 + 3u32) as usize];
+            let e1 = rays[(i * 6u32 + 4u32) as usize];
+            let e2 = rays[(i * 6u32 + 5u32) as usize];
+            let d0 = e0 - o0;
+            let d1 = e1 - o1;
+            let d2 = e2 - o2;
+            let len_sq = d0 * d0 + d1 * d1 + d2 * d2;
+            let len = len_sq.sqrt();
+            let finite = is_finite_f32(o0)
+                && is_finite_f32(o1)
+                && is_finite_f32(o2)
+                && is_finite_f32(e0)
+                && is_finite_f32(e1)
+                && is_finite_f32(e2)
+                && is_finite_f32(len);
+            if finite && len > 0.0f32 {
+                let s_near = max(len - trunc, 0.0f32);
+                let inv = 1.0f32 / len;
+                let u0 = d0 * inv;
+                let u1 = d1 * inv;
+                let u2 = d2 * inv;
+                let a0 = o0 + s_near * u0;
+                let a1 = o1 + s_near * u1;
+                let a2 = o2 + s_near * u2;
+                let b0 = o0 + len * u0;
+                let b1 = o1 + len * u1;
+                let b2 = o2 + len * u2;
+                out[e] = 1.0f32;
+                out[e + 1] = min(a0, b0) - half_voxel;
+                out[e + 2] = min(a1, b1) - half_voxel;
+                out[e + 3] = min(a2, b2) - half_voxel;
+                out[e + 4] = max(a0, b0) + half_voxel;
+                out[e + 5] = max(a1, b1) + half_voxel;
+                out[e + 6] = max(a2, b2) + half_voxel;
+            } else {
+                out[e] = 2.0f32; // degenerate ray: skipped_degenerate
+            }
+        }
+    }
+}
+
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+fn mark_depth_kernel(
+    out: &mut Array<f32>,
+    depth: &Array<f32>,
+    validity: &Array<u32>,
+    s2w: &Array<f32>, // sensor→world: rows 0..9, translation 9..12
+    grid_x: u32,
+    count: u32,
+    width: u32,
+    fx: f32,
+    fy: f32,
+    cx: f32,
+    cy: f32,
+    trunc: f32,
+) {
+    let i = (CUBE_POS_Y * grid_x + CUBE_POS_X) * CUBE_DIM_X + UNIT_POS_X;
+    if i < count {
+        let e = i as usize * 8;
+        let d = depth[i as usize];
+        if validity_bit(validity, i) == 1u32 && is_finite_f32(d) && d > 0.0f32 {
+            let u = f32::cast_from(i % width);
+            let v = f32::cast_from(i / width);
+            let z0 = max(d - trunc, 0.0f32);
+            let z1 = d + trunc;
+            // Corner 0 (du = dv = 0, z = z0) seeds the AABB; corners 1..8
+            // fold in via min/max.
+            let x = (u - cx) / fx * z0;
+            let y = (v - cy) / fy * z0;
+            let mut lo0 = s2w[0] * x + s2w[1] * y + s2w[2] * z0 + s2w[9];
+            let mut lo1 = s2w[3] * x + s2w[4] * y + s2w[5] * z0 + s2w[10];
+            let mut lo2 = s2w[6] * x + s2w[7] * y + s2w[8] * z0 + s2w[11];
+            let mut hi0 = lo0;
+            let mut hi1 = lo1;
+            let mut hi2 = lo2;
+            for corner in 1..8u32 {
+                let z = if corner < 4u32 { z0 } else { z1 };
+                let du = f32::cast_from(corner & 1u32);
+                let dv = f32::cast_from((corner >> 1u32) & 1u32);
+                let x = (u + du - cx) / fx * z;
+                let y = (v + dv - cy) / fy * z;
+                let p0 = s2w[0] * x + s2w[1] * y + s2w[2] * z + s2w[9];
+                let p1 = s2w[3] * x + s2w[4] * y + s2w[5] * z + s2w[10];
+                let p2 = s2w[6] * x + s2w[7] * y + s2w[8] * z + s2w[11];
+                lo0 = min(lo0, p0);
+                lo1 = min(lo1, p1);
+                lo2 = min(lo2, p2);
+                hi0 = max(hi0, p0);
+                hi1 = max(hi1, p1);
+                hi2 = max(hi2, p2);
+            }
+            out[e] = 1.0f32;
+            out[e + 1] = lo0;
+            out[e + 2] = lo1;
+            out[e + 3] = lo2;
+            out[e + 4] = hi0;
+            out[e + 5] = hi1;
+            out[e + 6] = hi2;
+        } else {
+            out[e] = 0.0f32; // invalid pixel: skipped_invalid
+        }
+    }
+}
+
+// Update kernels: one cube (128 units) per block image; unit q owns voxel
+// quad q — exclusive words, no atomics. Elements apply sequentially in
+// buffer index order inside each voxel (the CPU spec's order).
+
+/// Loads quad state, folds `updates(k) → d_fixed?` over the 4 voxels via
+/// the shared fuse law, stores quad state + per-thread count. Since cube
+/// functions cannot capture closures, the three kernels below inline this
+/// pattern; their bodies differ only in the per-voxel geometry.
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+fn update_points_kernel(
+    blocks: &mut Array<u32>,
+    stats: &mut Array<u32>,
+    ids: &Array<i32>,
+    xyz: &Array<f32>,
+    normals: &Array<f32>,
+    validity: &Array<u32>,
+    grid_x: u32,
+    n_blocks: u32,
+    n_points: u32,
+    trunc: f32,
+    voxel_size: f32,
+    w: u32,
+    w_max: u32,
+    bit: u32,
+) {
+    let b = CUBE_POS_Y * grid_x + CUBE_POS_X;
+    if b < n_blocks {
+        let q = UNIT_POS_X;
+        let base = b as usize * 1280usize;
+        let wi = (q * 2u32) as usize;
+        let mut sdf_w0 = blocks[base + wi];
+        let mut sdf_w1 = blocks[base + wi + 1];
+        let mut wgt_w0 = blocks[base + 256usize + wi];
+        let mut wgt_w1 = blocks[base + 256usize + wi + 1];
+        let mut m2_w0 = blocks[base + 512usize + wi];
+        let mut m2_w1 = blocks[base + 512usize + wi + 1];
+        let mut src_w = blocks[base + 1152usize + q as usize];
+        let bx = ids[(b * 3u32) as usize];
+        let by = ids[(b * 3u32 + 1u32) as usize];
+        let bz = ids[(b * 3u32 + 2u32) as usize];
+        let mut fused = 0u32;
+        for k in 0..4u32 {
+            let j = q * 4u32 + k;
+            let c0 = centre_axis(bx, j & 7u32, voxel_size);
+            let c1 = centre_axis(by, (j >> 3u32) & 7u32, voxel_size);
+            let c2 = centre_axis(bz, j >> 6u32, voxel_size);
+            let mut sdf = sdf_from_half(half_u16(sdf_w0, sdf_w1, k));
+            let mut wgt = half_u16(wgt_w0, wgt_w1, k);
+            let mut m2 = half_u16(m2_w0, m2_w1, k);
+            let mut src = (src_w >> (k * 8u32)) & 255u32;
+            for i in 0..n_points {
+                if validity_bit(validity, i) == 1u32 {
+                    let p0 = xyz[(i * 3u32) as usize];
+                    let p1 = xyz[(i * 3u32 + 1u32) as usize];
+                    let p2 = xyz[(i * 3u32 + 2u32) as usize];
+                    let n0 = normals[(i * 3u32) as usize];
+                    let n1 = normals[(i * 3u32 + 1u32) as usize];
+                    let n2 = normals[(i * 3u32 + 2u32) as usize];
+                    let finite = is_finite_f32(p0)
+                        && is_finite_f32(p1)
+                        && is_finite_f32(p2)
+                        && is_finite_f32(n0)
+                        && is_finite_f32(n1)
+                        && is_finite_f32(n2);
+                    if finite {
+                        let r0 = c0 - p0;
+                        let r1 = c1 - p1;
+                        let r2 = c2 - p2;
+                        let dist_sq = r0 * r0 + r1 * r1 + r2 * r2;
+                        if dist_sq <= trunc * trunc {
+                            let d = n0 * r0 + n1 * r1 + n2 * r2;
+                            if is_finite_f32(d) {
+                                let d_fixed = encode_sdf_fixed(d, trunc);
+                                let pk = fuse_packed(sdf, wgt, m2, src, d_fixed, w, w_max, bit);
+                                sdf = i32::cast_from(pk & 65535i64) - 32767i32;
+                                wgt = u32::cast_from((pk / 65536i64) & 65535i64);
+                                m2 = u32::cast_from((pk / 4294967296i64) & 65535i64);
+                                src = u32::cast_from(pk / 281474976710656i64);
+                                fused += 1u32;
+                            }
+                        }
+                    }
+                }
+            }
+            let sdf_half = (u32::cast_from(sdf + 32767i32) + 32769u32) & 65535u32;
+            let sw = store_half_u16(sdf_w0, sdf_w1, k, sdf_half);
+            sdf_w0 = u32::cast_from(sw & 4294967295i64);
+            sdf_w1 = u32::cast_from(sw / 4294967296i64);
+            let ww = store_half_u16(wgt_w0, wgt_w1, k, wgt);
+            wgt_w0 = u32::cast_from(ww & 4294967295i64);
+            wgt_w1 = u32::cast_from(ww / 4294967296i64);
+            let mw = store_half_u16(m2_w0, m2_w1, k, m2);
+            m2_w0 = u32::cast_from(mw & 4294967295i64);
+            m2_w1 = u32::cast_from(mw / 4294967296i64);
+            src_w = (src_w & (4294967295u32 - (255u32 << (k * 8u32)))) | (src << (k * 8u32));
+        }
+        blocks[base + wi] = sdf_w0;
+        blocks[base + wi + 1] = sdf_w1;
+        blocks[base + 256usize + wi] = wgt_w0;
+        blocks[base + 256usize + wi + 1] = wgt_w1;
+        blocks[base + 512usize + wi] = m2_w0;
+        blocks[base + 512usize + wi + 1] = m2_w1;
+        blocks[base + 1152usize + q as usize] = src_w;
+        stats[(b * 128u32 + q) as usize] = fused;
+    }
+}
+
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+fn update_rays_kernel(
+    blocks: &mut Array<u32>,
+    stats: &mut Array<u32>,
+    ids: &Array<i32>,
+    rays: &Array<f32>,
+    validity: &Array<u32>,
+    grid_x: u32,
+    n_blocks: u32,
+    n_rays: u32,
+    trunc: f32,
+    voxel_size: f32,
+    half_voxel: f32,
+    w: u32,
+    w_max: u32,
+    bit: u32,
+) {
+    let b = CUBE_POS_Y * grid_x + CUBE_POS_X;
+    if b < n_blocks {
+        let q = UNIT_POS_X;
+        let base = b as usize * 1280usize;
+        let wi = (q * 2u32) as usize;
+        let mut sdf_w0 = blocks[base + wi];
+        let mut sdf_w1 = blocks[base + wi + 1];
+        let mut wgt_w0 = blocks[base + 256usize + wi];
+        let mut wgt_w1 = blocks[base + 256usize + wi + 1];
+        let mut m2_w0 = blocks[base + 512usize + wi];
+        let mut m2_w1 = blocks[base + 512usize + wi + 1];
+        let mut src_w = blocks[base + 1152usize + q as usize];
+        let bx = ids[(b * 3u32) as usize];
+        let by = ids[(b * 3u32 + 1u32) as usize];
+        let bz = ids[(b * 3u32 + 2u32) as usize];
+        let mut fused = 0u32;
+        for k in 0..4u32 {
+            let j = q * 4u32 + k;
+            let c0 = centre_axis(bx, j & 7u32, voxel_size);
+            let c1 = centre_axis(by, (j >> 3u32) & 7u32, voxel_size);
+            let c2 = centre_axis(bz, j >> 6u32, voxel_size);
+            let mut sdf = sdf_from_half(half_u16(sdf_w0, sdf_w1, k));
+            let mut wgt = half_u16(wgt_w0, wgt_w1, k);
+            let mut m2 = half_u16(m2_w0, m2_w1, k);
+            let mut src = (src_w >> (k * 8u32)) & 255u32;
+            for i in 0..n_rays {
+                if validity_bit(validity, i) == 1u32 {
+                    let o0 = rays[(i * 6u32) as usize];
+                    let o1 = rays[(i * 6u32 + 1u32) as usize];
+                    let o2 = rays[(i * 6u32 + 2u32) as usize];
+                    let e0 = rays[(i * 6u32 + 3u32) as usize];
+                    let e1 = rays[(i * 6u32 + 4u32) as usize];
+                    let e2 = rays[(i * 6u32 + 5u32) as usize];
+                    let d0 = e0 - o0;
+                    let d1 = e1 - o1;
+                    let d2 = e2 - o2;
+                    let len = (d0 * d0 + d1 * d1 + d2 * d2).sqrt();
+                    let finite = is_finite_f32(o0)
+                        && is_finite_f32(o1)
+                        && is_finite_f32(o2)
+                        && is_finite_f32(e0)
+                        && is_finite_f32(e1)
+                        && is_finite_f32(e2)
+                        && is_finite_f32(len);
+                    if finite && len > 0.0f32 {
+                        let inv = 1.0f32 / len;
+                        let u0 = d0 * inv;
+                        let u1 = d1 * inv;
+                        let u2 = d2 * inv;
+                        let r0 = c0 - o0;
+                        let r1 = c1 - o1;
+                        let r2 = c2 - o2;
+                        let s = r0 * u0 + r1 * u1 + r2 * u2;
+                        let s_near = max(len - trunc, 0.0f32);
+                        if s >= s_near && s <= len {
+                            let p0 = r0 - s * u0;
+                            let p1 = r1 - s * u1;
+                            let p2 = r2 - s * u2;
+                            let r_sq = p0 * p0 + p1 * p1 + p2 * p2;
+                            if r_sq <= half_voxel * half_voxel {
+                                let d = len - s;
+                                if is_finite_f32(d) {
+                                    let d_fixed = encode_sdf_fixed(d, trunc);
+                                    let pk = fuse_packed(sdf, wgt, m2, src, d_fixed, w, w_max, bit);
+                                    sdf = i32::cast_from(pk & 65535i64) - 32767i32;
+                                    wgt = u32::cast_from((pk / 65536i64) & 65535i64);
+                                    m2 = u32::cast_from((pk / 4294967296i64) & 65535i64);
+                                    src = u32::cast_from(pk / 281474976710656i64);
+                                    fused += 1u32;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            let sdf_half = (u32::cast_from(sdf + 32767i32) + 32769u32) & 65535u32;
+            let sw = store_half_u16(sdf_w0, sdf_w1, k, sdf_half);
+            sdf_w0 = u32::cast_from(sw & 4294967295i64);
+            sdf_w1 = u32::cast_from(sw / 4294967296i64);
+            let ww = store_half_u16(wgt_w0, wgt_w1, k, wgt);
+            wgt_w0 = u32::cast_from(ww & 4294967295i64);
+            wgt_w1 = u32::cast_from(ww / 4294967296i64);
+            let mw = store_half_u16(m2_w0, m2_w1, k, m2);
+            m2_w0 = u32::cast_from(mw & 4294967295i64);
+            m2_w1 = u32::cast_from(mw / 4294967296i64);
+            src_w = (src_w & (4294967295u32 - (255u32 << (k * 8u32)))) | (src << (k * 8u32));
+        }
+        blocks[base + wi] = sdf_w0;
+        blocks[base + wi + 1] = sdf_w1;
+        blocks[base + 256usize + wi] = wgt_w0;
+        blocks[base + 256usize + wi + 1] = wgt_w1;
+        blocks[base + 512usize + wi] = m2_w0;
+        blocks[base + 512usize + wi + 1] = m2_w1;
+        blocks[base + 1152usize + q as usize] = src_w;
+        stats[(b * 128u32 + q) as usize] = fused;
+    }
+}
+
+#[cube(launch)]
+#[allow(clippy::too_many_arguments)]
+fn update_depth_kernel(
+    blocks: &mut Array<u32>,
+    stats: &mut Array<u32>,
+    ids: &Array<i32>,
+    depth: &Array<f32>,
+    validity: &Array<u32>,
+    w2s: &Array<f32>, // world→sensor: rows 0..9, translation 9..12
+    grid_x: u32,
+    n_blocks: u32,
+    width: u32,
+    height: u32,
+    fx: f32,
+    fy: f32,
+    cx: f32,
+    cy: f32,
+    trunc: f32,
+    voxel_size: f32,
+    w: u32,
+    w_max: u32,
+    bit: u32,
+) {
+    let b = CUBE_POS_Y * grid_x + CUBE_POS_X;
+    if b < n_blocks {
+        let q = UNIT_POS_X;
+        let base = b as usize * 1280usize;
+        let wi = (q * 2u32) as usize;
+        let mut sdf_w0 = blocks[base + wi];
+        let mut sdf_w1 = blocks[base + wi + 1];
+        let mut wgt_w0 = blocks[base + 256usize + wi];
+        let mut wgt_w1 = blocks[base + 256usize + wi + 1];
+        let mut m2_w0 = blocks[base + 512usize + wi];
+        let mut m2_w1 = blocks[base + 512usize + wi + 1];
+        let mut src_w = blocks[base + 1152usize + q as usize];
+        let bx = ids[(b * 3u32) as usize];
+        let by = ids[(b * 3u32 + 1u32) as usize];
+        let bz = ids[(b * 3u32 + 2u32) as usize];
+        let mut fused = 0u32;
+        for k in 0..4u32 {
+            let j = q * 4u32 + k;
+            let c0 = centre_axis(bx, j & 7u32, voxel_size);
+            let c1 = centre_axis(by, (j >> 3u32) & 7u32, voxel_size);
+            let c2 = centre_axis(bz, j >> 6u32, voxel_size);
+            let mut sdf = sdf_from_half(half_u16(sdf_w0, sdf_w1, k));
+            let mut wgt = half_u16(wgt_w0, wgt_w1, k);
+            let mut m2 = half_u16(m2_w0, m2_w1, k);
+            let mut src = (src_w >> (k * 8u32)) & 255u32;
+            // Transform the centre into the sensor frame (f32 mirror of
+            // the CPU's f64 inverse-view transform).
+            let s0 = w2s[0] * c0 + w2s[1] * c1 + w2s[2] * c2 + w2s[9];
+            let s1 = w2s[3] * c0 + w2s[4] * c1 + w2s[5] * c2 + w2s[10];
+            let s2 = w2s[6] * c0 + w2s[7] * c1 + w2s[8] * c2 + w2s[11];
+            if s2 > 0.0f32 {
+                let u_f = (s0 / s2) * fx + cx;
+                let v_f = (s1 / s2) * fy + cy;
+                let in_image = u_f >= 0.0f32
+                    && u_f < f32::cast_from(width)
+                    && v_f >= 0.0f32
+                    && v_f < f32::cast_from(height);
+                if in_image {
+                    let ui = u32::cast_from(u_f.floor());
+                    let vi = u32::cast_from(v_f.floor());
+                    let idx = vi * width + ui;
+                    let d_pix = depth[idx as usize];
+                    if validity_bit(validity, idx) == 1u32 && is_finite_f32(d_pix) && d_pix > 0.0f32
+                    {
+                        let d = d_pix - s2;
+                        if is_finite_f32(d) && d.abs() <= trunc {
+                            let d_fixed = encode_sdf_fixed(d, trunc);
+                            let pk = fuse_packed(sdf, wgt, m2, src, d_fixed, w, w_max, bit);
+                            sdf = i32::cast_from(pk & 65535i64) - 32767i32;
+                            wgt = u32::cast_from((pk / 65536i64) & 65535i64);
+                            m2 = u32::cast_from((pk / 4294967296i64) & 65535i64);
+                            src = u32::cast_from(pk / 281474976710656i64);
+                            fused += 1u32;
+                        }
+                    }
+                }
+            }
+            let sdf_half = (u32::cast_from(sdf + 32767i32) + 32769u32) & 65535u32;
+            let sw = store_half_u16(sdf_w0, sdf_w1, k, sdf_half);
+            sdf_w0 = u32::cast_from(sw & 4294967295i64);
+            sdf_w1 = u32::cast_from(sw / 4294967296i64);
+            let ww = store_half_u16(wgt_w0, wgt_w1, k, wgt);
+            wgt_w0 = u32::cast_from(ww & 4294967295i64);
+            wgt_w1 = u32::cast_from(ww / 4294967296i64);
+            let mw = store_half_u16(m2_w0, m2_w1, k, m2);
+            m2_w0 = u32::cast_from(mw & 4294967295i64);
+            m2_w1 = u32::cast_from(mw / 4294967296i64);
+            src_w = (src_w & (4294967295u32 - (255u32 << (k * 8u32)))) | (src << (k * 8u32));
+        }
+        blocks[base + wi] = sdf_w0;
+        blocks[base + wi + 1] = sdf_w1;
+        blocks[base + 256usize + wi] = wgt_w0;
+        blocks[base + 256usize + wi + 1] = wgt_w1;
+        blocks[base + 512usize + wi] = m2_w0;
+        blocks[base + 512usize + wi + 1] = m2_w1;
+        blocks[base + 1152usize + q as usize] = src_w;
+        stats[(b * 128u32 + q) as usize] = fused;
+    }
+}
+
+/// The i64 op-set conformance kernel (gated test `device_i64_conformance`
+/// pins it against a CPU mirror): exercises exactly the operations the
+/// fuse law relies on — mul/add/sub, branchless round-half-away division
+/// (shift/xor), clamp, mask, power-of-two pack/unpack — on mixed-sign
+/// lanes.
+#[cube(launch)]
+fn i64_conformance_kernel(io: &mut Array<u32>, n: u32) {
+    let i = ABSOLUTE_POS;
+    if i < n as usize {
+        let a = i64::cast_from(io[i]) - 512i64;
+        let sdf = a * 37i64;
+        let d_fixed = 0i64 - a * 11i64;
+        let num = 63i64 * sdf + d_fixed;
+        let sdf_new = i64::clamp(div_round_half_away_i64(num, 64i64), -32767i64, 32767i64);
+        let r0 = d_fixed - sdf;
+        let r1 = d_fixed - sdf_new;
+        let inc = div_round_half_away_i64(r0 * r1 * 256i64, 1073676289i64);
+        let packed = (sdf_new + 32767i64) + i64::clamp(inc, 0i64, 65535i64) * 65536i64;
+        io[i] = u32::cast_from(packed & 65535i64) + (u32::cast_from(packed / 65536i64) << 16u32);
+    }
+}
+
+/// The CPU mirror of the private `i64_conformance_kernel` (same ops through
+/// `std` i64 arithmetic) — the gated test asserts bit equality per lane.
+#[must_use]
+pub fn i64_conformance_reference(lane: u32) -> u32 {
+    let a = i64::from(lane) - 512;
+    let sdf = a * 37;
+    let d_fixed = -a * 11;
+    let num = 63 * sdf + d_fixed;
+    let adj = if num >= 0 { 64 } else { -64 };
+    let sdf_new = ((2 * num + adj) / 128).clamp(-32767, 32767);
+    let r0 = d_fixed - sdf;
+    let r1 = d_fixed - sdf_new;
+    let m2num = r0 * r1 * 256;
+    let m2adj = if m2num >= 0 {
+        1_073_676_289
+    } else {
+        -1_073_676_289
+    };
+    let inc = (2 * m2num + m2adj) / (2 * 1_073_676_289);
+    let packed = (sdf_new + 32767) + inc.clamp(0, 65535) * 65536;
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // packed in [0, 2^32)
+    {
+        ((packed & 65535) as u32) + ((((packed / 65536) & 65535) as u32) << 16)
+    }
+}
+
+// Host orchestration
+
+/// The GPU integrator: the tier-2 backend implementing the exact
+/// [`crate::cpu`] observation contract (same errors, same counters, same
+/// allocator seam) with the kernels above.
+///
+/// One instance owns the map side of the seam exactly like
+/// [`CpuIntegrator`](crate::cpu::CpuIntegrator): sequential observations,
+/// deterministic candidate order, no atomics, no wall-clock.
+pub struct GpuIntegrator {
+    params: IntegratorParams,
+    alloc: BlockAllocator,
+    candidates: Vec<BlockId>,
+    scratch_ids: Vec<BlockId>,
+    ctx: GpuContext,
+}
+
+impl core::fmt::Debug for GpuIntegrator {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("GpuIntegrator")
+            .field("params", &self.params)
+            .field("adapter", &self.ctx.adapter)
+            .finish_non_exhaustive()
+    }
+}
+
+impl GpuIntegrator {
+    /// An integrator from a probed context and validated parameters.
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Integrate`] with
+    /// [`IntegrateError::InvalidParams`] for a zero `w_max`/`w_provider`
+    /// (the same rule as the CPU integrator).
+    pub fn new(ctx: GpuContext, params: IntegratorParams) -> Result<Self, GpuError> {
+        if params.w_max == 0 {
+            return Err(IntegrateError::InvalidParams {
+                what: "w_max must be >= 1",
+            }
+            .into());
+        }
+        if params.w_provider == 0 {
+            return Err(IntegrateError::InvalidParams {
+                what: "w_provider must be >= 1",
+            }
+            .into());
+        }
+        Ok(Self {
+            params,
+            alloc: BlockAllocator::new(),
+            candidates: Vec::new(),
+            scratch_ids: Vec::new(),
+            ctx,
+        })
+    }
+
+    /// The validated parameters.
+    #[must_use]
+    pub const fn params(&self) -> &IntegratorParams {
+        &self.params
+    }
+
+    /// The two-phase allocator (cumulative rejection counters — the same
+    /// honesty reporting as the CPU integrator).
+    #[must_use]
+    pub const fn allocator(&self) -> &BlockAllocator {
+        &self.alloc
+    }
+
+    /// The probed device description.
+    #[must_use]
+    pub fn adapter(&self) -> &str {
+        self.ctx.adapter()
+    }
+
+    /// Integrates one observation — the GPU implementation of the exact
+    /// [`CpuIntegrator::integrate`](crate::cpu::CpuIntegrator::integrate)
+    /// contract (same validation, same counters, same allocator seam,
+    /// same traversal semantics; parity bounds in the
+    /// [`gpu` module docs](crate::gpu)).
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Integrate`] for every case the CPU integrator rejects;
+    /// [`GpuError::Device`] when a device readback fails.
+    pub fn integrate(
+        &mut self,
+        map: &mut Map,
+        obs: &GeometryObs,
+    ) -> Result<IntegrateStats, GpuError> {
+        let Some(bit) = source_bit(obs.provider) else {
+            return Err(IntegrateError::ProviderUnrepresentable {
+                provider: obs.provider,
+            }
+            .into());
+        };
+        let mut stats = IntegrateStats::default();
+        match &obs.evidence {
+            GeometryEvidence::DepthMap {
+                depth,
+                intrinsics,
+                view,
+                ..
+            } => self.integrate_depth(map, obs, depth, intrinsics, view, bit, &mut stats)?,
+            GeometryEvidence::OrientedSurfacePoints {
+                xyz,
+                normals,
+                frame,
+                ..
+            } => {
+                require_world_frame(frame)?;
+                self.integrate_points(map, obs, xyz, normals, bit, &mut stats)?;
+            }
+            GeometryEvidence::Normals { .. } => {
+                return Err(IntegrateError::UnsupportedEvidence {
+                    what: "Normals carry orientation without range; no per-voxel signed \
+                           distance exists for them",
+                }
+                .into());
+            }
+            GeometryEvidence::FreeSpaceRays { rays, frame, .. } => {
+                require_world_frame(frame)?;
+                self.integrate_rays(map, obs, rays, bit, &mut stats)?;
+            }
+        }
+        Ok(stats)
+    }
+
+    // -- mark-phase host side -----------------------------------------------
+
+    /// Consumes the readback of a mark kernel (8 f32 per element),
+    /// counting flags and enumerating marked blocks exactly like the CPU
+    /// mark pass, then feeds the ids through the documented
+    /// [`BlockAllocator::mark_ids`] GPU seam and compacts. On return
+    /// `self.candidates` is the sorted-unique candidate snapshot.
+    fn marks_from_aabbs(
+        &mut self,
+        map: &mut Map,
+        obs: &GeometryObs,
+        aabbs: &[f32],
+        stats: &mut IntegrateStats,
+    ) -> Result<(), GpuError> {
+        self.scratch_ids.clear();
+        for slot in aabbs.chunks_exact(8) {
+            if slot[0] == 0.0 {
+                stats.skipped_invalid += 1;
+            } else if slot[0] == 1.0 {
+                let lo = [f64::from(slot[1]), f64::from(slot[2]), f64::from(slot[3])];
+                let hi = [f64::from(slot[4]), f64::from(slot[5]), f64::from(slot[6])];
+                if !enumerate_aabb_blocks(map, lo, hi, &mut self.scratch_ids) {
+                    stats.skipped_degenerate += 1;
+                }
+            } else {
+                stats.skipped_degenerate += 1;
+            }
+        }
+        self.alloc.mark_ids(&self.scratch_ids);
+        self.candidates.clear();
+        self.candidates.extend_from_slice(self.alloc.marks());
+        self.candidates.sort_unstable();
+        self.candidates.dedup();
+        self.alloc.compact(map, obs.stamp)?;
+        Ok(())
+    }
+
+    // -- update-phase host side ---------------------------------------------
+
+    fn assemble_blocks(&self, map: &Map) -> (Vec<BlockId>, Vec<u32>, Vec<i32>) {
+        let mut ids = Vec::with_capacity(self.candidates.len());
+        let mut words = Vec::new();
+        let mut origins = Vec::with_capacity(self.candidates.len() * 3);
+        for &id in &self.candidates {
+            let Some(block) = map.block(id) else {
+                continue;
+            };
+            let mut image = [0_u32; layout::WORDS_PER_BLOCK_IMAGE];
+            layout::pack_block(block, &mut image);
+            words.extend_from_slice(&image);
+            origins.extend_from_slice(&[id.x, id.y, id.z]);
+            ids.push(id);
+        }
+        (ids, words, origins)
+    }
+
+    /// Reads back and commits the update-kernel results: unpacks every
+    /// uploaded block into the map, sums per-thread counters into the
+    /// stats and records per-block observations (exactly the CPU's
+    /// per-observation metadata rule).
+    fn commit_blocks(
+        &self,
+        map: &mut Map,
+        obs: &GeometryObs,
+        ids: &[BlockId],
+        blocks_handle: Handle,
+        stats_handle: Handle,
+        stats: &mut IntegrateStats,
+    ) -> Result<(), GpuError> {
+        let words = self.ctx.read_words(blocks_handle)?;
+        let counters = self.ctx.read_words(stats_handle)?;
+        let threads = geom::THREADS_PER_BLOCK_IMAGE as usize;
+        if words.len() != ids.len() * layout::WORDS_PER_BLOCK_IMAGE
+            || counters.len() != ids.len() * threads
+        {
+            return Err(GpuError::Device {
+                what: "readback size mismatch".into(),
+            });
+        }
+        for (i, &id) in ids.iter().enumerate() {
+            let mut image = [0_u32; layout::WORDS_PER_BLOCK_IMAGE];
+            image.copy_from_slice(
+                &words[i * layout::WORDS_PER_BLOCK_IMAGE..(i + 1) * layout::WORDS_PER_BLOCK_IMAGE],
+            );
+            let fused: u64 = counters[i * threads..(i + 1) * threads]
+                .iter()
+                .map(|&c| u64::from(c))
+                .sum();
+            let Some(block) = map.block_mut(id) else {
+                continue; // unreachable: assembled from allocated blocks
+            };
+            *block = layout::unpack_block(&image);
+            if fused > 0 {
+                map.record_observation(id, obs.stamp);
+                stats.updated_blocks += 1;
+                stats.fused_updates += fused;
+            }
+        }
+        Ok(())
+    }
+
+    // -- per-evidence drivers ------------------------------------------------
+
+    #[allow(clippy::too_many_arguments)]
+    fn integrate_points(
+        &mut self,
+        map: &mut Map,
+        obs: &GeometryObs,
+        xyz: &Buf<[f32; 3]>,
+        normals: &Buf<[f32; 3]>,
+        bit: u8,
+        stats: &mut IntegrateStats,
+    ) -> Result<(), GpuError> {
+        if xyz.len() != normals.len() {
+            return Err(IntegrateError::MalformedEvidence {
+                what: "xyz length != normals length",
+            }
+            .into());
+        }
+        if obs.validity.len() != xyz.len() {
+            return Err(IntegrateError::MalformedEvidence {
+                what: "validity length != point count",
+            }
+            .into());
+        }
+        let n = xyz.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let trunc = map.truncation_distance();
+        let voxel_size = map.voxel_size();
+        let flat_xyz: Vec<f32> = xyz.as_slice().iter().flatten().copied().collect();
+        let flat_normals: Vec<f32> = normals.as_slice().iter().flatten().copied().collect();
+        let validity = validity_words(&obs.validity, n);
+        let xyz_h = self.ctx.upload_f32s(&flat_xyz);
+        let normals_h = self.ctx.upload_f32s(&flat_normals);
+        let validity_h = self.ctx.upload_words(&validity);
+
+        // Mark kernel: one thread per point, fixed slots.
+        let aabb_h = self.ctx.upload_f32s(&vec![0.0_f32; n * 8]);
+        let cubes = u32::try_from(n.div_ceil(geom::ELEMENT_CUBE_DIM as usize)).unwrap_or(u32::MAX);
+        let (gx, gy) = geom::cube_grid(cubes);
+        mark_points_kernel::launch::<WgpuRuntime>(
+            &self.ctx.client,
+            CubeCount::Static(gx, gy, 1),
+            CubeDim::new_1d(geom::ELEMENT_CUBE_DIM),
+            array_arg(&aabb_h, n * 8),
+            array_arg(&xyz_h, flat_xyz.len()),
+            array_arg(&normals_h, flat_normals.len()),
+            array_arg(&validity_h, validity.len()),
+            gx,
+            u32::try_from(n).unwrap_or(u32::MAX),
+            trunc,
+        );
+        let aabbs = self.ctx.read_f32s(aabb_h)?;
+        self.marks_from_aabbs(map, obs, &aabbs, stats)?;
+
+        // Update kernel: one cube per allocated candidate block.
+        let (ids, words, origins) = self.assemble_blocks(map);
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let blocks_h = self.ctx.upload_words(&words);
+        let ids_h = self.ctx.upload_i32s(&origins);
+        let stats_words = vec![0_u32; ids.len() * geom::THREADS_PER_BLOCK_IMAGE as usize];
+        let stats_h = self.ctx.upload_words(&stats_words);
+        let n_blocks = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+        let (gx, gy) = geom::cube_grid(n_blocks);
+        update_points_kernel::launch::<WgpuRuntime>(
+            &self.ctx.client,
+            CubeCount::Static(gx, gy, 1),
+            CubeDim::new_1d(geom::THREADS_PER_BLOCK_IMAGE),
+            array_arg(&blocks_h, words.len()),
+            array_arg(&stats_h, stats_words.len()),
+            array_arg(&ids_h, origins.len()),
+            array_arg(&xyz_h, flat_xyz.len()),
+            array_arg(&normals_h, flat_normals.len()),
+            array_arg(&validity_h, validity.len()),
+            gx,
+            n_blocks,
+            u32::try_from(n).unwrap_or(u32::MAX),
+            trunc,
+            voxel_size,
+            u32::from(self.params.w_provider),
+            u32::from(self.params.w_max),
+            u32::from(bit),
+        );
+        self.commit_blocks(map, obs, &ids, blocks_h, stats_h, stats)
+    }
+
+    fn integrate_rays(
+        &mut self,
+        map: &mut Map,
+        obs: &GeometryObs,
+        rays: &Buf<RaySegment>,
+        bit: u8,
+        stats: &mut IntegrateStats,
+    ) -> Result<(), GpuError> {
+        if obs.validity.len() != rays.len() {
+            return Err(IntegrateError::MalformedEvidence {
+                what: "validity length != ray count",
+            }
+            .into());
+        }
+        let n = rays.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let trunc = map.truncation_distance();
+        let voxel_size = map.voxel_size();
+        let half_voxel = voxel_size / 2.0;
+        let mut flat_rays = Vec::with_capacity(n * 6);
+        for seg in rays.as_slice() {
+            flat_rays.extend_from_slice(&seg.origin());
+            flat_rays.extend_from_slice(&seg.end());
+        }
+        let validity = validity_words(&obs.validity, n);
+        let rays_h = self.ctx.upload_f32s(&flat_rays);
+        let validity_h = self.ctx.upload_words(&validity);
+
+        let aabb_h = self.ctx.upload_f32s(&vec![0.0_f32; n * 8]);
+        let cubes = u32::try_from(n.div_ceil(geom::ELEMENT_CUBE_DIM as usize)).unwrap_or(u32::MAX);
+        let (gx, gy) = geom::cube_grid(cubes);
+        mark_rays_kernel::launch::<WgpuRuntime>(
+            &self.ctx.client,
+            CubeCount::Static(gx, gy, 1),
+            CubeDim::new_1d(geom::ELEMENT_CUBE_DIM),
+            array_arg(&aabb_h, n * 8),
+            array_arg(&rays_h, flat_rays.len()),
+            array_arg(&validity_h, validity.len()),
+            gx,
+            u32::try_from(n).unwrap_or(u32::MAX),
+            trunc,
+            half_voxel,
+        );
+        let aabbs = self.ctx.read_f32s(aabb_h)?;
+        self.marks_from_aabbs(map, obs, &aabbs, stats)?;
+
+        let (ids, words, origins) = self.assemble_blocks(map);
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let blocks_h = self.ctx.upload_words(&words);
+        let ids_h = self.ctx.upload_i32s(&origins);
+        let stats_words = vec![0_u32; ids.len() * geom::THREADS_PER_BLOCK_IMAGE as usize];
+        let stats_h = self.ctx.upload_words(&stats_words);
+        let n_blocks = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+        let (gx, gy) = geom::cube_grid(n_blocks);
+        update_rays_kernel::launch::<WgpuRuntime>(
+            &self.ctx.client,
+            CubeCount::Static(gx, gy, 1),
+            CubeDim::new_1d(geom::THREADS_PER_BLOCK_IMAGE),
+            array_arg(&blocks_h, words.len()),
+            array_arg(&stats_h, stats_words.len()),
+            array_arg(&ids_h, origins.len()),
+            array_arg(&rays_h, flat_rays.len()),
+            array_arg(&validity_h, validity.len()),
+            gx,
+            n_blocks,
+            u32::try_from(n).unwrap_or(u32::MAX),
+            trunc,
+            voxel_size,
+            half_voxel,
+            u32::from(self.params.w_provider),
+            u32::from(self.params.w_max),
+            u32::from(bit),
+        );
+        self.commit_blocks(map, obs, &ids, blocks_h, stats_h, stats)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn integrate_depth(
+        &mut self,
+        map: &mut Map,
+        obs: &GeometryObs,
+        depth: &Buf<f32>,
+        intrinsics: &Intrinsics,
+        view: &Pose<Sensor, World>,
+        bit: u8,
+        stats: &mut IntegrateStats,
+    ) -> Result<(), GpuError> {
+        let width = intrinsics.width() as usize;
+        let height = intrinsics.height() as usize;
+        if depth.len() != width * height {
+            return Err(IntegrateError::MalformedEvidence {
+                what: "depth buffer length != width * height",
+            }
+            .into());
+        }
+        if obs.validity.len() != depth.len() {
+            return Err(IntegrateError::MalformedEvidence {
+                what: "validity length != depth buffer length",
+            }
+            .into());
+        }
+        let n = depth.len();
+        if n == 0 {
+            return Ok(());
+        }
+        let trunc = map.truncation_distance();
+        let voxel_size = map.voxel_size();
+        let validity = validity_words(&obs.validity, n);
+        let s2w = pose_matrix(view);
+        let w2s = pose_matrix(&view.inverse());
+        let depth_h = self.ctx.upload_f32s(depth.as_slice());
+        let validity_h = self.ctx.upload_words(&validity);
+        let s2w_h = self.ctx.upload_f32s(&s2w);
+        let w2s_h = self.ctx.upload_f32s(&w2s);
+
+        let aabb_h = self.ctx.upload_f32s(&vec![0.0_f32; n * 8]);
+        let cubes = u32::try_from(n.div_ceil(geom::ELEMENT_CUBE_DIM as usize)).unwrap_or(u32::MAX);
+        let (gx, gy) = geom::cube_grid(cubes);
+        #[allow(clippy::cast_possible_truncation)] // intrinsics fit f32 for any real sensor
+        mark_depth_kernel::launch::<WgpuRuntime>(
+            &self.ctx.client,
+            CubeCount::Static(gx, gy, 1),
+            CubeDim::new_1d(geom::ELEMENT_CUBE_DIM),
+            array_arg(&aabb_h, n * 8),
+            array_arg(&depth_h, n),
+            array_arg(&validity_h, validity.len()),
+            array_arg(&s2w_h, 12),
+            gx,
+            u32::try_from(n).unwrap_or(u32::MAX),
+            intrinsics.width(),
+            intrinsics.fx() as f32,
+            intrinsics.fy() as f32,
+            intrinsics.cx() as f32,
+            intrinsics.cy() as f32,
+            trunc,
+        );
+        let aabbs = self.ctx.read_f32s(aabb_h)?;
+        self.marks_from_aabbs(map, obs, &aabbs, stats)?;
+
+        let (ids, words, origins) = self.assemble_blocks(map);
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let blocks_h = self.ctx.upload_words(&words);
+        let ids_h = self.ctx.upload_i32s(&origins);
+        let stats_words = vec![0_u32; ids.len() * geom::THREADS_PER_BLOCK_IMAGE as usize];
+        let stats_h = self.ctx.upload_words(&stats_words);
+        let n_blocks = u32::try_from(ids.len()).unwrap_or(u32::MAX);
+        let (gx, gy) = geom::cube_grid(n_blocks);
+        #[allow(clippy::cast_possible_truncation)] // intrinsics fit f32 for any real sensor
+        update_depth_kernel::launch::<WgpuRuntime>(
+            &self.ctx.client,
+            CubeCount::Static(gx, gy, 1),
+            CubeDim::new_1d(geom::THREADS_PER_BLOCK_IMAGE),
+            array_arg(&blocks_h, words.len()),
+            array_arg(&stats_h, stats_words.len()),
+            array_arg(&ids_h, origins.len()),
+            array_arg(&depth_h, n),
+            array_arg(&validity_h, validity.len()),
+            array_arg(&w2s_h, 12),
+            gx,
+            n_blocks,
+            intrinsics.width(),
+            intrinsics.height(),
+            intrinsics.fx() as f32,
+            intrinsics.fy() as f32,
+            intrinsics.cx() as f32,
+            intrinsics.cy() as f32,
+            trunc,
+            voxel_size,
+            u32::from(self.params.w_provider),
+            u32::from(self.params.w_max),
+            u32::from(bit),
+        );
+        self.commit_blocks(map, obs, &ids, blocks_h, stats_h, stats)
+    }
+
+    /// Runs the i64 conformance kernel on `lanes` lanes and returns the
+    /// device output (the gated test compares it against
+    /// [`i64_conformance_reference`]).
+    ///
+    /// # Errors
+    ///
+    /// [`GpuError::Device`] when the readback fails.
+    pub fn run_i64_conformance(&self, lanes: u32) -> Result<Vec<u32>, GpuError> {
+        let data: Vec<u32> = (0..lanes).collect();
+        let handle = self.ctx.upload_words(&data);
+        let cubes = lanes.div_ceil(geom::ELEMENT_CUBE_DIM);
+        let (gx, gy) = geom::cube_grid(cubes.max(1));
+        i64_conformance_kernel::launch::<WgpuRuntime>(
+            &self.ctx.client,
+            CubeCount::Static(gx, gy, 1),
+            CubeDim::new_1d(geom::ELEMENT_CUBE_DIM),
+            array_arg(&handle, data.len()),
+            lanes,
+        );
+        self.ctx.read_words(handle)
+    }
+}
+
+/// The same world-frame rejection rule as the CPU integrator.
+fn require_world_frame(frame: &FrameRef) -> Result<(), IntegrateError> {
+    if frame.instance == FrameInstance::World {
+        Ok(())
+    } else {
+        Err(IntegrateError::UnsupportedEvidence {
+            what: "evidence frame is not World; frame resolution through the pose seam \
+                   is unsupported",
+        })
+    }
+}
+
+/// Enumerates every block overlapping the world AABB `[lo, hi]` into
+/// `out` — the host half of the mark phase, the same lattice arithmetic
+/// as the CPU mark pass (`⌊·/edge⌋` in `f64`, `i32` lattice bounds,
+/// [`MAX_MARK_SPAN_BLOCKS`] degeneracy). Returns `false` when the AABB is
+/// degenerate (caller counts it). Bounds are NOT checked here — compact
+/// rejects and counts out-of-bounds ids, exactly the documented seam.
+fn enumerate_aabb_blocks(map: &Map, lo: [f64; 3], hi: [f64; 3], out: &mut Vec<BlockId>) -> bool {
+    let edge = f64::from(map.voxel_size()) * f64::from(VOXELS_PER_SIDE);
+    let mut b_lo = [0_i64; 3];
+    let mut b_hi = [0_i64; 3];
+    for axis in 0..3 {
+        let l = (lo[axis] / edge).floor();
+        let h = (hi[axis] / edge).floor();
+        if !(l.is_finite() && h.is_finite()) {
+            return false;
+        }
+        if !(-9.0e18..=9.0e18).contains(&l) || !(-9.0e18..=9.0e18).contains(&h) {
+            return false;
+        }
+        #[allow(clippy::cast_possible_truncation)] // range-checked above
+        {
+            b_lo[axis] = l as i64;
+            b_hi[axis] = h as i64;
+        }
+        if b_lo[axis] > b_hi[axis]
+            || b_hi[axis] - b_lo[axis] >= MAX_MARK_SPAN_BLOCKS
+            || i32::try_from(b_lo[axis]).is_err()
+            || i32::try_from(b_hi[axis]).is_err()
+        {
+            return false;
+        }
+    }
+    for bz in b_lo[2]..=b_hi[2] {
+        for by in b_lo[1]..=b_hi[1] {
+            for bx in b_lo[0]..=b_hi[0] {
+                #[allow(clippy::cast_possible_truncation)] // i32-checked above
+                out.push(BlockId::new(bx as i32, by as i32, bz as i32));
+            }
+        }
+    }
+    true
+}
+
+// Compile-time guard: VOXELS_PER_BLOCK is the layout the kernels hardcode.
+const _: () = assert!(VOXELS_PER_BLOCK == 512);
+const _: () = assert!(VOXELS_PER_SIDE == 8);
