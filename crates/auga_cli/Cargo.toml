@@ -11,3 +11,5 @@ name = "auga"
 path = "src/main.rs"
 
 [dependencies]
+auga_core = { path = "../auga_core", version = "0.1.0" }
+clap = { workspace = true }

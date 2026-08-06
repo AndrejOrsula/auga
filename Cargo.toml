@@ -20,3 +20,17 @@ license = "Apache-2.0 OR MIT"
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
+
+blake3 = { version = "1", default-features = false, features = ["pure", "std"] }
+clap = { version = "4", default-features = false, features = [
+    "derive",
+    "error-context",
+    "help",
+    "std",
+    "suggestions",
+    "usage",
+] }
+proc-macro2 = "1"
+quote = "1"
+syn = "2"
+toml = "0.9"
