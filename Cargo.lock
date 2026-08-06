@@ -73,6 +73,7 @@ dependencies = [
 name = "auga_fusion"
 version = "0.1.0"
 dependencies = [
+ "auga_bench",
  "auga_core",
 ]
 

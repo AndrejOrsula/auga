@@ -1,0 +1,821 @@
+use auga_bench::analytic::{
+    AnalyticScene, EvidenceCtx, InclinedPlane, SampleRegion, SigmaModel, generate,
+};
+use auga_core::map::{Map, MapParams, Voxel, sdf_from_fixed, sdf_to_fixed};
+use auga_core::{
+    Buf, FrameInstance, FrameRef, GeometryEvidence, GeometryObs, Intrinsics, NormalUncertainty,
+    Pose, PositiveFinite, ProviderId, RaySegment, RayUncertainty, Rotation, Sensor, SourceId,
+    Timestamp, ValidityMask, World, seed_for,
+};
+use auga_fusion::cpu::{
+    CpuIntegrator, IntegrateError, IntegratorParams, M2_FIXED_ONE, fuse_voxel, source_bit,
+};
+
+/// The shared test lattice: 25 mm voxels, truncation 4 voxels = 0.1 m.
+fn test_map(block_capacity: usize) -> Map {
+    Map::new(MapParams {
+        voxel_size: 0.025,
+        truncation_voxels: 4.0,
+        block_capacity,
+        bounds: None,
+    })
+    .expect("valid params")
+}
+
+fn integrator(w_max: u16, w_provider: u16) -> CpuIntegrator {
+    CpuIntegrator::new(IntegratorParams { w_max, w_provider }).expect("valid params")
+}
+
+/// A nadir (straight-down) camera pose: the optical frame's `+z` (forward)
+/// maps to world `−z`, `+x` stays world `+x`, `+y` maps to world `−y`
+/// (rotation by π about the x axis).
+fn nadir_view(source: SourceId, position: [f64; 3]) -> Pose<Sensor, World> {
+    let rot = Rotation::from_axis_angle([1.0, 0.0, 0.0], core::f64::consts::PI).expect("unit axis");
+    Pose::from_parts(source, (), position, rot)
+}
+
+fn truth_ctx(provider: u32, stamp_nanos: i64) -> EvidenceCtx {
+    let sigma = SigmaModel::truth().expect("constants valid");
+    EvidenceCtx {
+        provider: ProviderId::new(provider),
+        stamp: Timestamp::from_nanos(stamp_nanos),
+        frame: sigma.frame_uncertainty().expect("diagonal covariance"),
+        sigma,
+    }
+}
+
+/// A hand-built `FreeSpaceRays` observation in the `World` frame.
+fn rays_obs(provider: u32, stamp_nanos: i64, rays: Vec<RaySegment>) -> GeometryObs {
+    let ctx = truth_ctx(provider, stamp_nanos);
+    let n = rays.len();
+    GeometryObs {
+        provider: ctx.provider,
+        stamp: ctx.stamp,
+        evidence: GeometryEvidence::FreeSpaceRays {
+            rays: Buf::from_vec(rays),
+            frame: FrameRef {
+                instance: FrameInstance::World,
+            },
+            uncertainty: RayUncertainty {
+                confidence: Buf::from_vec(vec![ctx.sigma.ray_confidence; n]),
+                frame: ctx.frame,
+            },
+        },
+        validity: ValidityMask::from_bools(&vec![true; n]),
+    }
+}
+
+/// A hand-built `OrientedSurfacePoints` observation in the `World` frame.
+fn points_obs(
+    provider: u32,
+    stamp_nanos: i64,
+    xyz: Vec<[f32; 3]>,
+    normals: Vec<[f32; 3]>,
+) -> GeometryObs {
+    let ctx = truth_ctx(provider, stamp_nanos);
+    let n = xyz.len();
+    GeometryObs {
+        provider: ctx.provider,
+        stamp: ctx.stamp,
+        evidence: GeometryEvidence::OrientedSurfacePoints {
+            xyz: Buf::from_vec(xyz),
+            normals: Buf::from_vec(normals),
+            frame: FrameRef {
+                instance: FrameInstance::World,
+            },
+            uncertainty: auga_core::OrientedPointUncertainty {
+                position_covariance: Buf::from_vec(vec![
+                    ctx.sigma
+                        .position_covariance()
+                        .expect("diagonal covariance");
+                    n
+                ]),
+                normal_angular_std_dev: Buf::from_vec(vec![ctx.sigma.normal_angle_std_rad; n]),
+                frame: ctx.frame,
+            },
+        },
+        validity: ValidityMask::from_bools(&vec![true; n]),
+    }
+}
+
+// Fixed-point update: the hand-computed bit-exact fixed-point update.
+
+/// Every expected value below is DERIVED BY HAND in this comment — none is
+/// computed by the code under test.
+///
+/// Setup: truncation = 0.1 m, `w_max = 64`, empty voxel, provider bit for
+/// id 3 = `0b1000`.
+///
+/// Encode facts: the f32 values
+/// 0.05, 0.025 and 0.1 share the mantissa-ratio property (0.05 = 0.1/2 and
+/// 0.025 = 0.1/4 exactly in binary — same mantissa, shifted exponent), so
+/// the f64 divisions are EXACT:
+///   q(0.05) = round( 0.5 · 32767) = round( 16383.5 ) = +16384
+///                                       (ties away from zero)
+///   q(−0.025)= round(−0.25 · 32767) = round(−8191.75) = −8192
+///   q(0.1) = round( 1.0 · 32767) = +32767
+///
+/// Update 1 — d = 0.05 m, w = 1, on the empty voxel (0, 0, 0, 0):
+///   mean : (0·0 + 1·16384) / (0 + 1) = 16384        → sdf  = 16384
+///   W    : min(0 + 1, 64)                           → W    = 1
+///   m2   : r0 = 16384 − 0 = 16384; r1 = 16384 − 16384 = 0
+///          inc = rnd(1·16384·0·256 / 32767²) = 0    → m2   = 0
+///   src  : 0 | 0b1000                               → 0b1000
+///
+/// Update 2 — d = −0.025 m, w = 1:
+///   mean : (1·16384 + 1·(−8192)) / 2 = 8192/2 = 4096 exactly
+///                                                   → sdf  = 4096
+///   W    : min(1 + 1, 64)                           → W    = 2
+///   m2   : r0 = −8192 − 16384 = −24576
+///          r1 = −8192 − 4096  = −12288
+///          num = 1 · (−24576)·(−12288) · 256
+///              = 301 989 888 · 256 = 77 309 411 328
+///          den = 32767² = 1 073 676 289
+///          77 309 411 328 / 1 073 676 289 = 72 rem 4 718 520
+///          (72 · 1 073 676 289 = 77 304 692 808); the remainder is
+///          below den/2 = 536 838 144.5, so rnd → 72
+///                                                   → m2   = 72
+///          [sanity: (−0.75)·(−0.375)·256 = 72.0 in exact real
+///           arithmetic — the fixed-point path lands on the same value]
+///
+/// Update 3 — d = 0.1 m (the band edge), w = 3 (exercises w > 1 and a
+/// non-trivial rounding):
+///   mean : (2·4096 + 3·32767) / (2 + 3) = (8192 + 98301)/5
+///        = 106493/5 = 21298.6 → rnd (0.6 above half) → sdf  = 21299
+///   W    : min(2 + 3, 64)                            → W    = 5
+///   m2   : r0 = 32767 − 4096  = 28671
+///          r1 = 32767 − 21299 = 11468
+///          num = 3 · 28671 · 11468 · 256
+///              = 3 · 328 799 028 · 256 = 252 517 653 504
+///          252 517 653 504 / 1 073 676 289 = 235 rem 203 725 589
+///          (235 · 1 073 676 289 = 252 313 927 915); remainder below
+///          den/2, rnd → 235
+///          m2 = 72 + 235                             → m2   = 307
+#[test]
+fn hand_computed_update_matches_to_the_last_bit() {
+    let trunc = 0.1_f32;
+    let bit = source_bit(ProviderId::new(3)).expect("id 3 is representable");
+    assert_eq!(bit, 0b1000);
+
+    // Pin the three encodes the derivation relies on.
+    assert_eq!(sdf_to_fixed(0.05, trunc), Some(16384));
+    assert_eq!(sdf_to_fixed(-0.025, trunc), Some(-8192));
+    assert_eq!(sdf_to_fixed(0.1, trunc), Some(32767));
+
+    let v0 = Voxel::default();
+    let v1 = fuse_voxel(v0, 16384, 1, 64, bit);
+    assert_eq!(
+        (v1.sdf, v1.weight, v1.m2, v1.sources),
+        (16384, 1, 0, 0b1000),
+        "update 1 diverges from the hand derivation"
+    );
+
+    let v2 = fuse_voxel(v1, -8192, 1, 64, bit);
+    assert_eq!(
+        (v2.sdf, v2.weight, v2.m2, v2.sources),
+        (4096, 2, 72, 0b1000),
+        "update 2 diverges from the hand derivation"
+    );
+
+    let v3 = fuse_voxel(v2, 32767, 3, 64, bit);
+    assert_eq!(
+        (v3.sdf, v3.weight, v3.m2, v3.sources),
+        (21299, 5, 307, 0b1000),
+        "update 3 diverges from the hand derivation"
+    );
+
+    assert_eq!(v3.rgb, [0, 0, 0]);
+}
+
+/// The documented tie rule (round half away from zero) at the mean step,
+/// both signs, on raw lattice values.
+#[test]
+fn mean_rounding_ties_away_from_zero() {
+    // (1·1 + 1·2)/2 = 1.5 → 2
+    let pos = fuse_voxel(
+        Voxel {
+            sdf: 1,
+            weight: 1,
+            ..Voxel::default()
+        },
+        2,
+        1,
+        64,
+        0b1,
+    );
+    assert_eq!(pos.sdf, 2);
+    // (1·(−1) + 1·(−2))/2 = −1.5 → −2
+    let neg = fuse_voxel(
+        Voxel {
+            sdf: -1,
+            weight: 1,
+            ..Voxel::default()
+        },
+        -2,
+        1,
+        64,
+        0b1,
+    );
+    assert_eq!(neg.sdf, -2);
+}
+
+// Weighted variance: weighted Welford vs an independent two-pass variance.
+
+/// Feeds a fixed sequence of unit-weight distances through `fuse_voxel`
+/// and compares the accumulated m2 against a naive TWO-PASS sum of
+/// squared deviations computed here in the test — an independent
+/// computation sharing no code with the integrator.
+///
+/// Inputs to the two-pass reference are the QUANTISED normalised values
+/// `d̂ᵢ = q(dᵢ)/32767`: the encode step is pinned separately (the
+/// bit-exact test above and `sdf_to_fixed`'s own doctests), so this test
+/// isolates the Welford recurrence itself.
+///
+/// Tolerance derivation (the documented fixed-point quantisation bounds):
+/// with exact arithmetic, sequential Welford over n unit-weight samples
+/// is IDENTICAL to the two-pass sum Σ(d̂ᵢ − mean)². The fixed-point path
+/// deviates only by
+///   (a) m2 increment rounding: ≤ 0.5 lsb = 0.5/256 band² per step;
+///   (b) the stored running mean is rounded to the 1/32767 lattice each
+///       step (≤ 0.5 lsb); it enters each increment through two residuals
+///       of magnitude ≤ 2, and the per-step mean perturbations can
+///       accumulate across steps, so the m2 effect is bounded by
+///       n · (2·2·(n·0.5/32767)) = 2n²/32767.
+/// Total: n·0.5/256 + 2n²/32767; for n = 12 that is 0.0234 + 0.0088 ≈
+/// 0.033 band². The asserted bound 0.05 band² adds slack for the (tiny)
+/// f64 rounding in the reference itself; the signal (M2 ≈ 2 band²) is
+/// ~60× larger, so the check is far from vacuous.
+#[test]
+fn welford_m2_matches_independent_two_pass_variance() {
+    let trunc = 0.1_f32;
+    let d_metres: [f32; 12] = [
+        0.05, -0.025, 0.03, 0.01, -0.04, 0.075, 0.0, -0.06, 0.02, 0.09, -0.01, 0.045,
+    ];
+    let n = d_metres.len();
+
+    // Fixed-point sequential path (the code under test).
+    let mut v = Voxel::default();
+    let mut quantised = Vec::with_capacity(n);
+    for &d in &d_metres {
+        let q = sdf_to_fixed(d, trunc).expect("finite in-band input");
+        quantised.push(f64::from(q) / 32767.0);
+        v = fuse_voxel(v, q, 1, 64, 0b1);
+    }
+    assert_eq!(v.weight, n as u16);
+
+    // Independent two-pass reference (naive, exact-ish f64).
+    let mean: f64 = quantised.iter().sum::<f64>() / n as f64;
+    let m2_two_pass: f64 = quantised.iter().map(|d| (d - mean) * (d - mean)).sum();
+
+    let m2_fixed = f64::from(v.m2) / f64::from(M2_FIXED_ONE);
+    let err = (m2_fixed - m2_two_pass).abs();
+    assert!(
+        err <= 0.05,
+        "welford m2 {m2_fixed} vs two-pass {m2_two_pass}: err {err} exceeds the \
+         documented quantisation bound"
+    );
+    // The stored mean tracks the two-pass mean within the same bounds.
+    let mean_fixed = f64::from(v.sdf) / 32767.0;
+    assert!(
+        (mean_fixed - mean).abs() <= n as f64 * 0.5 / 32767.0 + 1e-9,
+        "stored mean {mean_fixed} vs two-pass mean {mean}"
+    );
+    // Non-vacuity: the sequence genuinely has spread.
+    assert!(m2_two_pass > 1.0, "test inputs must carry real variance");
+}
+
+// Saturation edges.
+
+#[test]
+fn saturation_edges_are_explicit() {
+    // W caps at w_max and stays there; the mean still moves.
+
+    let at_cap = Voxel {
+        sdf: 0,
+        weight: 64,
+        ..Voxel::default()
+    };
+    let v = fuse_voxel(at_cap, 32767, 1, 64, 0b1);
+    assert_eq!(v.weight, 64, "W' = min(W + w, W_max)");
+    assert_eq!(v.sdf, 504, "mean uses W + w = 65: rnd(32767/65) = 504");
+
+    // m2 saturates at u16::MAX instead of wrapping.
+    let near_ceiling = Voxel {
+        sdf: -32767,
+        weight: 1,
+        m2: 65530,
+        ..Voxel::default()
+    };
+    // r0 = 65534, mean = 0 exactly, r1 = 32767:
+    // inc = rnd(65534·32767·256/32767²) = rnd(65534·256/32767) = 512.
+    let v = fuse_voxel(near_ceiling, 32767, 1, 64, 0b1);
+    assert_eq!(v.sdf, 0);
+    assert_eq!(v.m2, u16::MAX, "m2 clamps at the Q8.8 ceiling");
+
+    // m2 already at the ceiling stays there.
+    let ceiling = Voxel {
+        sdf: 32767,
+        weight: 64,
+        m2: u16::MAX,
+        ..Voxel::default()
+    };
+    let v = fuse_voxel(ceiling, -32767, 64, 64, 0b1);
+    assert_eq!(v.m2, u16::MAX);
+
+    // Extreme weights: u16::MAX everywhere, no wrap anywhere.
+    let heavy = Voxel {
+        sdf: -32767,
+        weight: u16::MAX,
+        m2: 0,
+        ..Voxel::default()
+    };
+    let v = fuse_voxel(heavy, 32767, u16::MAX, u16::MAX, 0b1);
+    assert_eq!(v.weight, u16::MAX);
+    assert_eq!(v.sdf, 0, "(W·(−32767) + w·32767)/(W + w) = 0 for W = w");
+
+    // m2 never decreases (the increment is mathematically non-negative).
+    let mut v = Voxel::default();
+    let mut prev_m2 = 0_u16;
+    for q in [32767_i16, -32767, 16384, -8192, 0, 32767, -32767] {
+        v = fuse_voxel(v, q, 3, 64, 0b1);
+        assert!(v.m2 >= prev_m2, "m2 must be monotone non-decreasing");
+        prev_m2 = v.m2;
+    }
+}
+
+// Determinism: identical runs, scrambled-where-legal input order.
+
+/// The full pipeline twice from scratch — depth maps, oriented points and
+/// free-space rays over an analytic scene — must produce bit-identical
+/// map-state hashes.
+#[test]
+fn two_identical_runs_hash_identically() {
+    let scene = InclinedPlane::new(0.08, -0.05, 0.25).expect("non-vacuous plane");
+    let source = SourceId::new(1);
+    let intr = Intrinsics::new(
+        16,
+        16,
+        PositiveFinite::new(16.0).expect("positive"),
+        PositiveFinite::new(16.0).expect("positive"),
+        8.0,
+        8.0,
+    )
+    .expect("valid intrinsics");
+    let region = SampleRegion::new(-0.4, 0.9, -0.8, 0.4).expect("valid region");
+    let seed_pts = seed_for(&[7; 32], "fusion/test/points");
+    let seed_rays = seed_for(&[7; 32], "fusion/test/rays");
+
+    let observations = || {
+        let mut obs = Vec::new();
+        for (i, cam) in [[0.35, -0.2, 2.0], [0.15, -0.35, 1.8], [0.55, -0.05, 2.2]]
+            .into_iter()
+            .enumerate()
+        {
+            let ctx = truth_ctx(1, 1_000_000 * (i as i64 + 1));
+            let view = nadir_view(source, cam);
+            obs.push(generate::depth_map(&scene, &ctx, &intr, &view, 10.0).expect("valid render"));
+        }
+        let ctx = truth_ctx(2, 4_000_000);
+        obs.push(generate::oriented_points(&scene, &ctx, &region, 64, seed_pts).expect("valid"));
+        let ctx = truth_ctx(4, 5_000_000);
+        obs.push(
+            generate::free_space_rays(&scene, &ctx, [0.3, -0.2, 2.5], &region, 32, seed_rays)
+                .expect("free viewpoint"),
+        );
+        obs
+    };
+
+    let run = || {
+        let mut map = test_map(8192);
+        let mut cpu = integrator(64, 1);
+        for o in observations() {
+            cpu.integrate(&mut map, &o).expect("all evidence supported");
+        }
+        map.state_hash()
+    };
+    let a = run();
+    let b = run();
+    assert_eq!(a, b, "two identical runs must hash identically");
+    assert_ne!(
+        a,
+        test_map(8192).state_hash(),
+        "the runs must actually have fused something"
+    );
+}
+
+/// Where element order is provably irrelevant — oriented points whose
+/// influence balls are pairwise disjoint — scrambling the buffer order
+/// must not change the state hash.
+#[test]
+fn disjoint_points_scrambled_order_hashes_identically() {
+    // Pairwise distances ≥ 1 m ≫ 2·trunc = 0.2 m: no voxel lies in two
+    // influence balls, so per-voxel update order cannot differ.
+    let p1 = [0.0125_f32, 0.0125, 0.2];
+    let p2 = [1.0125_f32, 0.0125, 0.24];
+    let p3 = [0.0125_f32, 1.0125, 0.28];
+    let up = [0.0_f32, 0.0, 1.0];
+
+    let run = |xyz: Vec<[f32; 3]>| {
+        let mut map = test_map(512);
+        let mut cpu = integrator(64, 1);
+        let n = xyz.len();
+        let obs = points_obs(2, 7_000, xyz, vec![up; n]);
+        cpu.integrate(&mut map, &obs).expect("supported evidence");
+        map.state_hash()
+    };
+    assert_eq!(
+        run(vec![p1, p2, p3]),
+        run(vec![p3, p1, p2]),
+        "disjoint-ball point order is not allowed to reach the state"
+    );
+}
+
+// Band discipline: out-of-band voxels untouched; carving only within band.
+
+/// After integrating one depth map, every voxel that was touched must
+/// pass the documented projective band rule (recomputed independently
+/// here), and columns far from the surface must be untouched.
+#[test]
+fn depth_updates_stay_inside_the_truncation_band() {
+    let scene = InclinedPlane::new(0.08, -0.05, 0.25).expect("non-vacuous plane");
+    let source = SourceId::new(1);
+    let intr = Intrinsics::new(
+        16,
+        16,
+        PositiveFinite::new(16.0).expect("positive"),
+        PositiveFinite::new(16.0).expect("positive"),
+        8.0,
+        8.0,
+    )
+    .expect("valid intrinsics");
+    let cam = [0.35, -0.2, 2.0];
+    let view = nadir_view(source, cam);
+    let ctx = truth_ctx(1, 1_000);
+    let obs = generate::depth_map(&scene, &ctx, &intr, &view, 10.0).expect("valid render");
+
+    let mut map = test_map(8192);
+    let mut cpu = integrator(64, 1);
+    let stats = cpu.integrate(&mut map, &obs).expect("supported evidence");
+    assert!(stats.fused_updates > 0, "the scene must actually be seen");
+
+    // Re-derive the projective rule per touched voxel, independently.
+    let (depth, w, h) = match &obs.evidence {
+        GeometryEvidence::DepthMap {
+            depth, intrinsics, ..
+        } => (
+            depth.as_slice(),
+            intrinsics.width() as usize,
+            intrinsics.height() as usize,
+        ),
+        _ => unreachable!("constructed as DepthMap above"),
+    };
+    let trunc = f64::from(map.truncation_distance());
+    let world_to_sensor = view.inverse();
+    let mut touched = 0_u64;
+    for (id, _meta, block) in map.iter_sorted() {
+        for linear in 0..512 {
+            let vi = auga_core::map::VoxelIndex::from_linear(linear).expect("linear < 512");
+            let v = block.voxel(vi);
+            if v.weight == 0 {
+                continue;
+            }
+            touched += 1;
+            let c = auga_core::map::voxel_center(id, vi, map.voxel_size());
+            let s = world_to_sensor.transform_point([
+                f64::from(c[0]),
+                f64::from(c[1]),
+                f64::from(c[2]),
+            ]);
+            assert!(s[2] > 0.0, "touched voxel behind the camera at {id}");
+            let u = ((s[0] / s[2]) * 16.0 + 8.0).floor();
+            let vv = ((s[1] / s[2]) * 16.0 + 8.0).floor();
+            assert!(
+                u >= 0.0 && u < w as f64 && vv >= 0.0 && vv < h as f64,
+                "touched voxel projects outside the image"
+            );
+            let idx = vv as usize * w + u as usize;
+            assert_eq!(
+                obs.validity.get(idx),
+                Some(true),
+                "touched via invalid pixel"
+            );
+            let d = f64::from(depth[idx]) - s[2];
+            assert!(
+                d.abs() <= trunc + 1e-12,
+                "voxel at {id} updated outside the band: d = {d}"
+            );
+        }
+    }
+    assert!(touched > 0);
+
+    // Probe far off-band points: half a metre above the surface, under
+    // the camera — must be unallocated or unweighted.
+    for (x, y) in [(0.35_f64, -0.2), (0.2, -0.3), (0.5, -0.1)] {
+        let z = scene.dem_height(x, y) + 0.5;
+        #[allow(clippy::cast_possible_truncation)]
+        let p = [x as f32, y as f32, z as f32];
+        if let Ok((id, vi)) = map.locate(p)
+            && let Some(block) = map.block(id)
+        {
+            assert_eq!(
+                block.voxel(vi).weight,
+                0,
+                "far-off-band voxel at {p:?} was touched"
+            );
+        }
+    }
+}
+
+#[test]
+fn free_ray_carves_only_within_the_band() {
+    // Straight down the voxel-centre column x = y = 0.0125:
+    // origin z = 1.0125, end z = 0.0, L ≈ 1.0125, trunc = 0.1.
+    // Band: s ∈ [L − 0.1, L] ⇒ voxel-centre z ∈ [0, 0.1] — exactly the
+    // four centres 0.0125, 0.0375, 0.0625, 0.0875, each half a voxel away
+    // from the band edges so f32→f64 rounding cannot flip membership
+    // (r = 0 on the column, half-voxel rule passes).
+    let seg =
+        RaySegment::new([0.0125, 0.0125, 1.0125], [0.0125, 0.0125, 0.0]).expect("finite segment");
+    let obs = rays_obs(0, 9_000, vec![seg]);
+
+    let mut map = test_map(256);
+    let mut cpu = integrator(64, 1);
+    let stats = cpu.integrate(&mut map, &obs).expect("supported evidence");
+    assert_eq!(
+        stats.fused_updates, 4,
+        "exactly the four band voxels on the column update"
+    );
+
+    // The four band voxels: weight 1, free-side (non-negative) sdf,
+    // provider bit 0 set.
+    for k in 0..4 {
+        let z = 0.0125 + 0.025 * f64::from(k);
+        #[allow(clippy::cast_possible_truncation)]
+        let (id, vi) = map.locate([0.0125, 0.0125, z as f32]).expect("in lattice");
+        let v = map.block(id).expect("band block allocated").voxel(vi);
+        assert_eq!(v.weight, 1, "band voxel at z = {z} not updated");
+        assert!(v.sdf >= 0, "a free-space ray must never push negative");
+        assert_eq!(v.sources, 0b1);
+    }
+    for z in [0.1625_f32, 0.2875, 0.5125, 0.7375, 0.9875] {
+        if let Ok((id, vi)) = map.locate([0.0125, 0.0125, z])
+            && let Some(block) = map.block(id)
+        {
+            assert_eq!(
+                block.voxel(vi).weight,
+                0,
+                "mid-ray voxel at z = {z} was carved (band discipline)"
+            );
+        }
+    }
+    // Off-line neighbour column (r = 0.025 > half-voxel 0.0125).
+    for k in 0..4 {
+        let z = 0.0125 + 0.025 * f64::from(k);
+        #[allow(clippy::cast_possible_truncation)]
+        if let Ok((id, vi)) = map.locate([0.0375, 0.0125, z as f32])
+            && let Some(block) = map.block(id)
+        {
+            assert_eq!(
+                block.voxel(vi).weight,
+                0,
+                "off-line voxel at z = {z} inside half-voxel rule violation"
+            );
+        }
+    }
+}
+
+/// Integrating a few exact depth maps of the inclined plane must put the
+/// fused zero crossing near the true surface — within a voxel.
+#[test]
+fn plane_zero_crossing_lands_near_the_true_surface() {
+    let scene = InclinedPlane::new(0.08, -0.05, 0.25).expect("non-vacuous plane");
+    let source = SourceId::new(1);
+    let intr = Intrinsics::new(
+        24,
+        24,
+        PositiveFinite::new(24.0).expect("positive"),
+        PositiveFinite::new(24.0).expect("positive"),
+        12.0,
+        12.0,
+    )
+    .expect("valid intrinsics");
+    let mut map = test_map(16384);
+    let mut cpu = integrator(64, 1);
+    for (i, cam) in [[0.35, -0.2, 2.0], [0.30, -0.25, 1.9], [0.40, -0.15, 2.1]]
+        .into_iter()
+        .enumerate()
+    {
+        let ctx = truth_ctx(1, 1_000_000 * (i as i64 + 1));
+        let view = nadir_view(source, cam);
+        let obs = generate::depth_map(&scene, &ctx, &intr, &view, 10.0).expect("valid render");
+        cpu.integrate(&mut map, &obs).expect("supported evidence");
+    }
+
+    let voxel = f64::from(map.voxel_size());
+    let mut columns_checked = 0;
+    // Voxel-centre columns under the cameras.
+    for x in [0.2125_f64, 0.3375, 0.4875] {
+        for y in [-0.3375_f64, -0.2125, -0.0625] {
+            let h_true = scene.dem_height(x, y);
+            // Walk the column downward; find the first adjacent observed
+            // pair with a sign change (positive above → negative below).
+            let mut crossing = None;
+            let mut z = h_true + 3.0 * voxel;
+            while z > h_true - 3.0 * voxel {
+                let z_lower = z - voxel;
+                let upper = column_sample(&map, x, y, z);
+                let lower = column_sample(&map, x, y, z_lower);
+                if let (Some(su), Some(sl)) = (upper, lower)
+                    && su > 0.0
+                    && sl <= 0.0
+                {
+                    // Linear interpolation of the crossing.
+                    crossing = Some(z_lower + voxel * sl / (sl - su));
+                    break;
+                }
+                z = z_lower;
+            }
+            let z_cross = crossing
+                .unwrap_or_else(|| panic!("no observed zero crossing in column ({x}, {y})"));
+            let err = (z_cross - h_true).abs();
+            assert!(
+                err <= voxel,
+                "column ({x}, {y}): crossing {z_cross} vs true {h_true}, err {err} > voxel"
+            );
+            columns_checked += 1;
+        }
+    }
+    assert_eq!(columns_checked, 9);
+}
+
+/// The decoded sdf (metres) at the voxel centre containing `(x, y, z)`,
+/// or `None` while unobserved.
+fn column_sample(map: &Map, x: f64, y: f64, z: f64) -> Option<f64> {
+    #[allow(clippy::cast_possible_truncation)]
+    let (id, vi) = map.locate([x as f32, y as f32, z as f32]).ok()?;
+    let v = map.block(id)?.voxel(vi);
+    if v.weight == 0 {
+        return None;
+    }
+    sdf_from_fixed(v.sdf, map.truncation_distance()).map(f64::from)
+}
+
+// Seam rejections, malformed evidence, bitmask bound, block metadata.
+
+#[test]
+fn provider_ids_beyond_the_mask_are_rejected() {
+    let mut map = test_map(64);
+    let mut cpu = integrator(64, 1);
+    let mut obs = rays_obs(0, 1, vec![]);
+    obs.provider = ProviderId::new(8);
+    assert!(matches!(
+        cpu.integrate(&mut map, &obs),
+        Err(IntegrateError::ProviderUnrepresentable { .. })
+    ));
+    assert!(map.is_empty(), "rejected before touching the map");
+}
+
+#[test]
+fn normals_evidence_is_honestly_rejected() {
+    let sigma = SigmaModel::truth().expect("constants valid");
+    let intr = Intrinsics::new(
+        2,
+        2,
+        PositiveFinite::new(2.0).expect("positive"),
+        PositiveFinite::new(2.0).expect("positive"),
+        1.0,
+        1.0,
+    )
+    .expect("valid intrinsics");
+    let obs = GeometryObs {
+        provider: ProviderId::new(0),
+        stamp: Timestamp::ORIGIN,
+        evidence: GeometryEvidence::Normals {
+            n: Buf::from_vec(vec![[0.0, 0.0, 1.0]; 4]),
+            intrinsics: intr,
+            view: nadir_view(SourceId::new(1), [0.0, 0.0, 1.0]),
+            uncertainty: NormalUncertainty {
+                angular_std_dev: Buf::from_vec(vec![
+                    PositiveFinite::new(1e-9_f32)
+                        .expect("positive");
+                    4
+                ]),
+                view: sigma.frame_uncertainty().expect("diagonal covariance"),
+            },
+        },
+        validity: ValidityMask::from_bools(&[true; 4]),
+    };
+    let mut map = test_map(64);
+    let mut cpu = integrator(64, 1);
+    assert!(matches!(
+        cpu.integrate(&mut map, &obs),
+        Err(IntegrateError::UnsupportedEvidence { .. })
+    ));
+    assert!(map.is_empty());
+}
+
+#[test]
+fn non_world_frames_are_rejected() {
+    let mut obs = rays_obs(0, 1, vec![]);
+    if let GeometryEvidence::FreeSpaceRays { frame, .. } = &mut obs.evidence {
+        frame.instance = FrameInstance::Body(auga_core::BodyId::new(7));
+    }
+    let mut map = test_map(64);
+    let mut cpu = integrator(64, 1);
+    assert!(matches!(
+        cpu.integrate(&mut map, &obs),
+        Err(IntegrateError::UnsupportedEvidence { .. })
+    ));
+}
+
+#[test]
+fn mismatched_buffers_are_rejected() {
+    let mut obs = points_obs(
+        2,
+        1,
+        vec![[0.0, 0.0, 0.0], [1.0, 0.0, 0.0]],
+        vec![[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]],
+    );
+    if let GeometryEvidence::OrientedSurfacePoints { normals, .. } = &mut obs.evidence {
+        *normals = Buf::from_vec(vec![[0.0, 0.0, 1.0]]);
+    }
+    let mut map = test_map(64);
+    let mut cpu = integrator(64, 1);
+    assert!(matches!(
+        cpu.integrate(&mut map, &obs),
+        Err(IntegrateError::MalformedEvidence { .. })
+    ));
+    assert!(map.is_empty(), "rejected before touching the map");
+}
+
+#[test]
+fn invalid_params_are_rejected() {
+    assert!(matches!(
+        CpuIntegrator::new(IntegratorParams {
+            w_max: 0,
+            w_provider: 1
+        }),
+        Err(IntegrateError::InvalidParams { .. })
+    ));
+    assert!(matches!(
+        CpuIntegrator::new(IntegratorParams {
+            w_max: 64,
+            w_provider: 0
+        }),
+        Err(IntegrateError::InvalidParams { .. })
+    ));
+}
+
+/// Updated blocks record the observation stamp and one obs_count
+/// increment per observation; masked-out elements are counted, not fused.
+#[test]
+fn block_meta_and_validity_accounting() {
+    let p_in = [0.0125_f32, 0.0125, 0.2];
+    let p_masked = [2.0125_f32, 0.0125, 0.2];
+    let up = [0.0_f32, 0.0, 1.0];
+    let mut obs = points_obs(2, 11_000, vec![p_in, p_masked], vec![up, up]);
+    obs.validity = ValidityMask::from_bools(&[true, false]);
+
+    let mut map = test_map(512);
+    let mut cpu = integrator(64, 1);
+    let stats = cpu.integrate(&mut map, &obs).expect("supported evidence");
+    assert_eq!(stats.skipped_invalid, 1, "the masked point is counted");
+    assert!(stats.fused_updates > 0);
+    assert!(stats.updated_blocks > 0);
+
+    let (id, _) = map.locate(p_in).expect("in lattice");
+    let meta = map.meta(id).expect("updated block allocated");
+    assert_eq!(meta.last_update, Timestamp::from_nanos(11_000));
+    assert_eq!(meta.obs_count, 1);
+
+    // The masked point's neighbourhood must not even be allocated.
+    let (masked_id, _) = map.locate(p_masked).expect("in lattice");
+    assert!(
+        map.block(masked_id).is_none(),
+        "masked point allocated blocks"
+    );
+
+    // A second observation of the same point increments obs_count once.
+    let obs2 = points_obs(2, 12_000, vec![p_in], vec![up]);
+    cpu.integrate(&mut map, &obs2).expect("supported evidence");
+    let meta = map.meta(id).expect("still allocated");
+    assert_eq!(meta.last_update, Timestamp::from_nanos(12_000));
+    assert_eq!(meta.obs_count, 2);
+}
+
+/// Two providers touching the same voxel OR their bits together.
+#[test]
+fn sources_bitmask_accumulates_providers() {
+    let p = [0.0125_f32, 0.0125, 0.2];
+    let up = [0.0_f32, 0.0, 1.0];
+    let mut map = test_map(512);
+    let mut cpu = integrator(64, 1);
+    cpu.integrate(&mut map, &points_obs(2, 1_000, vec![p], vec![up]))
+        .expect("supported");
+    cpu.integrate(&mut map, &points_obs(5, 2_000, vec![p], vec![up]))
+        .expect("supported");
+    let (id, vi) = map.locate(p).expect("in lattice");
+    let v = map.block(id).expect("allocated").voxel(vi);
+    assert_eq!(v.sources, 0b0010_0100, "bits 2 and 5 set");
+    assert_eq!(v.weight, 2);
+}

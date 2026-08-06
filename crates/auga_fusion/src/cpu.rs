@@ -1,0 +1,1004 @@
+//! The tier-1 CPU reference integrator — the executable specification of
+//! the fusion update.
+//!
+//! Plain sequential Rust throughout — no SIMD
+//! intrinsics, no rayon, no `cubecl-cpu`, no atomics, no wall-clock.
+//!
+//! # The fusion update, exactly (fixed-point spec)
+//!
+//! Per accepted voxel update with stored state `(sdf, W, m2, sources)` and
+//! inputs `(d_fixed, w)`:
+//!
+//! 1. **Encode.** The per-voxel signed distance `d` (metres, positive on
+//!    the free side) is computed in `f64` by the evidence rule (below),
+//!    band-tested in `f64` against the truncation distance, cast to `f32`
+//!    (round to nearest), and encoded by [`sdf_to_fixed`]:
+//!    `d_fixed = round(clamp(d/trunc, −1, +1) · 32767)`, ties away from
+//!    zero, saturating at ±[`SDF_FIXED_ONE`](auga_core::map::SDF_FIXED_ONE). All later arithmetic is pure
+//!    integer arithmetic on `d_fixed` — nothing below this line depends on
+//!    floating point.
+//! 2. **Mean** ( `sdf' = (W·sdf + w·d)/(W + w)`):
+//!    `sdf' = rnd((W·sdf + w·d_fixed) / (W + w))` computed in `i64`, where
+//!    `rnd` is **round half away from zero** —
+//!    `(2n + sign(n)·D) / (2D)` with truncating integer division
+//!    (`div_round_half_away` in this module). The
+//!    denominator is the *unclamped* `W + w`, exactly as the spec writes
+//!    it. `|sdf'| ≤ 32767` holds mathematically (a rounded convex
+//!    combination of two in-range lattice points); the saturating clamp is
+//!    kept as explicit defence.
+//! 3. **Weight** ( `W' = min(W + w, W_max)`): computed in `u32`,
+//!    stored back as `u16`. `w = 0` is a documented no-op (the whole
+//!    update returns the previous state unchanged; [`IntegratorParams`]
+//!    validation keeps it unreachable from [`CpuIntegrator`]).
+//! 4. **Welford m2** ( `m2' = m2 + w·(d − sdf)·(d − sdf')`):
+//!    `inc = rnd(w·(d_fixed − sdf)·(d_fixed − sdf') · 256 / 32767²)`, then
+//!    `m2' = clamp(m2 + inc, 0, 65535)`. The increment is mathematically
+//!    non-negative: `sdf'` is a monotone rounding of a value between `sdf`
+//!    and `d_fixed`, both integer lattice points, so both residuals share
+//!    a sign — the lower clamp is explicit defence, the **upper clamp is
+//!    the real saturation edge** (see the m2 convention below).
+//! 5. **Sources**: `sources' = sources | (1 << provider_bit)` — see
+//!    "Sources bitmask" below.
+//!
+//! Overflow is impossible by range analysis, documented at each site in
+//! [`fuse_voxel`]; nothing here can panic.
+//!
+//! # Scaling `m2`
+//!
+//! All backends use this `u16` packing for `m2`:
+//!
+//! - **Unit**: `m2` is accumulated in *normalised band units squared* —
+//!   distances divided by the truncation distance, exactly the unit the
+//!   stored `sdf` uses. `m2_norm = Σ w·(d̂ − ŝ)(d̂ − ŝ')` with
+//!   `d̂ = d_fixed/32767`.
+//! - **Scale**: **Q8.8** — `stored = round(m2_norm · 256)`
+//!   ([`M2_FIXED_ONE`]` = 256`), saturating at `u16::MAX`.
+//! - **Range**: `0..= 255.996` band². Because `|d̂|, |ŝ| ≤ 1`, one
+//!   update contributes at most `4·w`, and `m2 ≤ W·4` when weights are
+//!   consistent — so for `W_max ≤ 64` the reachable set `W·var ≤ 256` is
+//!   covered to the last bit.
+//! - **Saturation horizon (stated honestly)**: the accumulator saturates
+//!   once `Σ w·residual²` exceeds 256 band². With `w = 1` that is **64
+//!   maximally contradictory updates** (residual = full band, product 4)
+//!   or ≈ 25 600 updates at residual 0.1 band; past it, per-voxel
+//!   variance is *understated* and stuck at 255.996/W band². For
+//!   `W_max > 64` the ceiling is reachable by ordinary contradiction, so
+//!   a deployment raising `W_max` must revisit this scale.
+//! - **Resolution floor (stated honestly)**: one lsb is 1/256 band² and
+//!   rounding is to nearest, so a single `w = 1` update with residual
+//!   product below 1/512 band² (|residual| ≲ 0.0442 band ≈ 4.4 % of the
+//!   truncation distance) contributes **zero** — small-noise variance is
+//!   under-reported. Larger `w` lowers the floor as `1/√w`.
+//!
+//! # Truncation-band traversal rules (the spec the GPU kernel matches)
+//!
+//! All rules are **voxel-centric**: for a voxel with centre `c` (metres,
+//! [`voxel_center`]) and one observation, whether the voxel updates — and
+//! with which `d` — is a pure function of `(c, observation)`. That is what
+//! makes the kernel expressible as *parallel over voxels, sequential over
+//! observations* with no write collisions. A voxel is
+//! updated iff **its block is in the observation's marked set** (mark
+//! rules below) **and** the per-voxel rule passes.
+//!
+//! **DepthMap** (projective, nvblox-style): transform `c` into the sensor
+//! frame (`view⁻¹`, `f64`). Require `z_s > 0`. Project:
+//! `u_f = fx·x_s/z_s + cx`, `v_f = fy·y_s/z_s + cy`; the voxel's pixel is
+//! `(⌊u_f⌋, ⌊v_f⌋)` — outside the image, or a validity-masked / non-finite
+//! / non-positive depth pixel, means untouched. The signed distance is the
+//! **projective z-difference** `d = depth[u, v] − z_s` (positive between
+//! sensor and surface = free side). Each voxel projects to
+//! at most one pixel, so update order within a depth observation cannot
+//! matter.
+//!
+//! **OrientedSurfacePoints**: for point `p` with unit free-side normal
+//! `n`, a voxel updates iff `‖c − p‖ ≤ trunc` (Euclidean influence ball),
+//! with `d = n·(c − p)` — the signed distance to the local tangent plane,
+//! positive on the free side; `|d| ≤ ‖c − p‖ ≤ trunc` follows for unit
+//! `n`, and encoding clamps regardless. One voxel may lie in several
+//! points' balls: points apply **sequentially in buffer index order**
+//! (the GPU thread that owns a voxel walks the same point order).
+//!
+//! **FreeSpaceRays**: for a segment `origin → end` with length
+//! `L = ‖end − origin‖` and direction `dir = (end − origin)/L`, let
+//! `s = (c − origin)·dir` (arclength of the projection of `c` onto the
+//! ray) and `r = ‖(c − origin) − s·dir‖` (perpendicular distance). A voxel
+//! updates iff `max(0, L − trunc) ≤ s ≤ L` **and** `r ≤ voxel_size/2` —
+//! negative evidence only within the truncation band at the segment's far
+//! end, confined to voxels whose centre lies within half a voxel edge of
+//! the ray line. `d = L − s ∈ [0, trunc]` — never negative, so a
+//! free-space ray pushes toward `+trunc` (free) and can never create a
+//! surface or a zero crossing. `s > L` (behind the far end) is
+//! untouched: the segment observed nothing there. Rays apply sequentially in buffer index order.
+//!
+//! - *DepthMap*: per valid pixel, the world AABB of the 8 corners of the
+//!   pixel frustum slab — rays through the four pixel corners
+//!   `(u, v), (u+1, v), (u, v+1), (u+1, v+1)` at `z = max(depth − trunc, 0)`
+//!   and `z = depth + trunc`. The slab is convex, so the corner AABB
+//!   contains every voxel centre that can pass the projective rule for
+//!   that pixel.
+//! - *OrientedSurfacePoints*: per valid point, the AABB
+//!   `[p − trunc, p + trunc]³` of the influence ball.
+//! - *FreeSpaceRays*: per valid ray, the AABB of the band sub-segment
+//!   (`s` from `max(0, L − trunc)` to `L`) inflated by `voxel_size/2` per
+//!   axis — containing every centre with `r ≤ voxel_size/2`.
+//!
+//! Marked AABBs enumerate whole blocks (`⌊lo/edge⌋..= ⌊hi/edge⌋` per
+//! axis, `edge = 8·voxel_size`). An element whose AABB is non-finite,
+//! leaves the `i32` block lattice, or spans more than
+//! [`MAX_MARK_SPAN_BLOCKS`] blocks along any axis is rejected as
+//! degenerate and counted ([`IntegrateStats::skipped_degenerate`]) — a
+//! legitimate band footprint is a handful of blocks. Bounds are enforced
+//! at **block granularity** by [`BlockAllocator::compact`] with exactly
+//! [`Map::allocate`]'s acceptance rule: a block straddling the boundary is
+//! allocatable and all its voxels are updatable; a fully-outside block is
+//! rejected and counted.
+//!
+//! # Iteration order
+//!
+//! Sequential over observations (caller order; replay order is
+//! `(stamp, source_id, seq)`). Within one observation: mark all elements
+//! in buffer index order → snapshot the marked block set, **sorted by
+//! [`BlockId`] and deduplicated** → [`BlockAllocator::compact`] → update
+//! pass visiting exactly that sorted snapshot, voxels in **x-fastest
+//! linear order** (`linear = x + 8·y + 64·z`), and — where an element
+//! loop exists per voxel — elements in buffer index order. No `HashMap`
+//! order, no atomics, no clock reads anywhere.
+//!
+//! `w = w_provider` **only** ([`IntegratorParams::w_provider`], integer
+//! weight units). Consequently the per-element σ
+//! fields and per-ray confidences carried by the evidence are *not yet*
+//! weight inputs — they pass through the seam untouched.
+//!
+//! # Sources bitmask
+//!
+//! The per-voxel `sources` byte records which providers contributed:
+//! provider bit = [`ProviderId::get`], valid for raw ids
+//! `0 ..= `[`MAX_PROVIDER_BIT`]` = 7` — an id above 7 is rejected with
+//! [`IntegrateError::ProviderUnrepresentable`] before anything is
+//! touched. Widening the mask changes the map layout and every golden; provider bits
+//! cannot be silently remapped.
+//!
+//! # Block metadata
+//!
+//! Every block that receives at least one voxel update records the
+//! observation's **stamp** as `last_update` and one saturating
+//! `obs_count` increment ([`Map::record_observation`]) — per observation,
+//! not per voxel.
+//!
+//! # Rejected evidence
+//!
+//! Evidence whose [`FrameRef`] is not `World` is likewise rejected:
+//! frame resolution through the pose seam is pipeline work, and
+//! silently treating another frame's coordinates as `World` would corrupt
+//! the map.
+//!
+//! [`voxel_center`]: auga_core::map::voxel_center
+//! [`SDF_FIXED_ONE`]: auga_core::map::SDF_FIXED_ONE
+//! [`Map::allocate`]: auga_core::map::Map::allocate
+//! [`Map::record_observation`]: auga_core::map::Map::record_observation
+//! [`FrameRef`]: auga_core::FrameRef
+//! [`GeometryEvidence::Normals`]: auga_core::GeometryEvidence::Normals
+
+use auga_core::map::{
+    BlockId, Map, MapError, VOXELS_PER_BLOCK, VOXELS_PER_SIDE, Voxel, VoxelIndex, sdf_to_fixed,
+    voxel_center,
+};
+use auga_core::{
+    Buf, FrameInstance, FrameRef, GeometryEvidence, GeometryObs, Intrinsics, Pose, ProviderId,
+    RaySegment, Sensor, ValidityMask, World,
+};
+
+use crate::alloc::BlockAllocator;
+
+/// One normalised band-unit-squared of `m2` in stored `u16` units (Q8.8).
+///
+/// The chosen m2 scaling convention — see the [module docs](self) for the
+/// unit, range, **saturation horizon** and **resolution floor**.
+pub const M2_FIXED_ONE: u32 = 256;
+
+/// Highest raw [`ProviderId`] representable in the per-voxel `u8` sources
+/// bitmask (bit = raw id; 8 bits → ids `0 ..= 7`).
+pub const MAX_PROVIDER_BIT: u32 = 7;
+
+/// Largest number of blocks a single element's marked AABB may span along
+/// any axis before the element is rejected as degenerate (and counted).
+///
+/// A legitimate truncation-band footprint spans on the order of
+/// `2·truncation_voxels/8 + 2` blocks; 1024 blocks (8192 voxels) is far
+/// beyond any sane configuration and exists only to keep a corrupt
+/// (finite but absurd) input from turning the mark loop into a hang.
+pub const MAX_MARK_SPAN_BLOCKS: i64 = 1024;
+
+/// `32767²` — the fixed-point denominator of the m2 increment
+/// (`d̂ = d_fixed/32767`, so the product of two residuals carries
+/// `1/32767²`).
+const SDF_ONE_SQUARED: i64 = 32767 * 32767;
+
+/// Round-half-away-from-zero integer division: `rnd(n / d)` for `d > 0`.
+///
+/// Computed as `(2n + sign(n)·d) / (2d)` with truncating `i64` division —
+/// exactly the rounding [`sdf_to_fixed`] applies on the encode side
+/// (`f64::round` also ties away from zero), so the whole fixed-point spec
+/// uses one rounding rule. Callers guarantee `2n + d` cannot overflow
+/// (range analysis at each call site).
+const fn div_round_half_away(n: i64, d: i64) -> i64 {
+    let adj = if n >= 0 { d } else { -d };
+    (2 * n + adj) / (2 * d)
+}
+
+/// The provider's bit position in the per-voxel `sources` mask, or `None`
+/// when the raw id exceeds [`MAX_PROVIDER_BIT`].
+///
+/// The mapping is the identity on raw ids `0 ..= 7` (bit value
+/// `1 << id`); it is deliberately not a modulo — aliasing two providers
+/// onto one bit would silently falsify provenance.
+#[must_use]
+pub fn source_bit(provider: ProviderId) -> Option<u8> {
+    if provider.get() <= MAX_PROVIDER_BIT {
+        Some(1_u8 << provider.get())
+    } else {
+        None
+    }
+}
+
+/// Applies one voxel update — **the fixed-point fusion spec**,
+/// exactly as documented step by step in the [module docs](self).
+///
+/// `w == 0` returns
+/// `prev` unchanged (documented no-op; unreachable via [`CpuIntegrator`]).
+///
+/// `rgb` passes through untouched. No panic is possible: the denominator
+/// is `≥ 1` for `w ≥ 1` and every intermediate fits `i64` (worked bounds
+/// inline).
+///
+/// ```
+/// use auga_core::map::Voxel;
+/// use auga_fusion::cpu::fuse_voxel;
+/// // First observation of an empty voxel adopts d exactly:
+/// let v = fuse_voxel(Voxel::default(), 16384, 1, 64, 0b1);
+/// assert_eq!((v.sdf, v.weight, v.m2, v.sources), (16384, 1, 0, 0b1));
+/// ```
+#[must_use]
+pub fn fuse_voxel(prev: Voxel, d_fixed: i16, w: u16, w_max: u16, source_mask_bit: u8) -> Voxel {
+    if w == 0 {
+        return prev; // documented no-op — keeps the function total.
+    }
+    let w_old = i64::from(prev.weight);
+    let w_obs = i64::from(w);
+
+    // Step 2 — mean. |numerator| ≤ 65535·32767 + 65535·32767 < 2^33, and
+    // the rounding helper doubles it: < 2^34 ≪ i64::MAX. Denominator is
+    // the UNCLAMPED W + w (≤ 131070), exactly as the specification writes it.
+    let den = w_old + w_obs;
+    let num = w_old * i64::from(prev.sdf) + w_obs * i64::from(d_fixed);
+    // A rounded convex combination of lattice points in [−32767, 32767]
+    // stays in range; the clamp is explicit defence, not a reachable path.
+    #[allow(clippy::cast_possible_truncation)] // clamped into i16 range
+    let sdf_new = div_round_half_away(num, den).clamp(-32767, 32767) as i16;
+
+    // Step 3 — weight, computed in u32 so W + w cannot wrap.
+    let w_sum = u32::from(prev.weight) + u32::from(w);
+    #[allow(clippy::cast_possible_truncation)] // min() with a u16 value
+    let weight_new = w_sum.min(u32::from(w_max)) as u16;
+
+    // Step 4 — Welford m2. Residuals in fixed units; |r| ≤ 65534, so
+    // |w·r0·r1·256| ≤ 65535·65534·65534·256 < 2^57, doubled < 2^58 — no
+    // overflow. The increment is mathematically ≥ 0 (sdf_new lies between
+    // prev.sdf and d_fixed — monotone rounding between integer
+    // endpoints); the lower clamp is defence, the upper clamp is the
+    // documented Q8.8 saturation edge.
+    let r0 = i64::from(d_fixed) - i64::from(prev.sdf);
+    let r1 = i64::from(d_fixed) - i64::from(sdf_new);
+    let inc = div_round_half_away(w_obs * r0 * r1 * i64::from(M2_FIXED_ONE), SDF_ONE_SQUARED);
+    #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)] // clamped into u16 range
+    let m2_new = (i64::from(prev.m2) + inc).clamp(0, i64::from(u16::MAX)) as u16;
+
+    Voxel {
+        sdf: sdf_new,
+        weight: weight_new,
+        m2: m2_new,
+        rgb: prev.rgb,
+        sources: prev.sources | source_mask_bit,
+    }
+}
+
+/// Validated construction parameters for [`CpuIntegrator`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct IntegratorParams {
+    /// Weight cap `W_max`, integer weight units, `≥ 1`.
+    pub w_max: u16,
+    /// The provider weight `w_provider`, integer weight units, `≥ 1`.
+    pub w_provider: u16,
+}
+
+/// Counters returned by one [`CpuIntegrator::integrate`] call.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[non_exhaustive]
+pub struct IntegrateStats {
+    /// Voxel updates applied ([`fuse_voxel`] executions).
+    pub fused_updates: u64,
+    /// Blocks that received at least one voxel update (each also got one
+    /// [`Map::record_observation`](auga_core::map::Map::record_observation)).
+    pub updated_blocks: usize,
+    /// Elements skipped by the validity mask or carrying non-finite /
+    /// non-positive measured values.
+    pub skipped_invalid: usize,
+    /// Elements rejected as geometrically degenerate: zero-length rays,
+    /// non-finite geometry, or a marked AABB leaving the block lattice or
+    /// exceeding [`MAX_MARK_SPAN_BLOCKS`].
+    pub skipped_degenerate: usize,
+}
+
+/// A failure to integrate an observation.
+///
+/// Manual `Display`/`Error` impls — `auga_fusion` deliberately adds no
+/// dependencies for this.
+#[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
+pub enum IntegrateError {
+    /// A constructor parameter failed validation.
+    InvalidParams {
+        /// What was wrong.
+        what: &'static str,
+    },
+    UnsupportedEvidence {
+        /// Why the evidence is rejected.
+        what: &'static str,
+    },
+    /// The provider's raw id exceeds [`MAX_PROVIDER_BIT`] and cannot be
+    /// recorded in the `u8` sources mask without aliasing.
+    ProviderUnrepresentable {
+        /// The offending provider.
+        provider: ProviderId,
+    },
+    /// The evidence buffers disagree with each other or with the stated
+    /// layout (e.g. depth length ≠ width·height, validity length
+    /// mismatch).
+    MalformedEvidence {
+        /// Which lengths disagree.
+        what: &'static str,
+    },
+    /// A map-model error (pool exhaustion is the only one reachable —
+    /// bounds rejections are counted, not errors).
+    Map(MapError),
+}
+
+impl core::fmt::Display for IntegrateError {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        match self {
+            Self::InvalidParams { what } => write!(f, "invalid integrator parameter: {what}"),
+            Self::UnsupportedEvidence { what } => write!(f, "unsupported evidence: {what}"),
+            Self::ProviderUnrepresentable { provider } => write!(
+                f,
+                "provider id {provider} exceeds sources-bitmask bit {MAX_PROVIDER_BIT}"
+            ),
+            Self::MalformedEvidence { what } => write!(f, "malformed evidence: {what}"),
+            Self::Map(e) => write!(f, "map error: {e}"),
+        }
+    }
+}
+
+impl core::error::Error for IntegrateError {
+    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
+        match self {
+            Self::Map(e) => Some(e),
+            _ => None,
+        }
+    }
+}
+
+impl From<MapError> for IntegrateError {
+    fn from(e: MapError) -> Self {
+        Self::Map(e)
+    }
+}
+
+/// The tier-1 golden backend: hand-written, sequential, deterministic. One instance is owned by the map's single owner
+/// and reused across observations.
+///
+/// See the [module docs](self) for the complete update-law, traversal and
+/// iteration-order specification this type implements.
+///
+/// ```
+/// use auga_core::map::{Map, MapParams};
+/// use auga_fusion::cpu::{CpuIntegrator, IntegratorParams};
+/// let mut integrator = CpuIntegrator::new(IntegratorParams {
+///     w_max: 64,
+///     w_provider: 1,
+/// })
+/// .unwrap();
+/// let map = Map::new(MapParams {
+///     voxel_size: 0.05,
+///     truncation_voxels: 4.0,
+///     block_capacity: 128,
+///     bounds: None,
+/// })
+/// .unwrap();
+/// # let _ = (integrator, map);
+/// ```
+#[derive(Debug, Clone)]
+pub struct CpuIntegrator {
+    params: IntegratorParams,
+    alloc: BlockAllocator,
+    /// Reused sorted-unique snapshot of the current observation's marked
+    /// blocks — the update pass traverses exactly this, in order.
+    candidates: Vec<BlockId>,
+}
+
+impl CpuIntegrator {
+    /// An integrator from validated parameters.
+    ///
+    /// # Errors
+    ///
+    /// [`IntegrateError::InvalidParams`] when `w_max` or `w_provider` is
+    /// zero (`w = 0` would make every update a silent no-op).
+    pub fn new(params: IntegratorParams) -> Result<Self, IntegrateError> {
+        if params.w_max == 0 {
+            return Err(IntegrateError::InvalidParams {
+                what: "w_max must be >= 1",
+            });
+        }
+        if params.w_provider == 0 {
+            return Err(IntegrateError::InvalidParams {
+                what: "w_provider must be >= 1",
+            });
+        }
+        Ok(Self {
+            params,
+            alloc: BlockAllocator::new(),
+            candidates: Vec::new(),
+        })
+    }
+
+    /// The validated parameters.
+    #[must_use]
+    pub const fn params(&self) -> &IntegratorParams {
+        &self.params
+    }
+
+    /// The two-phase allocator, exposing the cumulative bounds/unmappable
+    /// rejection counters.
+    #[must_use]
+    pub const fn allocator(&self) -> &BlockAllocator {
+        &self.alloc
+    }
+
+    /// Integrates one observation into `map` per the documented spec.
+    /// Observations are sequential: the caller supplies them in replay
+    /// order (`(stamp, source_id, seq)`).
+    ///
+    /// # Errors
+    ///
+    /// [`IntegrateError::ProviderUnrepresentable`] for a provider id
+    /// above [`MAX_PROVIDER_BIT`];
+    /// [`IntegrateError::UnsupportedEvidence`] for `Normals` evidence or
+    /// a non-`World` evidence frame;
+    /// [`IntegrateError::MalformedEvidence`] for inconsistent buffer
+    /// lengths;
+    /// [`IntegrateError::Map`] when block allocation exhausts the pool
+    /// (checked before any mutation — the map is untouched). Bounds
+    /// rejections are **counted**, never errors.
+    pub fn integrate(
+        &mut self,
+        map: &mut Map,
+        obs: &GeometryObs,
+    ) -> Result<IntegrateStats, IntegrateError> {
+        let Some(bit) = source_bit(obs.provider) else {
+            return Err(IntegrateError::ProviderUnrepresentable {
+                provider: obs.provider,
+            });
+        };
+        let mut stats = IntegrateStats::default();
+        match &obs.evidence {
+            GeometryEvidence::DepthMap {
+                depth,
+                intrinsics,
+                view,
+                ..
+            } => self.integrate_depth(map, obs, depth, intrinsics, view, bit, &mut stats)?,
+            GeometryEvidence::OrientedSurfacePoints {
+                xyz,
+                normals,
+                frame,
+                ..
+            } => {
+                require_world_frame(frame)?;
+                self.integrate_points(map, obs, xyz, normals, bit, &mut stats)?;
+            }
+            GeometryEvidence::Normals { .. } => {
+                return Err(IntegrateError::UnsupportedEvidence {
+                    what: "Normals carry orientation without range; no per-voxel signed \
+                           distance exists for them",
+                });
+            }
+            GeometryEvidence::FreeSpaceRays { rays, frame, .. } => {
+                require_world_frame(frame)?;
+                self.integrate_rays(map, obs, rays, bit, &mut stats)?;
+            }
+        }
+        Ok(stats)
+    }
+
+    /// Snapshot the marked blocks (sorted, deduplicated) into
+    /// `self.candidates`, then run the two-phase compact. The update pass
+    /// traverses exactly this snapshot in sorted order.
+    fn compact_marks(&mut self, map: &mut Map, obs: &GeometryObs) -> Result<(), IntegrateError> {
+        self.candidates.clear();
+        self.candidates.extend_from_slice(self.alloc.marks());
+        self.candidates.sort_unstable();
+        self.candidates.dedup();
+        self.alloc.compact(map, obs.stamp)?;
+        Ok(())
+    }
+
+    /// DepthMap integration — mark, compact, projective update (module
+    /// docs, "DepthMap").
+    #[allow(clippy::too_many_arguments)] // spec clarity over bundling
+    fn integrate_depth(
+        &mut self,
+        map: &mut Map,
+        obs: &GeometryObs,
+        depth: &Buf<f32>,
+        intrinsics: &Intrinsics,
+        view: &Pose<Sensor, World>,
+        bit: u8,
+        stats: &mut IntegrateStats,
+    ) -> Result<(), IntegrateError> {
+        let width = intrinsics.width() as usize;
+        let height = intrinsics.height() as usize;
+        if depth.len() != width * height {
+            return Err(IntegrateError::MalformedEvidence {
+                what: "depth buffer length != width * height",
+            });
+        }
+        if obs.validity.len() != depth.len() {
+            return Err(IntegrateError::MalformedEvidence {
+                what: "validity length != depth buffer length",
+            });
+        }
+        let trunc = f64::from(map.truncation_distance());
+        let pixels = depth.as_slice();
+
+        // ---- Mark phase: pixel-frustum-slab AABBs, pixel index order.
+        for v in 0..height {
+            for u in 0..width {
+                let idx = v * width + u;
+                let Some(d_pix) = valid_depth(pixels, &obs.validity, idx) else {
+                    stats.skipped_invalid += 1;
+                    continue;
+                };
+                // 8 slab corners: 4 pixel corners × 2 band depths (z
+                // clamped at the apex — the slab is convex, so its corner
+                // AABB contains every centre the projective rule accepts).
+                let z0 = (d_pix - trunc).max(0.0);
+                let z1 = d_pix + trunc;
+                let mut lo = [f64::INFINITY; 3];
+                let mut hi = [f64::NEG_INFINITY; 3];
+                for z in [z0, z1] {
+                    for (du, dv) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                        let x = (u as f64 + du - intrinsics.cx()) / intrinsics.fx() * z;
+                        let y = (v as f64 + dv - intrinsics.cy()) / intrinsics.fy() * z;
+                        let p = view.transform_point([x, y, z]);
+                        for axis in 0..3 {
+                            lo[axis] = lo[axis].min(p[axis]);
+                            hi[axis] = hi[axis].max(p[axis]);
+                        }
+                    }
+                }
+                if !self.mark_aabb(map, lo, hi) {
+                    stats.skipped_degenerate += 1;
+                }
+            }
+        }
+        self.compact_marks(map, obs)?;
+
+        // ---- Update phase: sorted blocks, x-fastest voxels, projective
+        // rule (each voxel maps to at most one pixel).
+        let world_to_sensor = view.inverse();
+        let voxel_size = map.voxel_size();
+        let w = self.params.w_provider;
+        let w_max = self.params.w_max;
+        for &id in &self.candidates {
+            let mut updated_any = false;
+            for linear in 0..VOXELS_PER_BLOCK {
+                let Some(vi) = VoxelIndex::from_linear(linear) else {
+                    continue; // unreachable: linear < 512 by loop bound
+                };
+                let c = voxel_center(id, vi, voxel_size);
+                let s = world_to_sensor.transform_point([
+                    f64::from(c[0]),
+                    f64::from(c[1]),
+                    f64::from(c[2]),
+                ]);
+                if s[2] <= 0.0 {
+                    continue; // behind the camera
+                }
+                let u_f = (s[0] / s[2]) * intrinsics.fx() + intrinsics.cx();
+                let v_f = (s[1] / s[2]) * intrinsics.fy() + intrinsics.cy();
+                if !(u_f >= 0.0 && u_f < width as f64 && v_f >= 0.0 && v_f < height as f64) {
+                    continue; // outside the image
+                }
+                #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                // floor of a value already range-checked into [0, width/height)
+                let idx = (v_f.floor() as usize) * width + (u_f.floor() as usize);
+                let Some(d_pix) = valid_depth(pixels, &obs.validity, idx) else {
+                    continue; // invalid pixel: untouched (counted at mark)
+                };
+                let d = d_pix - s[2]; // projective z-difference, metres
+                if d.abs() > trunc {
+                    continue; // outside the truncation band: untouched
+                }
+                if fuse_at(map, id, vi, d, w, w_max, bit) {
+                    stats.fused_updates += 1;
+                    updated_any = true;
+                }
+            }
+            if updated_any {
+                map.record_observation(id, obs.stamp);
+                stats.updated_blocks += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// OrientedSurfacePoints integration — influence-ball rule (module
+    /// docs, "OrientedSurfacePoints").
+    fn integrate_points(
+        &mut self,
+        map: &mut Map,
+        obs: &GeometryObs,
+        xyz: &Buf<[f32; 3]>,
+        normals: &Buf<[f32; 3]>,
+        bit: u8,
+        stats: &mut IntegrateStats,
+    ) -> Result<(), IntegrateError> {
+        if xyz.len() != normals.len() {
+            return Err(IntegrateError::MalformedEvidence {
+                what: "xyz length != normals length",
+            });
+        }
+        if obs.validity.len() != xyz.len() {
+            return Err(IntegrateError::MalformedEvidence {
+                what: "validity length != point count",
+            });
+        }
+        let trunc = f64::from(map.truncation_distance());
+        let points = xyz.as_slice();
+        let norms = normals.as_slice();
+
+        // ---- Mark phase: influence-ball AABBs, point index order.
+        for i in 0..points.len() {
+            if obs.validity.get(i) != Some(true) {
+                stats.skipped_invalid += 1;
+                continue;
+            }
+            let (Some(p), Some(n)) = (finite3(points[i]), finite3(norms[i])) else {
+                stats.skipped_invalid += 1;
+                continue;
+            };
+            let _ = n; // orientation is used in the update rule only
+            let lo = [p[0] - trunc, p[1] - trunc, p[2] - trunc];
+            let hi = [p[0] + trunc, p[1] + trunc, p[2] + trunc];
+            if !self.mark_aabb(map, lo, hi) {
+                stats.skipped_degenerate += 1;
+            }
+        }
+        self.compact_marks(map, obs)?;
+
+        // ---- Update phase: sorted blocks, x-fastest voxels, points in
+        // index order per voxel (the documented sequential-within-voxel
+        // order a GPU voxel thread reproduces).
+        let voxel_size = map.voxel_size();
+        let w = self.params.w_provider;
+        let w_max = self.params.w_max;
+        for &id in &self.candidates {
+            let mut updated_any = false;
+            for linear in 0..VOXELS_PER_BLOCK {
+                let Some(vi) = VoxelIndex::from_linear(linear) else {
+                    continue; // unreachable: linear < 512 by loop bound
+                };
+                let c = voxel_center(id, vi, voxel_size);
+                let c = [f64::from(c[0]), f64::from(c[1]), f64::from(c[2])];
+                for i in 0..points.len() {
+                    if obs.validity.get(i) != Some(true) {
+                        continue;
+                    }
+                    let (Some(p), Some(n)) = (finite3(points[i]), finite3(norms[i])) else {
+                        continue;
+                    };
+                    let rel = [c[0] - p[0], c[1] - p[1], c[2] - p[2]];
+                    let dist_sq = rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2];
+                    if dist_sq > trunc * trunc {
+                        continue; // outside the influence ball
+                    }
+                    // Signed distance to the local tangent plane, positive
+                    // on the free side (n is the unit free-side normal).
+                    let d = n[0] * rel[0] + n[1] * rel[1] + n[2] * rel[2];
+                    if fuse_at(map, id, vi, d, w, w_max, bit) {
+                        stats.fused_updates += 1;
+                        updated_any = true;
+                    }
+                }
+            }
+            if updated_any {
+                map.record_observation(id, obs.stamp);
+                stats.updated_blocks += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// FreeSpaceRays integration — band-at-the-far-end rule (module docs,
+    /// "FreeSpaceRays").
+    fn integrate_rays(
+        &mut self,
+        map: &mut Map,
+        obs: &GeometryObs,
+        rays: &Buf<RaySegment>,
+        bit: u8,
+        stats: &mut IntegrateStats,
+    ) -> Result<(), IntegrateError> {
+        if obs.validity.len() != rays.len() {
+            return Err(IntegrateError::MalformedEvidence {
+                what: "validity length != ray count",
+            });
+        }
+        let trunc = f64::from(map.truncation_distance());
+        let voxel_size = map.voxel_size();
+        let half_voxel = f64::from(voxel_size) / 2.0;
+        let segments = rays.as_slice();
+
+        // ---- Mark phase: band sub-segment AABBs inflated by half a
+        // voxel, ray index order.
+        for (i, segment) in segments.iter().enumerate() {
+            if obs.validity.get(i) != Some(true) {
+                stats.skipped_invalid += 1;
+                continue;
+            }
+            let Some((o, dir, len)) = ray_geometry(segment) else {
+                stats.skipped_degenerate += 1;
+                continue;
+            };
+            let s_near = (len - trunc).max(0.0);
+            let a = [
+                o[0] + s_near * dir[0],
+                o[1] + s_near * dir[1],
+                o[2] + s_near * dir[2],
+            ];
+            let b = [
+                o[0] + len * dir[0],
+                o[1] + len * dir[1],
+                o[2] + len * dir[2],
+            ];
+            let lo = [
+                a[0].min(b[0]) - half_voxel,
+                a[1].min(b[1]) - half_voxel,
+                a[2].min(b[2]) - half_voxel,
+            ];
+            let hi = [
+                a[0].max(b[0]) + half_voxel,
+                a[1].max(b[1]) + half_voxel,
+                a[2].max(b[2]) + half_voxel,
+            ];
+            if !self.mark_aabb(map, lo, hi) {
+                stats.skipped_degenerate += 1;
+            }
+        }
+        self.compact_marks(map, obs)?;
+
+        // ---- Update phase: sorted blocks, x-fastest voxels, rays in
+        // index order per voxel.
+        let w = self.params.w_provider;
+        let w_max = self.params.w_max;
+        for &id in &self.candidates {
+            let mut updated_any = false;
+            for linear in 0..VOXELS_PER_BLOCK {
+                let Some(vi) = VoxelIndex::from_linear(linear) else {
+                    continue; // unreachable: linear < 512 by loop bound
+                };
+                let c = voxel_center(id, vi, voxel_size);
+                let c = [f64::from(c[0]), f64::from(c[1]), f64::from(c[2])];
+                for (i, segment) in segments.iter().enumerate() {
+                    if obs.validity.get(i) != Some(true) {
+                        continue;
+                    }
+                    let Some((o, dir, len)) = ray_geometry(segment) else {
+                        continue;
+                    };
+                    let rel = [c[0] - o[0], c[1] - o[1], c[2] - o[2]];
+                    let s = rel[0] * dir[0] + rel[1] * dir[1] + rel[2] * dir[2];
+                    if s < (len - trunc).max(0.0) || s > len {
+                        continue;
+                    }
+                    let perp = [
+                        rel[0] - s * dir[0],
+                        rel[1] - s * dir[1],
+                        rel[2] - s * dir[2],
+                    ];
+                    let r_sq = perp[0] * perp[0] + perp[1] * perp[1] + perp[2] * perp[2];
+                    if r_sq > half_voxel * half_voxel {
+                        continue; // centre not within half a voxel of the line
+                    }
+                    // d = L − s ∈ [0, trunc]: free-side evidence only —
+                    // a ray can never create a surface.
+                    let d = len - s;
+                    if fuse_at(map, id, vi, d, w, w_max, bit) {
+                        stats.fused_updates += 1;
+                        updated_any = true;
+                    }
+                }
+            }
+            if updated_any {
+                map.record_observation(id, obs.stamp);
+                stats.updated_blocks += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// Marks every block overlapping the world AABB `[lo, hi]`. Returns
+    /// `false` (element degenerate, caller counts it) when the AABB is
+    /// non-finite, leaves the `i32` block lattice, or spans more than
+    /// [`MAX_MARK_SPAN_BLOCKS`] blocks along any axis. Bounds are NOT
+    /// checked here — [`BlockAllocator::compact`] rejects and counts
+    /// out-of-bounds blocks with [`Map::allocate`]'s own acceptance rule.
+    ///
+    /// [`Map::allocate`]: auga_core::map::Map::allocate
+    fn mark_aabb(&mut self, map: &Map, lo: [f64; 3], hi: [f64; 3]) -> bool {
+        let edge = f64::from(map.voxel_size()) * f64::from(VOXELS_PER_SIDE);
+        let mut b_lo = [0_i64; 3];
+        let mut b_hi = [0_i64; 3];
+        for axis in 0..3 {
+            let l = (lo[axis] / edge).floor();
+            let h = (hi[axis] / edge).floor();
+            if !(l.is_finite() && h.is_finite()) {
+                return false;
+            }
+            // Outside f64→i64-exact range ⇒ far outside i32 anyway.
+            if !(-9.0e18..=9.0e18).contains(&l) || !(-9.0e18..=9.0e18).contains(&h) {
+                return false;
+            }
+            #[allow(clippy::cast_possible_truncation)] // range-checked above
+            {
+                b_lo[axis] = l as i64;
+                b_hi[axis] = h as i64;
+            }
+            if b_lo[axis] > b_hi[axis]
+                || b_hi[axis] - b_lo[axis] >= MAX_MARK_SPAN_BLOCKS
+                || i32::try_from(b_lo[axis]).is_err()
+                || i32::try_from(b_hi[axis]).is_err()
+            {
+                return false;
+            }
+        }
+        for bz in b_lo[2]..=b_hi[2] {
+            for by in b_lo[1]..=b_hi[1] {
+                for bx in b_lo[0]..=b_hi[0] {
+                    #[allow(clippy::cast_possible_truncation)] // i32-checked above
+                    self.alloc
+                        .mark_id(BlockId::new(bx as i32, by as i32, bz as i32));
+                }
+            }
+        }
+        true
+    }
+}
+
+/// Rejects evidence whose coordinates are not already `World`-frame:
+/// frame resolution through the pose seam is pipeline work (module docs,
+/// "Rejected evidence").
+fn require_world_frame(frame: &FrameRef) -> Result<(), IntegrateError> {
+    if frame.instance == FrameInstance::World {
+        Ok(())
+    } else {
+        Err(IntegrateError::UnsupportedEvidence {
+            what: "evidence frame is not World; frame resolution through the pose seam \
+                   is unsupported",
+        })
+    }
+}
+
+/// The depth value at `idx` if the pixel is mask-valid, finite and
+/// strictly positive — the one validity rule both the mark and update
+/// passes apply, so their acceptance can never diverge.
+fn valid_depth(pixels: &[f32], validity: &ValidityMask, idx: usize) -> Option<f64> {
+    if validity.get(idx) != Some(true) {
+        return None;
+    }
+    let d = f64::from(*pixels.get(idx)?);
+    (d.is_finite() && d > 0.0).then_some(d)
+}
+
+/// All-finite check returning the point as `f64`.
+fn finite3(p: [f32; 3]) -> Option<[f64; 3]> {
+    if p.iter().all(|v| v.is_finite()) {
+        Some([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])])
+    } else {
+        None
+    }
+}
+
+/// Origin, unit direction and length of a segment; `None` for degenerate
+/// (zero-length or numerically non-finite) rays — skipped and counted.
+fn ray_geometry(seg: &RaySegment) -> Option<([f64; 3], [f64; 3], f64)> {
+    let o = finite3(seg.origin())?;
+    let e = finite3(seg.end())?;
+    let d = [e[0] - o[0], e[1] - o[1], e[2] - o[2]];
+    let len = (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt();
+    if !(len.is_finite() && len > 0.0) {
+        return None;
+    }
+    Some((o, [d[0] / len, d[1] / len, d[2] / len], len))
+}
+
+/// Encodes `d` (metres, `f64` → `f32` → fixed) and applies [`fuse_voxel`]
+/// at `(id, vi)`. Returns `false` when the block is not allocated (its
+/// mark was rejected out of bounds — the voxel is untouched, the
+/// rejection already counted) or the encode fails (unreachable for the
+/// finite `d` every caller passes; skipped defensively, never panics).
+#[allow(clippy::cast_possible_truncation)] // f64→f32 rounding is part of the documented encode spec
+fn fuse_at(
+    map: &mut Map,
+    id: BlockId,
+    vi: VoxelIndex,
+    d: f64,
+    w: u16,
+    w_max: u16,
+    bit: u8,
+) -> bool {
+    let Some(d_fixed) = sdf_to_fixed(d as f32, map.truncation_distance()) else {
+        return false;
+    };
+    let Some(block) = map.block_mut(id) else {
+        return false;
+    };
+    let fused = fuse_voxel(block.voxel(vi), d_fixed, w, w_max, bit);
+    block.set_voxel(vi, fused);
+    true
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    // Integration-level behaviour is covered in `tests/cpu.rs`; unit
+    // tests here pin the small pure helpers.
+
+    #[test]
+    fn rounding_is_half_away_from_zero() {
+        assert_eq!(div_round_half_away(3, 2), 2); // 1.5 → 2
+        assert_eq!(div_round_half_away(-3, 2), -2); // −1.5 → −2
+        assert_eq!(div_round_half_away(5, 4), 1); // 1.25 → 1
+        assert_eq!(div_round_half_away(7, 4), 2); // 1.75 → 2
+        assert_eq!(div_round_half_away(-5, 4), -1);
+        assert_eq!(div_round_half_away(-7, 4), -2);
+        assert_eq!(div_round_half_away(0, 7), 0);
+    }
+
+    #[test]
+    fn source_bit_is_identity_and_bounded() {
+        for id in 0..=MAX_PROVIDER_BIT {
+            assert_eq!(source_bit(ProviderId::new(id)), Some(1 << id));
+        }
+        assert_eq!(source_bit(ProviderId::new(8)), None);
+        assert_eq!(source_bit(ProviderId::new(u32::MAX)), None);
+    }
+
+    #[test]
+    fn zero_weight_update_is_a_documented_noop() {
+        let prev = Voxel {
+            sdf: 123,
+            weight: 4,
+            m2: 5,
+            rgb: [1, 2, 3],
+            sources: 0b10,
+        };
+        assert_eq!(fuse_voxel(prev, 32767, 0, 64, 0b1), prev);
+    }
+
+    #[test]
+    fn degenerate_ray_is_rejected() {
+        let seg = RaySegment::new([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]).expect("finite");
+        assert!(ray_geometry(&seg).is_none());
+    }
+}
