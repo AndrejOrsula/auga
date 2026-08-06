@@ -13,7 +13,10 @@
 //! - `serde` (default): `serde` derives on the plain-data types
 //!   (identifiers, time, [`FrameInstance`]).
 //! - `config` (default, implies `serde`): the [`config`] module and its
-//!   `auga_derive`/`toml` dependencies.
+//!   `auga_derive`/`toml` dependencies. Feature-gated so the
+//!   `--no-default-features`/wasm32 builds keep proving the minimal core
+//!   carries no `std::io` surface at all; adds no
+//!   dependencies.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -52,6 +55,8 @@ pub use map::{
     Aabb, BlockHandle, BlockHash, BlockId, BlockMeta, BlockState, MapError, MapParams,
     MapStateHash, SlabPool, Voxel, VoxelBlock, VoxelIndex,
 };
+#[cfg(feature = "persist")]
+pub use map::{AttenuationFactor, MapProvenance, PersistError};
 pub use pose::{Pose, Rotation};
 pub use seam::change::{ChangeDetector, ChangeMask};
 pub use seam::derived::{DerivedView, DirtySet};

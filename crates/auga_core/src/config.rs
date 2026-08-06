@@ -313,6 +313,15 @@ impl ConfigHash {
         &self.0
     }
 
+    /// A hash from raw digest bytes — e.g. provenance read back from a
+    /// persisted map or a recorded session. The mirror of
+    /// [`ConfigHash::as_bytes`], following
+    /// [`MapStateHash::from_bytes`](crate::map::MapStateHash::from_bytes).
+    #[must_use]
+    pub const fn from_bytes(bytes: [u8; 32]) -> Self {
+        Self(bytes)
+    }
+
     /// The digest as 64 lowercase hex characters.
     #[must_use]
     pub fn to_hex(&self) -> String {

@@ -15,6 +15,8 @@ mod block;
 mod bounds;
 mod hash;
 mod index;
+#[cfg(feature = "persist")]
+pub mod persist;
 mod pool;
 pub mod state_hash;
 
@@ -26,6 +28,8 @@ pub use hash::BlockHash;
 pub use index::{
     BlockId, VOXELS_PER_BLOCK, VOXELS_PER_SIDE, VoxelIndex, locate_point, voxel_center,
 };
+#[cfg(feature = "persist")]
+pub use persist::{AttenuationFactor, MapProvenance, PersistError};
 pub use pool::{BlockHandle, SlabPool};
 pub use state_hash::MapStateHash;
 
@@ -228,6 +232,12 @@ impl Map {
         self.blocks.get(id).map(|e| &e.meta)
     }
 
+    /// The pool slot held by the block under `id`, if allocated.
+    #[must_use]
+    pub fn handle(&self, id: BlockId) -> Option<BlockHandle> {
+        self.blocks.get(id).map(|e| e.handle)
+    }
+
     /// Ensures a block exists under `id`, allocating a pool slot on first
     /// touch, and returns mutable access to it. `t` is the caller's
     /// session time; a newly allocated block records it as `last_update`.
@@ -305,8 +315,14 @@ impl Map {
     }
 
     /// `true` when the block's volume can hold an in-bounds point (always
-    /// `true` for an unbounded map).
-    fn block_in_bounds(&self, id: BlockId) -> bool {
+    /// `true` for an unbounded map). This is exactly the acceptance rule
+    /// [`Map::allocate`] applies — a block straddling the boundary is
+    /// allocatable, a fully-outside block is not.
+    ///
+    /// [`Aabb::worst_case_block_count`] is
+    /// defined against this same rule.
+    #[must_use]
+    pub fn block_in_bounds(&self, id: BlockId) -> bool {
         match &self.bounds {
             None => true,
             Some(b) => {

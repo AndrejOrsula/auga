@@ -83,6 +83,100 @@ impl Aabb {
                 && other_max[a] >= self.min[a]
         })
     }
+
+    /// Worst-case number of blocks a map bounded by this box can ever hold
+    /// for a given voxel size — the slab-pool capacity that makes
+    /// steady-state pool exhaustion impossible.
+    ///
+    /// **Formula.** A block `b` (per axis, edge `s = 8 · voxel_size`) spans
+    /// the cube `[b·s, b·s + s]` and is allocatable iff that closed cube
+    /// intersects this closed box ([`Map::block_in_bounds`](super::Map)):
+    /// `b·s ≤ max` and `b·s + s ≥ min`. Hence per axis
+    ///
+    /// ```text
+    /// b ∈ [ ⌈min/s − 1⌉ , ⌊max/s⌋ ]   ⇒   count = ⌊max/s⌋ − ⌈min/s − 1⌉ + 1
+    /// ```
+    ///
+    /// and the total is the product over the three axes. The interval
+    /// endpoints are estimated in `f64` and then snapped to the *exact*
+    /// acceptance boundary of `Map::block_in_bounds` (which compares `f32`
+    /// block corners), so a pool sized from this count is never smaller
+    /// than what the map can accept.
+    ///
+    /// Returns `None` when `voxel_size` is not finite and positive, or when
+    /// the count does not fit `usize` (such a pool could not be built
+    /// anyway).
+    ///
+    /// ```
+    /// use auga_core::map::Aabb;
+    /// // Worked example: 2 m × 2 m × 0.5 m at 5 cm voxels
+    /// // (block edge 0.4 m) → 6 × 6 × 3 = 108 blocks.
+    /// let b = Aabb::new([-1.0, -1.0, 0.0], [1.0, 1.0, 0.5]).unwrap();
+    /// assert_eq!(b.worst_case_block_count(0.05), Some(108));
+    /// assert_eq!(b.worst_case_block_count(f32::NAN), None);
+    /// ```
+    #[must_use]
+    pub fn worst_case_block_count(&self, voxel_size: f32) -> Option<usize> {
+        if !(voxel_size.is_finite() && voxel_size > 0.0) {
+            return None;
+        }
+        let s = f64::from(voxel_size) * f64::from(super::VOXELS_PER_SIDE);
+        let mut total: u128 = 1;
+        for axis in 0..3 {
+            let hi_est = (f64::from(self.max[axis]) / s).floor();
+            let lo_est = (f64::from(self.min[axis]) / s - 1.0).ceil();
+            // Keep the estimates safely inside i64 so the casts are exact;
+            // anything larger cannot be sized (or allocated) anyway.
+            if !(-4.0e18..=4.0e18).contains(&lo_est) || !(-4.0e18..=4.0e18).contains(&hi_est) {
+                return None;
+            }
+            let mut lo = lo_est as i64;
+            let mut hi = hi_est as i64;
+            // Snap to the exact f32 acceptance boundary used by
+            // `Map::block_in_bounds`. The f64 estimate is within one block
+            // of it; the loops are capped defensively.
+            for _ in 0..4 {
+                if self.axis_accepts_block(axis, lo - 1, s) {
+                    lo -= 1;
+                } else {
+                    break;
+                }
+            }
+            for _ in 0..4 {
+                if lo < hi && !self.axis_accepts_block(axis, lo, s) {
+                    lo += 1;
+                } else {
+                    break;
+                }
+            }
+            for _ in 0..4 {
+                if self.axis_accepts_block(axis, hi + 1, s) {
+                    hi += 1;
+                } else {
+                    break;
+                }
+            }
+            for _ in 0..4 {
+                if hi > lo && !self.axis_accepts_block(axis, hi, s) {
+                    hi -= 1;
+                } else {
+                    break;
+                }
+            }
+            let count = u128::try_from(hi.checked_sub(lo)?.checked_add(1)?).ok()?;
+            total = total.checked_mul(count)?;
+        }
+        usize::try_from(total).ok()
+    }
+
+    /// One axis of the acceptance rule of `Map::block_in_bounds`, with the
+    /// same arithmetic: block corners computed in `f64`, rounded through
+    /// `f32`, compared as `f32` (see [`Aabb::intersects`]).
+    fn axis_accepts_block(&self, axis: usize, b: i64, block_edge: f64) -> bool {
+        let min_c = (b as f64 * block_edge) as f32;
+        let max_c = (f64::from(min_c) + block_edge) as f32;
+        min_c.is_finite() && max_c.is_finite() && min_c <= self.max[axis] && max_c >= self.min[axis]
+    }
 }
 
 #[cfg(test)]

@@ -72,6 +72,9 @@ dependencies = [
 [[package]]
 name = "auga_fusion"
 version = "0.1.0"
+dependencies = [
+ "auga_core",
+]
 
 [[package]]
 name = "auga_io"
