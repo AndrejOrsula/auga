@@ -1,0 +1,12 @@
+[package]
+name = "auga_derive"
+description = "Procedural macros for auga: #[derive(ConfigSchema)] / #[param(...)]"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lib]
+proc-macro = true
+
+[dependencies]

@@ -1,0 +1,10 @@
+[package]
+name = "auga_bench"
+description = "Dev-only accuracy and latency harness for auga"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]

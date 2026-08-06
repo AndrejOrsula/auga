@@ -1,0 +1,13 @@
+[package]
+name = "auga_cli"
+description = "Command-line interface for auga: run, replay, calibrate, export, inspect"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "auga"
+path = "src/main.rs"
+
+[dependencies]

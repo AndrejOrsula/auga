@@ -1,0 +1,9 @@
+[package]
+name = "auga"
+description = "Facade for auga: feature-gated re-exports and pipeline assembly"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]

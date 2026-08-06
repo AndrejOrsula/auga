@@ -1,0 +1,9 @@
+[package]
+name = "auga_io"
+description = "Cameras, decode, NatNet adapter, pose buffer, clock and record/replay for auga"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]

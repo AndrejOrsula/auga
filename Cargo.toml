@@ -1,0 +1,20 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/auga",
+    "crates/auga_bench",
+    "crates/auga_cli",
+    "crates/auga_core",
+    "crates/auga_derive",
+    "crates/auga_fusion",
+    "crates/auga_io",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "Apache-2.0 OR MIT"
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }

@@ -1,0 +1,9 @@
+[package]
+name = "auga_fusion"
+description = "CubeCL kernels, fusion engine and derived views for auga"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]

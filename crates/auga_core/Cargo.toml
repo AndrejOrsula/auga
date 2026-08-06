@@ -1,0 +1,9 @@
+[package]
+name = "auga_core"
+description = "Core types, traits, SE(3)+time, map model and config for auga"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
