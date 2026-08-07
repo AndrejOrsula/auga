@@ -1,10 +1,8 @@
 //! The exact same machinery runs: the observations are built as
 //! [`GeometryEvidence::DepthMap`] with the identical `truth()` uncertainty
-//! model, fused by [`integrate_session`](crate::accuracy::integrate_session)
-//! with the neutral response triad (`w_max = 64`, `w_provider = 1`,
-//! `carve = false`), the DEM extracted by
-//! [`extract_dem`](crate::accuracy::extract_dem) and scored by
-//! [`evaluate_dem`](crate::accuracy::evaluate_dem) over `Observed` cells with
+//! model, fused by [`integrate_session`] with the neutral response triad
+//! (`w_max = 64`, `w_provider = 1`, `carve = false`), the DEM extracted by
+//! [`extract_dem`] and scored by [`evaluate_dem`] over `Observed` cells with
 //! the same honest gap accounting. The ONLY difference from the analytic accuracy
 //! is the *source of the depth values*: Blender/Cycles renders them here,
 //! closed-form raycasts produce them there. The offline render even reproduces

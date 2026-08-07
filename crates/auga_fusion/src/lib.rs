@@ -8,6 +8,7 @@
 #![warn(missing_docs)]
 
 pub mod alloc;
+pub mod change;
 pub mod cpu;
 pub mod dem;
 pub mod gpu;

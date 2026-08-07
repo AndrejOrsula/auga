@@ -15,4 +15,5 @@ cubecl = { workspace = true, optional = true }
 wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
+blake3 = { workspace = true }
 auga_bench = { path = "../auga_bench" }

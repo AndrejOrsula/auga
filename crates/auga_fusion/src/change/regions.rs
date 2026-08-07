@@ -1,0 +1,245 @@
+//! Grouping a flagged-pixel mask into image-space bounding boxes.
+//!
+//! Deterministic by construction: the union–find pass visits pixels in raster
+//! order, components are keyed by their smallest linear pixel index, and the
+//! returned boxes are sorted by that key. No hash map reaches a number.
+
+/// An inclusive image-space bounding box, in pixels.
+///
+/// `(min_u, min_v)` is the top-left pixel, `(max_u, max_v)` the bottom-right
+/// pixel, both inside the box. `v` increases downward, matching the row-major
+/// layout of [`ImageBuf`](auga_core::seam::ingest::ImageBuf).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ImageBox {
+    /// Leftmost column, inclusive.
+    pub min_u: u32,
+    /// Topmost row, inclusive.
+    pub min_v: u32,
+    /// Rightmost column, inclusive.
+    pub max_u: u32,
+    /// Bottom row, inclusive.
+    pub max_v: u32,
+    /// How many flagged pixels the component contains (≤ the box area).
+    pub pixels: u32,
+}
+
+impl ImageBox {
+    /// Area of the box in pixels (always ≥ [`Self::pixels`]).
+    #[must_use]
+    pub const fn area(&self) -> u32 {
+        (self.max_u - self.min_u + 1) * (self.max_v - self.min_v + 1)
+    }
+}
+
+/// Disjoint-set forest over pixel indices; path halving, union by index so
+/// the representative of a set is always its smallest member.
+struct Forest {
+    parent: Vec<u32>,
+}
+
+impl Forest {
+    fn new(len: usize) -> Self {
+        Self {
+            parent: (0..len)
+                .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
+                .collect(),
+        }
+    }
+
+    fn find(&mut self, mut i: u32) -> u32 {
+        while let Some(&p) = self.parent.get(i as usize) {
+            if p == i {
+                return i;
+            }
+            // Path halving: point at the grandparent, then step up.
+            let g = self.parent.get(p as usize).copied().unwrap_or(p);
+            if let Some(slot) = self.parent.get_mut(i as usize) {
+                *slot = g;
+            }
+            i = g;
+        }
+        i
+    }
+
+    fn union(&mut self, a: u32, b: u32) {
+        let (ra, rb) = (self.find(a), self.find(b));
+        if ra == rb {
+            return;
+        }
+        // Smaller index wins, so a component's representative is its first
+        // pixel in raster order — the stable key the output is sorted by.
+        let (keep, drop) = if ra < rb { (ra, rb) } else { (rb, ra) };
+        if let Some(slot) = self.parent.get_mut(drop as usize) {
+            *slot = keep;
+        }
+    }
+}
+
+/// Groups `flagged` (row-major, `width · height` entries) into 8-connected
+/// components, drops components smaller than `min_pixels`, and returns the
+/// surviving components' bounding boxes ordered by their first pixel.
+#[must_use]
+pub(super) fn components(
+    flagged: &[bool],
+    width: u32,
+    height: u32,
+    min_pixels: u32,
+) -> Vec<ImageBox> {
+    let (w, h) = (width as usize, height as usize);
+    if flagged.len() != w.saturating_mul(h) || w == 0 || h == 0 {
+        return Vec::new();
+    }
+    let mut forest = Forest::new(flagged.len());
+    for v in 0..h {
+        for u in 0..w {
+            let i = v * w + u;
+            if flagged.get(i) != Some(&true) {
+                continue;
+            }
+            // Only the four already-visited neighbours are needed for
+            // 8-connectivity in a single raster pass.
+            let link = |du: isize, dv: isize, forest: &mut Forest| {
+                let (nu, nv) = (u as isize + du, v as isize + dv);
+                if nu < 0 || nv < 0 || nu >= w as isize || nv >= h as isize {
+                    return;
+                }
+                let j = nv as usize * w + nu as usize;
+                if flagged.get(j) == Some(&true) {
+                    forest.union(
+                        u32::try_from(i).unwrap_or(u32::MAX),
+                        u32::try_from(j).unwrap_or(u32::MAX),
+                    );
+                }
+            };
+            link(-1, 0, &mut forest);
+            link(-1, -1, &mut forest);
+            link(0, -1, &mut forest);
+            link(1, -1, &mut forest);
+        }
+    }
+
+    // Accumulate per-root extents in a dense array indexed by pixel, so no
+    // hash map is involved and the traversal order is the raster order.
+    let mut boxes: Vec<Option<ImageBox>> = vec![None; flagged.len()];
+    for v in 0..h {
+        for u in 0..w {
+            let i = v * w + u;
+            if flagged.get(i) != Some(&true) {
+                continue;
+            }
+            let root = forest.find(u32::try_from(i).unwrap_or(u32::MAX)) as usize;
+            let (uu, vv) = (u32::try_from(u).unwrap_or(0), u32::try_from(v).unwrap_or(0));
+            match boxes.get_mut(root) {
+                Some(Some(b)) => {
+                    b.min_u = b.min_u.min(uu);
+                    b.min_v = b.min_v.min(vv);
+                    b.max_u = b.max_u.max(uu);
+                    b.max_v = b.max_v.max(vv);
+                    b.pixels += 1;
+                }
+                Some(slot @ None) => {
+                    *slot = Some(ImageBox {
+                        min_u: uu,
+                        min_v: vv,
+                        max_u: uu,
+                        max_v: vv,
+                        pixels: 1,
+                    });
+                }
+                None => {}
+            }
+        }
+    }
+
+    boxes
+        .into_iter()
+        .flatten()
+        .filter(|b| b.pixels >= min_pixels)
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn mask(w: usize, h: usize, on: &[(usize, usize)]) -> Vec<bool> {
+        let mut m = vec![false; w * h];
+        for &(u, v) in on {
+            if let Some(slot) = m.get_mut(v * w + u) {
+                *slot = true;
+            }
+        }
+        m
+    }
+
+    #[test]
+    fn empty_mask_has_no_components() {
+        assert!(components(&mask(8, 8, &[]), 8, 8, 1).is_empty());
+    }
+
+    #[test]
+    fn one_square_is_one_box() {
+        let on: Vec<(usize, usize)> = (2..5).flat_map(|u| (3..6).map(move |v| (u, v))).collect();
+        let got = components(&mask(10, 10, &on), 10, 10, 1);
+        assert_eq!(got.len(), 1);
+        let b = got[0];
+        assert_eq!(
+            (b.min_u, b.min_v, b.max_u, b.max_v, b.pixels),
+            (2, 3, 4, 5, 9)
+        );
+        assert_eq!(b.area(), 9);
+    }
+
+    /// Diagonal touching counts as connected (8-connectivity), so the two
+    /// squares below are ONE component — a 4-connected implementation would
+    /// return two and fail here.
+    #[test]
+    fn diagonal_contact_is_one_component() {
+        let got = components(&mask(6, 6, &[(1, 1), (2, 2)]), 6, 6, 1);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].pixels, 2);
+    }
+
+    #[test]
+    fn separated_blobs_stay_separate_and_sort_by_first_pixel() {
+        let got = components(&mask(9, 4, &[(0, 0), (1, 0), (7, 3), (8, 3)]), 9, 4, 1);
+        assert_eq!(got.len(), 2);
+        assert_eq!(got[0].min_u, 0);
+        assert_eq!(got[1].min_u, 7);
+    }
+
+    /// Pins the documented union–find invariant: a component's representative
+    /// is its **smallest** member, so the output order is by first pixel in
+    /// raster order and not by anything else.
+    ///
+    /// The shape is chosen so the two rules disagree. Component A is a
+    /// vertical bar at `u = 0` spanning indices 0, 10, 20, 30; component B is
+    /// two pixels at indices 12, 13. Keeping the smaller root puts A first
+    /// (0 < 12); keeping the *larger* root would put B first (13 < 30) — the
+    /// boxes are accumulated in a dense array indexed by root, so the
+    /// tie-break, not the geometry, decides the order.
+    #[test]
+    fn component_representative_is_its_smallest_pixel() {
+        let on = [(0, 0), (0, 1), (0, 2), (0, 3), (2, 1), (3, 1)];
+        let got = components(&mask(10, 4, &on), 10, 4, 2);
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            (got[0].min_u, got[0].pixels),
+            (0, 4),
+            "the component whose first pixel is index 0 must be reported first"
+        );
+        assert_eq!((got[1].min_u, got[1].pixels), (2, 2));
+    }
+
+    #[test]
+    fn speckle_below_min_pixels_is_dropped() {
+        let got = components(&mask(9, 4, &[(0, 0), (1, 0), (7, 3)]), 9, 4, 2);
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].pixels, 2);
+    }
+
+    #[test]
+    fn wrong_length_mask_yields_nothing() {
+        assert!(components(&[true, false], 8, 8, 1).is_empty());
+    }
+}

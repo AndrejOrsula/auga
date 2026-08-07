@@ -1,0 +1,4 @@
+# Keep binary fixture planes byte-identical across checkouts.
+*.mono_u8 binary
+*.mask_u8 binary
+*.depth_f32 binary
