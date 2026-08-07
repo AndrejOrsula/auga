@@ -155,6 +155,11 @@ dependencies = [
 [[package]]
 name = "auga_io"
 version = "0.1.0"
+dependencies = [
+ "auga_bench",
+ "auga_core",
+ "natnet",
+]
 
 [[package]]
 name = "autocfg"
@@ -1309,6 +1314,12 @@ dependencies = [
  "simba",
  "typenum",
 ]
+
+[[package]]
+name = "natnet"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "644dc8c86711cf6d017f9b23ffc8ee7a1ca5d4713e6088903fcb07ac1b546618"
 
 [[package]]
 name = "nb"

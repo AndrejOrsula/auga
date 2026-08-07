@@ -37,6 +37,11 @@ const fn sub(a: [f64; 3], b: [f64; 3]) -> [f64; 3] {
 
 /// Rays closer to grazing than this (relative to slope magnitude) are
 /// treated as parallel misses rather than divided into huge unstable `t`.
+///
+/// The plane guard compares `|n·dir|` against `PARALLEL_EPS · |n|` (the
+/// slope magnitude): it is scaled by the surface slope, **not** by `|dir|`.
+/// So the grazing cutoff is not invariant to the length of `dir` — a caller
+/// passing a longer `dir` effectively relaxes the parallel test.
 const PARALLEL_EPS: f64 = 1e-12;
 
 /// Inclined plane heightfield `z = a·x + b·y + c`.

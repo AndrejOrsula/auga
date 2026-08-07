@@ -20,7 +20,7 @@ use crate::map::{BlockId, Map};
 /// let order: Vec<_> = d.iter().collect();
 /// assert_eq!(order, vec![BlockId::new(1, 0, 0), BlockId::new(3, 0, 0)]);
 /// ```
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirtySet {
     /// Sorted, deduplicated.
     blocks: Vec<BlockId>,

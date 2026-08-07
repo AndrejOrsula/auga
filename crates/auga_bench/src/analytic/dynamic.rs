@@ -165,6 +165,12 @@ impl CircleTrajectory {
             return Err(AnalyticError::Invalid(auga_core::InvalidValue::NonPositive));
         }
         if until < from {
+            // Real cause: a reversed interval (until < from), as the
+            // `# Errors` doc states. `InvalidValue` has no dedicated
+            // reversed-interval variant and adding one to the public
+            // `#[non_exhaustive]` enum would ripple across crates, so we
+            // reuse `LengthMismatch` as an honest-enough "bounds don't agree"
+            // stand-in; the {0, 0} payload is a placeholder, not a length.
             return Err(AnalyticError::Invalid(
                 auga_core::InvalidValue::LengthMismatch {
                     expected: 0,

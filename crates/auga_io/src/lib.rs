@@ -1,7 +1,12 @@
 //! Cameras, decode, NatNet adapter, pose buffer, clock and record/replay
 //! for `auga`.
-//!
-//! Skeleton crate: no content yet.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
+
+pub mod mocap;
+
+pub use mocap::{
+    NatNetDecoder, body_id_for, world_point_from_motive, world_pose_from_rigid_body,
+    world_rotation_from_motive,
+};

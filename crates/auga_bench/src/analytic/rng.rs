@@ -71,7 +71,11 @@ impl SplitMix64 {
     }
 
     /// A uniform draw from `[lo, hi)` (callers pass finite `lo <= hi`;
-    /// a degenerate interval returns `lo`).
+    /// a degenerate interval returns `lo`). The half-open upper bound holds
+    /// in exact arithmetic; because the result is formed as
+    /// `lo + u·(hi - lo)` in `f64`, rounding can, very rarely, land exactly
+    /// on `hi` for a `u` near 1 — treat the interval as effectively
+    /// `[lo, hi]` if that endpoint would matter.
     pub const fn next_f64_in(&mut self, lo: f64, hi: f64) -> f64 {
         lo + self.next_f64_unit() * (hi - lo)
     }

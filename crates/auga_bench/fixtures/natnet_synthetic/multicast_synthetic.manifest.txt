@@ -1,0 +1,8 @@
+auga-natnet-capture-manifest v1
+full_container_sha256 = c84294adef7cca09abbb683437b95c45ce4d4f242f94d5ed5eb29c51108af03c
+full_packet_count = 14
+subset_container_sha256 = f0b5d4a9b8983fc5b0f01b6329873d4cfbf37e58e05c3a35d9b7a98d5a5af3f0
+rule = first 3 FrameOfData-shaped (id 7) packets + all SERVERINFO/RESPONSE/MODELDEF-shaped (id 1/3/5) packets; selection by 4-byte id+size framing peek only
+packet 0 from 0 sha256 3821c1bdf3400719492d93838966180490a8b789d9eb17d6abd662849d147a9f
+packet 1 from 1 sha256 fc66831b473d48fac772446f07988051c12c258087969b360dc617a0d8d490df
+packet 2 from 2 sha256 69464c421a0216d92d622e72c1c39abdb680b5afd891ac7e669db1b53b33c981
