@@ -115,6 +115,14 @@ impl Rotation {
     pub(crate) fn as_unit_quaternion(&self) -> &UnitQuaternion<f64> {
         &self.0
     }
+
+    /// Wraps an already-unit quaternion (e.g. a SLERP result) without the
+    /// finiteness/normalisation dance of [`from_quaternion`](Self::from_quaternion).
+    /// Crate-internal: the caller guarantees the input is a genuine unit
+    /// quaternion.
+    pub(crate) fn from_unit_quaternion(q: UnitQuaternion<f64>) -> Self {
+        Self(q)
+    }
 }
 
 impl Default for Rotation {

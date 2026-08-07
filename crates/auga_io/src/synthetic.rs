@@ -1,0 +1,211 @@
+//! This is the **inverse companion** to [`mocap`](crate::mocap): where the
+//! decoder converts Motive Y-up → `World` Z-up, this converts `World` →
+//! Motive so a caller can drive [`natnet::SyntheticServer`] with poses
+//! expressed in the frame the rest of `auga` uses. Emitting through the
+//! generator and decoding back is a genuine round-trip (`decode(emit(p)) ≈
+//! p`, to `f32` wire precision), so it flexes the *same* decode path the live
+//! NatNet source uses — no shortcut around the wire.
+//!
+//! Sans-io and deterministic: the source owns no socket and no clock; it
+//! turns a caller-supplied schedule into bytes and back.
+//!
+//! **No cached pose.** The source holds no "current pose"; it
+//! only converts and decodes. Poses live in a [`PoseBuffer`](auga_core::PoseBuffer),
+//! answered by `at(t)`.
+
+use auga_core::{Body, BodyId, Observation, Pose, Rotation, SourceError, SourceId, World};
+use natnet::{PlannedBody, SyntheticServer, Version};
+
+use crate::mocap::NatNetDecoder;
+
+/// Converts a `World` Z-up point into Motive's Y-up native frame:
+/// `(X, Y, Z) → (X, Z, -Y)` — the inverse of
+/// [`world_point_from_motive`](crate::mocap::world_point_from_motive).
+#[must_use]
+pub fn motive_point_from_world(p: [f64; 3]) -> [f32; 3] {
+    #[allow(clippy::cast_possible_truncation)]
+    [p[0] as f32, p[2] as f32, -p[1] as f32]
+}
+
+/// The inverse change-of-frame quaternion `(w, x, y, z)`: −90° about X,
+/// `(cos 45°, −sin 45°, 0, 0)` — the inverse of the decoder's `q_change`.
+const fn inverse_change_of_frame_quat() -> [f64; 4] {
+    const H: f64 = core::f64::consts::FRAC_1_SQRT_2;
+    [H, -H, 0.0, 0.0]
+}
+
+/// Hamilton product `a ⊗ b`, both quaternions in `(w, x, y, z)` order.
+fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
+    let [aw, ax, ay, az] = a;
+    let [bw, bx, by, bz] = b;
+    [
+        aw * bw - ax * bx - ay * by - az * bz,
+        aw * bx + ax * bw + ay * bz - az * by,
+        aw * by - ax * bz + ay * bw + az * bx,
+        aw * bz + ax * by - ay * bx + az * bw,
+    ]
+}
+
+/// Converts a `World`-frame [`Rotation`] into a Motive-native NatNet
+/// orientation quaternion `[x, y, z, w]`: `q_motive = q_change⁻¹ ⊗ q_world`,
+/// the inverse of [`world_rotation_from_motive`](crate::mocap::world_rotation_from_motive).
+#[must_use]
+pub fn motive_orientation_from_world(rotation: &Rotation) -> [f32; 4] {
+    let q_world = rotation.quaternion(); // [w, x, y, z]
+    let [w, x, y, z] = quat_mul(inverse_change_of_frame_quat(), q_world);
+    #[allow(clippy::cast_possible_truncation)]
+    [x as f32, y as f32, z as f32, w as f32]
+}
+
+/// The [`BodyId`] → NatNet streaming-id mapping, the inverse of
+/// [`body_id_for`](crate::mocap::body_id_for) (the identity on the raw id).
+#[must_use]
+pub fn wire_id_for(body: BodyId) -> i32 {
+    // `body_id_for` maps a non-negative streaming id straight to `BodyId`;
+    // ids fit in `i32` for any realistic streaming id.
+    #[allow(clippy::cast_possible_wrap)]
+    let id = body.get() as i32;
+    id
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct SyntheticNatNetSource {
+    server: SyntheticServer,
+    decoder: NatNetDecoder,
+}
+
+impl SyntheticNatNetSource {
+    /// A source emitting `version` bytes with a `high_res_clock_frequency`
+    /// camera clock and an injected software-clock `offset_secs`.
+    #[must_use]
+    pub fn new(
+        source: SourceId,
+        version: Version,
+        high_res_clock_frequency: u64,
+        offset_secs: f64,
+    ) -> Self {
+        Self {
+            server: SyntheticServer::new(version, high_res_clock_frequency)
+                .with_clock_offset_secs(offset_secs),
+            decoder: NatNetDecoder::new(source, version),
+        }
+    }
+
+    #[must_use]
+    pub fn clock_offset_secs(&self) -> f64 {
+        self.server.clock_offset_secs
+    }
+
+    /// Serializes one scheduled frame to a real NatNet **datagram**.
+    ///
+    /// `bodies` pairs each [`BodyId`] with its `World` pose at
+    /// `true_time_secs`, or `None` for a scheduled dropout (a
+    /// present-but-untracked body). The pose is converted `World` → Motive so
+    /// that decoding it back reproduces the `World` pose.
+    #[must_use]
+    pub fn datagram(
+        &self,
+        frame_number: i32,
+        true_time_secs: f64,
+        bodies: &[(BodyId, Option<Pose<Body, World>>)],
+    ) -> natnet::Result<Vec<u8>> {
+        let planned: Vec<PlannedBody> = bodies
+            .iter()
+            .map(|(body, pose)| match pose {
+                Some(p) => PlannedBody::tracked(
+                    wire_id_for(*body),
+                    motive_point_from_world(p.translation()),
+                    motive_orientation_from_world(&p.rotation()),
+                ),
+                None => PlannedBody::dropout(wire_id_for(*body)),
+            })
+            .collect();
+        self.server.datagram(frame_number, true_time_secs, &planned)
+    }
+
+    /// # Errors
+    ///
+    /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
+    /// (it always is for bytes this source emits) or an orientation is
+    /// degenerate.
+    pub fn decode(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
+        self.decoder.decode_frame(datagram)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use auga_core::Payload;
+
+    fn round_trip_rotation(r: Rotation) -> Rotation {
+        // World -> Motive wire -> World, via the real conversions.
+        let wire = motive_orientation_from_world(&r);
+        crate::mocap::world_rotation_from_motive(wire).expect("finite")
+    }
+
+    #[test]
+    fn point_conversion_is_the_inverse_of_the_decoder() {
+        let world = [1.0, 2.0, 3.0];
+        let motive = motive_point_from_world(world);
+        let back = crate::mocap::world_point_from_motive(motive);
+        for k in 0..3 {
+            assert!((back[k] - world[k]).abs() < 1e-6, "axis {k}: {back:?}");
+        }
+    }
+
+    #[test]
+    fn orientation_conversion_round_trips_through_the_wire() {
+        let r = Rotation::from_axis_angle([0.2, -0.5, 0.8], 0.9).expect("valid axis");
+        let back = round_trip_rotation(r);
+        // Compare via rotated basis vectors (robust near zero).
+        for v in [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]] {
+            let a = r.rotate_vector(v);
+            let b = back.rotate_vector(v);
+            let d = ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt();
+            assert!(d < 1e-6, "orientation round-trip drift {d:e}");
+        }
+    }
+
+    #[test]
+    fn full_pose_round_trips_and_dropout_is_omitted() {
+        let source = SourceId::new(1);
+        let src = SyntheticNatNetSource::new(source, Version::V4_1, 1_000_000, 0.0);
+        let rover = BodyId::new(3);
+        let tool = BodyId::new(4);
+        let pose =
+            Pose::<Body, World>::from_parts(rover, (), [0.5, -1.0, 2.0], Rotation::identity());
+        let dg = src
+            .datagram(1, 0.25, &[(rover, Some(pose)), (tool, None)])
+            .expect("checked synthetic datagram");
+        let obs = src.decode(&dg).expect("decodes");
+        match obs.payload {
+            Payload::Poses(poses) => {
+                // Only the tracked body survives; the dropout is a gap.
+                assert_eq!(poses.len(), 1);
+                let s = poses[0];
+                assert_eq!(s.body, rover);
+                let t = s.pose.translation();
+                assert!((t[0] - 0.5).abs() < 1e-6);
+                assert!((t[1] + 1.0).abs() < 1e-6);
+                assert!((t[2] - 2.0).abs() < 1e-6);
+            }
+            other => panic!("expected poses, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn injected_offset_is_visible_on_the_decoded_stamp() {
+        let src = SyntheticNatNetSource::new(SourceId::new(1), Version::V4_1, 1_000_000, 0.030);
+        assert!((src.clock_offset_secs() - 0.030).abs() < 1e-12);
+        let rover = BodyId::new(3);
+        let pose = Pose::<Body, World>::identity(rover, ());
+        let dg = src
+            .datagram(1, 1.0, &[(rover, Some(pose))])
+            .expect("checked synthetic datagram");
+        let obs = src.decode(&dg).expect("decodes");
+        // The decoder places the software timestamp (true + offset) on the
+        // session timeline: 1.030 s.
+        assert_eq!(obs.stamp.as_nanos(), 1_030_000_000);
+    }
+}

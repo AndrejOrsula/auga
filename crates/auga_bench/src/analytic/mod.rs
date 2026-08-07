@@ -38,6 +38,7 @@
 
 pub mod dynamic;
 pub mod generate;
+pub mod pose_track;
 pub mod provider;
 pub mod rng;
 pub mod scene;
@@ -45,6 +46,7 @@ pub mod sigma;
 
 pub use dynamic::CircleTrajectory;
 pub use generate::{EvidenceCtx, SampleRegion};
+pub use pose_track::{ScheduledFrame, SyntheticPoseSession};
 pub use provider::AnalyticDepthProvider;
 pub use rng::SplitMix64;
 pub use scene::{AnalyticScene, InclinedPlane, SphereOnPlane};

@@ -138,18 +138,16 @@ fn rate_constructor_rejects_dishonest_frequencies() {
     assert!((Rate::from_hz(10.0).expect("valid rate").hz() - 10.0).abs() < f64::EPSILON);
 }
 
-/// The pose query is honest about being a stub: it errors, it never
-/// fabricates a pose.
+/// An empty pose buffer never fabricates a pose: a query for
+/// a body it has never seen is an honest `UnknownBody`, not a guess.
 #[test]
-fn pose_buffer_stub_returns_not_implemented_never_a_pose() {
+fn empty_pose_buffer_reports_unknown_body_never_a_pose() {
     let buffer = PoseBuffer::new();
-    let answer = buffer.at(auga_core::BodyId::new(1), Timestamp::ORIGIN);
+    let body = auga_core::BodyId::new(1);
+    let answer = buffer.at(body, Timestamp::ORIGIN);
     assert!(
-        matches!(
-            answer,
-            Err(PoseError::Core(auga_core::Error::NotImplemented(_)))
-        ),
-        "expected an honest NotImplemented, got {answer:?}"
+        matches!(answer, Err(PoseError::UnknownBody(b)) if b == body),
+        "expected an honest UnknownBody, got {answer:?}"
     );
 }
 

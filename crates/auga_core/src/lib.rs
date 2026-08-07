@@ -10,6 +10,14 @@
 //!
 //! The extraction that produces the DEM heights is `auga_fusion::dem`.
 //!
+//! The pose buffer also implements
+//!   [`PoseSource`] (append-only history, never a cached pose).
+//! - [`SensorMount`] + [`sensor_pose_at`] — the one model-neutral mount
+//!   contract and acquisition-time resolver composing
+//!   `T_world←sensor(t) = T_world←body(t) · T_body←sensor`, propagating pose,
+//!   mount/calibration and clock uncertainty into a
+//!   [`FrameTransformUncertainty`] (reused, not redefined).
+//!
 //! # Features
 //!
 //! - `serde` (default): `serde` derives on the plain-data types
@@ -73,7 +81,9 @@ pub use seam::ingest::{
     DepthBuf, HealthState, IlluminationSample, ImageBuf, MarkerSample, Observation, Payload,
     PixelFormat, Poll, SourceError, SourceHealth, StreamSource,
 };
-pub use seam::pose::{PoseBuffer, PoseError, PoseSample, PoseSource, RigidBodySample};
+pub use seam::pose::{
+    PoseBuffer, PoseError, PoseSample, PoseSource, RigidBodySample, SensorMount, sensor_pose_at,
+};
 pub use seam::session::{ClockModel, Recorder, Replayer, SessionError, SessionEvent};
 pub use seam::sink::{Product, ProductKind, Rate, Sink, SinkError};
 pub use seed::seed_for;
