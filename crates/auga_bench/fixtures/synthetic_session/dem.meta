@@ -1,0 +1,6 @@
+# exact analytic DEM (heightfield.dem_from_heightmap, undisturbed)
+rows 140
+cols 220
+arena_x 11.0
+arena_y 7.0
+dtype little-endian-f64 row-major

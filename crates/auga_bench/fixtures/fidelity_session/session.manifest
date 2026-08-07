@@ -1,0 +1,8 @@
+# twin-fidelity fixture manifest
+# nadir rendered depth of the arena heightfield bed; analytic DEM truth
+# is fixtures/synthetic_session/dem.f64
+resolution 160 160
+frames 3
+frame 0 fx 880 fy 880 cx 80 cy 80 tx 0 ty 0 tz 2 qw 0 qx 1 qy 0 qz 0 valid_px 25600
+frame 1 fx 880 fy 880 cx 80 cy 80 tx -0.0080000003799796104 ty -0.0060000000521540642 tz 2 qw 0 qx 1 qy 0 qz 0 valid_px 25600
+frame 2 fx 880 fy 880 cx 80 cy 80 tx 0.0060000000521540642 ty -0.0080000003799796104 tz 2 qw 0 qx 1 qy 0 qz 0 valid_px 25600
