@@ -160,6 +160,7 @@ dependencies = [
  "auga_bench",
  "auga_core",
  "natnet",
+ "thiserror",
 ]
 
 [[package]]

@@ -4,10 +4,19 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod clock;
 pub mod command;
 pub mod mocap;
 pub mod synthetic;
 
+pub use clock::fiducial::{
+    AlignmentFailure, FiducialAligner, FiducialEstimate, FiducialObservation, geodesic_angle,
+};
+pub use clock::{
+    ClockDeclaration, ClockError, ClockEstimator, ClockRegistry, ClockTier, DelaySample,
+    EnvelopeFit, OffsetBasis, SourceClockReport, StampEvidence, Unestimable, confidence_from_sigma,
+    natnet_delay_sample, natnet_stamp_evidence,
+};
 pub use mocap::{
     NatNetDecoder, body_id_for, world_point_from_motive, world_pose_from_rigid_body,
     world_rotation_from_motive,
