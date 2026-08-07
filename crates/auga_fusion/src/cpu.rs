@@ -86,9 +86,19 @@
 //! `(⌊u_f⌋, ⌊v_f⌋)` — outside the image, or a validity-masked / non-finite
 //! / non-positive depth pixel, means untouched. The signed distance is the
 //! **projective z-difference** `d = depth[u, v] − z_s` (positive between
-//! sensor and surface = free side). Each voxel projects to
-//! at most one pixel, so update order within a depth observation cannot
-//! matter.
+//! sensor and surface = free side). The occluded side (`d < −trunc`) is
+//! always untouched. The near free side depends on
+//! [`ResponseParams::carve`]:
+//!
+//! - `carve = true`: `d > +trunc` — a voxel on the observed sight-line
+//!   between sensor and measured surface — **is updated**, with the
+//!   encode's own clamp saturating `d` at `+trunc` (`d_fixed = +32767`):
+//!   scooped-away material along the sight-line is pushed toward free
+//!   rather than lingering. Positive-only push — depth carving can never
+//!   create a surface or a zero crossing.
+//!
+//! Each voxel projects to at most one pixel, so update order within a
+//! depth observation cannot matter.
 //!
 //! **OrientedSurfacePoints**: for point `p` with unit free-side normal
 //! `n`, a voxel updates iff `‖c − p‖ ≤ trunc` (Euclidean influence ball),
@@ -101,26 +111,31 @@
 //! **FreeSpaceRays**: for a segment `origin → end` with length
 //! `L = ‖end − origin‖` and direction `dir = (end − origin)/L`, let
 //! `s = (c − origin)·dir` (arclength of the projection of `c` onto the
-//! ray) and `r = ‖(c − origin) − s·dir‖` (perpendicular distance). A voxel
-//! updates iff `max(0, L − trunc) ≤ s ≤ L` **and** `r ≤ voxel_size/2` —
-//! negative evidence only within the truncation band at the segment's far
-//! end, confined to voxels whose centre lies within half a voxel edge of
-//! the ray line. `d = L − s ∈ [0, trunc]` — never negative, so a
-//! free-space ray pushes toward `+trunc` (free) and can never create a
-//! surface or a zero crossing. `s > L` (behind the far end) is
-//! untouched: the segment observed nothing there. Rays apply sequentially in buffer index order.
+//! ray) and `r = ‖(c − origin) − s·dir‖` (perpendicular distance). In both modes the update is
+//! confined to voxels whose centre lies within half a voxel edge of the
+//! ray line, and `d = L − s ≥ 0` — never negative (the encode clamps
+//! `d > trunc` to `+trunc`), so a free-space ray pushes toward `+trunc`
+//! (free) and can never create a surface or a zero crossing.
+//! `s > L` (behind the far end) is untouched in both modes: the segment
+//! observed nothing there. Rays apply sequentially in buffer index order.
 //!
 //! - *DepthMap*: per valid pixel, the world AABB of the 8 corners of the
 //!   pixel frustum slab — rays through the four pixel corners
 //!   `(u, v), (u+1, v), (u, v+1), (u+1, v+1)` at `z = max(depth − trunc, 0)`
-//!   and `z = depth + trunc`. The slab is convex, so the corner AABB
-//!   contains every voxel centre that can pass the projective rule for
-//!   that pixel.
+//!   and `z = depth + trunc`; with `carve = true` the near plane drops to
+//!   the apex (`z = 0`) so the slab covers the whole sight-line. The slab
+//!   is convex, so the corner AABB contains every voxel centre that can
+//!   pass the projective rule for that pixel.
 //! - *OrientedSurfacePoints*: per valid point, the AABB
 //!   `[p − trunc, p + trunc]³` of the influence ball.
-//! - *FreeSpaceRays*: per valid ray, the AABB of the band sub-segment
-//!   (`s` from `max(0, L − trunc)` to `L`) inflated by `voxel_size/2` per
-//!   axis — containing every centre with `r ≤ voxel_size/2`.
+//! - *FreeSpaceRays*: per valid ray, the AABB of the updatable sub-segment
+//!   (`s` from `s_near` to `L` — band-only or full-length per `carve`)
+//!   inflated by `voxel_size/2` per axis — containing every centre with
+//!   `r ≤ voxel_size/2`.
+//!
+//! Carving widens footprints (a whole sight-line instead of a band), so
+//! long observations spend more marks; [`MAX_MARK_SPAN_BLOCKS`] still
+//! bounds a single element's span and rejects corrupt geometry.
 //!
 //! Marked AABBs enumerate whole blocks (`⌊lo/edge⌋..= ⌊hi/edge⌋` per
 //! axis, `edge = 8·voxel_size`). An element whose AABB is non-finite,
@@ -144,10 +159,33 @@
 //! loop exists per voxel — elements in buffer index order. No `HashMap`
 //! order, no atomics, no clock reads anywhere.
 //!
-//! `w = w_provider` **only** ([`IntegratorParams::w_provider`], integer
-//! weight units). Consequently the per-element σ
-//! fields and per-ray confidences carried by the evidence are *not yet*
-//! weight inputs — they pass through the seam untouched.
+//! The
+//! per-element σ fields and per-ray confidences carried by the evidence
+//! are *not yet* weight inputs — they pass through the seam untouched.
+//!
+//! **Recency `r(age)` — block-granular, never optional.** The age of
+//! an observation is measured against the map state it would modify:
+//! `age = block.last_update − obs.stamp` (caller-supplied session
+//! timestamps only — [`Map::record_observation`] keeps `last_update` per
+//! block). Per `(observation, block)` pair, before the voxel loop:
+//!
+//! - `age > `[`ResponseParams::horizon`] ⇒ the block update is **rejected
+//!   and counted** ([`IntegrateStats::rejected_stale_blocks`]); no voxel
+//!   of that block is touched by this observation.
+//! - otherwise `w_eff = rnd(w_provider · r / 65536)` with
+//!   `r = `[`recency_q16`]`(age, τ)` — the exact integer arithmetic is
+//!   specified in [`crate::response`]. - `w_eff = 0` (fully faded) ⇒ the block update is skipped and counted
+//!   separately ([`IntegrateStats::faded_out_blocks`]) — an attenuated
+//!   no-op is not silent.
+//!
+//! A block first allocated by the current observation has
+//! `last_update = obs.stamp`, so `age = 0` and `r = 1` — new space is
+//! never stale.
+//!
+//! With neutral `λ_q16 = 65536` the decay is the
+//! exact identity, so [`fuse_voxel_response`] with
+//! [`ResponseParams::NEUTRAL`] equals [`fuse_voxel`] bit for bit on every
+//! input.
 //!
 //! # Sources bitmask
 //!
@@ -179,16 +217,20 @@
 //! [`FrameRef`]: auga_core::FrameRef
 //! [`GeometryEvidence::Normals`]: auga_core::GeometryEvidence::Normals
 
+use auga_core::config::FusionResponseConfig;
 use auga_core::map::{
     BlockId, Map, MapError, VOXELS_PER_BLOCK, VOXELS_PER_SIDE, Voxel, VoxelIndex, sdf_to_fixed,
     voxel_center,
 };
 use auga_core::{
     Buf, FrameInstance, FrameRef, GeometryEvidence, GeometryObs, Intrinsics, Pose, ProviderId,
-    RaySegment, Sensor, ValidityMask, World,
+    RaySegment, Sensor, Timestamp, ValidityMask, World,
 };
 
 use crate::alloc::BlockAllocator;
+use crate::response::{
+    ResponseError, ResponseParams, attenuate_weight, decay_weight, derive_w_max, recency_q16,
+};
 
 /// One normalised band-unit-squared of `m2` in stored `u16` units (Q8.8).
 ///
@@ -219,9 +261,10 @@ const SDF_ONE_SQUARED: i64 = 32767 * 32767;
 /// Computed as `(2n + sign(n)·d) / (2d)` with truncating `i64` division —
 /// exactly the rounding [`sdf_to_fixed`] applies on the encode side
 /// (`f64::round` also ties away from zero), so the whole fixed-point spec
-/// uses one rounding rule. Callers guarantee `2n + d` cannot overflow
-/// (range analysis at each call site).
-const fn div_round_half_away(n: i64, d: i64) -> i64 {
+/// uses one rounding rule — [`crate::response`]'s factor arithmetic shares
+/// this helper. Callers guarantee `2n + d` cannot overflow (range analysis
+/// at each call site).
+pub(crate) const fn div_round_half_away(n: i64, d: i64) -> i64 {
     let adj = if n >= 0 { d } else { -d };
     (2 * n + adj) / (2 * d)
 }
@@ -302,6 +345,47 @@ pub fn fuse_voxel(prev: Voxel, d_fixed: i16, w: u16, w_max: u16, source_mask_bit
     }
 }
 
+/// Applies one fixed-point voxel update with contradiction decay and the configured response parameters.
+///
+/// ```
+/// use auga_core::map::Voxel;
+/// use auga_fusion::cpu::{fuse_voxel, fuse_voxel_response};
+/// use auga_fusion::response::{RESP_ONE, ResponseParams};
+/// let prev = Voxel { sdf: -4096, weight: 64, m2: 0, rgb: [0; 3], sources: 1 };
+/// // Neutral response: bit-identical to the identity update.
+/// let neutral = fuse_voxel_response(prev, 32767, 1, 64, 1, &ResponseParams::NEUTRAL);
+/// assert_eq!(neutral, fuse_voxel(prev, 32767, 1, 64, 1));
+/// // λ = 0.5: the sign flip halves the stored weight before averaging.
+/// let half = ResponseParams { lambda_q16: RESP_ONE / 2, ..ResponseParams::NEUTRAL };
+/// let decayed = fuse_voxel_response(prev, 32767, 1, 64, 1, &half);
+/// assert_eq!(decayed, fuse_voxel(Voxel { weight: 32, ..prev }, 32767, 1, 64, 1));
+/// ```
+#[must_use]
+pub fn fuse_voxel_response(
+    prev: Voxel,
+    d_fixed: i16,
+    w: u16,
+    w_max: u16,
+    source_mask_bit: u8,
+    response: &ResponseParams,
+) -> Voxel {
+    if w == 0 {
+        return prev; // same documented no-op as fuse_voxel
+    }
+    // Strict sign flip: the i32 product of two i16s cannot overflow.
+    let flips = i32::from(prev.sdf) * i32::from(d_fixed) < 0;
+    let confident = w > response.contradict_w_min && prev.weight > response.contradict_weight_min;
+    let base = if flips && confident {
+        Voxel {
+            weight: decay_weight(prev.weight, response.lambda_q16),
+            ..prev
+        }
+    } else {
+        prev
+    };
+    fuse_voxel(base, d_fixed, w, w_max, source_mask_bit)
+}
+
 /// Validated construction parameters for [`CpuIntegrator`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct IntegratorParams {
@@ -327,6 +411,12 @@ pub struct IntegrateStats {
     /// non-finite geometry, or a marked AABB leaving the block lattice or
     /// exceeding [`MAX_MARK_SPAN_BLOCKS`].
     pub skipped_degenerate: usize,
+    /// Blocks skipped because their timestamps fail the recency limit.
+    pub rejected_stale_blocks: usize,
+    /// Block updates whose recency-attenuated weight rounded to zero
+    /// (inside the horizon but fully faded) — skipped and counted, never
+    /// silent.
+    pub faded_out_blocks: usize,
 }
 
 /// A failure to integrate an observation.
@@ -361,6 +451,7 @@ pub enum IntegrateError {
     /// A map-model error (pool exhaustion is the only one reachable —
     /// bounds rejections are counted, not errors).
     Map(MapError),
+    Response(ResponseError),
 }
 
 impl core::fmt::Display for IntegrateError {
@@ -374,6 +465,7 @@ impl core::fmt::Display for IntegrateError {
             ),
             Self::MalformedEvidence { what } => write!(f, "malformed evidence: {what}"),
             Self::Map(e) => write!(f, "map error: {e}"),
+            Self::Response(e) => write!(f, "response parameter error: {e}"),
         }
     }
 }
@@ -382,6 +474,7 @@ impl core::error::Error for IntegrateError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
             Self::Map(e) => Some(e),
+            Self::Response(e) => Some(e),
             _ => None,
         }
     }
@@ -390,6 +483,12 @@ impl core::error::Error for IntegrateError {
 impl From<MapError> for IntegrateError {
     fn from(e: MapError) -> Self {
         Self::Map(e)
+    }
+}
+
+impl From<ResponseError> for IntegrateError {
+    fn from(e: ResponseError) -> Self {
+        Self::Response(e)
     }
 }
 
@@ -419,20 +518,43 @@ impl From<MapError> for IntegrateError {
 #[derive(Debug, Clone)]
 pub struct CpuIntegrator {
     params: IntegratorParams,
+    response: ResponseParams,
     alloc: BlockAllocator,
     /// Reused sorted-unique snapshot of the current observation's marked
     /// blocks — the update pass traverses exactly this, in order.
     candidates: Vec<BlockId>,
 }
 
+enum BlockWeight {
+    /// Update the block's voxels with this effective weight (`≥ 1`).
+    Apply(u16),
+    /// `age > horizon`: reject and count.
+    RejectStale,
+    /// Attenuated weight rounded to zero: skip and count.
+    FadedOut,
+}
+
 impl CpuIntegrator {
-    /// An integrator from validated parameters.
-    ///
     /// # Errors
     ///
     /// [`IntegrateError::InvalidParams`] when `w_max` or `w_provider` is
     /// zero (`w = 0` would make every update a silent no-op).
     pub fn new(params: IntegratorParams) -> Result<Self, IntegrateError> {
+        Self::with_response(params, ResponseParams::NEUTRAL)
+    }
+
+    /// An integrator from validated parameters plus an explicit response
+    /// triad.
+    ///
+    /// # Errors
+    ///
+    /// [`IntegrateError::InvalidParams`] as [`CpuIntegrator::new`];
+    /// [`IntegrateError::Response`] when `response` fails
+    /// [`ResponseParams::validate`].
+    pub fn with_response(
+        params: IntegratorParams,
+        response: ResponseParams,
+    ) -> Result<Self, IntegrateError> {
         if params.w_max == 0 {
             return Err(IntegrateError::InvalidParams {
                 what: "w_max must be >= 1",
@@ -443,17 +565,45 @@ impl CpuIntegrator {
                 what: "w_provider must be >= 1",
             });
         }
+        response.validate()?;
         Ok(Self {
             params,
+            response,
             alloc: BlockAllocator::new(),
             candidates: Vec::new(),
         })
+    }
+
+    /// An integrator from a schema'd [`FusionResponseConfig`]: `W_max` is
+    /// **derived** from `target_forget_seconds` and `obs_rate_hz`, and the
+    /// triad comes from [`ResponseParams::from_config`]. `w_provider`
+    /// stays a separate argument: it is per-provider, not part of the
+    /// map-wide response config.
+    ///
+    /// # Errors
+    ///
+    /// [`IntegrateError::Response`] when the config violates its schema
+    /// bounds or the derivation inputs are dishonest;
+    /// [`IntegrateError::InvalidParams`] when `w_provider` is zero.
+    pub fn from_config(
+        config: &FusionResponseConfig,
+        w_provider: u16,
+    ) -> Result<Self, IntegrateError> {
+        let w_max = derive_w_max(config.target_forget_seconds, config.obs_rate_hz)?;
+        let response = ResponseParams::from_config(config)?;
+        Self::with_response(IntegratorParams { w_max, w_provider }, response)
     }
 
     /// The validated parameters.
     #[must_use]
     pub const fn params(&self) -> &IntegratorParams {
         &self.params
+    }
+
+    /// The validated response triad.
+    #[must_use]
+    pub const fn response(&self) -> &ResponseParams {
+        &self.response
     }
 
     /// The two-phase allocator, exposing the cumulative bounds/unmappable
@@ -531,6 +681,44 @@ impl CpuIntegrator {
         Ok(())
     }
 
+    fn block_weight(&self, map: &Map, id: BlockId, stamp: Timestamp) -> BlockWeight {
+        let Some(meta) = map.meta(id) else {
+            return BlockWeight::Apply(self.params.w_provider);
+        };
+        let age = meta.last_update - stamp;
+        if age.as_nanos() > self.response.horizon.as_nanos() {
+            return BlockWeight::RejectStale;
+        }
+        let w = attenuate_weight(self.params.w_provider, recency_q16(age, self.response.tau));
+        if w == 0 {
+            BlockWeight::FadedOut
+        } else {
+            BlockWeight::Apply(w)
+        }
+    }
+
+    /// Resolves the gate for one candidate block, counting rejections into
+    /// `stats`; `None` means "skip this block".
+    fn gated_weight(
+        &self,
+        map: &Map,
+        id: BlockId,
+        stamp: Timestamp,
+        stats: &mut IntegrateStats,
+    ) -> Option<u16> {
+        match self.block_weight(map, id, stamp) {
+            BlockWeight::Apply(w) => Some(w),
+            BlockWeight::RejectStale => {
+                stats.rejected_stale_blocks += 1;
+                None
+            }
+            BlockWeight::FadedOut => {
+                stats.faded_out_blocks += 1;
+                None
+            }
+        }
+    }
+
     /// DepthMap integration — mark, compact, projective update (module
     /// docs, "DepthMap").
     #[allow(clippy::too_many_arguments)] // spec clarity over bundling
@@ -570,7 +758,13 @@ impl CpuIntegrator {
                 // 8 slab corners: 4 pixel corners × 2 band depths (z
                 // clamped at the apex — the slab is convex, so its corner
                 // AABB contains every centre the projective rule accepts).
-                let z0 = (d_pix - trunc).max(0.0);
+                // Carving extends the slab to the apex: the whole
+                // sight-line updates, not just the band (module docs).
+                let z0 = if self.response.carve {
+                    0.0
+                } else {
+                    (d_pix - trunc).max(0.0)
+                };
                 let z1 = d_pix + trunc;
                 let mut lo = [f64::INFINITY; 3];
                 let mut hi = [f64::NEG_INFINITY; 3];
@@ -596,9 +790,12 @@ impl CpuIntegrator {
         // rule (each voxel maps to at most one pixel).
         let world_to_sensor = view.inverse();
         let voxel_size = map.voxel_size();
-        let w = self.params.w_provider;
         let w_max = self.params.w_max;
+        let carve = self.response.carve;
         for &id in &self.candidates {
+            let Some(w) = self.gated_weight(map, id, obs.stamp, stats) else {
+                continue; // rejected stale or fully faded — counted
+            };
             let mut updated_any = false;
             for linear in 0..VOXELS_PER_BLOCK {
                 let Some(vi) = VoxelIndex::from_linear(linear) else {
@@ -625,10 +822,14 @@ impl CpuIntegrator {
                     continue; // invalid pixel: untouched (counted at mark)
                 };
                 let d = d_pix - s[2]; // projective z-difference, metres
-                if d.abs() > trunc {
-                    continue; // outside the truncation band: untouched
+                if d < -trunc {
+                    continue; // occluded side: always untouched
                 }
-                if fuse_at(map, id, vi, d, w, w_max, bit) {
+                if d > trunc && !carve {
+                    continue; // far free side: untouched without carving;
+                    // with carving the encode clamps d at +trunc
+                }
+                if fuse_at(map, id, vi, d, w, w_max, bit, &self.response) {
                     stats.fused_updates += 1;
                     updated_any = true;
                 }
@@ -689,9 +890,11 @@ impl CpuIntegrator {
         // index order per voxel (the documented sequential-within-voxel
         // order a GPU voxel thread reproduces).
         let voxel_size = map.voxel_size();
-        let w = self.params.w_provider;
         let w_max = self.params.w_max;
         for &id in &self.candidates {
+            let Some(w) = self.gated_weight(map, id, obs.stamp, stats) else {
+                continue; // rejected stale or fully faded — counted
+            };
             let mut updated_any = false;
             for linear in 0..VOXELS_PER_BLOCK {
                 let Some(vi) = VoxelIndex::from_linear(linear) else {
@@ -714,7 +917,7 @@ impl CpuIntegrator {
                     // Signed distance to the local tangent plane, positive
                     // on the free side (n is the unit free-side normal).
                     let d = n[0] * rel[0] + n[1] * rel[1] + n[2] * rel[2];
-                    if fuse_at(map, id, vi, d, w, w_max, bit) {
+                    if fuse_at(map, id, vi, d, w, w_max, bit, &self.response) {
                         stats.fused_updates += 1;
                         updated_any = true;
                     }
@@ -759,7 +962,13 @@ impl CpuIntegrator {
                 stats.skipped_degenerate += 1;
                 continue;
             };
-            let s_near = (len - trunc).max(0.0);
+            // Band-only at the far end or the whole observed-free
+            // segment when carving — module docs, "FreeSpaceRays".
+            let s_near = if self.response.carve {
+                0.0
+            } else {
+                (len - trunc).max(0.0)
+            };
             let a = [
                 o[0] + s_near * dir[0],
                 o[1] + s_near * dir[1],
@@ -788,9 +997,12 @@ impl CpuIntegrator {
 
         // ---- Update phase: sorted blocks, x-fastest voxels, rays in
         // index order per voxel.
-        let w = self.params.w_provider;
         let w_max = self.params.w_max;
+        let carve = self.response.carve;
         for &id in &self.candidates {
+            let Some(w) = self.gated_weight(map, id, obs.stamp, stats) else {
+                continue; // rejected stale or fully faded — counted
+            };
             let mut updated_any = false;
             for linear in 0..VOXELS_PER_BLOCK {
                 let Some(vi) = VoxelIndex::from_linear(linear) else {
@@ -807,8 +1019,10 @@ impl CpuIntegrator {
                     };
                     let rel = [c[0] - o[0], c[1] - o[1], c[2] - o[2]];
                     let s = rel[0] * dir[0] + rel[1] * dir[1] + rel[2] * dir[2];
-                    if s < (len - trunc).max(0.0) || s > len {
-                        continue;
+                    let s_near = if carve { 0.0 } else { (len - trunc).max(0.0) };
+                    if s < s_near || s > len {
+                        continue; // band-only or full observed
+                        // length (carve); never behind the far end
                     }
                     let perp = [
                         rel[0] - s * dir[0],
@@ -819,10 +1033,11 @@ impl CpuIntegrator {
                     if r_sq > half_voxel * half_voxel {
                         continue; // centre not within half a voxel of the line
                     }
-                    // d = L − s ∈ [0, trunc]: free-side evidence only —
-                    // a ray can never create a surface.
+                    // d = L − s ≥ 0: free-side evidence only — a ray can
+                    // never create a surface; beyond the band
+                    // (carve) the encode clamps d at +trunc.
                     let d = len - s;
-                    if fuse_at(map, id, vi, d, w, w_max, bit) {
+                    if fuse_at(map, id, vi, d, w, w_max, bit, &self.response) {
                         stats.fused_updates += 1;
                         updated_any = true;
                     }
@@ -931,12 +1146,17 @@ fn ray_geometry(seg: &RaySegment) -> Option<([f64; 3], [f64; 3], f64)> {
     Some((o, [d[0] / len, d[1] / len, d[2] / len], len))
 }
 
-/// Encodes `d` (metres, `f64` → `f32` → fixed) and applies [`fuse_voxel`]
-/// at `(id, vi)`. Returns `false` when the block is not allocated (its
-/// mark was rejected out of bounds — the voxel is untouched, the
-/// rejection already counted) or the encode fails (unreachable for the
-/// finite `d` every caller passes; skipped defensively, never panics).
+/// Encodes `d` (metres, `f64` → `f32` → fixed) and applies
+/// [`fuse_voxel_response`] at `(id, vi)` — `w` is the block-gated
+/// effective weight, `response` supplies the contradiction-decay rule
+/// (bit-identical to plain [`fuse_voxel`] under
+/// [`ResponseParams::NEUTRAL`]). Returns `false` when the block is not
+/// allocated (its mark was rejected out of bounds — the voxel is
+/// untouched, the rejection already counted) or the encode fails
+/// (unreachable for the finite `d` every caller passes; skipped
+/// defensively, never panics).
 #[allow(clippy::cast_possible_truncation)] // f64→f32 rounding is part of the documented encode spec
+#[allow(clippy::too_many_arguments)] // spec clarity over bundling
 fn fuse_at(
     map: &mut Map,
     id: BlockId,
@@ -945,6 +1165,7 @@ fn fuse_at(
     w: u16,
     w_max: u16,
     bit: u8,
+    response: &ResponseParams,
 ) -> bool {
     let Some(d_fixed) = sdf_to_fixed(d as f32, map.truncation_distance()) else {
         return false;
@@ -952,7 +1173,7 @@ fn fuse_at(
     let Some(block) = map.block_mut(id) else {
         return false;
     };
-    let fused = fuse_voxel(block.voxel(vi), d_fixed, w, w_max, bit);
+    let fused = fuse_voxel_response(block.voxel(vi), d_fixed, w, w_max, bit, response);
     block.set_voxel(vi, fused);
     true
 }

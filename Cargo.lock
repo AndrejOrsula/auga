@@ -110,6 +110,7 @@ name = "auga_bench"
 version = "0.1.0"
 dependencies = [
  "auga_core",
+ "auga_fusion",
 ]
 
 [[package]]

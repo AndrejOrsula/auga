@@ -55,6 +55,8 @@
 
 use core::fmt;
 
+use serde::{Deserialize, Serialize};
+
 /// Derive macro generating a [`ConfigSchema`] implementation.
 ///
 /// Re-exported from `auga_derive` so the trait and its derive share one
@@ -326,6 +328,139 @@ impl ConfigHash {
     #[must_use]
     pub fn to_hex(&self) -> String {
         self.to_string()
+    }
+}
+
+/// Placed in `auga_core::config` rather than `auga_fusion` because the
+/// schema machinery (`serde`, `toml`, the derive) lives behind this crate's
+/// `config` feature and `auga_fusion` deliberately carries no serialisation
+/// dependencies; `auga_fusion::response` converts a validated
+/// value of this type into its fixed-point runtime form.
+///
+/// The `#[param]` **defaults** are illustrative starting values — a sane
+/// deployment starting point for a search space.
+///
+/// `weight_max` is deliberately **absent**: `W_max` is derived from
+/// `target_forget_seconds` and `obs_rate_hz`, never
+/// asserted as a constant — the derivation lives in
+/// `auga_fusion::response::derive_w_max`.
+///
+/// ```
+/// use auga_core::config::{ConfigSchema, FusionResponseConfig, from_toml_str, to_canonical_toml};
+///
+/// # fn main() -> Result<(), auga_core::config::ConfigError> {
+/// let neutral = FusionResponseConfig::neutral();
+/// neutral.validate()?;
+/// let toml = to_canonical_toml(&neutral)?;
+/// let back: FusionResponseConfig = from_toml_str(&toml)?;
+/// assert_eq!(back, neutral);
+/// assert!(FusionResponseConfig::schema().to_string().contains("lambda"));
+/// # Ok(())
+/// # }
+/// ```
+#[derive(ConfigSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
+pub struct FusionResponseConfig {
+    /// How long a sustained stream of contradicting observations should
+    /// take to forget established terrain — the `W_max` derivation input, never a per-voxel constant.
+    #[param(
+        min = 0.01,
+        max = 3600.0,
+        default = 4.0,
+        unit = "s",
+        description = "target time for sustained contradiction to forget terrain"
+    )]
+    pub target_forget_seconds: f64,
+
+    /// The sustained aggregate observation rate feeding fusion — measured,
+    /// not wished for.
+    #[param(
+        min = 0.01,
+        max = 100000.0,
+        default = 16.0,
+        unit = "Hz",
+        description = "sustained observation rate the W_max derivation uses"
+    )]
+    pub obs_rate_hz: f64,
+
+    /// Contradiction decay factor `λ`: on a confident sign flip the
+    /// stored weight is multiplied by `λ` before averaging.
+    #[param(
+        min = 0.0,
+        max = 1.0,
+        default = 0.5,
+        description = "stored-weight decay on a confident sign flip"
+    )]
+    pub lambda: f64,
+
+    /// Observation-weight threshold for a *confident* contradiction: decay
+    /// requires `w > contradiction_w_min`.
+    #[param(
+        default = 0,
+        description = "observation weight must exceed this for decay to fire"
+    )]
+    pub contradiction_w_min: u16,
+
+    /// Stored-weight threshold for a *confident* contradiction: decay
+    /// requires `W > contradiction_weight_min`.
+    #[param(
+        default = 8,
+        description = "stored weight must exceed this for decay to fire"
+    )]
+    pub contradiction_weight_min: u16,
+
+    /// Recency time constant `τ` of `r(age) = exp(−age/τ)`. Large τ
+    /// approaches the identity; [`FusionResponseConfig::NEUTRAL_SECONDS`]
+    /// is the documented exact-identity choice.
+    #[param(
+        min = 0.000001,
+        max = 1000000000.0,
+        default = 0.5,
+        unit = "s",
+        description = "recency decay time constant"
+    )]
+    pub tau_seconds: f64,
+
+    /// Hard staleness horizon: a block update whose observation is
+    /// older than the block's `last_update` by more than this is rejected
+    /// and counted, never attenuated.
+    #[param(
+        min = 0.0,
+        max = 1000000000.0,
+        default = 2.0,
+        unit = "s",
+        description = "hard staleness horizon; older updates are rejected and counted"
+    )]
+    pub horizon_seconds: f64,
+
+    /// Free-space carving: when `true`, depth evidence pushes
+    /// intervening voxels (between sensor and measured surface, beyond the
+    /// truncation band) toward `+trunc`, and `FreeSpaceRays` carve their
+    /// **full** length instead of only the band at the far end.
+    #[param(description = "carve free space along full rays and depth sightlines")]
+    pub carve: bool,
+}
+
+impl FusionResponseConfig {
+    /// With `τ` this large, any age below `τ/2^17`
+    /// (≈ 2.1 hours) quantises to a zero decay exponent so `r` is exactly
+    /// 1 — and the weight identity extends far beyond that (the exact
+    /// bounds are documented at `auga_fusion::response`, "Neutrality"); a
+    /// horizon this large is never exceeded by a session-scale age.
+    pub const NEUTRAL_SECONDS: f64 = 1.0e9;
+
+    /// Returns the neutral response configuration with identity response and carving disabled.
+    #[must_use]
+    pub fn neutral() -> Self {
+        Self {
+            target_forget_seconds: 4.0,
+            obs_rate_hz: 16.0,
+            lambda: 1.0,
+            contradiction_w_min: 0,
+            contradiction_weight_min: 0,
+            tau_seconds: Self::NEUTRAL_SECONDS,
+            horizon_seconds: Self::NEUTRAL_SECONDS,
+            carve: false,
+        }
     }
 }
 
