@@ -4,6 +4,9 @@
 //! uses corrected camera mid-exposure time. Marker terrain evidence requires
 //! calibrated contact and a measured free-side normal.
 
+pub mod contact;
+pub mod health;
+
 use auga_core::{
     Body, BodyId, MarkerSample, Observation, Payload, Pose, RigidBodySample, Rotation, SourceError,
     SourceId, Timestamp, World,

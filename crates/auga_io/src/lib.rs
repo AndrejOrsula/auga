@@ -6,6 +6,7 @@
 
 pub mod clock;
 pub mod command;
+mod fnv;
 pub mod mocap;
 pub mod session;
 pub mod synthetic;
@@ -18,6 +19,15 @@ pub use clock::{
     EnvelopeFit, OffsetBasis, SourceClockReport, StampEvidence, Unestimable, confidence_from_sigma,
     natnet_delay_sample, natnet_stamp_evidence,
 };
+pub use mocap::contact::{
+    CalibratedContactSet, ContactError, ContactProtocol, ContactSample, SurfaceEvidenceProbe,
+    SurfaceEvidenceSource,
+};
+pub use mocap::health::{
+    BodyHealth, FrameContinuity, HealthError, HealthPolicy, HealthReasons, MarkerCount,
+    MarkerHealth, MocapHealthMonitor, MocapHealthRegistry, Residual, SourceMocapHealth,
+    TrackingValidity,
+};
 pub use mocap::{
     NatNetDecoder, body_id_for, world_point_from_motive, world_pose_from_rigid_body,
     world_rotation_from_motive,
@@ -26,5 +36,6 @@ pub use session::{
     SessionFormatError, SessionHash, SessionHeader, SessionRecorder, SessionReplayer, stream_hash,
 };
 pub use synthetic::{
-    SyntheticNatNetSource, motive_orientation_from_world, motive_point_from_world, wire_id_for,
+    PlannedMarkerSet, PlannedTracking, SyntheticNatNetSource, motive_orientation_from_world,
+    motive_point_from_world, wire_id_for,
 };

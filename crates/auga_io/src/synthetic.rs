@@ -14,7 +14,7 @@
 //! answered by `at(t)`.
 
 use auga_core::{Body, BodyId, Observation, Pose, Rotation, SourceError, SourceId, World};
-use natnet::{PlannedBody, SyntheticServer, Version};
+use natnet::{MarkerSet, PlannedBody, SyntheticServer, Version};
 
 use crate::mocap::NatNetDecoder;
 
@@ -66,6 +66,67 @@ pub fn wire_id_for(body: BodyId) -> i32 {
     #[allow(clippy::cast_possible_wrap)]
     let id = body.get() as i32;
     id
+}
+
+/// One body's planned state in a synthetic frame, **with** the residual the
+/// tracker reports for it.
+///
+/// `mean_marker_error` is `f32` because that is the wire type: the value
+/// round-trips into
+/// [`RigidBodySample::mean_marker_error`](auga_core::RigidBodySample) exactly
+/// (`f32` → `f64` is lossless), so a test can assert on the planned number
+/// rather than on a tolerance.
+///
+/// No `PartialEq`: [`Pose`] deliberately has none, because comparing two
+/// rotations component-wise is not a meaningful equality.
+#[derive(Debug, Clone, Copy)]
+pub struct PlannedTracking {
+    /// The body.
+    pub body: BodyId,
+    /// World pose for the body, or `None` for a scheduled dropout or present-but-untracked body.
+    pub pose: Option<Pose<Body, World>>,
+    /// The mean marker error the tracker reports this frame, metres.
+    pub mean_marker_error: f32,
+}
+
+impl PlannedTracking {
+    /// A tracked body reporting `mean_marker_error` metres of residual.
+    #[must_use]
+    pub const fn tracked(body: BodyId, pose: Pose<Body, World>, mean_marker_error: f32) -> Self {
+        Self {
+            body,
+            pose: Some(pose),
+            mean_marker_error,
+        }
+    }
+
+    /// A scheduled dropout: present in the frame, untracked. Motive reports
+    /// no residual for an untracked body, so the planned value is `0.0` and
+    /// the decoder omits the body entirely — the health monitor sees a gap,
+    /// not a zero residual.
+    #[must_use]
+    pub const fn dropout(body: BodyId) -> Self {
+        Self {
+            body,
+            pose: None,
+            mean_marker_error: 0.0,
+        }
+    }
+}
+
+/// A planned named marker set: reconstructed centroids in the `World` frame.
+///
+/// Positions are converted `World` → Motive on the way out,
+/// exactly like poses, so decoding them back reproduces the `World`
+/// coordinates to `f32` wire precision.
+#[derive(Debug, Clone, Copy)]
+pub struct PlannedMarkerSet<'a> {
+    /// The NatNet marker-set name (e.g. `SYNTHETIC wand`, or the catch-all
+    /// `all`). A name, never a body id: resolving one to the other needs the
+    /// model definition, which a frame does not carry.
+    pub name: &'a str,
+    /// The centroids, in the `World` frame, metres.
+    pub markers: &'a [[f64; 3]],
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -123,6 +184,55 @@ impl SyntheticNatNetSource {
         self.server.datagram(frame_number, true_time_secs, &planned)
     }
 
+    /// Serializes one scheduled frame carrying **residuals and markers** to a
+    /// real NatNet datagram.
+    ///
+    /// The superset of [`datagram`](Self::datagram): each body carries the
+    /// `mean_marker_error` the tracker reports, and named marker sets carry
+    /// reconstructed centroids. `bodies` and `marker_sets` are emitted in the
+    /// order given; the bytes are a pure function of the arguments.
+    #[must_use]
+    pub fn planned_datagram(
+        &self,
+        frame_number: i32,
+        true_time_secs: f64,
+        bodies: &[PlannedTracking],
+        marker_sets: &[PlannedMarkerSet<'_>],
+    ) -> natnet::Result<Vec<u8>> {
+        let planned: Vec<PlannedBody> = bodies
+            .iter()
+            .map(|b| {
+                let mut body = match &b.pose {
+                    Some(p) => PlannedBody::tracked(
+                        wire_id_for(b.body),
+                        motive_point_from_world(p.translation()),
+                        motive_orientation_from_world(&p.rotation()),
+                    ),
+                    None => PlannedBody::dropout(wire_id_for(b.body)),
+                };
+                // `PlannedBody::tracked` hard-codes `mean_marker_error: 0.0`;
+                // the field is public, so the plan sets it directly and the
+                // pinned `natnet` revision is untouched.
+                body.mean_marker_error = b.mean_marker_error;
+                body
+            })
+            .collect();
+        let mut frame = self.server.frame(frame_number, true_time_secs, &planned);
+        frame.marker_sets = marker_sets
+            .iter()
+            .map(|ms| MarkerSet {
+                name: ms.name.to_owned(),
+                markers: ms
+                    .markers
+                    .iter()
+                    .copied()
+                    .map(motive_point_from_world)
+                    .collect(),
+            })
+            .collect();
+        frame.to_datagram(self.server.version)
+    }
+
     /// # Errors
     ///
     /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
@@ -130,6 +240,13 @@ impl SyntheticNatNetSource {
     /// degenerate.
     pub fn decode(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
         self.decoder.decode_frame(datagram)
+    }
+
+    /// # Errors
+    ///
+    /// As [`decode`](Self::decode).
+    pub fn decode_markers(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
+        self.decoder.decode_markers(datagram)
     }
 }
 
@@ -192,6 +309,140 @@ mod tests {
             }
             other => panic!("expected poses, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn a_planned_residual_survives_the_wire() {
+        let src = SyntheticNatNetSource::new(SourceId::new(1), Version::V4_1, 1_000_000, 0.0);
+        let rover = BodyId::new(3);
+        let pose = Pose::<Body, World>::identity(rover, ());
+        // `f32` on the wire, so the decoded `f64` is exactly `f64::from(x)`.
+        let planned = 0.047_f32;
+        let dg = src
+            .planned_datagram(
+                1,
+                0.0,
+                &[PlannedTracking::tracked(rover, pose, planned)],
+                &[],
+            )
+            .expect("checked synthetic datagram");
+        let obs = src.decode(&dg).expect("decodes");
+        match obs.payload {
+            Payload::Poses(poses) => {
+                assert_eq!(poses.len(), 1);
+                assert_eq!(poses[0].mean_marker_error, f64::from(planned));
+                assert_ne!(
+                    poses[0].mean_marker_error, 0.0,
+                    "the synthetic source should emit a nonzero value"
+                );
+            }
+            other => panic!("expected poses, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn a_planned_tracking_frame_reports_a_zero_residual() {
+        let src = SyntheticNatNetSource::new(SourceId::new(1), Version::V4_1, 1_000_000, 0.0);
+        let rover = BodyId::new(3);
+        let pose = Pose::<Body, World>::identity(rover, ());
+        let dg = src
+            .datagram(1, 0.0, &[(rover, Some(pose))])
+            .expect("checked synthetic datagram");
+        match src.decode(&dg).expect("decodes").payload {
+            Payload::Poses(poses) => assert_eq!(poses[0].mean_marker_error, 0.0),
+            other => panic!("expected poses, got {other:?}"),
+        }
+    }
+
+    /// Planned markers reach a `Payload::Markers` observation, in `World`
+    /// coordinates, through the frozen decoder.
+    #[test]
+    fn planned_markers_reach_the_markers_payload_in_world_coordinates() {
+        let src = SyntheticNatNetSource::new(SourceId::new(1), Version::V4_1, 1_000_000, 0.0);
+        // Exactly representable in `f32`, so the round trip is exact.
+        let wand = [[0.5, -1.0, 2.0], [0.25, 0.125, -0.5], [0.0, 0.0, 1.5]];
+        let extra = [[1.0, 1.0, 1.0]];
+        let dg = src
+            .planned_datagram(
+                7,
+                0.0,
+                &[],
+                &[
+                    PlannedMarkerSet {
+                        name: "SYNTHETIC wand",
+                        markers: &wand,
+                    },
+                    PlannedMarkerSet {
+                        name: "all",
+                        markers: &extra,
+                    },
+                ],
+            )
+            .expect("checked synthetic datagram");
+        match src.decode_markers(&dg).expect("decodes").payload {
+            Payload::Markers(markers) => {
+                assert_eq!(markers.len(), 4);
+                for (m, expected) in markers.iter().zip(wand.iter().chain(extra.iter())) {
+                    assert_eq!(m.position, *expected);
+                    assert_eq!(m.label, None);
+                }
+            }
+            other => panic!("expected markers, got {other:?}"),
+        }
+    }
+
+    /// A dropout produces a gap even when the plan contains residuals and markers.
+    #[test]
+    fn a_dropout_is_still_a_gap_in_a_widened_plan() {
+        let src = SyntheticNatNetSource::new(SourceId::new(1), Version::V4_1, 1_000_000, 0.0);
+        let rover = BodyId::new(3);
+        let tool = BodyId::new(4);
+        let pose = Pose::<Body, World>::identity(rover, ());
+        let dg = src
+            .planned_datagram(
+                1,
+                0.0,
+                &[
+                    PlannedTracking::tracked(rover, pose, 0.002),
+                    PlannedTracking::dropout(tool),
+                ],
+                &[PlannedMarkerSet {
+                    name: "all",
+                    markers: &[[0.0, 0.0, 0.0]],
+                }],
+            )
+            .expect("checked synthetic datagram");
+        match src.decode(&dg).expect("decodes").payload {
+            Payload::Poses(poses) => {
+                assert_eq!(poses.len(), 1);
+                assert_eq!(poses[0].body, rover);
+            }
+            other => panic!("expected poses, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_widened_plan_is_deterministic() {
+        let src = SyntheticNatNetSource::new(SourceId::new(1), Version::V4_1, 1_000_000, 0.005);
+        let rover = BodyId::new(3);
+        let pose = Pose::<Body, World>::from_parts(
+            rover,
+            (),
+            [0.25, 0.5, -0.75],
+            Rotation::from_axis_angle([0.0, 0.0, 1.0], 0.5).expect("valid axis"),
+        );
+        let markers = [[1.0, 2.0, 3.0]];
+        let plan = [PlannedTracking::tracked(rover, pose, 0.003)];
+        let sets = [PlannedMarkerSet {
+            name: "all",
+            markers: &markers,
+        }];
+        assert_eq!(
+            src.planned_datagram(5, 0.5, &plan, &sets)
+                .expect("checked synthetic datagram"),
+            src.planned_datagram(5, 0.5, &plan, &sets)
+                .expect("checked synthetic datagram")
+        );
     }
 
     #[test]

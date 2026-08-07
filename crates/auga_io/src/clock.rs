@@ -16,6 +16,8 @@ use auga_core::{
 };
 use natnet::FrameOfData;
 
+use crate::fnv::Fnv;
+
 pub mod fiducial;
 
 pub use fiducial::{AlignmentFailure, FiducialAligner, FiducialEstimate, FiducialObservation};
@@ -1024,47 +1026,6 @@ fn duration_from_secs(secs: f64) -> Duration {
 /// [`duration_from_secs`].
 fn timestamp_from_secs(secs: f64) -> Timestamp {
     Timestamp::from_nanos(duration_from_secs(secs).as_nanos())
-}
-
-/// FNV-1a 64-bit, matching the harness's existing pin hasher — dependency
-/// free and deterministic.
-struct Fnv(u64);
-
-impl Fnv {
-    const OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
-    const PRIME: u64 = 0x0000_0100_0000_01b3;
-
-    const fn new() -> Self {
-        Self(Self::OFFSET)
-    }
-
-    const fn write_u8(&mut self, b: u8) {
-        self.0 ^= b as u64;
-        self.0 = self.0.wrapping_mul(Self::PRIME);
-    }
-
-    fn write_bytes(&mut self, bytes: &[u8]) {
-        for &b in bytes {
-            self.write_u8(b);
-        }
-    }
-
-    fn write_u32(&mut self, v: u32) {
-        self.write_bytes(&v.to_le_bytes());
-    }
-
-    fn write_i64(&mut self, v: i64) {
-        self.write_bytes(&v.to_le_bytes());
-    }
-
-    fn write_f64(&mut self, v: f64) {
-        let v = if v == 0.0 { 0.0 } else { v }; // canonicalise −0.0
-        self.write_bytes(&v.to_bits().to_le_bytes());
-    }
-
-    const fn finish(&self) -> u64 {
-        self.0
-    }
 }
 
 #[cfg(test)]
