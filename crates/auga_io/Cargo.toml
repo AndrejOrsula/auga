@@ -8,6 +8,7 @@ license.workspace = true
 
 [dependencies]
 auga_core = { path = "../auga_core", version = "0.1.0" }
+blake3 = { workspace = true }
 natnet = { workspace = true }
 thiserror = { workspace = true }
 
