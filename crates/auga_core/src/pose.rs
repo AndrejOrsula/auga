@@ -106,6 +106,36 @@ impl Rotation {
         Self(self.0.inverse())
     }
 
+    /// Composes two rotations: apply `self` first, then `next` — the same
+    /// left-to-right reading as [`Pose::then`], and the same algebra
+    /// (`next ∘ self`).
+    ///
+    /// Composition happens on the stored unit quaternions, so it never
+    /// round-trips through the four `f64` components of
+    /// [`quaternion`](Self::quaternion) and cannot pick up the
+    /// re-normalisation drift that reconstructing a rotation from them would.
+    ///
+    /// ```
+    /// use auga_core::Rotation;
+    /// use core::f64::consts::{FRAC_PI_2, PI};
+    ///
+    /// let quarter = Rotation::from_axis_angle([0.0, 0.0, 1.0], FRAC_PI_2)?;
+    /// let half = quarter.then(&quarter);
+    /// assert!((half.angle() - PI).abs() < 1e-12);
+    ///
+    /// // Order matters. Rx(90°) sends +z to −y; Rz(90°) then sends −y to +x.
+    /// let about_x = Rotation::from_axis_angle([1.0, 0.0, 0.0], FRAC_PI_2)?;
+    /// let xz = about_x.then(&quarter).rotate_vector([0.0, 0.0, 1.0]);
+    /// let zx = quarter.then(&about_x).rotate_vector([0.0, 0.0, 1.0]);
+    /// assert!((xz[0] - 1.0).abs() < 1e-12 && xz[1].abs() < 1e-12);
+    /// assert!(zx[0].abs() < 1e-12 && (zx[1] + 1.0).abs() < 1e-12);
+    /// # Ok::<(), auga_core::Error>(())
+    /// ```
+    #[must_use]
+    pub fn then(&self, next: &Self) -> Self {
+        Self(next.0 * self.0)
+    }
+
     /// Rotates a vector (metres).
     #[must_use]
     pub fn rotate_vector(&self, v: [f64; 3]) -> [f64; 3] {

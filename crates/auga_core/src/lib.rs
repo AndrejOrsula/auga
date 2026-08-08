@@ -18,6 +18,10 @@
 //!   mount/calibration and clock uncertainty into a
 //!   [`FrameTransformUncertainty`] (reused, not redefined).
 //!
+//!   A hull is geometry attached to a tracked entity and nothing else: no
+//!   path here produces a terrain surface, free space, a DEM height or a
+//!   [`GeometryObs`].
+//!
 //! # Features
 //!
 //! - `serde` (default): `serde` derives on the plain-data types
@@ -42,6 +46,7 @@ pub mod config;
 mod descriptor;
 mod error;
 mod frame;
+pub mod hull;
 mod id;
 pub mod map;
 mod pose;

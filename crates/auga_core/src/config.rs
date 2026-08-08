@@ -65,6 +65,7 @@ use serde::{Deserialize, Serialize};
 pub use auga_derive::ConfigSchema;
 
 pub mod demo;
+pub mod hull;
 
 /// A self-describing, self-validating configuration section.
 ///
