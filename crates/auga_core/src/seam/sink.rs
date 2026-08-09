@@ -1,5 +1,6 @@
 //! The output seam: [`Sink`] and the product currency.
 
+use crate::seam::dem::DemProduct;
 use crate::support::{InvalidValue, PositiveFinite};
 use crate::time::Timestamp;
 
@@ -22,9 +23,47 @@ pub enum ProductKind {
 }
 
 /// A concrete derived product handed to [`Sink::emit`].
+///
+/// [`Product::Dem`]
+/// landed with the DEM view; **cloud, mesh, occupancy and health are still
+/// missing**, so a sink for one of those kinds cannot yet be driven
+/// through this seam.
+///
+/// The DEM arm carries [`DemProduct`] — the [`DemCell`](crate::DemCell)
+/// sum type, held in a container that checks its own ordering — and
+/// *not* a grid of heights: a consumer must still match
+/// [`DemCell`](crate::DemCell) before it can read a height, σ or
+/// provenance.
+///
+/// `#[non_exhaustive]`, so each new variant is a non-breaking addition and
+/// every downstream `match` already carries the arm that will absorb it.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
-pub enum Product {}
+pub enum Product {
+    /// The digital elevation model — the primary product.
+    Dem(DemProduct),
+}
+
+impl Product {
+    /// Which [`ProductKind`] this value is.
+    ///
+    /// A sink declares one kind through [`Sink::accepts`] but `emit`
+    /// receives the open [`Product`] type; without this, a sink handed a
+    /// product it does not accept could refuse it but never name it.
+    ///
+    /// ```
+    /// use auga_core::{DemProduct, Product, ProductKind};
+    ///
+    /// let dem = Product::Dem(DemProduct::new(Vec::new()).unwrap());
+    /// assert_eq!(dem.kind(), ProductKind::Dem);
+    /// ```
+    #[must_use]
+    pub const fn kind(&self) -> ProductKind {
+        match self {
+            Self::Dem(_) => ProductKind::Dem,
+        }
+    }
+}
 
 /// A sink's own emission rate in Hz, independent of the fusion rate. Strictly positive and finite by construction.
 ///
@@ -91,7 +130,9 @@ pub enum SinkError {
 /// - `t` is the product's session timestamp — sinks never read a
 ///   wall clock.
 /// - A sink accepts one [`ProductKind`]; fan-out is composition, not a
-///   wider trait.
+///   wider trait. `emit` nevertheless receives the open [`Product`] type,
+///   so a sink must decide what to do with a product of a kind it does
+///   not accept — [`Product::kind`] lets it name the mismatch.
 pub trait Sink: Send {
     /// The product kind this sink consumes.
     fn accepts(&self) -> ProductKind;

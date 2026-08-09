@@ -162,9 +162,17 @@ impl HullRender {
     /// three samples 10 ms apart with a 5 m excursion at the middle one,
     /// one 20 ms sub-step — 2 renders, `uncovered` empty, and the declared
     /// hull at the buffer's own answered middle sample **3.9498 m** outside
-    /// that union (`total_dilation_m()` = 0.149201 m on both renders; the
-    /// emitted [`HullExclusion`] misses the same instant by 3.8793 m). The
-    /// module docs size that residual and say what closing it would take.
+    /// that union (`total_dilation_m()` = 0.149201 m on both renders).
+    ///
+    /// The emitted [`HullExclusion`] misses that same instant too, but by
+    /// a figure that depends on **which hull** is asked about — the two
+    /// are not one hull measured twice. From the *declared* hull above,
+    /// the emitted volume is missed by **3.9503 m**. The figure usually
+    /// quoted, **3.8793 m**, is the *policy* hull (margin 0.02 m, hull
+    /// error 0.05 m, k = 3) the exclusion is built from; because that hull
+    /// over-approximates the entity, quoting it as *the* miss understates
+    /// the physical geometry by **71 mm**. The module docs size that
+    /// residual and say what closing it would take.
     ///
     /// Measured for the refusal half, in the same file: an unknown body
     /// over `[0, 20] ms` yields **0 renders and 2 uncovered windows** — an
@@ -273,8 +281,11 @@ impl HullMask {
     /// what is not is a sub-step whose two boundaries the seam answered
     /// while the declared motion envelope is falsified strictly between
     /// them — the volume emitted there is not a bound on the hull, and this
-    /// list stays empty. The module docs size that residual (3.8793 m on an
-    /// ordinary configuration) and say what closing it would take.
+    /// list stays empty. The module docs size that residual — on an
+    /// ordinary configuration, **3.8793 m** for the *policy* hull the
+    /// volume is built from and **3.9503 m** for the *declared* hull, two
+    /// hulls and not one measured twice — and say what closing it would
+    /// take.
     #[must_use]
     pub fn uncovered(&self) -> &[UncoveredWindow] {
         &self.uncovered

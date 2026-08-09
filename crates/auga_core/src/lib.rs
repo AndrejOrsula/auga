@@ -74,7 +74,10 @@ pub use map::{
 pub use map::{AttenuationFactor, MapProvenance, PersistError};
 pub use pose::{Pose, Rotation};
 pub use seam::change::{ChangeDetector, ChangeMask};
-pub use seam::dem::{DemCell, DemColumn, NonEmptySourceMask, SurfaceEstimate, UnobservedReason};
+pub use seam::dem::{
+    DemCell, DemColumn, DemProduct, DemProductError, NonEmptySourceMask, SurfaceEstimate,
+    UnobservedReason,
+};
 pub use seam::derived::{DerivedView, DirtySet};
 pub use seam::dynamics::{DynCtx, DynamicsMask, DynamicsPolicy, ExclusionVolume};
 pub use seam::geometry::{

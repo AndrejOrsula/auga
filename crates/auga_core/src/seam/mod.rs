@@ -11,11 +11,19 @@
 //!
 //! [`dem`] defines [`DemCell`](dem::DemCell), [`SurfaceEstimate`](dem::SurfaceEstimate),
 //! and [`DemProduct`](dem::DemProduct), carried by fusion and output APIs.
+//! The other four product kinds have no `Product` variant.
 //!
 //! `auga_core` supplies no async runtime; implementations own I/O and concurrency.
 
 //! The extraction that produces these
 //! values lives in `auga_fusion::dem`.
+//!
+//! [`Product::Dem`](sink::Product::Dem) is the variant that placement was
+//! for; it carries [`DemProduct`](dem::DemProduct), and with it
+//! [`Sink`](sink::Sink) acquires an implementing type:
+//! `auga_io::ros::DemRosSink`, behind that crate's `ros` feature. The other
+//! four product kinds ([`ProductKind`](sink::ProductKind) names them) still
+//! have no variant.
 
 pub mod change;
 pub mod dem;

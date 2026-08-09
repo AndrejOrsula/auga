@@ -21,7 +21,8 @@ pub use msg::{
     PointField, Time,
 };
 pub use sink::{
-    BoundedQueuePublisher, EmitOutcome, PublishError, RosMessage, RosPublisher, RosSink, SinkStats,
+    BoundedQueuePublisher, DemRosSink, EmitOutcome, PublishError, RosMessage, RosPublisher,
+    RosSink, SinkStats,
 };
 
 use auga_core::Timestamp;

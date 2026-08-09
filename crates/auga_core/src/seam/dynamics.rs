@@ -4,6 +4,9 @@ use crate::map::Aabb;
 use crate::time::Timestamp;
 
 /// The context a dynamics policy evaluates at one observation instant.
+///
+/// **Stub:** this carries only the instant, and it still does after the
+/// first policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DynCtx {

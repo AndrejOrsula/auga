@@ -153,12 +153,24 @@
 //! 2.5, 5, 7.5, 12.5, 15 and 17.5 ms all give [`PoseError::Gap`](auga_core::PoseError::Gap) — while
 //! all three sample instants are answered. The sub-step's two boundaries
 //! *are* two of those sample instants, so the policy emits **1 exclusion,
-//! 2 renders, 0 uncovered**, and the hull placed at the buffer's own
-//! answered 10 ms sample lies **3.8793 m** outside the emitted volume
-//! (`5.0000 m` of excursion less `1.0430 m` of hull and `0.0777 m` of
-//! bridge). Nothing masks the entity where it is: 0 of 1
-//! witnesses attenuated. The same policy on a conformant 2 m/s straight line
-//! contains its interior instant with 77.7 mm to spare and masks 1 of 1.
+//! 2 renders, 0 uncovered**, and the **policy** hull (margin 0.02 m, hull
+//! error 0.05 m, k = 3) placed at the buffer's own answered 10 ms sample
+//! lies **3.8793 m** outside the emitted volume (`5.0000 m` of excursion
+//! less `1.0430 m` of that hull and `0.0777 m` of bridge).
+//!
+//! **Those two figures are two different hulls against two different
+//! boxes, not one hull measured twice**, and neither answers the
+//! like-for-like question *how far outside the emitted volume is the
+//! entity itself*: the **declared** hull against the **emitted volume**
+//! measures **3.9503 m**. Because the policy hull over-approximates the
+//! entity, quoting 3.8793 m as *the* miss understates the physical
+//! geometry by **71 mm**. All three are measured in `tests/exclusion.rs`
+//! (`the_gate_admits_the_entity_across_a_falsified_bracket`), which
+//! rebuilds this fixture and prints the three side by side.
+//!
+//! Nothing masks the entity where it is: 0 of 1 witnesses attenuated. The
+//! same policy on a conformant 2 m/s straight line contains its interior
+//! instant with 77.7 mm to spare and masks 1 of 1.
 //!
 //! **This module does not close that residual and does not claim to.**
 //! Closing it needs the seam: a way to ask *"does the declaration hold

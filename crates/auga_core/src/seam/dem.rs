@@ -1,9 +1,10 @@
-//! The DEM product currency: [`DemCell`] and [`SurfaceEstimate`].
+//! The DEM product currency: [`DemCell`], [`SurfaceEstimate`] and the
+//! [`DemProduct`] that carries them across the output seam.
 //!
 //! These are the *currency types* of the DEM derived view — placed beside
 //! the [`sink`](super::sink) seam (rather than in `auga_fusion`, which owns
-//! the extraction logic) so that [`Product`](super::sink::Product) can later
-//! carry a DEM without the output seam depending on a backend crate.
+//! the extraction logic) so that [`Product`](super::sink::Product) can carry
+//! a DEM without the output seam depending on a backend crate.
 //!
 //! `DemCell` is a sum type. [`DemCell::Observed`] and [`DemCell::Stale`]
 //! carry a [`SurfaceEstimate`] — height, a strictly positive finite σ and
@@ -13,6 +14,8 @@
 //! plausible zero/NaN/default, and code cannot read an estimate out of an
 //! unobserved cell without first matching on the variant. Any future
 //! inpainting is a separate, labelled view — never a substitute.
+
+use std::sync::Arc;
 
 use crate::id::ProviderId;
 use crate::support::PositiveFinite;
@@ -192,6 +195,170 @@ impl DemCell {
     }
 }
 
+/// Why a slice of columns is not a DEM product.
+///
+/// Both variants are refusals to accept a container whose *order* would
+/// make the product non-deterministic or whose duplicate column
+/// would make [`DemProduct::get`] answer arbitrarily. Neither is a
+/// geometry error: no height is ever inspected here.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum DemProductError {
+    /// A column did not follow its predecessor in ascending
+    /// [`DemColumn`] order.
+    #[error("DEM product columns must ascend: ({x}, {y}) does not follow its predecessor")]
+    OutOfOrder {
+        /// Column x of the offending entry.
+        x: i64,
+        /// Column y of the offending entry.
+        y: i64,
+    },
+    /// The same column appeared twice.
+    #[error("DEM product holds column ({x}, {y}) twice")]
+    DuplicateColumn {
+        /// Column x of the repeated entry.
+        x: i64,
+        /// Column y of the repeated entry.
+        y: i64,
+    },
+}
+
+/// A DEM as it crosses the output seam: the columns a producer is
+/// reporting, each paired with its [`DemCell`], in strictly ascending
+/// [`DemColumn`] order.
+///
+/// This is the payload of [`Product::Dem`](super::sink::Product::Dem).
+///
+/// # It is a container, not a second representation
+///
+/// Every height, σ, provenance and freshness fact remains in the
+/// [`DemCell`] sum type. Consumers must match its variant to read a
+/// cell. [`DemProduct::new`] checks ascending order once, rather than
+/// at every use. Its [`Arc`] storage makes [`Clone`] a refcount bump
+/// and prevents mutable access.
+///
+/// # What a sink can do with it
+///
+/// - Read [`cells`](Self::cells) as a sorted slice — the shape every
+///   encoder in `auga_io` already takes — and [`get`](Self::get) one
+///   column by binary search.
+/// - Keep it. [`Clone`] is a refcount bump, not a copy of the DEM, so a
+///   sink may retain the product past `emit` without doing unbounded work
+///   on the caller's thread. `emit` must not block, and a deep
+///   copy per emission is exactly the unbounded work that contract is
+///   about.
+/// - Hold it while another sink holds it. Fan-out is composition: several sinks receive `&Product` for the same DEM.
+///
+/// # What a sink cannot do with it
+///
+/// - **Mutate it.** The cells live behind an [`Arc`]; there is no
+///   accessor that hands out a `&mut`, so one sink can never alter what
+///   another sees.
+/// - **Read a height without matching.** There is no `heights()`, no
+///   `Default`, and no fill value: an absent column is absent and an
+///   [`DemCell::Unobserved`] column carries no estimate.
+/// - **Learn the world scale.** [`DemColumn`] is a voxel-lattice
+///   coordinate; metres come from the map's voxel size, which the sink is
+///   configured with (see `auga_io::ros::DemWindow`). The product does
+///   not carry it, so no consumer can silently assume one.
+/// - **Learn the time.** The session instant is [`Sink::emit`](super::sink::Sink::emit)'s
+///   own `t` argument, never a field here.
+///
+/// An **empty** product is legal and means "no column is being reported"
+/// — what `auga_fusion`'s incremental extraction returns for an empty
+/// dirty set. It is not a default DEM; there is no `Default` impl.
+///
+/// ```
+/// use auga_core::{DemCell, DemColumn, DemProduct, UnobservedReason};
+///
+/// let cells = vec![
+///     (DemColumn::new(0, 0), DemCell::Unobserved { reason: UnobservedReason::NeverObserved }),
+///     (DemColumn::new(0, 1), DemCell::Unobserved { reason: UnobservedReason::NoCrossing }),
+/// ];
+/// let dem = DemProduct::new(cells).unwrap();
+/// assert_eq!(dem.len(), 2);
+/// assert!(dem.get(DemColumn::new(0, 1)).is_some());
+/// assert!(dem.get(DemColumn::new(9, 9)).is_none(), "an absent column has no value");
+/// // Cloning shares the cells rather than copying them.
+/// assert_eq!(dem.clone(), dem);
+///
+/// // Order and uniqueness are checked, not assumed.
+/// let unsorted = vec![
+///     (DemColumn::new(1, 0), DemCell::Unobserved { reason: UnobservedReason::NoCrossing }),
+///     (DemColumn::new(0, 0), DemCell::Unobserved { reason: UnobservedReason::NoCrossing }),
+/// ];
+/// assert!(DemProduct::new(unsorted).is_err());
+/// // An empty product is legal: no column is being reported.
+/// assert!(DemProduct::new(Vec::new()).unwrap().is_empty());
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct DemProduct {
+    /// Strictly ascending by column; never empty of meaning, only of
+    /// columns.
+    cells: Arc<[(DemColumn, DemCell)]>,
+}
+
+impl DemProduct {
+    /// A DEM product from cells in strictly ascending [`DemColumn`] order.
+    ///
+    /// # Errors
+    ///
+    /// [`DemProductError::OutOfOrder`] when a column does not follow its
+    /// predecessor; [`DemProductError::DuplicateColumn`] when a column
+    /// repeats. The input is neither sorted nor de-duplicated on the
+    /// caller's behalf — a producer that emitted them out of order has a
+    /// determinism defect, and quietly sorting would hide it.
+    pub fn new(cells: Vec<(DemColumn, DemCell)>) -> Result<Self, DemProductError> {
+        let mut previous: Option<DemColumn> = None;
+        for (column, _) in &cells {
+            if let Some(p) = previous {
+                if *column == p {
+                    return Err(DemProductError::DuplicateColumn {
+                        x: column.x,
+                        y: column.y,
+                    });
+                }
+                if *column < p {
+                    return Err(DemProductError::OutOfOrder {
+                        x: column.x,
+                        y: column.y,
+                    });
+                }
+            }
+            previous = Some(*column);
+        }
+        Ok(Self {
+            cells: cells.into(),
+        })
+    }
+
+    /// The cells, in ascending [`DemColumn`] order.
+    #[must_use]
+    pub fn cells(&self) -> &[(DemColumn, DemCell)] {
+        &self.cells
+    }
+
+    /// The cell for `column`, if this product reports it. `None` means
+    /// *not reported* — never a default cell.
+    #[must_use]
+    pub fn get(&self, column: DemColumn) -> Option<&DemCell> {
+        let index = self.cells.binary_search_by_key(&column, |(c, _)| *c).ok()?;
+        self.cells.get(index).map(|(_, cell)| cell)
+    }
+
+    /// Number of reported columns.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.cells.len()
+    }
+
+    /// Whether this product reports no column at all.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.cells.is_empty()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +386,103 @@ mod tests {
         };
         assert!(cell.estimate().is_none());
         assert!(cell.age().is_none());
+    }
+
+    fn unobserved() -> DemCell {
+        DemCell::Unobserved {
+            reason: UnobservedReason::NeverObserved,
+        }
+    }
+
+    fn measured(height: f32) -> DemCell {
+        DemCell::Observed {
+            estimate: SurfaceEstimate {
+                height,
+                sigma: PositiveFinite::new(0.01_f32).expect("positive"),
+                sources: NonEmptySourceMask::new(0b1).expect("non-empty"),
+            },
+            age: Duration::ZERO,
+        }
+    }
+
+    #[test]
+    fn a_product_refuses_columns_that_do_not_ascend() {
+        // Lexicographic over (x, y): (1, 0) precedes (0, 9).
+        let out_of_order = vec![
+            (DemColumn::new(1, 0), unobserved()),
+            (DemColumn::new(0, 9), unobserved()),
+        ];
+        assert_eq!(
+            DemProduct::new(out_of_order),
+            Err(DemProductError::OutOfOrder { x: 0, y: 9 })
+        );
+        // ... and the same pair in ascending order is accepted, so the
+        // refusal is about the order and not about the columns.
+        let ascending = vec![
+            (DemColumn::new(0, 9), unobserved()),
+            (DemColumn::new(1, 0), unobserved()),
+        ];
+        assert_eq!(DemProduct::new(ascending).expect("ascending").len(), 2);
+    }
+
+    #[test]
+    fn a_product_refuses_a_repeated_column() {
+        let repeated = vec![
+            (DemColumn::new(4, 4), measured(1.0)),
+            (DemColumn::new(4, 4), measured(2.0)),
+        ];
+        assert_eq!(
+            DemProduct::new(repeated),
+            Err(DemProductError::DuplicateColumn { x: 4, y: 4 })
+        );
+    }
+
+    #[test]
+    fn an_absent_column_has_no_cell_and_a_present_one_is_found_by_search() {
+        let dem = DemProduct::new(vec![
+            (DemColumn::new(-3, 7), measured(0.25)),
+            (DemColumn::new(0, 0), unobserved()),
+            (DemColumn::new(2, -1), measured(0.5)),
+        ])
+        .expect("ascending");
+        assert_eq!(dem.len(), 3);
+        assert!(!dem.is_empty());
+        // Every present column resolves to its own cell — binary search
+        // over a signed lattice, checked at both ends and the middle.
+        for (column, expected) in dem.cells() {
+            assert_eq!(dem.get(*column), Some(expected));
+        }
+        assert_eq!(dem.get(DemColumn::new(-4, 7)), None);
+        assert_eq!(dem.get(DemColumn::new(1, 0)), None);
+        assert_eq!(dem.get(DemColumn::new(9, 9)), None);
+        // No height is readable from the unobserved column.
+        assert!(
+            dem.get(DemColumn::new(0, 0))
+                .expect("present")
+                .estimate()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn an_empty_product_is_legal_and_reports_nothing() {
+        let dem = DemProduct::new(Vec::new()).expect("an empty patch is a real patch");
+        assert!(dem.is_empty());
+        assert_eq!(dem.len(), 0);
+        assert_eq!(dem.cells(), &[]);
+        assert_eq!(dem.get(DemColumn::new(0, 0)), None);
+    }
+
+    #[test]
+    fn cloning_a_product_shares_the_cells_rather_than_copying_them() {
+        let dem = DemProduct::new(vec![(DemColumn::new(0, 0), measured(1.5))]).expect("ascending");
+        let copy = dem.clone();
+        assert_eq!(copy, dem);
+        // The clone is the *same* buffer, which is what makes retaining a
+        // product cheap enough for a non-blocking `emit`.
+        assert!(std::ptr::eq(
+            std::ptr::from_ref::<[(DemColumn, DemCell)]>(dem.cells()),
+            std::ptr::from_ref::<[(DemColumn, DemCell)]>(copy.cells()),
+        ));
     }
 }

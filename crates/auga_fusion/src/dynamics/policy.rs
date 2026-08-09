@@ -423,9 +423,20 @@ impl DynamicsPolicy for MocapHull<'_> {
 /// instants. A sub-step spanning a falsified bracket between two answered
 /// boundaries therefore emits a volume that is **unsound and unreported**,
 /// and this union misses the same instant with it; the module docs size
-/// both (3.9498 m for the union, 3.8793 m for the emitted volume, on an
-/// ordinary configuration) and say what closing it would take. One render dilated by its own value covers
-/// only the half sub-step nearest it, not a whole sub-step.
+/// both and say what closing it would take.
+///
+/// **Those two sizes are two different hulls, not one hull measured
+/// twice.** **3.9498 m** is the *declared* hull (no margin, no hull
+/// error, k = 1) against the render union; **3.8793 m** is the *policy*
+/// hull (margin 0.02 m, hull error 0.05 m, k = 3) against the emitted
+/// volume — a different subject as well as a different box. The
+/// combination neither figure covers, the declared hull against the
+/// emitted volume, measures **3.9503 m**, so quoting 3.8793 m as *the*
+/// miss understates the physical geometry by **71 mm**. All three are
+/// measured on an ordinary configuration in `tests/exclusion.rs`.
+///
+/// One render dilated by its own value covers only the half sub-step
+/// nearest it, not a whole sub-step.
 fn boundary_bridge(plan: &SubStepPlan, k: u32, point_speed: f64) -> f64 {
     let n = plan.count();
     let mut longest = 0.0_f64;

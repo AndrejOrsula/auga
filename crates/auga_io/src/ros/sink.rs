@@ -47,69 +47,126 @@
 //! and would also turn a stalled sink into a busy one. Both are rejected
 //! here; [`SinkStats::accounts_for_every_offer`] is the identity in code.
 //!
-//! # Product-independent publisher
+//! # Product encoding and the core sink
 //!
 //! [`RosSink`] mirrors the core seam method for method
 //! ([`accepts`](RosSink::accepts), [`rate`](RosSink::rate),
 //! [`emit_message`](RosSink::emit_message) returning the seam's own
-//! [`SinkError`]) but deliberately does **not** implement the trait. Two
-//! facts, and exactly two.
+//! [`SinkError`]) but still does not implement the trait itself, for one
+//! reason that has nothing to do with the seam: **`Sink::emit` receives a
+//! [`Product`], and turning a product into a [`RosMessage`] needs encoding
+//! configuration `RosSink` does not hold** — the published rectangle
+//! ([`DemWindow`]) and the TF `frame_id`. [`DemRosSink`] is that missing
+//! configuration plus a `RosSink`, and it is the type that implements the
+//! trait. `RosSink` keeps its transport-shaped, product-agnostic job.
 //!
-//! **1. `Sink::emit` takes `&Product`, and no
-//! caller anywhere can construct a value to pass it. The core seam is
-//! **implementable but uncallable**, and carries no data.
+//! ## Matching a product downstream
 //!
-//! **2. `#[non_exhaustive]` additionally stops a downstream crate proving
-//! that mechanically.** Inside `auga_core` the empty `match *product {}` is
-//! accepted as the exhaustiveness proof; outside it, the attribute makes the
-//! type "non-empty" for pattern-matching purposes and the same match is
-//! `E0004`:
+//! Downstream matches must account for the non-exhaustive `Product` type.
+//! Compile-fail examples show incomplete matches; a wildcard arm handles
+//! variants not matched explicitly.
+//!
+//! **1. An empty match is refused.** `Product` has variants and is
+//! `#[non_exhaustive]`, so a downstream match must cover all cases.
 //!
 //! ```compile_fail,E0004
-//! // error[E0004]: non-exhaustive patterns: type `auga_core::Product` is
-//! // non-empty  —  `#[non_exhaustive]` forbids the empty match that an
-//! // uninhabited type would otherwise allow.
+//! // error[E0004]: non-exhaustive patterns: `_` not covered
 //! fn emit(product: &auga_core::Product) -> u8 {
 //!     match *product {}
 //! }
 //! ```
 //!
-//! A wildcard arm makes the match exhaustive:
+//! **2. A match that covers only `Dem` is refused.** Because `Product` is
+//! non-exhaustive, downstream matches must include a wildcard arm for
+//! variants not handled explicitly.
 //!
-//! ```
-//! fn emit(product: &auga_core::Product) -> u8 {
-//!     match *product {
-//!         _ => 0, // a value for a case that cannot exist
+//! ```compile_fail,E0004
+//! use auga_core::{DemProduct, Product, ProductKind};
+//!
+//! fn kind_of(product: &Product) -> ProductKind {
+//!     match product {
+//!         Product::Dem(_) => ProductKind::Dem,
 //!     }
 //! }
-//! // Zero-sized is a consequence of "no variants", not a proof of it: the
-//! // declaration above is the evidence. Downstream, fact 2 is why no proof
-//! // is available here.
-//! assert_eq!(size_of::<auga_core::Product>(), 0);
-//! let _ = emit;
+//! let dem = Product::Dem(DemProduct::new(Vec::new()).unwrap());
+//! assert_eq!(kind_of(&dem), ProductKind::Dem);
 //! ```
 //!
-//! A no-op implementation would register a sink that cannot process a
-//! product. Panics and fabricated transport errors are also invalid:
-//! `todo!()`/`unreachable!()` is a panic on a library path,
-//! and `Err(SinkError::Transport(…))` would report a transport failure that
-//! did not happen.
+//! **3. A wildcard arm makes the match exhaustive.** The wildcard delegates
+//! to [`Product::kind`] for variants not matched explicitly.
 //!
 //! ```
-//! use auga_core::{Product, ProductKind, Rate, Sink, SinkError, Timestamp};
+//! use auga_core::{DemProduct, Product, ProductKind};
 //!
-//! struct Probe;
-//! impl Sink for Probe {
+//! fn kind_of(product: &Product) -> ProductKind {
+//!     match product {
+//!         Product::Dem(_) => ProductKind::Dem,
+//!         other => other.kind(),
+//!     }
+//! }
+//! let dem = Product::Dem(DemProduct::new(Vec::new()).unwrap());
+//! assert_eq!(kind_of(&dem), ProductKind::Dem);
+//! ```
+//!
+//! ## The seam, end to end, in one doctest
+//!
+//! A `Sink` that receives a real `Product::Dem` through the frozen trait
+//! and can show what it got — no wildcard `Ok(())`, which would be a stub
+//! that does not say it is one:
+//!
+//! ```
+//! use auga_core::{
+//!     DemCell, DemColumn, DemProduct, NonEmptySourceMask, Duration, PositiveFinite, Product,
+//!     ProductKind, Rate, Sink, SinkError, SurfaceEstimate, Timestamp,
+//! };
+//!
+//! /// Records every height it is handed. Nothing is fabricated: an
+//! /// `Unobserved` column contributes no entry at all.
+//! #[derive(Default)]
+//! struct HeightProbe {
+//!     received: Vec<(DemColumn, f32)>,
+//! }
+//! impl Sink for HeightProbe {
 //!     fn accepts(&self) -> ProductKind { ProductKind::Dem }
 //!     fn rate(&self) -> Rate { Rate::from_hz(1.0).expect("positive") }
-//!     fn emit(&mut self, _p: &Product, _t: Timestamp) -> Result<(), SinkError> {
-//!         Ok(()) // compiles, and can never run: see fact 1
+//!     fn emit(&mut self, product: &Product, _t: Timestamp) -> Result<(), SinkError> {
+//!         if let Product::Dem(dem) = product {
+//!             for (column, cell) in dem.cells() {
+//!                 if let Some(estimate) = cell.estimate() {
+//!                     self.received.push((*column, estimate.height));
+//!                 }
+//!             }
+//!         }
+//!         Ok(())
 //!     }
 //! }
-//! let _sink: Box<dyn Sink> = Box::new(Probe);
-//! ```
 //!
-//! These behaviors are decidable through [`RosSink::offer`] and [`RosSink::emit_message`].
+//! let dem = DemProduct::new(vec![
+//!     (DemColumn::new(0, 0), DemCell::Observed {
+//!         estimate: SurfaceEstimate {
+//!             height: 0.25,
+//!             sigma: PositiveFinite::new(0.01_f32).unwrap(),
+//!             sources: NonEmptySourceMask::new(0b1).unwrap(),
+//!         },
+//!         age: Duration::ZERO,
+//!     }),
+//!     (DemColumn::new(0, 1), DemCell::Unobserved {
+//!         reason: auga_core::UnobservedReason::NoCrossing,
+//!     }),
+//! ])
+//! .unwrap();
+//!
+//! let mut probe = HeightProbe::default();
+//! {
+//!     // Driven through the trait object: the seam, not the concrete type.
+//!     let sink: &mut dyn Sink = &mut probe;
+//!     assert_eq!(sink.accepts(), ProductKind::Dem);
+//!     sink.emit(&Product::Dem(dem), Timestamp::ORIGIN).unwrap();
+//! }
+//! // The observed column arrived with its measured height; the unobserved
+//! // one contributed nothing at all — no zero, no NaN, no row.
+//! assert_eq!(probe.received, vec![(DemColumn::new(0, 0), 0.25)]);
+//! ```
 //!
 //! # Deterministic rate gating
 //!
@@ -118,9 +175,11 @@
 
 use std::collections::VecDeque;
 
-use auga_core::{Duration, ProductKind, Rate, SinkError, Timestamp};
+use auga_core::{Duration, Product, ProductKind, Rate, Sink, SinkError, Timestamp};
 
+use super::grid_map::{DemWindow, grid_map};
 use super::msg::{DiagnosticArray, GridMap, PointCloud2};
+use super::{RosEncodeError, header};
 
 /// This enum contains standard ROS message types only, so stock ROS
 /// consumers do not need a project-specific message package.
@@ -601,6 +660,217 @@ impl RosPublisher for BoundedQueuePublisher {
         }
         self.queue.push_back(message.clone());
         Ok(())
+    }
+}
+
+/// A [`RosSink`] wired to the frozen [`Sink`] trait for
+/// [`Product::Dem`].
+///
+/// This is what [`RosSink`] alone cannot be: `Sink::emit` receives a
+/// [`Product`], and encoding one as a `grid_map_msgs/msg/GridMap` needs
+/// two things a transport-shaped sink has no business holding — the
+/// rectangle being published ([`DemWindow`], which carries the map's voxel
+/// size) and the TF `frame_id`.
+///
+/// # What `emit` does, in order
+///
+/// 1. **Refuses a product it does not accept.** [`accepts`](Sink::accepts)
+///    is [`ProductKind::Dem`]; anything else is returned as an error
+///    naming both kinds. No such product can be built today — `Product`
+///    has one variant — so this arm is an obligation of
+///    `#[non_exhaustive]`, not a tested instrument, and it is documented
+///    as such rather than counted. It does **not** increment
+///    [`refused`](Self::refused); see *Two counters* below for what that
+///    counter does and does not cover.
+/// 2. **Encodes**, through [`super::header`] and
+///    [`grid_map`](super::grid_map()). Either can refuse (a session instant
+///    outside `builtin_interfaces/msg/Time`; a *measured* cell carrying a
+///    non-finite height or variance). A refusal increments
+///    [`refused`](Self::refused), never reaches the publisher, and is
+///    reported — see *Reporting an encode refusal* below.
+/// 3. **Offers** the message to [`RosSink::emit_message`], which applies
+///    the sink's own rate, performs at most one non-blocking hand-off, and
+///    counts the outcome.
+///
+/// # The encode happens before the rate gate
+///
+/// A decimated offer therefore still pays for its encode. That is a real
+/// cost and it is deliberate: `RosSink`'s [`SinkStats`] identity is the
+/// single account of what happened to every offer, and short-circuiting
+/// ahead of [`RosSink::offer`] would leave offers uncounted. The work is
+/// **bounded** — the window is fixed at construction, so an encode is
+/// `size_x · size_y` writes and no wait — which is what the contract requires
+/// of `emit`. It is not *cheap*, and the cost is not only arithmetic:
+/// every offer **allocates**, on `emit`'s own thread, five fresh
+/// `size_x · size_y` buffers — the placement vector inside
+/// `DemWindow::place` and the four layer buffers built by
+/// [`grid_map`](super::grid_map()) — plus the layer names and layouts of
+/// the message itself. Bounded and wait-free is what the frozen contract
+/// asks for; a transport-grade sink should nonetheless gate first, account
+/// for the skip explicitly, and reuse its buffers.
+///
+/// # Reporting an encode refusal
+///
+/// [`SinkError`] has two variants — [`SinkError::Dropped`] ("the sink
+/// could not keep up") and [`SinkError::Transport`] ("the output transport
+/// failed"). **Neither means "this sink could not encode the product"**,
+/// and adding a third is a change to a frozen seam. `Transport` is used,
+/// with a message that names the encoder and states that nothing was
+/// published, because the alternatives are worse: `Dropped` would claim a
+/// keep-up failure that did not happen, and `Ok(())` would hide a lost
+/// update, which is precisely what the contract forbids. **The gap is
+/// reported, not papered over** — the failure being reported is real (this
+/// sink produced no output for this product); only the variant name is
+/// approximate, and the string says exactly what occurred.
+///
+/// # Two counters, and why they do not overlap
+///
+/// [`refused`](Self::refused) counts products this sink **accepted and
+/// could not encode**. [`stats`](Self::stats) counts what happened to the
+/// messages that were produced. A refusal never touches `RosSink`, so
+/// [`SinkStats::accounts_for_every_offer`] keeps holding and the two
+/// numbers can be read side by side without double-counting.
+///
+/// The two together are **not** an account of every offer this sink
+/// receives: a product of a kind it does not accept (step 1 above) is
+/// refused without incrementing either. That is not reachable today —
+/// `Product` has exactly one variant — and it is left uncounted rather
+/// than counted-but-untestable, because an increment on an unreachable
+/// arm is a line no test can fire and no mutant can kill. **When the
+/// second variant lands, that arm must both count and be tested**, and
+/// this sentence is the record of that obligation.
+#[derive(Debug, Clone)]
+pub struct DemRosSink<P> {
+    inner: RosSink<P>,
+    window: DemWindow,
+    frame_id: String,
+    refused: u64,
+}
+
+impl<P: RosPublisher> DemRosSink<P> {
+    /// A DEM sink named `name`, publishing `window` at `rate` into
+    /// `frame_id` through `publisher`.
+    ///
+    /// The window carries the map's voxel size, so it is what gives the
+    /// published grid its metric scale; [`auga_core::DemColumn`] is a
+    /// lattice coordinate and the product itself carries no world scale.
+    ///
+    /// # Errors
+    ///
+    /// [`RosEncodeError::EmptyFrameId`] when `frame_id` is empty — a
+    /// frame-less compatibility topic is not usable and guessing a frame
+    /// would be fabrication. The window's own validity was established
+    /// when it was built ([`DemWindow::new`]), so every remaining encode
+    /// refusal at `emit` is about the *product* or the *instant*, not the
+    /// configuration.
+    pub fn new(
+        name: impl Into<String>,
+        rate: Rate,
+        window: DemWindow,
+        frame_id: impl Into<String>,
+        publisher: P,
+    ) -> Result<Self, RosEncodeError> {
+        let frame_id: String = frame_id.into();
+        if frame_id.is_empty() {
+            return Err(RosEncodeError::EmptyFrameId);
+        }
+        Ok(Self {
+            inner: RosSink::new(name, ProductKind::Dem, rate, publisher),
+            window,
+            frame_id,
+            refused: 0,
+        })
+    }
+
+    /// The wrapped rate/drop-accounting sink.
+    #[must_use]
+    pub const fn sink(&self) -> &RosSink<P> {
+        &self.inner
+    }
+
+    /// The published rectangle.
+    #[must_use]
+    pub const fn window(&self) -> &DemWindow {
+        &self.window
+    }
+
+    /// The TF frame every published header names.
+    #[must_use]
+    pub fn frame_id(&self) -> &str {
+        &self.frame_id
+    }
+
+    /// Products this sink accepted and could not encode. Disjoint from
+    /// [`stats`](Self::stats): a refused product never reached the
+    /// publisher and was never offered. A product of an unaccepted kind
+    /// is refused *without* being counted here — see *Two counters* on
+    /// [`DemRosSink`].
+    #[must_use]
+    pub const fn refused(&self) -> u64 {
+        self.refused
+    }
+
+    /// Everything the wrapped sink has counted.
+    #[must_use]
+    pub const fn stats(&self) -> SinkStats {
+        self.inner.stats()
+    }
+
+    /// The publisher, borrowed.
+    pub const fn publisher(&self) -> &P {
+        self.inner.publisher()
+    }
+
+    /// The publisher, borrowed mutably (drain it, inspect it).
+    pub const fn publisher_mut(&mut self) -> &mut P {
+        self.inner.publisher_mut()
+    }
+
+    /// Encodes `dem` for this sink's window at instant `t`, or says why
+    /// it could not. Split out of [`Sink::emit`] so the refusal path is
+    /// reachable from a test without a trait object.
+    fn encode(
+        &self,
+        dem: &auga_core::DemProduct,
+        t: Timestamp,
+    ) -> Result<RosMessage, RosEncodeError> {
+        let header = header(t, &self.frame_id)?;
+        grid_map(&self.window, dem.cells(), header).map(RosMessage::GridMap)
+    }
+}
+
+impl<P: RosPublisher + Send> Sink for DemRosSink<P> {
+    fn accepts(&self) -> ProductKind {
+        self.inner.accepts()
+    }
+
+    fn rate(&self) -> Rate {
+        self.inner.rate()
+    }
+
+    fn emit(&mut self, product: &Product, t: Timestamp) -> Result<(), SinkError> {
+        let Product::Dem(dem) = product else {
+            // `Product` is `#[non_exhaustive]` and today has exactly one
+            // variant, so no value reaches this arm. It exists because the
+            // next variant will, and it refuses rather than guessing.
+            return Err(SinkError::Transport(format!(
+                "{}: accepts {:?} and was handed a {:?} product; nothing was published",
+                self.inner.name(),
+                self.accepts(),
+                product.kind(),
+            )));
+        };
+        let message = match self.encode(dem, t) {
+            Ok(message) => message,
+            Err(why) => {
+                self.refused = self.refused.saturating_add(1);
+                return Err(SinkError::Transport(format!(
+                    "{}: the encoder refused the product ({why}); nothing was published",
+                    self.inner.name(),
+                )));
+            }
+        };
+        self.inner.emit_message(&message, t)
     }
 }
 
