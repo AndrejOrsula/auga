@@ -1,0 +1,2188 @@
+//! Tests exercise closed-form trajectories with synthetic pose data.
+//!
+//! Run with `--nocapture` for the evidence lines.
+//!
+//! # What the three dynamics properties are measured by
+//!
+//! 1. *A hull driven through an analytic scene never becomes static
+//!    terrain* —
+//!    [`the_maximal_effect_on_a_voxel_is_the_identity`],
+//!    [`the_mask_can_only_reduce_a_weight`] and the `compile_fail`
+//!    doctests on `auga_fusion::dynamics`.
+//! 2. *Exclusion follows `pose_at(t)` per sub-step* —
+//!    [`substep_volumes_contain_the_closed_form_hull_at_every_instant`],
+//!    [`each_substep_boundary_is_a_fresh_pose_at_query`] and
+//!    [`one_pose_per_frame_would_have_missed_the_hull`].
+//! 3. All three coverage-loss tests
+//!    measure the *residual* as well as the report: during a gap this mask
+//!    attenuates **nothing**, including where the entity actually is.
+//!
+//! # The limit of the sub-step bound
+//!
+//! The sub-step volume bounds the hull only where the buffer's declared
+//! motion envelope holds across the whole sub-step, and the pose seam
+//! checks that declaration only on a bracket a query *interpolates
+//! within* — never on an exact-sample hit, which is what a sub-step
+//! boundary usually is.
+//! [`a_falsified_bracket_inside_a_substep_emits_an_unreported_volume`]
+//! measures what that costs on an ordinary configuration, and
+//! [`no_fixed_probe_of_the_pose_seam_sees_the_falsified_bracket`] measures
+//! why this crate cannot repair it by probing. Both pin **current, unsound
+//! behaviour** on purpose: they are the tests that must change if the seam
+//! gains a way to ask whether the declaration holds over an interval.
+
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "tests may panic on violated preconditions"
+)]
+
+use auga_bench::analytic::CircleTrajectory;
+use auga_core::hull::{BoxShape, CylinderShape};
+use auga_core::hull::{
+    GeometryProvenance, Hull, HullPart, InflationPolicy, PlacedHull, Primitive, SphereShape,
+};
+use auga_core::map::Voxel;
+use auga_core::{
+    Aabb, Body, BodyId, Duration, DynCtx, DynamicsPolicy, Pose, PoseBuffer, PoseError, PoseSample,
+    PoseSource, PositiveFinite, RigidBodySample, Rotation, Timestamp, World,
+};
+use auga_fusion::cpu::fuse_voxel;
+use auga_fusion::dynamics::{
+    GapPolicy, HullMask, HullPolicyParams, MocapHull, SubStepPlan, UncoveredReason,
+};
+use auga_fusion::response::{RESP_ONE, attenuate_weight};
+
+// Fixtures
+
+/// The tracked body every fixture uses.
+const ROVER: BodyId = BodyId::new(7);
+
+/// Declared synthetic rover motion envelope: translational speed 5 m/s,
+/// angular speed 5 rad/s, translational acceleration 5 m/s², and angular
+/// acceleration 5 rad/s². The stock envelope uses 20 for each rate.
+///
+/// Declaring more than actual motion is conservative because σ increases
+/// monotonically with the envelope; declaring less violates the contract.
+/// The fixture's analytic motion is checked against these values in
+/// [`the_fixture_stays_inside_its_declared_envelope`].
+const ENVELOPE: [f64; 4] = [5.0, 5.0, 5.0, 5.0];
+
+/// The tracker residual the fixtures declare, metres. Not a measurement of
+/// any real system: an assumed 0.5 mm mean marker error, stated so σ_t is
+/// never zero.
+const MEAN_MARKER_ERROR_M: f64 = 0.000_5;
+
+/// Path radius of the analytic circle, metres.
+const PATH_RADIUS_M: f64 = 0.80;
+/// Angular rate of the analytic circle, rad/s.
+const OMEGA_RAD_S: f64 = 1.2;
+
+fn ts(ms: f64) -> Timestamp {
+    #[allow(clippy::cast_possible_truncation)]
+    Timestamp::from_nanos((ms * 1e6) as i64)
+}
+
+fn envelope_buffer() -> PoseBuffer {
+    PoseBuffer::new().with_motion_envelope(
+        PositiveFinite::new(ENVELOPE[0]).unwrap(),
+        PositiveFinite::new(ENVELOPE[1]).unwrap(),
+        PositiveFinite::new(ENVELOPE[2]).unwrap(),
+        PositiveFinite::new(ENVELOPE[3]).unwrap(),
+    )
+}
+
+fn circle(omega: f64) -> CircleTrajectory {
+    CircleTrajectory::new(ROVER, [0.0, 0.0, 0.30], PATH_RADIUS_M, omega, 0.0, 0.15).unwrap()
+}
+
+/// The rover hull, declared so that the largest part is **neither first nor
+/// last** — the fixture shape [`PlacedHull::max_inflation`]'s own example
+/// uses, so that a `max_inflation` answering for `parts()[0]` is visible
+/// here too.
+fn rover_parts() -> Vec<HullPart> {
+    vec![
+        HullPart::new(
+            "mast",
+            Primitive::Sphere(SphereShape::new(0.03).unwrap()),
+            [0.0, 0.0, 0.20],
+            Rotation::identity(),
+            GeometryProvenance::Assumed,
+        )
+        .unwrap(),
+        HullPart::new(
+            "chassis",
+            Primitive::Box(BoxShape::new([0.45, 0.30, 0.12]).unwrap()),
+            [0.0, 0.0, 0.0],
+            Rotation::identity(),
+            GeometryProvenance::PublishedSpec,
+        )
+        .unwrap(),
+        HullPart::new(
+            "wheel",
+            Primitive::Cylinder(CylinderShape::new(0.09, 0.05).unwrap()),
+            [0.15, 0.15, -0.06],
+            Rotation::from_axis_angle([1.0, 0.0, 0.0], core::f64::consts::FRAC_PI_2).unwrap(),
+            GeometryProvenance::Assumed,
+        )
+        .unwrap(),
+    ]
+}
+
+/// The hull under test: 20 mm margin, 50 mm declared hull error, k = 3.
+fn rover_hull() -> Hull {
+    Hull::new(
+        ROVER,
+        "rover",
+        rover_parts(),
+        InflationPolicy::new(0.02, 0.05, 3.0).unwrap(),
+    )
+    .unwrap()
+}
+
+/// The same geometry with **no** margin, **no** declared hull error and
+/// k = 1 — the closed-form truth the volumes are checked against. Placed
+/// from the analytic pose with σ at 1 nm / 1 nrad, so the truth hull is the
+/// declared geometry to within 4 nm.
+fn truth_hull() -> Hull {
+    Hull::new(
+        ROVER,
+        "rover-truth",
+        rover_parts(),
+        InflationPolicy::new(0.0, 0.0, 1.0).unwrap(),
+    )
+    .unwrap()
+}
+
+/// The exact placed hull at `t`, straight from the closed form — no buffer,
+/// no interpolation.
+fn truth_at(traj: &CircleTrajectory, t: Timestamp) -> PlacedHull {
+    let sample = PoseSample {
+        pose: traj.pose_at(t).unwrap(),
+        sigma_t: PositiveFinite::new(1e-9).unwrap(),
+        sigma_r: PositiveFinite::new(1e-9).unwrap(),
+        interpolated: false,
+    };
+    truth_hull().place_with(&sample).unwrap()
+}
+
+/// Fills a buffer with `n` samples of `traj` at `step_ms` spacing starting
+/// at `t0_ms`.
+fn fill(traj: &CircleTrajectory, t0_ms: f64, step_ms: f64, n: usize) -> PoseBuffer {
+    let mut poses = envelope_buffer();
+    for i in 0..n {
+        #[allow(clippy::cast_precision_loss)]
+        let stamp = ts(t0_ms + step_ms * i as f64);
+        poses.ingest(RigidBodySample {
+            body: ROVER,
+            stamp,
+            pose: traj.pose_at(stamp).unwrap(),
+            mean_marker_error: MEAN_MARKER_ERROR_M,
+        });
+    }
+    poses
+}
+
+fn params(max_substep_ms: i64, gap: GapPolicy, occupied: u32) -> HullPolicyParams {
+    HullPolicyParams::new(Duration::from_millis(max_substep_ms), 4096, gap, occupied).unwrap()
+}
+
+/// The pose seam's refusal at `t`, or `None` when it answers.
+/// `PoseSample` has no `PartialEq`, so a `Result` cannot be compared
+/// directly.
+fn refusal(poses: &PoseBuffer, t: Timestamp) -> Option<PoseError> {
+    poses.at(ROVER, t).err()
+}
+
+/// How far the box `[min, max]` sticks **out** of `v`, metres. `<= 0` means
+/// fully contained; the value is the largest single-face overshoot.
+fn penetration(v: &Aabb, min: [f64; 3], max: [f64; 3]) -> f64 {
+    let (lo, hi) = (v.min(), v.max());
+    let mut worst = f64::NEG_INFINITY;
+    for ax in 0..3 {
+        worst = worst.max(f64::from(lo[ax]) - min[ax]);
+        worst = worst.max(max[ax] - f64::from(hi[ax]));
+    }
+    worst
+}
+
+fn analytic_sweep() -> (CircleTrajectory, PoseBuffer) {
+    let traj = circle(OMEGA_RAD_S);
+    let poses = fill(&traj, -25.0, 1000.0 / 120.0, 43);
+    (traj, poses)
+}
+
+const SWEEP_FROM_MS: f64 = 0.0;
+const SWEEP_UNTIL_MS: f64 = 200.0;
+const SWEEP_SUBSTEP_MS: i64 = 10;
+
+// Fixture non-vacuity and declared envelope
+
+#[test]
+fn the_fixture_stays_inside_its_declared_envelope() {
+    let traj = circle(OMEGA_RAD_S);
+    // Closed forms for a circle of radius R at rate ω.
+    let speed = OMEGA_RAD_S * PATH_RADIUS_M;
+    let accel = OMEGA_RAD_S * OMEGA_RAD_S * PATH_RADIUS_M;
+    let ang_rate = OMEGA_RAD_S;
+    let ang_accel = 0.0_f64;
+    println!(
+        "fixture motion: |v| = {speed:.4} m/s, |a| = {accel:.4} m/s^2, \
+         |w| = {ang_rate:.4} rad/s, |w'| = {ang_accel:.4} rad/s^2"
+    );
+    println!(
+        "declared envelope: {:.1} m/s, {:.1} rad/s, {:.1} m/s^2, {:.1} rad/s^2",
+        ENVELOPE[0], ENVELOPE[1], ENVELOPE[2], ENVELOPE[3]
+    );
+    assert!(speed < ENVELOPE[0], "declared speed must not be falsified");
+    assert!(ang_rate < ENVELOPE[1]);
+    assert!(accel < ENVELOPE[2]);
+    assert!(ang_accel < ENVELOPE[3]);
+
+    // …and the buffer agrees: a query mid-interval is answered, not
+    // refused as an envelope falsification.
+    let poses = fill(&traj, -25.0, 1000.0 / 120.0, 43);
+    let mid = poses.at(ROVER, ts(4.0)).expect("declared envelope holds");
+    println!(
+        "120 Hz buffer at t = 4 ms: sigma_t = {:.6} mm, sigma_r = {:.6} mrad, interpolated = {}",
+        mid.sigma_t.get() * 1e3,
+        mid.sigma_r.get() * 1e3,
+        mid.interpolated
+    );
+    // Non-vacuity of the declaration test: a *falsified* declaration is
+    // refused, so the assertion above is not true of every buffer.
+    let mut tight = PoseBuffer::new().with_motion_envelope(
+        PositiveFinite::new(0.01).unwrap(),
+        PositiveFinite::new(0.01).unwrap(),
+        PositiveFinite::new(0.01).unwrap(),
+        PositiveFinite::new(0.01).unwrap(),
+    );
+    for i in 0..4_i64 {
+        let stamp = ts(i as f64 * 8.0);
+        tight.ingest(RigidBodySample {
+            body: ROVER,
+            stamp,
+            pose: traj.pose_at(stamp).unwrap(),
+            mean_marker_error: MEAN_MARKER_ERROR_M,
+        });
+    }
+    assert_eq!(
+        refusal(&tight, ts(4.0)),
+        Some(PoseError::Gap),
+        "an under-declared envelope must be refused, or the check above proves nothing"
+    );
+}
+
+/// The uncertainty values are re-derived from the stated assumptions.
+#[test]
+fn inherited_sigma_figures_re_measured() {
+    fn sigma_at_20ms(envelope: f64, yaw_rate_rad_s: f64) -> (f64, f64) {
+        let mut poses = PoseBuffer::new().with_motion_envelope(
+            PositiveFinite::new(envelope).unwrap(),
+            PositiveFinite::new(envelope).unwrap(),
+            PositiveFinite::new(envelope).unwrap(),
+            PositiveFinite::new(envelope).unwrap(),
+        );
+        for i in 0..2_i64 {
+            #[allow(clippy::cast_precision_loss)]
+            let secs = i as f64 * 0.020;
+            let stamp = ts(i as f64 * 20.0);
+            poses.ingest(RigidBodySample {
+                body: ROVER,
+                stamp,
+                pose: Pose::<Body, World>::from_parts(
+                    ROVER,
+                    (),
+                    [0.0; 3],
+                    Rotation::from_axis_angle([0.0, 0.0, 1.0], yaw_rate_rad_s * secs).unwrap(),
+                ),
+                mean_marker_error: 0.0,
+            });
+        }
+        let s = poses.at(ROVER, ts(10.0)).unwrap();
+        (s.sigma_t.get(), s.sigma_r.get())
+    }
+
+    let (st_stock, sr_stock) = sigma_at_20ms(20.0, 0.0);
+    let (st_rover, sr_rover) = sigma_at_20ms(5.0, 0.0);
+    let (_, sr_stock_spin) = sigma_at_20ms(20.0, 1.0);
+    let (_, sr_rover_spin) = sigma_at_20ms(5.0, 1.0);
+    println!("MEASURED, stationary body, 20 ms half-interval:");
+    println!(
+        "  stock (20,20,20,20): sigma_t = {:.4} mm, sigma_r = {:.4} mrad  \
+         (expected: 2.000 mm / 22.05 mrad)",
+        st_stock * 1e3,
+        sr_stock * 1e3
+    );
+    println!(
+        "  rover (5,5,5,5):     sigma_t = {:.4} mm, sigma_r = {:.4} mrad  \
+         (expected: 0.500 mm / 1.800 mrad)",
+        st_rover * 1e3,
+        sr_rover * 1e3
+    );
+    println!("MEASURED, body additionally yawing at 1 rad/s:");
+    println!("  stock: sigma_r = {:.4} mrad", sr_stock_spin * 1e3);
+    println!("  rover: sigma_r = {:.4} mrad", sr_rover_spin * 1e3);
+
+    // The translational figures reproduce exactly.
+    assert!((st_stock * 1e3 - 2.000).abs() < 5e-4, "{st_stock}");
+    assert!((st_rover * 1e3 - 0.500).abs() < 5e-4, "{st_rover}");
+    // The rotational figures do NOT reproduce for a stationary body …
+    assert!((sr_stock * 1e3 - 22.05).abs() > 1e-3);
+    assert!((sr_rover * 1e3 - 1.800).abs() > 1e-3);
+    // … and DO reproduce once the body yaws at 1 rad/s.
+    assert!(
+        (sr_stock_spin * 1e3 - 22.05).abs() < 5e-3,
+        "stock spinning: {}",
+        sr_stock_spin * 1e3
+    );
+    assert!(
+        (sr_rover_spin * 1e3 - 1.800).abs() < 5e-3,
+        "rover spinning: {}",
+        sr_rover_spin * 1e3
+    );
+}
+
+// Exclusion follows `pose_at(t)` per sub-step
+
+#[test]
+fn substep_volumes_contain_the_closed_form_hull_at_every_instant() {
+    let (traj, poses) = analytic_sweep();
+    let hulls = [rover_hull()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(
+            SWEEP_SUBSTEP_MS,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::SUPPRESS,
+        ),
+    );
+    let mask = policy.plan(ts(SWEEP_FROM_MS), ts(SWEEP_UNTIL_MS));
+    assert_eq!(mask.substeps(), 20, "200 ms / 10 ms");
+    assert_eq!(mask.exclusions().len(), 20);
+    assert!(mask.uncovered().is_empty(), "{:?}", mask.uncovered());
+
+    const SAMPLES: usize = 2001;
+    let mut checked = 0_usize;
+    let mut worst = f64::NEG_INFINITY;
+    let mut slack_min = f64::INFINITY;
+    for i in 0..SAMPLES {
+        #[allow(clippy::cast_precision_loss)]
+        let frac = i as f64 / (SAMPLES - 1) as f64;
+        let t = ts(SWEEP_FROM_MS + frac * (SWEEP_UNTIL_MS - SWEEP_FROM_MS));
+        let (tmin, tmax) = truth_at(&traj, t).bounds_f64();
+        let mut covered = false;
+        for e in mask.exclusions() {
+            if t >= e.volume.from && t <= e.volume.until {
+                let p = penetration(&e.volume.volume, tmin, tmax);
+                worst = worst.max(p);
+                slack_min = slack_min.min(-p);
+                assert!(
+                    p <= 0.0,
+                    "hull sticks {:.6} m out of the sub-step volume at t = {} ns",
+                    p,
+                    t.as_nanos()
+                );
+                covered = true;
+            }
+        }
+        assert!(covered, "no sub-step covers t = {} ns", t.as_nanos());
+        checked += 1;
+    }
+    println!(
+        "{checked}/{SAMPLES} instants of the closed-form hull lie \
+         inside their sub-step volume; worst overshoot {worst:.9} m (<= 0 = contained), \
+         tightest margin {slack_min:.6} m"
+    );
+    assert_eq!(checked, SAMPLES);
+    // Non-vacuity: the margin is finite, so the volumes are not
+    // arena-sized boxes that would contain anything.
+    assert!(
+        slack_min < 0.35,
+        "volumes are suspiciously loose: {slack_min}"
+    );
+}
+
+#[test]
+fn one_pose_per_frame_would_have_missed_the_hull() {
+    // The wrong rule under test: one pose per *frame*, stretched over the
+    // whole frame interval. Frame = 200 ms here so the miss is legible;
+    // the same construction at any frame length gives the same shape of
+    // answer, scaled by how far the body moved.
+    fn miss(omega: f64) -> f64 {
+        let traj = circle(omega);
+        let poses = fill(&traj, -25.0, 1000.0 / 120.0, 43);
+        let hull = rover_hull();
+        let single = hull.place_at(&poses, ts(SWEEP_FROM_MS)).unwrap();
+        let volume = single.aabb().unwrap();
+        let mut worst = f64::NEG_INFINITY;
+        for i in 0..=2000 {
+            #[allow(clippy::cast_precision_loss)]
+            let frac = f64::from(i) / 2000.0;
+            let t = ts(SWEEP_FROM_MS + frac * (SWEEP_UNTIL_MS - SWEEP_FROM_MS));
+            let (tmin, tmax) = truth_at(&traj, t).bounds_f64();
+            worst = worst.max(penetration(&volume, tmin, tmax));
+        }
+        worst.max(0.0)
+    }
+
+    let moving = miss(OMEGA_RAD_S);
+    let still = miss(0.0);
+    println!(
+        "one pose per 200 ms frame leaves the hull outside its own \
+         exclusion volume by up to {:.1} mm ({moving:.6} m) for the {OMEGA_RAD_S} rad/s circle",
+        moving * 1e3
+    );
+    println!(
+        "  instrument non-vacuity: the same measurement on a STATIONARY body reports \
+         {still:.9} m — the number tracks the motion, not the method"
+    );
+    assert!(
+        moving > 0.10,
+        "the fixture must actually move enough to expose the wrong rule: {moving}"
+    );
+    assert_eq!(
+        still, 0.0,
+        "a stationary body must expose no miss, or the instrument reports motion that is not there"
+    );
+
+    // …and the sub-stepped policy has no such miss over the same window:
+    // that is `substep_volumes_contain_the_closed_form_hull_at_every_instant`.
+}
+
+/// The sub-step **bridge** is not decoration: the union of the two
+/// boundary placements alone does not contain the hull at every instant
+/// inside the sub-step, because a rotating box's axis-aligned extent has
+/// interior maxima. Measured here, together with how conservative the
+/// declared-envelope bound is relative to that need.
+///
+/// The containment half of this test is **directional only**: it fails for
+/// a bridge of zero, but this fixture's actual need is ~200x smaller than
+/// the declared-envelope bound, so containment would also pass for a bridge
+/// two orders of magnitude too small. The *magnitude* is asserted
+/// separately, against its closed form, in
+/// [`the_substep_bridge_equals_its_declared_envelope_closed_form`].
+#[test]
+fn the_substep_bridge_covers_what_the_endpoints_miss() {
+    // A tight hull (no margin, no declared hull error, k = 1, zero marker
+    // residual) so the measurement is about the sweep, not about slack;
+    // and a fast circle inside the declared envelope: |v| = 0.72 m/s,
+    // |w| = 4.8 rad/s, |a| = 3.456 m/s².
+    let traj = CircleTrajectory::new(ROVER, [0.0, 0.0, 0.30], 0.15, 4.8, 0.0, 0.15).unwrap();
+    let mut poses = envelope_buffer();
+    for i in 0..170 {
+        #[allow(clippy::cast_precision_loss)]
+        let stamp = ts(-25.0 + (1000.0 / 120.0) * i as f64);
+        poses.ingest(RigidBodySample {
+            body: ROVER,
+            stamp,
+            pose: traj.pose_at(stamp).unwrap(),
+            mean_marker_error: 0.0,
+        });
+    }
+    let hull = truth_hull();
+    let hulls = [Hull::new(
+        ROVER,
+        "tight",
+        rover_parts(),
+        InflationPolicy::new(0.0, 0.0, 1.0).unwrap(),
+    )
+    .unwrap()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(20, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+    );
+    let mask = policy.plan(ts(0.0), ts(1300.0));
+    assert_eq!(mask.substeps(), 65);
+    assert_eq!(mask.exclusions().len(), 65);
+
+    let mut worst_unbridged = f64::NEG_INFINITY;
+    let mut worst_bridged = f64::NEG_INFINITY;
+    let mut bridge_m = 0.0_f64;
+    for e in mask.exclusions() {
+        let (a, b) = (e.volume.from, e.volume.until);
+        bridge_m = e.bridge_m;
+        // The same union WITHOUT the bridging dilation.
+        let (mut lo, mut hi) = hull.place_at(&poses, a).unwrap().bounds_f64();
+        let (lo2, hi2) = hull.place_at(&poses, b).unwrap().bounds_f64();
+        for ax in 0..3 {
+            lo[ax] = lo[ax].min(lo2[ax]);
+            hi[ax] = hi[ax].max(hi2[ax]);
+        }
+        let unbridged = Aabb::new(
+            [lo[0] as f32, lo[1] as f32, lo[2] as f32],
+            [hi[0] as f32, hi[1] as f32, hi[2] as f32],
+        )
+        .unwrap();
+        for step in 0..=40 {
+            let t = Timestamp::from_nanos(
+                a.as_nanos() + (b.as_nanos() - a.as_nanos()) * i64::from(step) / 40,
+            );
+            let (tmin, tmax) = truth_at(&traj, t).bounds_f64();
+            worst_unbridged = worst_unbridged.max(penetration(&unbridged, tmin, tmax));
+            worst_bridged = worst_bridged.max(penetration(&e.volume.volume, tmin, tmax));
+        }
+    }
+    println!(
+        "over 65 sub-steps of 20 ms, the endpoint union ALONE leaves the \
+         hull outside by up to {:.4} mm; the bridged volume contains it everywhere (worst \
+         overshoot {:.6} mm). The bridge itself is {:.2} mm — the bound for a body at the \
+         DECLARED 5 m/s / 5 rad/s limit, {:.0}x what this fixture's actual motion needs.",
+        worst_unbridged * 1e3,
+        worst_bridged * 1e3,
+        bridge_m * 1e3,
+        bridge_m / worst_unbridged.max(1e-9)
+    );
+    assert!(
+        worst_unbridged > 0.0,
+        "the endpoint union must actually miss, or the bridge proves nothing: {worst_unbridged}"
+    );
+    assert!(
+        worst_bridged <= 0.0,
+        "the bridged volume must contain the hull: {worst_bridged}"
+    );
+    println!(
+        "  NOTE: containment alone is directional. This fixture needs {:.4} mm and gets \
+         {:.2} mm, so containment would still pass for a bridge {:.0}x too small; the magnitude \
+         is pinned by `the_substep_bridge_equals_its_declared_envelope_closed_form`.",
+        worst_unbridged * 1e3,
+        bridge_m * 1e3,
+        bridge_m / worst_unbridged.max(1e-9)
+    );
+}
+
+/// The bridge **magnitude**, asserted against the closed form the module
+/// derives — `(v_max + w_max*max_reach)*h/2` — re-derived here from the
+/// buffer's declared envelope and the hull's own largest part reach, for
+/// every sub-step of five sub-step lengths.
+///
+/// Why this exists: no containment assertion in this suite measures the
+/// constant (see the note printed by
+/// [`the_substep_bridge_covers_what_the_endpoints_miss`]), so without this
+/// the `0.5` factor would be pinned only by the golden digest.
+#[test]
+fn the_substep_bridge_equals_its_declared_envelope_closed_form() {
+    let (_traj, poses) = analytic_sweep();
+    let hulls = [rover_hull()];
+
+    // Re-derived from the declaration and the geometry, not read back from
+    // the policy.
+    let max_reach = rover_parts()
+        .iter()
+        .map(HullPart::reach)
+        .fold(0.0_f64, f64::max);
+    let point_speed = poses.max_speed() + poses.max_angular_rate() * max_reach;
+
+    let mut checked = 0_usize;
+    for ms in [50_i64, 20, 10, 5, 2] {
+        let mut policy = MocapHull::new(
+            &hulls,
+            &poses,
+            params(ms, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+        );
+        let mask = policy.plan(ts(SWEEP_FROM_MS), ts(SWEEP_UNTIL_MS));
+        assert!(!mask.exclusions().is_empty());
+        for e in mask.exclusions() {
+            let h = (e.volume.until - e.volume.from).as_secs_f64();
+            let expected = point_speed * 0.5 * h;
+            assert!(
+                (e.bridge_m - expected).abs() < 1e-15,
+                "bridge at {ms} ms: {} vs closed form {expected}",
+                e.bridge_m
+            );
+            checked += 1;
+        }
+    }
+    assert!(checked > 0, "no bridge was measured: vacuous");
+
+    // Instrument non-vacuity — the assertion must *discriminate*, not
+    // merely hold. At h = 10 ms the closed form must differ, by far more
+    // than the 1e-15 m tolerance, from the two nearest wrong rules: a whole
+    // sub-step instead of half, and a translation-only bound that drops the
+    // rotational term.
+    let h = 0.010_f64;
+    let right = point_speed * 0.5 * h;
+    let whole_step = point_speed * h;
+    let translation_only = poses.max_speed() * 0.5 * h;
+    assert!(
+        max_reach > 0.0,
+        "the rotational term must be present at all"
+    );
+    assert!((right - whole_step).abs() > 1e-9, "{right} vs {whole_step}");
+    assert!(
+        (right - translation_only).abs() > 1e-9,
+        "{right} vs {translation_only}"
+    );
+    println!(
+        "{checked} sub-step bridges over 5 sub-step lengths equal \
+         `(v_max + w_max*max_reach)*h/2` to < 1e-15 m. max_reach = {max_reach:.6} m, point-speed \
+         bound = {point_speed:.6} m/s; at h = 10 ms the closed form is {:.6} mm, against \
+         {:.6} mm for a whole-step rule and {:.6} mm for a translation-only rule — the assertion \
+         separates all three.",
+        right * 1e3,
+        whole_step * 1e3,
+        translation_only * 1e3
+    );
+}
+
+#[test]
+fn each_substep_boundary_is_a_fresh_pose_at_query() {
+    let (_traj, poses) = analytic_sweep();
+    let hulls = [rover_hull()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(
+            SWEEP_SUBSTEP_MS,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::SUPPRESS,
+        ),
+    );
+    let mask = policy.plan(ts(SWEEP_FROM_MS), ts(SWEEP_UNTIL_MS));
+
+    // One render per sub-step boundary, at distinct instants.
+    assert_eq!(mask.renders().len(), 21);
+    let plan = SubStepPlan::new(
+        ts(SWEEP_FROM_MS),
+        ts(SWEEP_UNTIL_MS),
+        Duration::from_millis(SWEEP_SUBSTEP_MS),
+        4096,
+    );
+    for (k, render) in mask.renders().iter().enumerate() {
+        #[allow(clippy::cast_possible_truncation)]
+        let expected = plan.boundary(k as u32);
+        assert_eq!(render.stamp, expected, "render {k}");
+        // The placement is exactly what the pose seam answers at that
+        // instant — recomputed here from the buffer, independently.
+        let independent = rover_hull().place_at(&poses, expected).unwrap();
+        assert_eq!(render.hull, independent, "render {k} is not `pose_at(t)`");
+    }
+
+    // Every sub-step volume differs from every other: the exclusion tracks
+    // the pose, it is not one box repeated.
+    let mut boxes: Vec<([u32; 3], [u32; 3])> = mask
+        .exclusions()
+        .iter()
+        .map(|e| {
+            (
+                e.volume.volume.min().map(f32::to_bits),
+                e.volume.volume.max().map(f32::to_bits),
+            )
+        })
+        .collect();
+    let total = boxes.len();
+    boxes.sort_unstable();
+    boxes.dedup();
+    println!(
+        "{} distinct volumes over {total} sub-steps; \
+         21 placements, each equal to `PoseBuffer::at` at its own boundary instant",
+        boxes.len()
+    );
+    assert_eq!(boxes.len(), total, "sub-step volumes must not repeat");
+
+    // Non-vacuity of the de-duplication instrument: it must collapse a
+    // list that really does repeat.
+    let mut repeated = vec![boxes[0], boxes[0], boxes[1]];
+    repeated.sort_unstable();
+    repeated.dedup();
+    assert_eq!(repeated.len(), 2, "dedup instrument does not deduplicate");
+}
+
+#[test]
+fn substep_count_follows_the_configured_length() {
+    let (_traj, poses) = analytic_sweep();
+    let hulls = [rover_hull()];
+    for (ms, expected) in [(50_i64, 4_u32), (10, 20), (5, 40), (2, 100)] {
+        let mut policy = MocapHull::new(
+            &hulls,
+            &poses,
+            params(ms, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+        );
+        let mask = policy.plan(ts(SWEEP_FROM_MS), ts(SWEEP_UNTIL_MS));
+        assert_eq!(mask.substeps(), expected, "max_substep = {ms} ms");
+        assert_eq!(mask.exclusions().len() as u32, expected);
+        assert!(!mask.clamped());
+    }
+    // The cap is honoured and reported.
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        HullPolicyParams::new(
+            Duration::from_millis(1),
+            8,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::SUPPRESS,
+        )
+        .unwrap(),
+    );
+    let mask = policy.plan(ts(SWEEP_FROM_MS), ts(SWEEP_UNTIL_MS));
+    assert_eq!(mask.substeps(), 8);
+    assert!(mask.clamped(), "hitting the cap must be reported");
+}
+
+#[test]
+fn the_seam_window_runs_from_the_previous_instant() {
+    let (_traj, poses) = analytic_sweep();
+    let hulls = [rover_hull()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(
+            SWEEP_SUBSTEP_MS,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::SUPPRESS,
+        ),
+    );
+    // First call: no earlier instant, so a single-instant window.
+    let first = policy.mask_detailed(&DynCtx::new(ts(0.0)));
+    assert_eq!(first.window(), (ts(0.0), ts(0.0)));
+    assert_eq!(first.substeps(), 1);
+    // Second call: the window closes the gap since the first, so the
+    // covered intervals are contiguous — no unmasked hole in time.
+    let second = policy.mask_detailed(&DynCtx::new(ts(50.0)));
+    assert_eq!(second.window(), (ts(0.0), ts(50.0)));
+    assert_eq!(second.substeps(), 5);
+    assert_eq!(second.exclusions().first().unwrap().volume.from, ts(0.0));
+    assert_eq!(second.exclusions().last().unwrap().volume.until, ts(50.0));
+    // The integration path sees the same count of volumes and nothing else.
+    let seam = DynamicsPolicy::mask(&mut policy, &DynCtx::new(ts(100.0)));
+    assert_eq!(seam.exclusions().len(), 5);
+    assert_eq!(policy.last_evaluated(), Some(ts(100.0)));
+}
+
+// Tracking gaps
+
+/// Buffer with a **tracking dropout**: two clusters 60 ms apart, which is
+/// wider than the 20 ms `max_extrapolation`. Cause 1 of `PoseError::Gap`.
+fn dropout_buffer() -> (CircleTrajectory, PoseBuffer) {
+    let traj = circle(OMEGA_RAD_S);
+    let mut poses = envelope_buffer();
+    for ms in [
+        0.0, 10.0, 20.0, 30.0, 40.0, 100.0, 110.0, 120.0, 130.0, 140.0,
+    ] {
+        let stamp = ts(ms);
+        poses.ingest(RigidBodySample {
+            body: ROVER,
+            stamp,
+            pose: traj.pose_at(stamp).unwrap(),
+            mean_marker_error: MEAN_MARKER_ERROR_M,
+        });
+    }
+    (traj, poses)
+}
+
+/// Buffer whose samples are all **10 ms apart** — inside
+/// `max_extrapolation`, so this is *not* a dropout — but whose observed
+/// motion falsifies the declared 5 m/s envelope with a 1 m jump. Cause 2 of
+/// `PoseError::Gap`.
+fn falsified_envelope_buffer() -> PoseBuffer {
+    let mut poses = envelope_buffer();
+    for (i, x) in [0.0_f64, 0.01, 1.01, 1.02].into_iter().enumerate() {
+        #[allow(clippy::cast_precision_loss)]
+        let stamp = ts(i as f64 * 10.0);
+        poses.ingest(RigidBodySample {
+            body: ROVER,
+            stamp,
+            pose: Pose::<Body, World>::from_parts(ROVER, (), [x, 0.0, 0.30], Rotation::identity()),
+            mean_marker_error: MEAN_MARKER_ERROR_M,
+        });
+    }
+    poses
+}
+
+#[test]
+fn both_documented_causes_of_gap_are_present_in_the_fixtures() {
+    // Cause 1 — separation wider than `max_extrapolation`.
+    let (_traj, poses) = dropout_buffer();
+    assert_eq!(poses.max_extrapolation(), Duration::from_millis(20));
+    for ms in [50.0, 60.0, 70.0, 80.0, 90.0] {
+        assert_eq!(
+            refusal(&poses, ts(ms)),
+            Some(PoseError::Gap),
+            "cause 1 at {ms} ms"
+        );
+    }
+    // …and the surrounding stretches DO answer, so the fixture is a
+    // dropout rather than an empty buffer.
+    assert!(poses.at(ROVER, ts(35.0)).is_ok());
+    assert!(poses.at(ROVER, ts(105.0)).is_ok());
+
+    // Cause 2 — samples close enough in time, motion outside the
+    // declaration.
+    let poses = falsified_envelope_buffer();
+    for pair in [(0.0, 10.0), (10.0, 20.0), (20.0, 30.0)] {
+        let sep = ts(pair.1) - ts(pair.0);
+        assert!(
+            sep <= poses.max_extrapolation(),
+            "cause 2 fixture must not also be a time dropout: {sep:?}"
+        );
+    }
+    assert_eq!(
+        refusal(&poses, ts(15.0)),
+        Some(PoseError::Gap),
+        "cause 2: chord 1.00 m over 10 ms = 100 m/s falsifies the declared 5 m/s"
+    );
+    // Non-vacuity: an exact sample instant is still answered, so the
+    // refusal above is about the bracket, not about the body.
+    assert!(poses.at(ROVER, ts(0.0)).is_ok());
+    println!(
+        "both documented causes of `PoseError::Gap` reproduced — \
+         (1) 60 ms dropout > 20 ms max_extrapolation, (2) 1.00 m chord in 10 ms vs a declared \
+         5 m/s, with all sample spacings <= max_extrapolation"
+    );
+}
+
+/// The coverage loss must be **reported**, not merely absent: the uncovered
+/// windows must name the body, carry the refusal's own reason, and tile the
+/// evaluated window exactly — one per sub-step, contiguous, `from` to
+/// `until`, no hole and no overlap. A policy that quietly emitted nothing
+/// at all fails the tiling; one that emitted a volume from any pose fails
+/// the first two assertions.
+fn assert_loss_is_reported(
+    mask: &HullMask,
+    from: Timestamp,
+    until: Timestamp,
+    substeps: u32,
+    reason: UncoveredReason,
+) {
+    assert_eq!(mask.substeps(), substeps);
+    assert!(
+        mask.exclusions().is_empty(),
+        "no volume may be emitted across a gap: {:?}",
+        mask.exclusions()
+    );
+    assert!(
+        mask.renders().is_empty(),
+        "no placement is possible across a gap: {} emitted",
+        mask.renders().len()
+    );
+    assert_eq!(
+        u32::try_from(mask.uncovered().len()).unwrap(),
+        substeps,
+        "every lost sub-step must be reported"
+    );
+    let mut cursor = from;
+    for w in mask.uncovered() {
+        assert_eq!(w.body, ROVER, "the loss must name the body");
+        assert_eq!(w.reason, reason);
+        assert_eq!(w.from, cursor, "uncovered windows must be contiguous");
+        assert!(w.until > w.from, "an uncovered window must span time");
+        cursor = w.until;
+    }
+    assert_eq!(
+        cursor, until,
+        "the reported loss must cover the whole window"
+    );
+}
+
+/// How many of `points` this mask attenuates at `t`, and how many it leaves
+/// at the exact arithmetic identity.
+fn probe(mask: &HullMask, points: &[[f32; 3]], t: Timestamp) -> (usize, usize) {
+    let (mut masked, mut neutral) = (0_usize, 0_usize);
+    for p in points {
+        if mask.weight_factor_q16(*p, t) == RESP_ONE {
+            for w in [0_u16, 1, 64, 4096, u16::MAX] {
+                assert_eq!(mask.attenuate(w, *p, t), w, "RESP_ONE must be the identity");
+            }
+            neutral += 1;
+        } else {
+            masked += 1;
+        }
+    }
+    (masked, neutral)
+}
+
+/// The centre of the closed-form hull at `t` — a point certainly inside the
+/// entity, the witness for what a mask does (or does not do) where the
+/// entity actually is.
+fn truth_centre(traj: &CircleTrajectory, t: Timestamp) -> [f32; 3] {
+    let (lo, hi) = truth_at(traj, t).bounds_f64();
+    #[allow(clippy::cast_possible_truncation)]
+    core::array::from_fn(|ax| ((lo[ax] + hi[ax]) * 0.5) as f32)
+}
+
+#[test]
+fn dropout_gap_removes_coverage() {
+    let (traj, poses) = dropout_buffer();
+    let hulls = [rover_hull()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(10, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+    );
+    let mask = policy.plan(ts(50.0), ts(90.0));
+    assert_loss_is_reported(&mask, ts(50.0), ts(90.0), 4, UncoveredReason::PoseGap);
+
+    // The RESIDUAL, measured rather than argued: the entity is still
+    // physically there, and this mask does nothing about it. The witnesses
+    // are the closed-form hull's own centre at each instant of the gap.
+    let gap_instants: Vec<Timestamp> = [50.0, 60.0, 70.0, 80.0, 90.0].map(ts).to_vec();
+    let witnesses: Vec<[f32; 3]> = gap_instants
+        .iter()
+        .map(|t| truth_centre(&traj, *t))
+        .collect();
+    let (mut masked, mut neutral) = (0_usize, 0_usize);
+    for (t, p) in gap_instants.iter().zip(&witnesses) {
+        let (m, n) = probe(&mask, core::slice::from_ref(p), *t);
+        masked += m;
+        neutral += n;
+    }
+    assert_eq!(masked, 0);
+    assert_eq!(neutral, gap_instants.len());
+
+    // Instrument non-vacuity, both directions.
+    //  (a) The same probe CAN see masking: over the tracked stretch the
+    //      same witness construction is fully suppressed at every instant.
+    let tracked = policy.plan(ts(0.0), ts(40.0));
+    assert_eq!(tracked.exclusions().len(), 4);
+    assert!(tracked.uncovered().is_empty());
+    let tracked_instants: Vec<Timestamp> = [0.0, 10.0, 20.0, 30.0, 40.0].map(ts).to_vec();
+    let (mut t_masked, mut t_neutral) = (0_usize, 0_usize);
+    for t in &tracked_instants {
+        let (m, n) = probe(&tracked, &[truth_centre(&traj, *t)], *t);
+        t_masked += m;
+        t_neutral += n;
+    }
+    assert_eq!(
+        t_masked,
+        tracked_instants.len(),
+        "the probe must be able to observe masking, or the gap result proves nothing"
+    );
+    assert_eq!(t_neutral, 0);
+    //  (b) The witnesses really move, so the mask is not being asked the
+    //      same question five times — and *how far* they move is the size
+    //      of the residual, so it is computed here rather than left to be
+    //      read off one axis of the printed triple below.
+    assert!(
+        witnesses[0] != witnesses[4],
+        "the entity must move across the gap: {witnesses:?}"
+    );
+    let delta: [f64; 3] =
+        core::array::from_fn(|ax| f64::from(witnesses[4][ax]) - f64::from(witnesses[0][ax]));
+    let residual_m = delta.iter().map(|d| d * d).sum::<f64>().sqrt();
+    // Closed form for the same 40 ms of this circular fixture: the arc
+    // length `R·ω·Δt`. The witnesses trace a chord of it, so the measured
+    // value is slightly the smaller of the two.
+    let closed_form_m = PATH_RADIUS_M * OMEGA_RAD_S * 0.040;
+    assert!(
+        residual_m <= closed_form_m && closed_form_m - residual_m < 1.0e-4,
+        "unmasked displacement {residual_m:.6} m must be the chord of the closed-form arc \
+         {closed_form_m:.6} m"
+    );
+    // …and it is an order of magnitude larger than the x-component of the
+    // same triple. Reading that one component off the printed triple gives
+    // ~3 mm; the two assertions below fail on that reading.
+    assert!(
+        residual_m > 0.030,
+        "the residual must be tens of millimetres, not millimetres: {residual_m}"
+    );
+    assert!(
+        residual_m > 10.0 * delta[0].abs(),
+        "the x-component alone is not the residual: {:e} vs {:e}",
+        delta[0].abs(),
+        residual_m
+    );
+
+    println!(
+        "4/4 sub-steps of [50, 90] ms reported \
+         `UncoveredReason::PoseGap`, tiling the window contiguously; 0 exclusion volumes, \
+         0 placements, 0 poses reused."
+    );
+    println!(
+        "  RESIDUAL, measured: at all {} instants of the gap the entity's own centre \
+         ({:.4}, {:.4}, {:.4}) -> ({:.4}, {:.4}, {:.4}) m gets weight factor exactly {RESP_ONE} \
+         and `attenuate(w) == w` for every w — {masked} masked, {neutral} neutral. The same \
+         probe over the tracked stretch: {t_masked} masked, {t_neutral} neutral. The gate reports under-exclusion; it does not remove the entity.",
+        gap_instants.len(),
+        witnesses[0][0],
+        witnesses[0][1],
+        witnesses[0][2],
+        witnesses[4][0],
+        witnesses[4][1],
+        witnesses[4][2],
+    );
+    println!(
+        "  RESIDUAL, size: over the 40 ms gap that centre moves {:.4} mm in a straight line \
+         (closed-form arc R*omega*dt = {:.4} mm; the witnesses trace its chord). Per axis the \
+         move is ({:.4}, {:.4}, {:.4}) mm — the displacement is the NORM of that triple, not \
+         any one of its components.",
+        residual_m * 1e3,
+        closed_form_m * 1e3,
+        delta[0] * 1e3,
+        delta[1] * 1e3,
+        delta[2] * 1e3,
+    );
+}
+
+/// The **mixed sub-step**: one boundary the buffer answers, the other it
+/// refuses. This is the first sub-step of every real dropout, and it is the
+/// branch class the removed gap-inflation arm lived in — so it is the one
+/// place where "build the volume from whichever boundary placed" or
+/// "substitute a stale render on refusal" would look plausible and be
+/// unsound. Every other gap fixture here refuses at *every* boundary and
+/// therefore cannot see it.
+///
+/// `plan(40, 60)` on the dropout fixture, 10 ms sub-steps: 40 ms is an
+/// ingested sample, 50 ms and 60 ms are inside the 60 ms dropout. So
+/// `[40, 50]` is `(Ok, Err)` — mixed — and `[50, 60]` is `(Err, Err)`.
+#[test]
+fn a_mixed_substep_emits_no_volume_and_reports_the_loss() {
+    let (traj, poses) = dropout_buffer();
+    let hulls = [rover_hull()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(10, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+    );
+
+    // The fixture really is mixed, asserted at the buffer before the policy
+    // is involved: one of this sub-step's two boundaries answers.
+    assert!(
+        poses.at(ROVER, ts(40.0)).is_ok(),
+        "the 40 ms boundary must answer, or this is not a mixed sub-step"
+    );
+    assert_eq!(refusal(&poses, ts(50.0)), Some(PoseError::Gap));
+    assert_eq!(refusal(&poses, ts(60.0)), Some(PoseError::Gap));
+
+    let mask = policy.plan(ts(40.0), ts(60.0));
+    assert_eq!(mask.substeps(), 2);
+
+    // Exactly one boundary placed, so exactly one render — and the mixed
+    // sub-step must not turn that single placement into a volume.
+    assert_eq!(
+        mask.renders().len(),
+        1,
+        "one boundary answered, so exactly one render: {} emitted",
+        mask.renders().len()
+    );
+    assert_eq!(mask.renders()[0].stamp, ts(40.0));
+    assert_eq!(mask.renders()[0].body, ROVER);
+    assert!(
+        mask.exclusions().is_empty(),
+        "no volume may be built from a sub-step one of whose boundaries the buffer refused: {:?}",
+        mask.exclusions()
+    );
+
+    // …and *both* sub-steps, the mixed one included, are reported lost,
+    // contiguously and with the refusal's own reason. A one-sided volume
+    // would take the first of these two away.
+    assert_eq!(
+        mask.uncovered().len(),
+        2,
+        "the mixed sub-step's loss must be reported too"
+    );
+    let mut cursor = ts(40.0);
+    for w in mask.uncovered() {
+        assert_eq!(w.body, ROVER, "the loss must name the body");
+        assert_eq!(w.reason, UncoveredReason::PoseGap);
+        assert_eq!(w.from, cursor, "uncovered windows must be contiguous");
+        assert!(w.until > w.from, "an uncovered window must span time");
+        cursor = w.until;
+    }
+    assert_eq!(cursor, ts(60.0), "the reported loss must cover [40, 60] ms");
+
+    // Nothing is masked inside the mixed sub-step, at the entity's own
+    // position included: one surviving render is not a cover.
+    let inside_mixed = ts(45.0);
+    let (masked, neutral) = probe(&mask, &[truth_centre(&traj, inside_mixed)], inside_mixed);
+    assert_eq!(masked, 0);
+    assert_eq!(neutral, 1);
+
+    // Instrument non-vacuity, same policy, same probe, one sub-step
+    // earlier — where both boundaries answer — a volume IS emitted and the
+    // same witness construction IS masked.
+    let covered = policy.plan(ts(30.0), ts(40.0));
+    assert_eq!(covered.exclusions().len(), 1);
+    assert_eq!(covered.renders().len(), 2);
+    assert!(covered.uncovered().is_empty());
+    let (c_masked, c_neutral) = probe(&covered, &[truth_centre(&traj, ts(35.0))], ts(35.0));
+    assert_eq!(
+        c_masked, 1,
+        "the probe must be able to observe masking, or the mixed result proves nothing"
+    );
+    assert_eq!(c_neutral, 0);
+
+    println!(
+        "plan([40, 60] ms) over the dropout fixture — \
+         (Ok, Err) then (Err, Err) — gives {} exclusions, {} uncovered windows and {} render; \
+         the answered 40 ms boundary produces a render and NOT a volume, and the mixed \
+         sub-step's coverage loss is reported like any other. Control at [30, 40] ms \
+         (both boundaries answered): {} exclusion, {} uncovered, {} renders, {c_masked} of 1 \
+         masked.",
+        mask.exclusions().len(),
+        mask.uncovered().len(),
+        mask.renders().len(),
+        covered.exclusions().len(),
+        covered.uncovered().len(),
+        covered.renders().len(),
+    );
+}
+
+#[test]
+fn envelope_falsification_gap_removes_coverage() {
+    let poses = falsified_envelope_buffer();
+    let hulls = [rover_hull()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(2, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+    );
+    let mask = policy.plan(ts(12.0), ts(18.0));
+    assert_loss_is_reported(&mask, ts(12.0), ts(18.0), 3, UncoveredReason::PoseGap);
+
+    // The RESIDUAL for this cause. There is no closed-form truth here: the
+    // declaration the buffer would interpolate under has been falsified,
+    // which is precisely why it refuses. So the witnesses are the two
+    // *answered* sample positions bracketing the gap — x = 0.01 m at 10 ms
+    // and x = 1.01 m at 20 ms, both at z = 0.30 m. Wherever the entity was
+    // during [12, 18] ms, this mask attenuates neither of them.
+    let witnesses = [[0.01_f32, 0.0, 0.30], [1.01_f32, 0.0, 0.30]];
+    let mut neutral = 0_usize;
+    for step in 0..=6 {
+        let t = ts(12.0 + f64::from(step));
+        let (m, n) = probe(&mask, &witnesses, t);
+        assert_eq!(m, 0, "nothing may be masked during the gap at {t:?}");
+        neutral += n;
+    }
+    assert_eq!(neutral, 7 * witnesses.len());
+
+    // Instrument non-vacuity, inside this same fixture: 0 ms is an exact
+    // sample, the buffer answers it, and the degenerate window there DOES
+    // produce an exclusion that masks the body's own centre.
+    let mut at_a_sample = MocapHull::new(
+        &hulls,
+        &poses,
+        params(2, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+    );
+    let tracked = at_a_sample.plan(ts(0.0), ts(0.0));
+    assert_eq!(tracked.exclusions().len(), 1);
+    assert!(tracked.uncovered().is_empty());
+    let (t_masked, t_neutral) = probe(&tracked, &[[0.0_f32, 0.0, 0.30]], ts(0.0));
+    assert_eq!(
+        t_masked, 1,
+        "the probe must be able to observe masking, or the gap result proves nothing"
+    );
+    assert_eq!(t_neutral, 0);
+
+    println!(
+        "3/3 sub-steps of [12, 18] ms reported \
+         `UncoveredReason::PoseGap` — a falsified motion envelope, not a time dropout — tiling \
+         the window contiguously; 0 exclusion volumes, 0 placements, 0 poses reused."
+    );
+    println!(
+        "  RESIDUAL, measured: over 7 instants x 2 bracketing sample positions ({neutral} \
+         probes) the weight factor is exactly {RESP_ONE} and `attenuate(w) == w`; the same \
+         probe at the answered 0 ms instant masks {t_masked} of 1. The gate reports under-exclusion; it does not remove the entity."
+    );
+}
+
+// The limit of the sub-step bound: a falsified bracket the seam is never
+// asked about
+
+/// The excursion the fixtures below make inside one sub-step, metres. 5 m
+/// across a 10 ms bracket is 500 m/s against a declared 5 m/s.
+const EXCURSION_M: f64 = 5.0;
+
+/// One sample of a body sitting at `[x, 0, 0.30]` with identity rotation.
+fn ingest_at(poses: &mut PoseBuffer, ms: f64, x: f64) {
+    poses.ingest(RigidBodySample {
+        body: ROVER,
+        stamp: ts(ms),
+        pose: Pose::<Body, World>::from_parts(ROVER, (), [x, 0.0, 0.30], Rotation::identity()),
+        mean_marker_error: MEAN_MARKER_ERROR_M,
+    });
+}
+
+/// A buffer over `[0, 20] ms` with a sample at 0 ms, at 20 ms and at every
+/// instant in `also` — all at the origin — plus one sample at
+/// `excursion_ms` displaced `x` metres along +x.
+///
+/// With `x = EXCURSION_M` the declared envelope is falsified in the two
+/// brackets adjacent to `excursion_ms` and nowhere else; with `x = 0.0` the
+/// body is stationary and the same instants are the **conformant twin**,
+/// sample for sample.
+fn interior_excursion_buffer(also: &[f64], excursion_ms: f64, x: f64) -> PoseBuffer {
+    let mut poses = envelope_buffer();
+    for ms in [0.0, 20.0].iter().chain(also.iter()) {
+        assert!(
+            (ms - excursion_ms).abs() > 1e-9,
+            "the excursion must not land on a sample this fixture places at the origin: {ms} ms"
+        );
+        ingest_at(&mut poses, *ms, 0.0);
+    }
+    ingest_at(&mut poses, excursion_ms, x);
+    poses
+}
+
+/// Samples at 0 / 10 / 20 ms on a straight line at `v` m/s from the origin —
+/// constant velocity, zero acceleration, so the declared envelope holds
+/// everywhere for `v` below it.
+fn straight_line_buffer(v: f64) -> PoseBuffer {
+    let mut poses = envelope_buffer();
+    for i in 0..3 {
+        let ms = 10.0 * f64::from(i);
+        ingest_at(&mut poses, ms, v * ms * 1e-3);
+    }
+    poses
+}
+
+/// The separation along +x between `v`'s upper face and the lower face of
+/// the box starting at `min`, metres. Positive means strictly disjoint: the
+/// box begins that far beyond where the volume ends.
+fn x_gap(v: &Aabb, min: [f64; 3]) -> f64 {
+    min[0] - f64::from(v.max()[0])
+}
+
+/// This is the construction that `HullRender::total_dilation_m`'s contract is
+/// written about, and it is *not* the emitted `ExclusionVolume`.
+fn render_union(mask: &HullMask, poses: &PoseBuffer) -> ([f64; 3], [f64; 3]) {
+    let mut lo = [f64::INFINITY; 3];
+    let mut hi = [f64::NEG_INFINITY; 3];
+    for r in mask.renders() {
+        let (dlo, dhi) = truth_hull().place_at(poses, r.stamp).unwrap().bounds_f64();
+        let d = r.total_dilation_m();
+        for ax in 0..3 {
+            lo[ax] = lo[ax].min(dlo[ax] - d);
+            hi[ax] = hi[ax].max(dhi[ax] + d);
+        }
+    }
+    (lo, hi)
+}
+
+/// The sub-step bound is a bound **only where the declared envelope holds
+/// across the whole sub-step**, and `HullMask::uncovered` being empty does
+/// not establish that.
+///
+/// `PoseBuffer::at` checks the declaration on a bracket a query
+/// *interpolates within* (and on the interval an extrapolation continues
+/// from);
+/// an exact-sample hit returns the stored sample with no check at all.
+/// Sub-step boundaries normally land on sample instants, so a bracket lying
+/// strictly inside a sub-step whose two boundaries are exact hits is
+/// examined by nothing — and the volume the policy then emits is not a
+/// bound, with nothing reported.
+///
+/// This test measures that, on an otherwise ordinary configuration: three
+/// samples 10 ms apart, one 20 ms sub-step, `GapPolicy::DropCoverage`,
+/// `SUPPRESS`. It pins **current, unsound behaviour**, deliberately: if the
+/// pose seam gains a way to ask "does the declaration hold over `[a, b]`?"
+/// and this policy uses it, this test is the one that must change, and the
+/// change is the fix.
+#[test]
+fn a_falsified_bracket_inside_a_substep_emits_an_unreported_volume() {
+    let poses = interior_excursion_buffer(&[], 10.0, EXCURSION_M);
+
+    // 1 · The seam answers all three sample instants — the 10 ms excursion
+    //     included — and refuses every interior instant it has to
+    //     interpolate for. The check the sub-step bound rests on runs on
+    //     the second kind of query and not on the first.
+    for ms in [0.0, 10.0, 20.0] {
+        let s = poses
+            .at(ROVER, ts(ms))
+            .unwrap_or_else(|e| panic!("sample instant {ms} ms must be answered: {e:?}"));
+        assert!(
+            !s.interpolated,
+            "sample instant {ms} ms must be an exact hit, or it is not the case under test"
+        );
+    }
+    for ms in [2.5, 5.0, 7.5, 12.5, 15.0, 17.5] {
+        assert_eq!(
+            refusal(&poses, ts(ms)),
+            Some(PoseError::Gap),
+            "an interpolated instant inside the falsified bracket must be refused: {ms} ms"
+        );
+    }
+    let observed_speed = EXCURSION_M / 0.010;
+    assert!(
+        observed_speed > 50.0 * ENVELOPE[0],
+        "the fixture must falsify the declaration by a wide margin: {observed_speed} m/s \
+         against {} m/s",
+        ENVELOPE[0]
+    );
+
+    // 2 · Both boundaries of the single sub-step are exact-sample hits, so
+    //     a volume IS emitted and nothing is reported lost.
+    let hulls = [rover_hull()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(20, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+    );
+    let mask = policy.plan(ts(0.0), ts(20.0));
+    assert_eq!(mask.substeps(), 1);
+    assert_eq!(mask.exclusions().len(), 1, "a volume is emitted");
+    assert_eq!(mask.renders().len(), 2, "both boundaries placed");
+    assert!(
+        mask.uncovered().is_empty(),
+        "measured: this loss is NOT reported through `uncovered`: {:?}",
+        mask.uncovered()
+    );
+
+    // 3 · How far the emitted volume misses by. The witness is the hull
+    //     placed at the buffer's **own answered 10 ms sample** — not an
+    //     unobservable truth: the seam returns `Ok` for that instant.
+    let volume = mask.exclusions()[0].volume.volume;
+    let inside = rover_hull()
+        .place_at(&poses, ts(10.0))
+        .expect("the buffer answers its own sample");
+    let (lo, hi) = inside.bounds_f64();
+    let gap_m = x_gap(&volume, lo);
+    assert!(
+        gap_m > 3.8,
+        "the entity's own answered sample must be metres outside the emitted volume: {gap_m:.6} m"
+    );
+    #[allow(clippy::cast_possible_truncation)]
+    let centre: [f32; 3] = core::array::from_fn(|ax| ((lo[ax] + hi[ax]) * 0.5) as f32);
+    assert!(
+        !volume.contains(centre),
+        "the entity's own centre must be outside the volume: {centre:?} in {volume:?}"
+    );
+    let (masked, neutral) = probe(&mask, &[centre], ts(10.0));
+    assert_eq!(masked, 0, "nothing masks the entity where it actually is");
+    assert_eq!(neutral, 1);
+
+    // 4 · …and that miss is the declared-envelope bridge falling short by
+    //     the excursion, not a fixture artefact: the union of the two
+    //     boundary placements is the placement at the origin, so the gap is
+    //     `excursion + lo_x(origin placement) − hi_x(origin placement) −
+    //     bridge`, with the bridge at its own closed form.
+    let at_origin = rover_hull().place_at(&poses, ts(0.0)).unwrap();
+    let (lo0, hi0) = at_origin.bounds_f64();
+    let max_reach = rover_parts()
+        .iter()
+        .map(HullPart::reach)
+        .fold(0.0_f64, f64::max);
+    let bridge_cf = (poses.max_speed() + poses.max_angular_rate() * max_reach) * 0.5 * 0.020;
+    assert!(
+        (mask.exclusions()[0].bridge_m - bridge_cf).abs() < 1e-15,
+        "bridge {} vs closed form {bridge_cf}",
+        mask.exclusions()[0].bridge_m
+    );
+    let predicted = (EXCURSION_M + lo0[0]) - hi0[0] - bridge_cf;
+    assert!(
+        (gap_m - predicted).abs() < 1e-6,
+        "the miss must be the excursion less the hull's own width and the declared-envelope \
+         bridge: {gap_m:.9} m measured vs {predicted:.9} m predicted"
+    );
+
+    // 4b · The same miss in the terms the scoped sentence is written in.
+    //      Both are built here so neither claim rests on
+    //      the other.
+
+    let (union_lo, union_hi) = render_union(&mask, &poses);
+    let (dlo10, dhi10) = truth_hull()
+        .place_at(&poses, ts(10.0))
+        .unwrap()
+        .bounds_f64();
+    let render_gap_m = dlo10[0] - union_hi[0];
+    assert!(
+        render_gap_m > 3.8,
+        "the declared hull at the answered 10 ms sample must be metres outside the union of \
+         every render dilated by its own `total_dilation_m()`: {render_gap_m:.6} m"
+    );
+    assert!(
+        mask.renders().len() == 2 && mask.uncovered().is_empty(),
+        "…with every render present and nothing reported missing"
+    );
+
+    // 5 · Instrument non-vacuity: the same policy, the same window, the
+    //     same three sample instants, with the declaration intact — the
+    //     interior instant IS inside the emitted volume and IS masked. The
+    //     result above is not the instrument failing to look.
+    let ok_poses = straight_line_buffer(2.0);
+    assert!(
+        ok_poses.at(ROVER, ts(5.0)).is_ok(),
+        "the control's interior must be answered, or it is not a control"
+    );
+    let mut ok_policy = MocapHull::new(
+        &hulls,
+        &ok_poses,
+        params(20, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+    );
+    let ok_mask = ok_policy.plan(ts(0.0), ts(20.0));
+    assert_eq!(ok_mask.exclusions().len(), 1);
+    assert!(ok_mask.uncovered().is_empty());
+    let ok_inside = rover_hull().place_at(&ok_poses, ts(10.0)).unwrap();
+    let (ok_lo, ok_hi) = ok_inside.bounds_f64();
+    let ok_pen = penetration(&ok_mask.exclusions()[0].volume.volume, ok_lo, ok_hi);
+    assert!(
+        ok_pen < 0.0,
+        "with the declaration intact the interior instant is contained: {ok_pen:.6} m"
+    );
+    #[allow(clippy::cast_possible_truncation)]
+    let ok_centre: [f32; 3] = core::array::from_fn(|ax| ((ok_lo[ax] + ok_hi[ax]) * 0.5) as f32);
+    let (ok_ulo, ok_uhi) = render_union(&ok_mask, &ok_poses);
+    let (ok_dlo, ok_dhi) = truth_hull()
+        .place_at(&ok_poses, ts(10.0))
+        .unwrap()
+        .bounds_f64();
+    let ok_render_pen = (0..3)
+        .map(|ax| (ok_ulo[ax] - ok_dlo[ax]).max(ok_dhi[ax] - ok_uhi[ax]))
+        .fold(f64::NEG_INFINITY, f64::max);
+    assert!(
+        ok_render_pen < 0.0,
+        "with the declaration intact the render union contains the interior instant: \
+         {ok_render_pen:.6} m"
+    );
+    let (c_masked, c_neutral) = probe(&ok_mask, &[ok_centre], ts(10.0));
+    assert_eq!(
+        c_masked, 1,
+        "the probe must be able to observe masking, or the result above proves nothing"
+    );
+    assert_eq!(c_neutral, 0);
+
+    // 6 · The same limit on this suite's **existing** cause-2 fixture, with
+    //     no new geometry at all. `falsified_envelope_buffer` puts a 1.00 m
+    //     step between its 10 ms and 20 ms samples; a single sub-step
+    //     `[10, 20] ms` has both of those as boundaries, so a volume is
+    //     emitted over an interval the seam refuses to answer *anywhere*
+    //     inside. Nothing is claimed here about where the entity was: the
+    //     three assertions below observe the refusals at 12, 15 and 18 ms,
+    //     and the three after them observe the volume covering that same
+    //     interval.
+    let cause2 = falsified_envelope_buffer();
+    for ms in [12.0, 15.0, 18.0] {
+        assert_eq!(
+            refusal(&cause2, ts(ms)),
+            Some(PoseError::Gap),
+            "every interior instant of [10, 20] ms must be refused: {ms} ms"
+        );
+    }
+    let mut c2_policy = MocapHull::new(
+        &hulls,
+        &cause2,
+        params(20, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+    );
+    let c2 = c2_policy.plan(ts(10.0), ts(20.0));
+    assert_eq!(c2.substeps(), 1);
+    assert_eq!(
+        c2.exclusions().len(),
+        1,
+        "measured: a volume is emitted over that interval"
+    );
+    assert_eq!(c2.renders().len(), 2);
+    assert!(
+        c2.uncovered().is_empty(),
+        "measured: and nothing is reported: {:?}",
+        c2.uncovered()
+    );
+    let c2_bridge = c2.exclusions()[0].bridge_m;
+
+    println!(
+        "  …and on this suite's own cause-2 fixture, with no new geometry: plan([10, 20] ms) \
+         gives {} exclusion, {} uncovered, {} renders and a bridge of {:.6} m, over a bracket \
+         whose every interior instant (12, 15, 18 ms) the seam refuses with `Gap`.",
+        c2.exclusions().len(),
+        c2.uncovered().len(),
+        c2.renders().len(),
+        c2_bridge,
+    );
+    println!(
+        "SECOND RESIDUAL (the sub-step bound's limit): samples at 0/10/20 ms, a {EXCURSION_M:.1} m \
+         excursion at 10 ms ({observed_speed:.0} m/s against a declared {:.1} m/s), one 20 ms \
+         sub-step. plan([0, 20] ms) gives {} exclusion, {} uncovered, {} renders — the two \
+         boundaries are exact-sample hits, which `PoseBuffer::at` answers without checking the \
+         declaration at all.",
+        ENVELOPE[0],
+        mask.exclusions().len(),
+        mask.uncovered().len(),
+        mask.renders().len(),
+    );
+    println!(
+        "  EXPOSURE, measured: the emitted volume spans x = [{:.4}, {:.4}] m; the hull at the \
+         buffer's own answered 10 ms sample spans x = [{:.4}, {:.4}] m — a gap of {gap_m:.4} m \
+         (closed form {predicted:.4} m: {EXCURSION_M:.1} m excursion, {:.4} m of hull, \
+         {:.4} m of bridge). {masked} of 1 masked at the entity's own centre; the conformant \
+         control at 2 m/s contains its interior instant by {:.4} m and masks {c_masked} of 1. \
+         `uncovered()` is EMPTY in both.",
+        f64::from(volume.min()[0]),
+        f64::from(volume.max()[0]),
+        lo[0],
+        hi[0],
+        hi0[0] - lo0[0],
+        bridge_cf,
+        -ok_pen,
+    );
+    println!(
+        "  EXPOSURE, under the exposure policy: the union of BOTH renders, each dilating \
+         the declared hull by its own `total_dilation_m()` = {:.6} m, spans x = [{:.4}, {:.4}] m; \
+         the declared hull at the answered 10 ms sample spans x = [{:.4}, {:.4}] m — a gap of \
+         {render_gap_m:.4} m. The same construction on the conformant control contains its \
+         interior instant by {:.4} m.",
+        mask.renders()[0].total_dilation_m(),
+        union_lo[0],
+        union_hi[0],
+        dlo10[0],
+        dhi10[0],
+        -ok_render_pen,
+    );
+}
+
+/// Why a probe of the pose seam cannot repair the bound above **inside this
+/// crate**, measured rather than argued.
+///
+/// `PoseBuffer`'s public surface is `at`, the four envelope accessors,
+/// `max_extrapolation` and `tracked_bodies`: there is no way to enumerate a
+/// body's samples, so a policy cannot know how many brackets a sub-step
+/// spans. The only thing it could do is query more instants. This test
+/// builds, for each of four fixed interior-probe sets, a **pair** of buffers
+/// with identical sample instants that answer every one of those instants —
+/// and both sub-step boundaries — with identical poses, while one of the two
+/// carries a 5 m excursion strictly between two of them. The policy emits
+/// the same volume for both, so no rule that is a function of those answers
+/// can tell them apart.
+///
+/// That is a statement about probe-based rules on these fixtures, and
+/// nothing more: it is not a claim that no construction exists.
+#[test]
+fn no_fixed_probe_of_the_pose_seam_sees_the_falsified_bracket() {
+    let hulls = [rover_hull()];
+    let mut rows: Vec<(u32, f64)> = Vec::new();
+
+    for k in [1_u32, 3, 7, 15] {
+        // `k` uniformly spaced interior probe instants, with a sample at
+        // every one of them; the excursion goes strictly between the first
+        // probe and 0 ms, so it is on no probe.
+        let probes: Vec<f64> = (1..=k)
+            .map(|j| 20.0 * f64::from(j) / f64::from(k + 1))
+            .collect();
+        let excursion_ms = 0.5 * probes[0];
+        let falsified = interior_excursion_buffer(&probes, excursion_ms, EXCURSION_M);
+        let twin = interior_excursion_buffer(&probes, excursion_ms, 0.0);
+
+        // Every instant a probing rule could read — the two boundaries and
+        // the k probes — is an ingested sample in both worlds, answered
+        // without interpolation, and the two worlds place the hull
+        // *identically* there.
+        let queried: Vec<f64> = [0.0, 20.0]
+            .into_iter()
+            .chain(probes.iter().copied())
+            .collect();
+        for ms in &queried {
+            let s = falsified
+                .at(ROVER, ts(*ms))
+                .unwrap_or_else(|e| panic!("{ms} ms must be answered: {e:?}"));
+            assert!(!s.interpolated, "{ms} ms must be an exact-sample hit");
+            let a = rover_hull().place_at(&falsified, ts(*ms)).unwrap();
+            let b = rover_hull().place_at(&twin, ts(*ms)).unwrap();
+            assert_eq!(
+                a.bounds_f64(),
+                b.bounds_f64(),
+                "the two worlds must be indistinguishable at {ms} ms, or this measures nothing"
+            );
+        }
+        // …and the buffer does know the difference, where it is asked a
+        // question it answers by interpolating.
+        assert_eq!(
+            refusal(&falsified, ts(0.5 * excursion_ms)),
+            Some(PoseError::Gap),
+            "the falsified bracket must still be refused where the seam interpolates"
+        );
+        assert!(twin.at(ROVER, ts(0.5 * excursion_ms)).is_ok());
+
+        // So the same volume is emitted in both worlds…
+        let mask_f = MocapHull::new(
+            &hulls,
+            &falsified,
+            params(20, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+        )
+        .plan(ts(0.0), ts(20.0));
+        let mask_t = MocapHull::new(
+            &hulls,
+            &twin,
+            params(20, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+        )
+        .plan(ts(0.0), ts(20.0));
+        assert_eq!(mask_f.exclusions().len(), 1);
+        assert_eq!(mask_t.exclusions().len(), 1);
+        assert!(mask_f.uncovered().is_empty());
+        let vol_f = mask_f.exclusions()[0].volume.volume;
+        let vol_t = mask_t.exclusions()[0].volume.volume;
+        assert_eq!(vol_f.min(), vol_t.min(), "k = {k}");
+        assert_eq!(vol_f.max(), vol_t.max(), "k = {k}");
+
+        // …and in one of them the entity's own answered sample is metres
+        // outside it.
+        let (lo, _hi) = rover_hull()
+            .place_at(&falsified, ts(excursion_ms))
+            .unwrap()
+            .bounds_f64();
+        let gap_m = x_gap(&vol_f, lo);
+        assert!(gap_m > 3.8, "k = {k}: gap {gap_m:.6} m");
+        rows.push((k, gap_m));
+    }
+
+    // The other proposed repair — having `at()` check the bracket(s)
+    // enclosing an exact-sample hit — is defeated by the same construction
+    // as soon as the sub-step spans more than a boundary's own
+    // neighbourhood. Samples every 2 ms from 0 to 20 ms with the excursion
+    // at 10 ms: `envelope_holds` for the bracket enclosing a boundary
+    // examines that bracket and the triples adjacent to it, and both of
+    // those are conformant here. The stand-in for that hypothetical check
+    // is an interpolating query strictly inside the enclosing bracket,
+    // which runs exactly it.
+    let dense: Vec<f64> = (1..10)
+        .map(|j| 2.0 * f64::from(j))
+        .filter(|ms| (ms - 10.0).abs() > 1e-9)
+        .collect();
+    let poses = interior_excursion_buffer(&dense, 10.0, EXCURSION_M);
+    for ms in [1.0, 19.0] {
+        assert!(
+            poses.at(ROVER, ts(ms)).is_ok(),
+            "the bracket enclosing a boundary is conformant at {ms} ms — so checking it on an \
+             exact-sample hit would answer `Ok` too"
+        );
+    }
+    for ms in [9.0, 11.0] {
+        assert_eq!(
+            refusal(&poses, ts(ms)),
+            Some(PoseError::Gap),
+            "the interior bracket is falsified and the seam says so — where it is asked"
+        );
+    }
+    let mask = MocapHull::new(
+        &hulls,
+        &poses,
+        params(20, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+    )
+    .plan(ts(0.0), ts(20.0));
+    assert_eq!(mask.exclusions().len(), 1);
+    assert!(mask.uncovered().is_empty());
+    let (lo, _hi) = rover_hull()
+        .place_at(&poses, ts(10.0))
+        .unwrap()
+        .bounds_f64();
+    let dense_gap = x_gap(&mask.exclusions()[0].volume.volume, lo);
+    assert!(dense_gap > 3.8, "{dense_gap:.6} m");
+
+    let summary: Vec<String> = rows
+        .iter()
+        .map(|(k, g)| format!("k={k}: {g:.4} m"))
+        .collect();
+    println!(
+        "SECOND RESIDUAL (why a probe is not a repair): for {} uniform interior-probe sets, every \
+         probe instant and both sub-step boundaries are exact-sample hits answered identically by \
+         the falsified buffer and by its stationary twin, and the two emitted volumes are \
+         bit-identical — while the entity's own answered sample sits outside by [{}]. A rule \
+         reading only those answers cannot separate the two worlds.",
+        rows.len(),
+        summary.join(", "),
+    );
+    println!(
+        "  …and checking the bracket that ENCLOSES an exact-sample hit does not repair it either: \
+         with samples every 2 ms and the excursion at 10 ms, the brackets enclosing both \
+         boundaries are conformant (1 ms and 19 ms answer `Ok`) while 9 ms and 11 ms refuse — \
+         and the emitted volume still misses the 10 ms sample by {dense_gap:.4} m with \
+         `uncovered()` empty. Only a question about the whole interval `[a, b]` closes it."
+    );
+}
+
+// a hull never becomes static terrain
+
+#[test]
+fn the_mask_can_only_reduce_a_weight() {
+    let (traj, poses) = analytic_sweep();
+    let hulls = [rover_hull()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(
+            SWEEP_SUBSTEP_MS,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::SUPPRESS,
+        ),
+    );
+    let mask = policy.plan(ts(SWEEP_FROM_MS), ts(SWEEP_UNTIL_MS));
+
+    let bounds = mask
+        .bounding_volume()
+        .expect("the sweep excludes something");
+    let mut inside = 0_usize;
+    let mut outside = 0_usize;
+    let mut total = 0_usize;
+    for ix in 0..12 {
+        for iy in 0..12 {
+            for iz in 0..5 {
+                let p = [
+                    lerp(bounds.min()[0], bounds.max()[0], ix, 12),
+                    lerp(bounds.min()[1], bounds.max()[1], iy, 12),
+                    lerp(bounds.min()[2], bounds.max()[2], iz, 5),
+                ];
+                for step in 0..21 {
+                    #[allow(clippy::cast_precision_loss)]
+                    let t = ts(SWEEP_FROM_MS + f64::from(step) * 10.0);
+                    let f = mask.weight_factor_q16(p, t);
+                    assert!(f <= RESP_ONE, "attenuation must never amplify: {f}");
+                    if f == RESP_ONE {
+                        outside += 1;
+                    } else {
+                        assert_eq!(f, 0, "SUPPRESS means exactly zero");
+                        inside += 1;
+                    }
+                    for w in [0_u16, 1, 7, 64, 1024, u16::MAX] {
+                        let attenuated = mask.attenuate(w, p, t);
+                        assert!(attenuated <= w);
+                        assert_eq!(
+                            attenuated,
+                            attenuate_weight(w, f),
+                            "same attenuate_weight result"
+                        );
+                        total += 1;
+                    }
+                }
+            }
+        }
+    }
+    println!(
+        "{total} (point, instant, weight) triples over the swept region — \
+         {inside} inside an active exclusion (factor 0), {outside} outside (factor {RESP_ONE}, the \
+         exact identity); no triple raised a weight"
+    );
+    // Non-vacuity: the grid must actually hit both sides, or "never
+    // amplifies" would hold on an empty set.
+    assert!(inside > 0, "the grid never entered an exclusion");
+    assert!(outside > 0, "the grid never left an exclusion");
+    let _ = traj;
+}
+
+#[test]
+fn the_maximal_effect_on_a_voxel_is_the_identity() {
+    // The strongest thing the policy can do to a static update is set its
+    // weight to zero, and `fuse_voxel` documents `w == 0` as a no-op. What
+    // is measured below is exactly that and no more: at `SUPPRESS` the
+    // policy's own factor makes the update bit-identical to `prev`, over
+    // the seven signed distances swept. It is not a claim that nothing
+    // else can add to the map — at `NO_ATTENUATION` this policy simply
+    // does not attenuate, and other evidence paths are untouched by it.
+    let prev = Voxel {
+        sdf: -4096,
+        weight: 64,
+        m2: 17,
+        rgb: [1, 2, 3],
+        sources: 0b0000_0101,
+    };
+    let mut identical = 0_usize;
+    let mut changed = 0_usize;
+    for d in [-32767_i16, -4096, -1, 0, 1, 4096, 32767] {
+        assert_eq!(fuse_voxel(prev, d, 0, 64, 0b0000_1000), prev);
+        identical += 1;
+        // Non-vacuity: the same call with the *unattenuated* weight does
+        // change the voxel, so the identity above is a property of the
+        // zero weight and not of these inputs.
+        if fuse_voxel(prev, d, 8, 64, 0b0000_1000) != prev {
+            changed += 1;
+        }
+    }
+    println!(
+        "{identical}/{identical} zero-weight updates left the voxel \
+         bit-identical; {changed}/{identical} of the same updates at weight 8 changed it"
+    );
+    assert_eq!(identical, 7);
+    assert_eq!(
+        changed, 7,
+        "the instrument must see a real change every time"
+    );
+}
+
+#[test]
+fn nothing_is_left_behind_after_the_entity_leaves() {
+    let (_traj, poses) = analytic_sweep();
+    let hulls = [rover_hull()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(
+            SWEEP_SUBSTEP_MS,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::SUPPRESS,
+        ),
+    );
+    let mask = policy.plan(ts(SWEEP_FROM_MS), ts(SWEEP_UNTIL_MS));
+    let bounds = mask.bounding_volume().unwrap();
+    let (_, until) = mask.window();
+
+    // Points that WERE suppressed while the entity was there.
+    let mut was_suppressed = 0_usize;
+    let mut after_neutral = 0_usize;
+    for ix in 0..24 {
+        for iy in 0..24 {
+            let p = [
+                lerp(bounds.min()[0], bounds.max()[0], ix, 24),
+                lerp(bounds.min()[1], bounds.max()[1], iy, 24),
+                0.30_f32,
+            ];
+            let mut hit = false;
+            for step in 0..=200 {
+                let t = ts(SWEEP_FROM_MS + f64::from(step));
+                if mask.weight_factor_q16(p, t) == 0 {
+                    hit = true;
+                    break;
+                }
+            }
+            if hit {
+                was_suppressed += 1;
+                // …and one nanosecond after the last interval closes, the
+                // very same point is back to the exact identity: not free,
+                // not occupied, not anything.
+                for after in [1_i64, 1_000_000, 60_000_000_000] {
+                    let t = Timestamp::from_nanos(until.as_nanos() + after);
+                    assert_eq!(mask.weight_factor_q16(p, t), RESP_ONE, "at +{after} ns");
+                    for w in [0_u16, 1, 64, 4096, u16::MAX] {
+                        assert_eq!(mask.attenuate(w, p, t), w, "identity at +{after} ns");
+                    }
+                    after_neutral += 1;
+                }
+            }
+        }
+    }
+    println!(
+        "No residue: {was_suppressed} swept-path points were fully suppressed while \
+         the entity occupied them; all of them return exactly RESP_ONE at +1 ns, +1 ms and +60 s \
+         past the mask's last interval ({after_neutral} checks)"
+    );
+    assert!(was_suppressed > 0, "the sweep suppressed nothing: vacuous");
+    assert_eq!(after_neutral, was_suppressed * 3);
+}
+
+#[test]
+fn the_mask_only_attenuation_stance_is_the_exact_identity() {
+    let (_traj, poses) = analytic_sweep();
+    let hulls = [rover_hull()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(
+            SWEEP_SUBSTEP_MS,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::NO_ATTENUATION,
+        ),
+    );
+    let mask = policy.plan(ts(SWEEP_FROM_MS), ts(SWEEP_UNTIL_MS));
+    let e = mask.exclusions().first().unwrap();
+    let centre = [
+        f32::midpoint(e.volume.volume.min()[0], e.volume.volume.max()[0]),
+        f32::midpoint(e.volume.volume.min()[1], e.volume.volume.max()[1]),
+        f32::midpoint(e.volume.volume.min()[2], e.volume.volume.max()[2]),
+    ];
+    assert!(
+        mask.occupied(centre, e.volume.from),
+        "fixture must be inside"
+    );
+    assert_eq!(mask.weight_factor_q16(centre, e.volume.from), RESP_ONE);
+    for w in [0_u16, 1, 7, 64, 819, 4096, u16::MAX] {
+        assert_eq!(mask.attenuate(w, centre, e.volume.from), w);
+    }
+    // An empty mask is neutral everywhere, by construction.
+    let empty = HullMask::empty();
+    assert_eq!(empty.weight_factor_q16([1e6, -1e6, 0.0], ts(0.0)), RESP_ONE);
+}
+
+#[test]
+fn render_geometry_carries_its_uncertainty_and_uses_max_inflation() {
+    // Fixture non-vacuity, read off the declaration alone: the largest
+    // part must be declared neither first nor last, or `max_inflation`
+    // cannot be told from `parts()[0].inflation()`.
+    let parts = rover_parts();
+    let reaches: Vec<f64> = parts.iter().map(HullPart::reach).collect();
+    let largest = (0..reaches.len())
+        .max_by(|i, j| reaches[*i].total_cmp(&reaches[*j]))
+        .unwrap();
+    assert_eq!(
+        largest, 1,
+        "largest part must be declared second: reaches {reaches:?}"
+    );
+    let names: Vec<&str> = parts.iter().map(HullPart::label).collect();
+    let mut sorted = names.clone();
+    sorted.sort_unstable();
+    assert_ne!(sorted, names, "declared order must not be alphabetical");
+    sorted.reverse();
+    assert_ne!(sorted, names, "…nor reverse-alphabetical");
+
+    let (_traj, poses) = analytic_sweep();
+    let hulls = [rover_hull()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(
+            SWEEP_SUBSTEP_MS,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::SUPPRESS,
+        ),
+    );
+    let mask = policy.plan(ts(SWEEP_FROM_MS), ts(SWEEP_UNTIL_MS));
+    // An INTERPOLATED boundary, where sigma_r is not at its floor: at an
+    // exact sample instant the rotational sigma is 1e-6 rad and every
+    // part's inflation agrees to 12 decimal places, which would leave the
+    // `max_inflation` fold and `parts()[0]` indistinguishable in practice.
+    let render = &mask.renders()[1];
+    assert!(
+        render.hull.sigma_r() > 1e-5,
+        "fixture must not sit on the sigma_r floor"
+    );
+
+    let first_part = render.hull.parts()[0].inflation();
+    let max = render.hull.max_inflation();
+    assert!(
+        (max - first_part).abs() > 1e-9,
+        "the fixture must separate `max_inflation` from `parts()[0]`: {max} vs {first_part}"
+    );
+    assert!((max - render.hull.parts()[1].inflation()).abs() < 1e-15);
+    assert!(
+        (render.total_dilation_m() - (max + render.extra_dilation_m)).abs() < 1e-15,
+        "total dilation must be the largest part's, plus the sweep bound"
+    );
+    // The uncertainty the render carries is the σ of its own instant.
+    let independent = rover_hull().place_at(&poses, render.stamp).unwrap();
+    assert_eq!(render.hull.sigma_t(), independent.sigma_t());
+    assert_eq!(render.hull.sigma_r(), independent.sigma_r());
+    assert!(render.hull.sigma_t() > 0.0 && render.hull.sigma_r() > 0.0);
+    // Provenance survives to the consumer: nothing here is a measurement
+    // of a physical rover.
+    assert!(
+        render
+            .hull
+            .parts()
+            .iter()
+            .any(|p| p.provenance().is_provisional())
+    );
+    println!(
+        "Render geometry: {} placements; render at {} ns carries \
+         sigma_t = {:.6} mm, sigma_r = {:.6} mrad; per-part inflation \
+         [{:.6}, {:.6}, {:.6}] mm -> max_inflation = {:.6} mm (parts()[0] = {:.6} mm); \
+         extra sweep dilation = {:.4} mm, total = {:.4} mm",
+        mask.renders().len(),
+        render.stamp.as_nanos(),
+        render.hull.sigma_t() * 1e3,
+        render.hull.sigma_r() * 1e3,
+        render.hull.parts()[0].inflation() * 1e3,
+        render.hull.parts()[1].inflation() * 1e3,
+        render.hull.parts()[2].inflation() * 1e3,
+        max * 1e3,
+        first_part * 1e3,
+        render.extra_dilation_m * 1e3,
+        render.total_dilation_m() * 1e3
+    );
+}
+
+// Determinism
+
+/// GOLDEN VALUE — the analytic sweep's canonical digest, hex. Produced by
+/// the run itself; do not edit it to make a changed implementation pass.
+///
+/// The serialized fields retain the same order; the coverage provenance field is omitted because it is not part of the encoding.
+///
+/// The encoding below lists its fields one by one (a bounded region: the
+/// body of `digest`).
+const PINNED_SWEEP_DIGEST: &str =
+    "18a5aae348efa2f3087827fca0a69640ef6afccae4af35a8c7195b1ca4a2c4a7";
+
+fn digest(mask: &HullMask) -> String {
+    let mut h = blake3::Hasher::new();
+    let (from, until) = mask.window();
+    h.update(&from.as_nanos().to_le_bytes());
+    h.update(&until.as_nanos().to_le_bytes());
+    h.update(&mask.substeps().to_le_bytes());
+    h.update(&[u8::from(mask.clamped())]);
+    h.update(&mask.occupied_weight_q16().to_le_bytes());
+    for e in mask.exclusions() {
+        h.update(&e.body.get().to_le_bytes());
+        for v in e.volume.volume.min() {
+            h.update(&v.to_bits().to_le_bytes());
+        }
+        for v in e.volume.volume.max() {
+            h.update(&v.to_bits().to_le_bytes());
+        }
+        h.update(&e.volume.from.as_nanos().to_le_bytes());
+        h.update(&e.volume.until.as_nanos().to_le_bytes());
+        h.update(&e.bridge_m.to_bits().to_le_bytes());
+        h.update(&e.max_inflation_m.to_bits().to_le_bytes());
+    }
+    for w in mask.uncovered() {
+        h.update(&w.body.get().to_le_bytes());
+        h.update(&w.from.as_nanos().to_le_bytes());
+        h.update(&w.until.as_nanos().to_le_bytes());
+        h.update(format!("{:?}", w.reason).as_bytes());
+    }
+    for r in mask.renders() {
+        h.update(&r.body.get().to_le_bytes());
+        h.update(&r.stamp.as_nanos().to_le_bytes());
+        h.update(&r.hull.sigma_t().to_bits().to_le_bytes());
+        h.update(&r.hull.sigma_r().to_bits().to_le_bytes());
+        h.update(&r.total_dilation_m().to_bits().to_le_bytes());
+        for part in r.hull.parts() {
+            for c in part.center() {
+                h.update(&c.to_bits().to_le_bytes());
+            }
+            h.update(&part.inflation().to_bits().to_le_bytes());
+        }
+    }
+    h.finalize().to_hex().to_string()
+}
+
+#[test]
+fn the_sweep_is_deterministic_and_pinned() {
+    let run = || {
+        let (_traj, poses) = analytic_sweep();
+        let hulls = [rover_hull()];
+        let mut policy = MocapHull::new(
+            &hulls,
+            &poses,
+            params(
+                SWEEP_SUBSTEP_MS,
+                GapPolicy::DropCoverage,
+                HullPolicyParams::SUPPRESS,
+            ),
+        );
+        digest(&policy.plan(ts(SWEEP_FROM_MS), ts(SWEEP_UNTIL_MS)))
+    };
+    let a = run();
+    let b = run();
+    println!("Determinism: analytic-sweep digest = {a}");
+    assert_eq!(a, b, "two runs of the same inputs must agree");
+    assert_eq!(
+        a, PINNED_SWEEP_DIGEST,
+        "the pinned dynamics digest changed. Update this pin only when the documented \
+         behavior changes; if it moves, the swept geometry moved."
+    );
+    // Non-vacuity of the digest instrument: a mask that differs must hash
+    // differently.
+    let (_traj, poses) = analytic_sweep();
+    let hulls = [rover_hull()];
+    let mut other = MocapHull::new(
+        &hulls,
+        &poses,
+        params(5, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+    );
+    let different = digest(&other.plan(ts(SWEEP_FROM_MS), ts(SWEEP_UNTIL_MS)));
+    assert_ne!(a, different, "the digest ignores the sub-step schedule");
+}
+
+// Seam conformance and parameter validation
+
+#[test]
+fn the_policy_satisfies_the_frozen_seam() {
+    fn assert_send<T: Send>() {}
+    assert_send::<MocapHull<'_>>();
+
+    let (_traj, poses) = analytic_sweep();
+    let hulls = [rover_hull()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(
+            SWEEP_SUBSTEP_MS,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::SUPPRESS,
+        ),
+    );
+    // Used through the trait object, exactly as a fusion pipeline would.
+    let dynamic: &mut dyn DynamicsPolicy = &mut policy;
+    let first = dynamic.mask(&DynCtx::new(ts(0.0)));
+    let second = dynamic.mask(&DynCtx::new(ts(100.0)));
+    assert_eq!(first.exclusions().len(), 1);
+    assert_eq!(second.exclusions().len(), 10);
+    // A policy with no hulls says so explicitly, and says nothing else.
+    let none: [Hull; 0] = [];
+    let mut quiet = MocapHull::new(
+        &none,
+        &poses,
+        params(
+            SWEEP_SUBSTEP_MS,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::SUPPRESS,
+        ),
+    );
+    let empty = quiet.mask(&DynCtx::new(ts(0.0)));
+    assert!(empty.exclusions().is_empty());
+}
+
+#[test]
+fn parameters_are_validated_not_defaulted() {
+    assert!(
+        HullPolicyParams::new(
+            Duration::ZERO,
+            8,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::SUPPRESS
+        )
+        .is_err()
+    );
+    assert!(
+        HullPolicyParams::new(
+            Duration::from_millis(1),
+            0,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::SUPPRESS
+        )
+        .is_err()
+    );
+    assert!(
+        HullPolicyParams::new(
+            Duration::from_millis(1),
+            8,
+            GapPolicy::DropCoverage,
+            RESP_ONE + 1
+        )
+        .is_err()
+    );
+    // …and the legal combination is accepted, so the three refusals above
+    // are about the values and not about the constructor.
+    let ok = HullPolicyParams::new(
+        Duration::from_millis(1),
+        8,
+        GapPolicy::DropCoverage,
+        HullPolicyParams::SUPPRESS,
+    );
+    assert!(ok.is_ok());
+    // The gap stance is a positional argument and neither it nor
+    // `HullPolicyParams` has a `Default`, so it is always written out at
+    // the call site.
+
+    assert_eq!(ok.unwrap().gap(), GapPolicy::DropCoverage);
+}
+
+#[test]
+fn an_unknown_body_is_reported_never_guessed() {
+    let poses = envelope_buffer();
+    let hulls = [rover_hull()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(10, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+    );
+    let mask = policy.plan(ts(0.0), ts(20.0));
+    assert!(mask.exclusions().is_empty());
+    assert_eq!(mask.uncovered().len(), 2);
+    for w in mask.uncovered() {
+        assert_eq!(w.reason, UncoveredReason::UnknownBody);
+    }
+    // The render union is EMPTY over a non-empty window — the measurement
+    // `HullRender::total_dilation_m`'s contract cites this test for the refusal half
+    // of its scope: where `uncovered()` speaks, the union claims nothing.
+    // (An empty `uncovered()` is *not* the converse guarantee — see
+    // `a_falsified_bracket_inside_a_substep_emits_an_unreported_volume`.)
+    assert!(
+        mask.renders().is_empty(),
+        "a body the buffer has never seen can produce no render: {} emitted",
+        mask.renders().len()
+    );
+    assert_eq!(mask.window(), (ts(0.0), ts(20.0)));
+    println!(
+        "Render contract: unknown body over a non-empty [0, 20] ms window — \
+         {} renders, {} exclusions, {} uncovered windows. An empty union of renders over a \
+         window that is not empty: where `uncovered()` speaks, the union claims nothing. The \
+         converse does not hold; see \
+         `a_falsified_bracket_inside_a_substep_emits_an_unreported_volume`.",
+        mask.renders().len(),
+        mask.exclusions().len(),
+        mask.uncovered().len()
+    );
+}
+
+fn lerp(lo: f32, hi: f32, i: u32, n: u32) -> f32 {
+    #[allow(clippy::cast_precision_loss)]
+    let frac = i as f32 / (n - 1) as f32;
+    lo + (hi - lo) * frac
+}

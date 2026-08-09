@@ -1,0 +1,450 @@
+//! [`MocapHull`] — the default [`DynamicsPolicy`] implementation for tracked bodies.
+
+use auga_core::hull::{Hull, HullError, PlacedHull};
+use auga_core::{
+    Aabb, Duration, DynCtx, DynamicsMask, DynamicsPolicy, ExclusionVolume, PoseBuffer, Timestamp,
+};
+
+use crate::response::RESP_ONE;
+
+use super::mask::{HullExclusion, HullMask, HullRender, UncoveredReason, UncoveredWindow};
+use super::substep::SubStepPlan;
+use super::{DynamicsError, narrow_down, narrow_up};
+
+/// What the policy does for a sub-step whose pose the buffer will not
+/// answer.
+///
+/// There is no `Default` here
+/// and none on [`HullPolicyParams`]; see that type's docs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GapPolicy {
+    /// **Remove coverage.** No volume for that body over that sub-step;
+    /// the window is reported in
+    /// [`HullMask::uncovered`](super::HullMask::uncovered) with the
+    /// refusal's own reason. No pose is reused, interpolated or invented.
+    ///
+    /// This limits the damage — geometry
+    /// *requiring* that body's pose is not fused at all — but does not
+    /// remove it for a sensor whose geometry does not require that pose.
+    /// The module docs name under-exclusion as the unrecoverable direction, and the
+    /// residual is **open**; nothing here closes it.
+    DropCoverage,
+}
+
+/// Validated parameters of [`MocapHull`].
+///
+/// The caller must choose and provide the under-exclusive gap policy explicitly.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HullPolicyParams {
+    max_substep: Duration,
+    max_substeps: u32,
+    gap: GapPolicy,
+    occupied_weight_q16: u32,
+}
+
+impl HullPolicyParams {
+    /// Full suppression of static evidence inside an occupied volume:
+    /// weight factor `0`.
+    ///
+    /// [`fuse_voxel`](crate::cpu::fuse_voxel) documents `w == 0` as a
+    /// no-op returning `prev`, so this is the strongest effect the policy
+    /// can have: the update does nothing at all.
+    pub const SUPPRESS: u32 = 0;
+
+    /// No attenuation: the mask still reports where the entity was, but an
+    /// observation landing inside it keeps its full weight
+    /// ([`RESP_ONE`](crate::response::RESP_ONE) is the exact identity).
+    ///
+    /// The mask-only stance, for a consumer that wants to make the
+    /// suppression decision itself.
+    pub const NO_ATTENUATION: u32 = RESP_ONE;
+
+    /// Parameters from their four components.
+    ///
+    /// # Errors
+    ///
+    /// [`DynamicsError::InvalidParams`] if `max_substep` is not strictly
+    /// positive, `max_substeps` is zero, or `occupied_weight_q16` exceeds
+    /// [`RESP_ONE`](crate::response::RESP_ONE) (attenuation never
+    /// amplifies).
+    pub fn new(
+        max_substep: Duration,
+        max_substeps: u32,
+        gap: GapPolicy,
+        occupied_weight_q16: u32,
+    ) -> Result<Self, DynamicsError> {
+        if max_substep.as_nanos() <= 0 {
+            return Err(DynamicsError::InvalidParams {
+                what: "max_substep must be > 0",
+                value: max_substep.as_nanos().to_string(),
+            });
+        }
+        if max_substeps == 0 {
+            return Err(DynamicsError::InvalidParams {
+                what: "max_substeps must be >= 1",
+                value: "0".to_string(),
+            });
+        }
+        if occupied_weight_q16 > RESP_ONE {
+            return Err(DynamicsError::InvalidParams {
+                what: "occupied_weight_q16 must be <= RESP_ONE (attenuation never amplifies)",
+                value: occupied_weight_q16.to_string(),
+            });
+        }
+        Ok(Self {
+            max_substep,
+            max_substeps,
+            gap,
+            occupied_weight_q16,
+        })
+    }
+
+    /// The longest sub-step the window is cut into.
+    #[must_use]
+    pub const fn max_substep(&self) -> Duration {
+        self.max_substep
+    }
+
+    /// The cap on how many sub-steps one evaluation produces — the bound
+    /// that keeps a mask's allocation and work proportional to a
+    /// configured constant rather than to the caller's window.
+    #[must_use]
+    pub const fn max_substeps(&self) -> u32 {
+        self.max_substeps
+    }
+
+    /// What happens when the pose seam refuses.
+    #[must_use]
+    pub const fn gap(&self) -> GapPolicy {
+        self.gap
+    }
+
+    /// The Q0.16 weight factor applied inside an occupied volume.
+    #[must_use]
+    pub const fn occupied_weight_q16(&self) -> u32 {
+        self.occupied_weight_q16
+    }
+}
+
+/// `MocapHull`: the dynamics policy that sweeps configured
+/// entity hulls through the pose buffer and reports time-indexed exclusion
+/// volumes.
+///
+/// Borrows its hull set and its [`PoseBuffer`]; owns only the last instant
+/// it was asked about. **No pose, sample or placement survives a call**: every placement is a fresh [`PoseBuffer::at`] query at
+/// the instant it is labelled with.
+///
+/// ```
+/// use auga_core::hull::{
+///     GeometryProvenance, Hull, HullPart, InflationPolicy, Primitive, SphereShape,
+/// };
+/// use auga_core::{
+///     Body, BodyId, Duration, DynCtx, DynamicsPolicy, Pose, PoseBuffer, PoseSource,
+///     RigidBodySample, Rotation, Timestamp, World,
+/// };
+/// use auga_fusion::dynamics::{GapPolicy, HullPolicyParams, MocapHull};
+///
+/// # fn main() -> Result<(), Box<dyn core::error::Error>> {
+/// let body = BodyId::new(1);
+/// let hull = Hull::new(
+///     body,
+///     "ball",
+///     vec![HullPart::new(
+///         "ball",
+///         Primitive::Sphere(SphereShape::new(0.10)?),
+///         [0.0; 3],
+///         Rotation::identity(),
+///         GeometryProvenance::Assumed,
+///     )?],
+///     InflationPolicy::new(0.0, 0.0, 1.0)?,
+/// )?;
+///
+/// // Two samples 10 ms apart, the body sliding along +x at 1 m/s.
+/// let mut poses = PoseBuffer::new();
+/// for (i, x) in [(0_i64, 0.0_f64), (1, 0.01)] {
+///     poses.ingest(RigidBodySample {
+///         body,
+///         stamp: Timestamp::from_nanos(i * 10_000_000),
+///         pose: Pose::<Body, World>::from_parts(body, (), [x, 0.0, 0.0], Rotation::identity()),
+///         mean_marker_error: 0.001,
+///     });
+/// }
+///
+/// let hulls = [hull];
+/// // `GapPolicy::DropCoverage` is the only available arm and it is
+/// // *under*-exclusive: across a `PoseError::Gap` this policy masks
+/// // nothing at all, while the entity is still physically there. The
+/// // conservative arm and cell-state validation are not provided. It is written out
+/// // here rather than defaulted.
+/// let params = HullPolicyParams::new(
+///     Duration::from_millis(2),
+///     64,
+///     GapPolicy::DropCoverage,
+///     HullPolicyParams::SUPPRESS,
+/// )?;
+/// let mut policy = MocapHull::new(&hulls, &poses, params);
+///
+/// // 0 → 10 ms in 2 ms sub-steps: five volumes, six placements.
+/// let mask = policy.plan(Timestamp::from_nanos(0), Timestamp::from_nanos(10_000_000));
+/// assert_eq!(mask.substeps(), 5);
+/// assert_eq!(mask.exclusions().len(), 5);
+/// assert_eq!(mask.renders().len(), 6);
+/// assert!(mask.uncovered().is_empty());
+///
+/// // Inside an occupied volume a static update is fully suppressed; the
+/// // instant after the window it is the exact identity again.
+/// let inside = [0.005_f32, 0.0, 0.0];
+/// assert_eq!(mask.attenuate(64, inside, Timestamp::from_nanos(5_000_000)), 0);
+/// assert_eq!(mask.attenuate(64, inside, Timestamp::from_nanos(20_000_000)), 64);
+///
+/// // The frozen seam sees the volumes and nothing else.
+/// let seam = DynamicsPolicy::mask(&mut policy, &DynCtx::new(Timestamp::from_nanos(10_000_000)));
+/// assert_eq!(seam.exclusions().len(), 1); // first call: one instant, one sub-step
+/// # Ok(())
+/// # }
+/// ```
+#[derive(Debug)]
+pub struct MocapHull<'a> {
+    hulls: &'a [Hull],
+    poses: &'a PoseBuffer,
+    params: HullPolicyParams,
+    last_evaluated: Option<Timestamp>,
+}
+
+impl<'a> MocapHull<'a> {
+    /// A policy over `hulls`, resolving poses from `poses`.
+    ///
+    /// Infallible: `params` is already validated, and a hull the buffer has
+    /// never heard of is a reported [`UncoveredWindow`], not a construction
+    /// error — the buffer legitimately fills up after the policy is built.
+    #[must_use]
+    pub fn new(hulls: &'a [Hull], poses: &'a PoseBuffer, params: HullPolicyParams) -> Self {
+        Self {
+            hulls,
+            poses,
+            params,
+            last_evaluated: None,
+        }
+    }
+
+    /// The parameters.
+    #[must_use]
+    pub const fn params(&self) -> &HullPolicyParams {
+        &self.params
+    }
+
+    /// The last instant [`mask`](DynamicsPolicy::mask) was called with —
+    /// the start of the next seam-driven window.
+    ///
+    /// Advanced by [`mask_detailed`](Self::mask_detailed) and
+    /// [`DynamicsPolicy::mask`] only. [`plan`](Self::plan) does **not**
+    /// advance it; see that method.
+    #[must_use]
+    pub const fn last_evaluated(&self) -> Option<Timestamp> {
+        self.last_evaluated
+    }
+
+    /// Evaluates the window `[from, until]` and returns the full report.
+    ///
+    /// A reversed window collapses to the single instant `until`
+    /// ([`SubStepPlan::new`]); the policy never invents backwards coverage.
+    /// Total — every refusal is reported, none is an error and none is a
+    /// guess.
+    ///
+    /// **This method does not advance
+    /// [`last_evaluated`](Self::last_evaluated)** — it evaluates exactly
+    /// the window it is given and moves no cursor. Only
+    /// [`mask_detailed`](Self::mask_detailed) and
+    /// [`DynamicsPolicy::mask`] advance it. A caller that mixes the two
+    /// APIs therefore gets a seam-driven window that re-covers time already
+    /// planned directly; pick one entry point per policy instance, or drive
+    /// `plan` alone.
+    pub fn plan(&mut self, from: Timestamp, until: Timestamp) -> HullMask {
+        let plan = SubStepPlan::new(
+            from,
+            until,
+            self.params.max_substep,
+            self.params.max_substeps,
+        );
+        let n = plan.count();
+
+        let mut exclusions = Vec::new();
+        let mut uncovered = Vec::new();
+        let mut renders = Vec::new();
+
+        let hulls = self.hulls;
+        let poses = self.poses;
+
+        // The declared envelope is the one assumption the sub-step sweep
+        // bound rests on — the same one `PoseBuffer`'s σ rests on.
+
+        let v_max = poses.max_speed();
+        let w_max = poses.max_angular_rate();
+
+        for hull in hulls {
+            let body = hull.body();
+            let max_reach = hull
+                .parts()
+                .iter()
+                .map(auga_core::hull::HullPart::reach)
+                .fold(0.0_f64, f64::max);
+            // Bound on the speed of any point of this hull, m/s.
+            let point_speed = v_max + w_max * max_reach;
+
+            // One placement per boundary — one `PoseBuffer::at` query each.
+            let placements: Vec<Result<PlacedHull, HullError>> = (0..=n)
+                .map(|k| hull.place_at(poses, plan.boundary(k)))
+                .collect();
+
+            for k in 0..n {
+                let (a, b) = plan.substep(k);
+                let pair = (&placements[k as usize], &placements[(k + 1) as usize]);
+                if let (Ok(pa), Ok(pb)) = pair {
+                    let bridge = point_speed * 0.5 * (b - a).as_secs_f64();
+                    let (min_a, max_a) = pa.bounds_f64();
+                    let (min_b, max_b) = pb.bounds_f64();
+                    let min = core::array::from_fn(|ax| min_a[ax].min(min_b[ax]) - bridge);
+                    let max = core::array::from_fn(|ax| max_a[ax].max(max_b[ax]) + bridge);
+                    match aabb_outward(min, max) {
+                        Some(volume) => exclusions.push(HullExclusion {
+                            body,
+                            volume: ExclusionVolume {
+                                volume,
+                                from: a,
+                                until: b,
+                            },
+                            bridge_m: bridge,
+                            max_inflation_m: pa.max_inflation().max(pb.max_inflation()),
+                        }),
+                        None => uncovered.push(UncoveredWindow {
+                            body,
+                            from: a,
+                            until: b,
+                            reason: UncoveredReason::Bounds,
+                        }),
+                    }
+                } else {
+                    // Whichever boundary refused: report *its* reason. The
+                    // `(Ok, Ok)` case is handled above, so the final arm is
+                    // dead — stated as a total fallback, never a panic.
+                    let reason = match pair {
+                        (Err(e), _) => UncoveredReason::of(e),
+                        (_, Err(e)) => UncoveredReason::of(e),
+                        (Ok(_), Ok(_)) => UncoveredReason::PoseOther,
+                    };
+                    match self.params.gap {
+                        // Coverage is removed and the window is
+                        // *reported*.
+                        GapPolicy::DropCoverage => uncovered.push(UncoveredWindow {
+                            body,
+                            from: a,
+                            until: b,
+                            reason,
+                        }),
+                    }
+                }
+            }
+
+            // Render geometry for every instant that *was* placed.
+            for (k, placement) in placements.into_iter().enumerate() {
+                if let Ok(hull_at) = placement {
+                    #[allow(clippy::cast_possible_truncation)]
+                    let k = k as u32;
+                    // The dilation a consumer must add on top of this
+                    // placement to cover the sub-steps it bounds: the
+                    // longest adjacent sub-step's bridge.
+                    let extra = boundary_bridge(&plan, k, point_speed);
+                    renders.push(HullRender {
+                        body,
+                        stamp: plan.boundary(k),
+                        hull: hull_at,
+                        extra_dilation_m: extra,
+                    });
+                }
+            }
+        }
+
+        HullMask::new(
+            &plan,
+            exclusions,
+            uncovered,
+            renders,
+            self.params.occupied_weight_q16,
+        )
+    }
+
+    /// [`plan`](Self::plan) driven by the seam context: the window runs
+    /// from the previous evaluated instant to `ctx.stamp`.
+    ///
+    /// The first call has no previous instant, so its window is the single
+    /// instant `ctx.stamp` — the policy never claims to have covered time
+    /// it was not asked about. A call with a stamp *earlier* than the last
+    /// one is likewise evaluated as that single instant and does not move
+    /// the cursor backwards (the integrator delivers observations in `(stamp, …)` order;
+    /// this is defence, not a supported mode).
+    pub fn mask_detailed(&mut self, ctx: &DynCtx) -> HullMask {
+        let from = match self.last_evaluated {
+            Some(prev) if prev <= ctx.stamp => prev,
+            _ => ctx.stamp,
+        };
+        let mask = self.plan(from, ctx.stamp);
+        self.last_evaluated = Some(match self.last_evaluated {
+            Some(prev) if prev > ctx.stamp => prev,
+            _ => ctx.stamp,
+        });
+        mask
+    }
+}
+
+impl DynamicsPolicy for MocapHull<'_> {
+    fn mask(&mut self, ctx: &DynCtx) -> DynamicsMask {
+        self.mask_detailed(ctx).to_dynamics_mask()
+    }
+}
+
+/// The extra dilation the placement at boundary `k` needs in order to
+/// cover the sub-steps adjacent to it: the longest neighbour's bridge.
+///
+/// The `h/2` in that bridge is the distance from an interior instant to its
+/// **nearer** boundary, *at the declared motion envelope*, so this value is
+/// only a covering dilation **with every boundary render present and over a
+/// sub-step the declaration holds across**: the union over `k` of
+/// `render(k)` dilated by `boundary_bridge(k)` contains the hull at every
+/// instant of each sub-step whose two boundaries were both placed **and
+/// over the whole of which the declared envelope holds**.
+///
+/// An empty [`HullMask::uncovered`] does **not** establish that second
+/// condition. A boundary the pose seam refuses yields no render at all, so
+/// over a window this mask reports with a pose reason the union has nothing
+/// to contribute and no coverage is claimed — but the seam checks the
+/// declaration only on a bracket a query interpolates within, never on an
+/// exact-sample hit, and sub-step boundaries normally land on sample
+/// instants. A sub-step spanning a falsified bracket between two answered
+/// boundaries therefore emits a volume that is **unsound and unreported**,
+/// and this union misses the same instant with it; the module docs size
+/// both (3.9498 m for the union, 3.8793 m for the emitted volume, on an
+/// ordinary configuration) and say what closing it would take. One render dilated by its own value covers
+/// only the half sub-step nearest it, not a whole sub-step.
+fn boundary_bridge(plan: &SubStepPlan, k: u32, point_speed: f64) -> f64 {
+    let n = plan.count();
+    let mut longest = 0.0_f64;
+    if k > 0 {
+        let (a, b) = plan.substep(k - 1);
+        longest = longest.max((b - a).as_secs_f64());
+    }
+    if k < n {
+        let (a, b) = plan.substep(k);
+        longest = longest.max((b - a).as_secs_f64());
+    }
+    point_speed * 0.5 * longest
+}
+
+/// An [`Aabb`] from `f64` bounds, each face rounded **outward** into `f32`.
+///
+/// `None` when the box is not representable — refused, never clipped.
+fn aabb_outward(min: [f64; 3], max: [f64; 3]) -> Option<Aabb> {
+    let lo: [f32; 3] = core::array::from_fn(|ax| narrow_down(min[ax]));
+    let hi: [f32; 3] = core::array::from_fn(|ax| narrow_up(max[ax]));
+    Aabb::new(lo, hi).ok()
+}
