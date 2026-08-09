@@ -41,6 +41,68 @@
 //! `NoCrossing` otherwise) — never a plausible height. Inpainting, if it
 //! ever exists, is a separate labelled view.
 //!
+//! The honesty above is not only a property of this extraction. The three
+//! cell shapes are enforced by [`DemCell`]'s own
+//! definition, and the snippets below are the check a reader can run.
+//! `rustdoc` verifies only that a `compile_fail` snippet *fails*, never
+//! that it failed for the annotated reason, so the compiling snippet comes
+//! first and pins the other two: it is the same program **minus** the line
+//! that reads data out of an arm which has none, and it names every type
+//! the failing snippets use.
+//!
+//! ```
+//! use auga_core::{DemCell, NonEmptySourceMask, PositiveFinite, SurfaceEstimate,
+//!                 UnobservedReason};
+//!
+//! let cell = DemCell::Unobserved { reason: UnobservedReason::NeverObserved };
+//! // Reading an estimate requires matching the measured arms; the
+//! // unobserved arm binds a reason and nothing else.
+//! match cell {
+//!     DemCell::Observed { estimate, age } | DemCell::Stale { estimate, age } => {
+//!         let _ = (estimate.height, estimate.sigma.get(), estimate.sources.bits(), age);
+//!     }
+//!     DemCell::Unobserved { reason } => assert_eq!(reason, UnobservedReason::NeverObserved),
+//! }
+//! assert!(cell.estimate().is_none() && cell.age().is_none());
+//! // σ and provenance carry their honesty in their own types, and both
+//! // refuse the dishonest value rather than encoding it.
+//! assert!(PositiveFinite::<f32>::new(0.0).is_err(), "σ = 0 is not representable");
+//! assert!(PositiveFinite::<f32>::new(f32::NAN).is_err(), "σ = NaN is not representable");
+//! assert!(NonEmptySourceMask::new(0).is_none(), "empty provenance is not representable");
+//! let _ = SurfaceEstimate {
+//!     height: 1.0,
+//!     sigma: PositiveFinite::new(0.01).unwrap(),
+//!     sources: NonEmptySourceMask::new(0b1).unwrap(),
+//! };
+//! ```
+//!
+//! An `Unobserved` cell has no height to read — the field does not exist:
+//!
+//! ```compile_fail,E0026
+//! use auga_core::DemCell;
+//!
+//! fn height(cell: DemCell) -> f32 {
+//!     match cell {
+//!         DemCell::Unobserved { estimate, .. } => estimate.height,
+//!         _ => 0.0,
+//!     }
+//! }
+//! ```
+//!
+//! …and a measured estimate cannot be built with a bare, unvalidated σ:
+//!
+//! ```compile_fail,E0308
+//! use auga_core::{NonEmptySourceMask, SurfaceEstimate};
+//!
+//! fn estimate() -> SurfaceEstimate {
+//!     SurfaceEstimate {
+//!         height: 1.0,
+//!         sigma: 0.0,
+//!         sources: NonEmptySourceMask::new(0b1).unwrap(),
+//!     }
+//! }
+//! ```
+//!
 //! # The five-term σ composition
 //!
 //! ```text

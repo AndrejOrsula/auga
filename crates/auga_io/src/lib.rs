@@ -1,6 +1,9 @@
 //! Cameras, decode, NatNet adapter, pose buffer, clock and record/replay
 //! for `auga`.
 
+//! Nothing in this crate has placed a message on a wire,
+//! and no test here claims a consumer received anything.
+
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
@@ -8,6 +11,9 @@ pub mod clock;
 pub mod command;
 mod fnv;
 pub mod mocap;
+/// ROS 2 views of terrain and tracking health.
+#[cfg(feature = "ros")]
+pub mod ros;
 pub mod session;
 pub mod synthetic;
 

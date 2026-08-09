@@ -6,6 +6,9 @@ edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
+[features]
+ros = []
+
 [dependencies]
 auga_core = { path = "../auga_core", version = "0.1.0" }
 blake3 = { workspace = true }
@@ -14,3 +17,4 @@ thiserror = { workspace = true }
 
 [dev-dependencies]
 auga_bench = { path = "../auga_bench" }
+auga_fusion = { path = "../auga_fusion", version = "0.1.0" }

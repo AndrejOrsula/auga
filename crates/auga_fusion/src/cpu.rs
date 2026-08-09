@@ -4,6 +4,67 @@
 //! Plain sequential Rust throughout — no SIMD
 //! intrinsics, no rayon, no `cubecl-cpu`, no atomics, no wall-clock.
 //!
+//! **Masked integration.** [`CpuIntegrator::integrate_masked`] takes a
+//! dynamics mask and applies it **before** the static update — see
+//! "Dynamic exclusion" below.
+//!
+//! # Dynamic exclusion — where a tracked entity is stopped
+//!
+//! *Dynamic entities never enter the static
+//! map*, so the exclusion cannot be a filter over a fused result: by then
+//! the entity is already in the map, its weight is already averaged in, and
+//! the fixed-point law has no inverse. This module therefore applies a
+//! [`HullMask`] at the **only two places
+//! evidence can enter**, both strictly upstream of
+//! [`fuse_voxel_response`]:
+//!
+//! 1. **Element acceptance, in the mark phase.** Every evidence element
+//!    carries one *measured location* — the surface point of an
+//!    `OrientedSurfacePoints` sample, the back-projected pixel hit of a
+//!    `DepthMap` pixel, the far end of a `FreeSpaceRays` segment. An
+//!    element whose measured location the mask fully suppresses at
+//!    `obs.stamp` (weight factor `0`) is refused **before it marks a
+//!    block**: it allocates nothing, contributes no `d` to any voxel, and
+//!    is counted in [`IntegrateStats::excluded_elements`]. The consequence
+//!    a test can check is stronger than "the voxel was not written": for an
+//!    observation whose every element is refused, no block is allocated and
+//!    the map-state hash is byte-identical before and after the call.
+//! 2. **Voxel weight, before the per-voxel rule.** A candidate voxel whose
+//!    **centre** lies inside an exclusion active at `obs.stamp` has its
+//!    block-gated weight multiplied by
+//!    [`HullMask::weight_factor_q16`](crate::dynamics::HullMask::weight_factor_q16)
+//!    through the same [`apply_factor_q16`]
+//!    primitive `r(age)` and contradiction decay use. A factor reducing the
+//!    weight to `0` skips the voxel entirely (counted in
+//!    [`IntegrateStats::suppressed_voxels`]) — the update is not run with
+//!    `w = 0`, it is not run at all.
+//!
+//! Both rules read only `(element or voxel centre, obs.stamp, mask)` — no
+//! clock, no `HashMap`, no RNG. Element acceptance is one shared
+//! function (`element_admitted`) used by *both* the mark and the update
+//! pass, exactly as `valid_depth` is, so the two passes' acceptance can
+//! never diverge.
+//!
+//! **What the mask does to the map, exactly.** Both rules only ever
+//! *remove* input. The factor is `≤ RESP_ONE` by
+//! [`HullPolicyParams::new`](crate::dynamics::HullPolicyParams::new)'s own
+//! validation and `apply_factor_q16` is monotone in it, so the masked
+//! weight at every voxel is `≤` the unmasked one and an element the mask
+//! refuses contributes nothing at all. Neither rule writes a signed
+//! distance, a source bit or a block record; exclusion is not free-space
+//! evidence and is not fused as anything. An excluded region receives
+//! **no** update, which is not the same as receiving a positive one.
+//!
+//! That is the configured deployment claim, stated here rather
+//! than silently overridden; [`HullPolicyParams::SUPPRESS`](crate::dynamics::HullPolicyParams::SUPPRESS)
+//! is the stance under which "entities never enter the static map" holds.
+//!
+//! **What this does not fix.** The mask is only as good as the policy that
+//! produced it. In that case, the mask's factor at the entity's
+//! true location is [`RESP_ONE`](crate::response::RESP_ONE), so this gate
+//! admits the entity's own returns and they fuse as terrain. That is
+//! measured, not argued, in `tests/exclusion.rs`.
+//!
 //! # The fusion update, exactly (fixed-point spec)
 //!
 //! Per accepted voxel update with stored state `(sdf, W, m2, sources)` and
@@ -228,8 +289,10 @@ use auga_core::{
 };
 
 use crate::alloc::BlockAllocator;
+use crate::dynamics::HullMask;
 use crate::response::{
-    ResponseError, ResponseParams, attenuate_weight, decay_weight, derive_w_max, recency_q16,
+    ResponseError, ResponseParams, apply_factor_q16, attenuate_weight, decay_weight, derive_w_max,
+    recency_q16,
 };
 
 /// One normalised band-unit-squared of `m2` in stored `u16` units (Q8.8).
@@ -417,6 +480,18 @@ pub struct IntegrateStats {
     /// (inside the horizon but fully faded) — skipped and counted, never
     /// silent.
     pub faded_out_blocks: usize,
+    /// Counted once per element in the mark pass — a refused element marks
+    /// no block and reaches no voxel.
+    ///
+    /// Zero whenever the mask is empty, so a non-zero value is positive
+    /// evidence that the gate fired rather than that it was present.
+    pub excluded_elements: usize,
+    /// Counted over candidate voxels of allocated marked blocks — *not*
+    /// over updates that would otherwise have happened: a voxel inside an
+    /// active exclusion is counted even if no element's per-voxel rule
+    /// would have accepted it. It is a measure of masked volume, not of
+    /// prevented writes.
+    pub suppressed_voxels: u64,
 }
 
 /// A failure to integrate an observation.
@@ -633,6 +708,40 @@ impl CpuIntegrator {
         map: &mut Map,
         obs: &GeometryObs,
     ) -> Result<IntegrateStats, IntegrateError> {
+        self.integrate_masked(map, obs, &HullMask::empty())
+    }
+
+    /// `mask` is the dynamics policy's report for a window containing
+    /// `obs.stamp` — for [`MocapHull`](crate::dynamics::MocapHull), the
+    /// value of [`plan`](crate::dynamics::MocapHull::plan) over that window.
+    /// Its exclusions are time-indexed, so a mask whose intervals do not
+    /// cover `obs.stamp` excludes nothing however close in space its volumes
+    /// are; that is the mask's contract
+    /// ([`HullMask::weight_factor_q16`](crate::dynamics::HullMask::weight_factor_q16)),
+    /// not a special case here.
+    ///
+    /// [`HullMask::empty`](crate::dynamics::HullMask::empty) is the explicit
+    /// "this deployment runs no dynamics policy" argument (the `None`
+    /// policy) and makes this call bit-identical to
+    /// [`integrate`](Self::integrate) — which is defined as exactly that
+    /// call.
+    ///
+    /// The mask is taken as a `HullMask` rather than the frozen
+    /// [`DynamicsMask`](auga_core::DynamicsMask) because the frozen currency
+    /// carries volumes only: it has no attenuation strength, so consuming it
+    /// here would mean *assuming* a suppression the policy states elsewhere.
+    /// A second policy family must implement the same seam.
+    ///
+    /// # Errors
+    ///
+    /// Exactly [`integrate`](Self::integrate)'s. Masking adds no failure
+    /// mode: a refused element is counted, never an error.
+    pub fn integrate_masked(
+        &mut self,
+        map: &mut Map,
+        obs: &GeometryObs,
+        mask: &HullMask,
+    ) -> Result<IntegrateStats, IntegrateError> {
         let Some(bit) = source_bit(obs.provider) else {
             return Err(IntegrateError::ProviderUnrepresentable {
                 provider: obs.provider,
@@ -645,7 +754,7 @@ impl CpuIntegrator {
                 intrinsics,
                 view,
                 ..
-            } => self.integrate_depth(map, obs, depth, intrinsics, view, bit, &mut stats)?,
+            } => self.integrate_depth(map, obs, depth, intrinsics, view, bit, mask, &mut stats)?,
             GeometryEvidence::OrientedSurfacePoints {
                 xyz,
                 normals,
@@ -653,7 +762,7 @@ impl CpuIntegrator {
                 ..
             } => {
                 require_world_frame(frame)?;
-                self.integrate_points(map, obs, xyz, normals, bit, &mut stats)?;
+                self.integrate_points(map, obs, xyz, normals, bit, mask, &mut stats)?;
             }
             GeometryEvidence::Normals { .. } => {
                 return Err(IntegrateError::UnsupportedEvidence {
@@ -663,7 +772,7 @@ impl CpuIntegrator {
             }
             GeometryEvidence::FreeSpaceRays { rays, frame, .. } => {
                 require_world_frame(frame)?;
-                self.integrate_rays(map, obs, rays, bit, &mut stats)?;
+                self.integrate_rays(map, obs, rays, bit, mask, &mut stats)?;
             }
         }
         Ok(stats)
@@ -730,6 +839,7 @@ impl CpuIntegrator {
         intrinsics: &Intrinsics,
         view: &Pose<Sensor, World>,
         bit: u8,
+        mask: &HullMask,
         stats: &mut IntegrateStats,
     ) -> Result<(), IntegrateError> {
         let width = intrinsics.width() as usize;
@@ -746,6 +856,7 @@ impl CpuIntegrator {
         }
         let trunc = f64::from(map.truncation_distance());
         let pixels = depth.as_slice();
+        let gating = mask_is_gating(mask);
 
         // ---- Mark phase: pixel-frustum-slab AABBs, pixel index order.
         for v in 0..height {
@@ -755,6 +866,16 @@ impl CpuIntegrator {
                     stats.skipped_invalid += 1;
                     continue;
                 };
+                if gating
+                    && !element_admitted(
+                        mask,
+                        depth_hit_world(intrinsics, view, u, v, d_pix),
+                        obs.stamp,
+                    )
+                {
+                    stats.excluded_elements += 1;
+                    continue;
+                }
                 // 8 slab corners: 4 pixel corners × 2 band depths (z
                 // clamped at the apex — the slab is convex, so its corner
                 // AABB contains every centre the projective rule accepts).
@@ -802,6 +923,9 @@ impl CpuIntegrator {
                     continue; // unreachable: linear < 512 by loop bound
                 };
                 let c = voxel_center(id, vi, voxel_size);
+                let Some(w) = masked_weight(gating, mask, c, obs.stamp, w, stats) else {
+                    continue;
+                };
                 let s = world_to_sensor.transform_point([
                     f64::from(c[0]),
                     f64::from(c[1]),
@@ -817,10 +941,22 @@ impl CpuIntegrator {
                 }
                 #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
                 // floor of a value already range-checked into [0, width/height)
-                let idx = (v_f.floor() as usize) * width + (u_f.floor() as usize);
+                let (u_px, v_px) = (u_f.floor() as usize, v_f.floor() as usize);
+                let idx = v_px * width + u_px;
                 let Some(d_pix) = valid_depth(pixels, &obs.validity, idx) else {
                     continue; // invalid pixel: untouched (counted at mark)
                 };
+                // The same element test the mark pass applied — one shared
+                // function, so acceptance cannot diverge (counted at mark).
+                if gating
+                    && !element_admitted(
+                        mask,
+                        depth_hit_world(intrinsics, view, u_px, v_px, d_pix),
+                        obs.stamp,
+                    )
+                {
+                    continue;
+                }
                 let d = d_pix - s[2]; // projective z-difference, metres
                 if d < -trunc {
                     continue; // occluded side: always untouched
@@ -844,6 +980,7 @@ impl CpuIntegrator {
 
     /// OrientedSurfacePoints integration — influence-ball rule (module
     /// docs, "OrientedSurfacePoints").
+    #[allow(clippy::too_many_arguments)] // spec clarity over bundling
     fn integrate_points(
         &mut self,
         map: &mut Map,
@@ -851,6 +988,7 @@ impl CpuIntegrator {
         xyz: &Buf<[f32; 3]>,
         normals: &Buf<[f32; 3]>,
         bit: u8,
+        mask: &HullMask,
         stats: &mut IntegrateStats,
     ) -> Result<(), IntegrateError> {
         if xyz.len() != normals.len() {
@@ -866,6 +1004,7 @@ impl CpuIntegrator {
         let trunc = f64::from(map.truncation_distance());
         let points = xyz.as_slice();
         let norms = normals.as_slice();
+        let gating = mask_is_gating(mask);
 
         // ---- Mark phase: influence-ball AABBs, point index order.
         for i in 0..points.len() {
@@ -877,7 +1016,11 @@ impl CpuIntegrator {
                 stats.skipped_invalid += 1;
                 continue;
             };
-            let _ = n; // orientation is used in the update rule only
+            let _ = n;
+            if gating && !element_admitted(mask, points[i], obs.stamp) {
+                stats.excluded_elements += 1;
+                continue;
+            }
             let lo = [p[0] - trunc, p[1] - trunc, p[2] - trunc];
             let hi = [p[0] + trunc, p[1] + trunc, p[2] + trunc];
             if !self.mark_aabb(map, lo, hi) {
@@ -900,8 +1043,11 @@ impl CpuIntegrator {
                 let Some(vi) = VoxelIndex::from_linear(linear) else {
                     continue; // unreachable: linear < 512 by loop bound
                 };
-                let c = voxel_center(id, vi, voxel_size);
-                let c = [f64::from(c[0]), f64::from(c[1]), f64::from(c[2])];
+                let c32 = voxel_center(id, vi, voxel_size);
+                let Some(w) = masked_weight(gating, mask, c32, obs.stamp, w, stats) else {
+                    continue;
+                };
+                let c = [f64::from(c32[0]), f64::from(c32[1]), f64::from(c32[2])];
                 for i in 0..points.len() {
                     if obs.validity.get(i) != Some(true) {
                         continue;
@@ -909,6 +1055,10 @@ impl CpuIntegrator {
                     let (Some(p), Some(n)) = (finite3(points[i]), finite3(norms[i])) else {
                         continue;
                     };
+                    // The mark pass's element test, shared (counted there).
+                    if gating && !element_admitted(mask, points[i], obs.stamp) {
+                        continue;
+                    }
                     let rel = [c[0] - p[0], c[1] - p[1], c[2] - p[2]];
                     let dist_sq = rel[0] * rel[0] + rel[1] * rel[1] + rel[2] * rel[2];
                     if dist_sq > trunc * trunc {
@@ -939,6 +1089,7 @@ impl CpuIntegrator {
         obs: &GeometryObs,
         rays: &Buf<RaySegment>,
         bit: u8,
+        mask: &HullMask,
         stats: &mut IntegrateStats,
     ) -> Result<(), IntegrateError> {
         if obs.validity.len() != rays.len() {
@@ -950,6 +1101,7 @@ impl CpuIntegrator {
         let voxel_size = map.voxel_size();
         let half_voxel = f64::from(voxel_size) / 2.0;
         let segments = rays.as_slice();
+        let gating = mask_is_gating(mask);
 
         // ---- Mark phase: band sub-segment AABBs inflated by half a
         // voxel, ray index order.
@@ -962,6 +1114,10 @@ impl CpuIntegrator {
                 stats.skipped_degenerate += 1;
                 continue;
             };
+            if gating && !element_admitted(mask, segment.end(), obs.stamp) {
+                stats.excluded_elements += 1;
+                continue;
+            }
             // Band-only at the far end or the whole observed-free
             // segment when carving — module docs, "FreeSpaceRays".
             let s_near = if self.response.carve {
@@ -1008,8 +1164,11 @@ impl CpuIntegrator {
                 let Some(vi) = VoxelIndex::from_linear(linear) else {
                     continue; // unreachable: linear < 512 by loop bound
                 };
-                let c = voxel_center(id, vi, voxel_size);
-                let c = [f64::from(c[0]), f64::from(c[1]), f64::from(c[2])];
+                let c32 = voxel_center(id, vi, voxel_size);
+                let Some(w) = masked_weight(gating, mask, c32, obs.stamp, w, stats) else {
+                    continue;
+                };
+                let c = [f64::from(c32[0]), f64::from(c32[1]), f64::from(c32[2])];
                 for (i, segment) in segments.iter().enumerate() {
                     if obs.validity.get(i) != Some(true) {
                         continue;
@@ -1017,6 +1176,10 @@ impl CpuIntegrator {
                     let Some((o, dir, len)) = ray_geometry(segment) else {
                         continue;
                     };
+                    // The mark pass's element test, shared (counted there).
+                    if gating && !element_admitted(mask, segment.end(), obs.stamp) {
+                        continue;
+                    }
                     let rel = [c[0] - o[0], c[1] - o[1], c[2] - o[2]];
                     let s = rel[0] * dir[0] + rel[1] * dir[1] + rel[2] * dir[2];
                     let s_near = if carve { 0.0 } else { (len - trunc).max(0.0) };
@@ -1122,6 +1285,84 @@ fn valid_depth(pixels: &[f32], validity: &ValidityMask, idx: usize) -> Option<f6
     }
     let d = f64::from(*pixels.get(idx)?);
     (d.is_finite() && d > 0.0).then_some(d)
+}
+
+/// The world-frame point a `DepthMap` pixel measured: the pixel **centre**
+/// ray at the measured range, through the evidence's own view pose.
+///
+/// The half-pixel offset is deliberate. The per-voxel projective rule maps
+/// a voxel centre to the pixel `(⌊u_f⌋, ⌊v_f⌋)`, so the location a pixel
+/// speaks about is the centre of that pixel's cone, not its corner; using
+/// `(u, v)` would bias every hit by half a pixel toward the image origin.
+fn depth_hit_world(
+    intrinsics: &Intrinsics,
+    view: &Pose<Sensor, World>,
+    u: usize,
+    v: usize,
+    depth: f64,
+) -> [f32; 3] {
+    #[allow(clippy::cast_precision_loss)] // pixel indices are < 2^24 in practice
+    let (uf, vf) = (u as f64 + 0.5, v as f64 + 0.5);
+    let x = (uf - intrinsics.cx()) / intrinsics.fx() * depth;
+    let y = (vf - intrinsics.cy()) / intrinsics.fy() * depth;
+    let p = view.transform_point([x, y, depth]);
+    #[allow(clippy::cast_possible_truncation)] // the gate is an f32 containment test
+    [p[0] as f32, p[1] as f32, p[2] as f32]
+}
+
+/// Whether `mask` can change any outcome at all: it holds at least one
+/// exclusion volume.
+///
+/// [`HullMask::occupied`](crate::dynamics::HullMask::occupied) is `any()`
+/// over the exclusion list, so a mask with none answers `false` at every
+/// point and instant — its weight factor is
+/// [`RESP_ONE`](crate::response::RESP_ONE) everywhere and
+/// `apply_factor_q16(w, RESP_ONE) == w` exactly. Hoisting that one test out
+/// of the per-element and per-voxel loops therefore changes no result; it
+/// keeps the no-dynamics-policy path (and the tier-1 goldens that run on
+/// it) from paying for a back-projection and a fixed-point multiply per
+/// pixel and per voxel to reach an identity.
+///
+/// **The short-circuit is not "no suppression configured".** A mask can
+/// carry [`HullPolicyParams::SUPPRESS`](crate::dynamics::HullPolicyParams::SUPPRESS)
+/// and *no* volumes — that is exactly what `GapPolicy::DropCoverage` emits
+/// over a refused window — and such a mask must, and does, admit
+/// everything. `tests/exclusion.rs`'s
+/// `the_gate_admits_the_entity_over_a_reported_gap_window` is that case.
+fn mask_is_gating(mask: &HullMask) -> bool {
+    !mask.exclusions().is_empty()
+}
+
+/// Whether an element is refused: exactly when the mask's Q0.16 weight factor at
+/// `(p, stamp)` is
+/// `0` — full suppression, the strength
+/// [`HullPolicyParams::SUPPRESS`](crate::dynamics::HullPolicyParams::SUPPRESS)
+/// configures.
+///
+/// Called from **both** the mark and the update pass of every evidence kind
+/// — the same discipline `valid_depth` follows, so the two passes'
+/// acceptance cannot diverge.
+fn element_admitted(mask: &HullMask, p: [f32; 3], stamp: Timestamp) -> bool {
+    mask.weight_factor_q16(p, stamp) != 0
+}
+
+fn masked_weight(
+    gating: bool,
+    mask: &HullMask,
+    centre: [f32; 3],
+    stamp: Timestamp,
+    w: u16,
+    stats: &mut IntegrateStats,
+) -> Option<u16> {
+    if !gating {
+        return Some(w); // see `gating` in the module docs
+    }
+    let w_eff = apply_factor_q16(w, mask.weight_factor_q16(centre, stamp));
+    if w_eff == 0 {
+        stats.suppressed_voxels += 1;
+        return None;
+    }
+    Some(w_eff)
 }
 
 /// All-finite check returning the point as `f64`.
