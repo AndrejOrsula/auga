@@ -43,12 +43,17 @@
 //!
 //! The honesty above is not only a property of this extraction. The three
 //! cell shapes are enforced by [`DemCell`]'s own
-//! definition, and the snippets below are the check a reader can run.
-//! `rustdoc` verifies only that a `compile_fail` snippet *fails*, never
-//! that it failed for the annotated reason, so the compiling snippet comes
-//! first and pins the other two: it is the same program **minus** the line
-//! that reads data out of an arm which has none, and it names every type
-//! the failing snippets use.
+//! definition, and the snippets below are the check a reader can run. On
+//! the channel this workspace builds on (`rust-toolchain.toml` says
+//! `channel = "stable"`), `rustdoc` verifies only that a `compile_fail`
+//! snippet *fails*, never that it failed for the annotated reason; the code
+//! check exists but is nightly-gated, so it runs only under nightly or
+//! `RUSTC_BOOTSTRAP=1` — and even there it asks only whether the annotated
+//! code is *among* the errors emitted. So the
+//! compiling snippet comes first and pins the other two under either
+//! behaviour: it is the same program **minus** the line that reads data out
+//! of an arm which has none, and it names every type the failing snippets
+//! use.
 //!
 //! ```
 //! use auga_core::{DemCell, NonEmptySourceMask, PositiveFinite, SurfaceEstimate,

@@ -12,4 +12,9 @@ path = "src/main.rs"
 
 [dependencies]
 auga_core = { path = "../auga_core", version = "0.1.0" }
+auga_io = { path = "../auga_io", version = "0.1.0" }
 clap = { workspace = true }
+nalgebra = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+toml = { workspace = true }

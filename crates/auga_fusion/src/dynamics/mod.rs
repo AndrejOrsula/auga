@@ -30,10 +30,14 @@
 //! # A hull is not terrain
 //!
 //! There is no conversion from anything in this module into geometry
-//! evidence — it does not compile. `rustdoc` checks only that a
-//! `compile_fail` snippet *fails*, never that it failed for the annotated
-//! reason, so the two snippets below are pinned by this one: it is the
-//! same program **minus the conversion line**, and it compiles and runs.
+//! evidence — it does not compile. On the channel this workspace builds on
+//! (`rust-toolchain.toml` says `channel = "stable"`), `rustdoc` checks only
+//! that a `compile_fail` snippet *fails*, never that it failed for the
+//! annotated reason; the code check exists but is nightly-gated, so it runs
+//! only under nightly or `RUSTC_BOOTSTRAP=1` — and even there it asks only
+//! whether the annotated code is *among* the errors emitted. The two snippets below are therefore pinned by this one, which
+//! holds under either behaviour: it is the same program **minus the
+//! conversion line**, and it compiles and runs.
 //! (Same construction as
 //! [`PlacedHull`](auga_core::hull::PlacedHull)'s, for the same reason.)
 //!
