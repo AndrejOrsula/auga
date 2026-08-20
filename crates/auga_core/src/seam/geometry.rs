@@ -289,6 +289,19 @@ pub struct GeometryObs {
 }
 
 /// What a provider is: inputs, licence, σ model, cost.
+///
+/// **Two of the four are absent**: there is no field for a declared σ
+/// model and none for a cost class.
+///
+/// The gap matters: a provider that cannot estimate its uncertainty should
+/// declare a conservative prior in its manifest and say so, which makes
+/// this type the place that declaration lives —
+/// [`GeometryObs`] repeats it above — and there is nowhere here to put
+/// one. The gap is load-bearing rather than hypothetical: the seam's only
+/// implementor, `auga_bench::analytic::AnalyticDepthProvider`, holds a
+/// real `SigmaModel` in a private field and cannot state it through this
+/// type, so a consumer reading a manifest learns nothing about the σ of
+/// the evidence it is about to receive.
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct ProviderManifest {
@@ -310,6 +323,12 @@ impl ProviderManifest {
 }
 
 /// Which observations a provider wants, and at what cadence.
+///
+/// **Stub, and still one.** The demand vocabulary is two fields: which
+/// sources, and at what cadence. Regions, change gating and batching
+/// windows have no expression here, and the seam's only implementor —
+/// `auga_bench::analytic::AnalyticDepthProvider` — states a bare
+/// `Demand::new(vec![source], None)`.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Demand {

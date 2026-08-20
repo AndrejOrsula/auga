@@ -29,12 +29,6 @@
 //!   `rms_m < 0.0`, so `-0.0` is admitted; it squares to zero and so cannot
 //!   affect the σ_gt this residual feeds.
 //!
-//!   One of those messages misreports its own reason: a non-finite
-//!   `rotation_spread` is refused, correctly, but the text reads
-//!   `rotation spread inf is below the 0.02 degeneracy floor`, which is not
-//!   what happened — `inf` is not below the floor, it is not a number the
-//!   floor applies to. The refusal is right and the wording is wrong.
-//!
 //! ## What loading does **not** verify
 //!
 //! The bullet above enumerates every check there is, so read it as
@@ -74,6 +68,7 @@
 use std::path::Path;
 
 use auga_core::BodyId;
+pub use auga_core::ground_truth::SessionIdentity;
 use auga_io::session::SessionReplayer;
 use serde::{Deserialize, Serialize};
 
@@ -117,41 +112,33 @@ pub struct ArtifactFit {
     pub sample_count: usize,
 }
 
-/// The identity of a recorded `AUGASES` session: the two hashes its header
-/// carries plus the stream hash of its canonical event encoding. All three
-/// as 64-char lowercase hex.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct SessionIdentity {
-    /// The session's recorded config hash (BLAKE3 of its config text).
-    pub config_hash: String,
-    /// The session's recorded calibration hash.
-    pub calibration_hash: String,
-    /// BLAKE3 over the canonical encoding of the session's event stream —
-    /// the container's own identity.
-    pub stream_hash: String,
-}
-
-impl SessionIdentity {
-    /// The identity of an opened session.
-    ///
-    /// # Errors
-    ///
-    /// [`ArtifactError::SessionEncode`] if an event cannot be re-encoded
-    /// for the stream hash (implies a container this format version cannot
-    /// express — not reachable for a session the replayer itself opened).
-    pub fn of(replayer: &SessionReplayer) -> Result<Self, ArtifactError> {
-        let stream = auga_io::session::stream_hash(replayer.events()).map_err(|e| {
-            ArtifactError::SessionEncode {
-                message: e.to_string(),
-            }
-        })?;
-        Ok(Self {
-            config_hash: replayer.config_hash().to_hex(),
-            calibration_hash: replayer.calibration_hash().to_hex(),
-            stream_hash: stream.to_hex(),
-        })
-    }
+/// The identity of an opened session.
+///
+/// A free function rather than `SessionIdentity::of`, because
+/// [`SessionIdentity`] is defined in
+/// [`auga_core::ground_truth`](auga_core::ground_truth::SessionIdentity) —
+/// the ground-truth artifact's header records the same identity, and one
+/// on-disk shape must not have two definitions — and an inherent `impl` may
+/// only be written in the crate that owns the type. The *constructor* has to
+/// stay here: deriving the stream hash needs `auga_io`, which `auga_core`
+/// deliberately cannot reach.
+///
+/// # Errors
+///
+/// [`ArtifactError::SessionEncode`] if an event cannot be re-encoded
+/// for the stream hash (implies a container this format version cannot
+/// express — not reachable for a session the replayer itself opened).
+pub fn session_identity(replayer: &SessionReplayer) -> Result<SessionIdentity, ArtifactError> {
+    let stream = auga_io::session::stream_hash(replayer.events()).map_err(|e| {
+        ArtifactError::SessionEncode {
+            message: e.to_string(),
+        }
+    })?;
+    Ok(SessionIdentity {
+        config_hash: replayer.config_hash().to_hex(),
+        calibration_hash: replayer.calibration_hash().to_hex(),
+        stream_hash: stream.to_hex(),
+    })
 }
 
 /// Why a pivot artifact could not be built, written, or loaded. Every
@@ -262,7 +249,7 @@ impl PivotArtifact {
                 rotation_spread: fit.rotation_spread,
                 sample_count: fit.sample_count,
             },
-            session: SessionIdentity::of(replayer)?,
+            session: session_identity(replayer)?,
         })
     }
 
@@ -325,7 +312,16 @@ impl PivotArtifact {
                 ),
             });
         }
-        if !(fit.rotation_spread.is_finite() && fit.rotation_spread >= MIN_ROTATION_SPREAD) {
+        if !fit.rotation_spread.is_finite() {
+            return Err(ArtifactError::InvariantViolated {
+                path: path_str,
+                reason: format!(
+                    "rotation spread {} is not a finite number",
+                    fit.rotation_spread
+                ),
+            });
+        }
+        if fit.rotation_spread < MIN_ROTATION_SPREAD {
             return Err(ArtifactError::InvariantViolated {
                 path: path_str,
                 reason: format!(
@@ -547,6 +543,26 @@ mod tests {
                 "pivot_world_m = [1.5, -2.25, nan]",
                 "non-finite component",
             ),
+            (
+                "tip_offset_m = [0.1234, -0.0567, 0.21]",
+                "tip_offset_m = [inf, -0.0567, 0.21]",
+                "non-finite component",
+            ),
+            (
+                "tip_offset_m = [0.1234, -0.0567, 0.21]",
+                "tip_offset_m = [0.1234, nan, 0.21]",
+                "non-finite component",
+            ),
+            (
+                "pivot_world_m = [1.5, -2.25, 0.8]",
+                "pivot_world_m = [nan, -2.25, 0.8]",
+                "non-finite component",
+            ),
+            (
+                "pivot_world_m = [1.5, -2.25, 0.8]",
+                "pivot_world_m = [1.5, -inf, 0.8]",
+                "non-finite component",
+            ),
         ];
         for (from, to, expected) in cases {
             let tampered = text.replace(from, to);
@@ -561,6 +577,51 @@ mod tests {
             );
             assert!(err.to_string().contains(expected), "{to}: {err}");
         }
+    }
+
+    /// The rotation-spread refusal reports which of its two
+    /// reasons fired. A non-finite spread is not "below the floor" — the
+    /// floor does not apply to it — and used to render that text anyway.
+    ///
+    /// What this would fail on: a single combined `!(is_finite() && >= …)`
+    /// arm, which renders `rotation spread inf is below the 0.02 degeneracy
+    /// floor` and so fails the first row's `is not a finite number`
+    /// assertion while still refusing the value. The finite-but-degenerate
+    /// row is the NULL control: it must keep the floor wording, so the fix
+    /// cannot be "delete the floor message".
+    #[test]
+    fn the_rotation_spread_refusal_names_which_reason_fired() {
+        let bytes = session_bytes(20);
+        let replayer = SessionReplayer::open(&bytes).unwrap();
+        let text = PivotArtifact::from_accepted(&accepted_fit(), BodyId::new(WAND), &replayer)
+            .unwrap()
+            .to_toml()
+            .unwrap();
+        for (value, expected, forbidden) in [
+            ("inf", "is not a finite number", "degeneracy floor"),
+            ("-inf", "is not a finite number", "degeneracy floor"),
+            ("nan", "is not a finite number", "degeneracy floor"),
+            ("0.001", "degeneracy floor", "is not a finite number"),
+            ("0.0199", "degeneracy floor", "is not a finite number"),
+        ] {
+            let tampered = text.replace(
+                "rotation_spread = 0.42",
+                &format!("rotation_spread = {value}"),
+            );
+            assert!(tampered != text, "replacement did not apply for {value}");
+            let err = PivotArtifact::parse(&tampered, Path::new("bad.toml")).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                matches!(err, ArtifactError::InvariantViolated { .. }),
+                "{value}: {err:?}"
+            );
+            assert!(message.contains(expected), "{value}: {message}");
+            assert!(!message.contains(forbidden), "{value}: {message}");
+        }
+        // NULL control: the floor value itself is accepted, so these rows
+        // are the value being refused and not the tampering.
+        let at_floor = text.replace("rotation_spread = 0.42", "rotation_spread = 0.02");
+        assert!(PivotArtifact::parse(&at_floor, Path::new("ok.toml")).is_ok());
     }
 
     /// A truncated or unknown-keyed artifact is a named parse error, never

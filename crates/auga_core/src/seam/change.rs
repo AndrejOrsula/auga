@@ -9,6 +9,16 @@ use crate::seam::ingest::Observation;
 /// vision-motion dynamics policy and sharpen the staleness rule, but it
 /// must never by itself write geometry. There is no `Default`; the
 /// safe degraded answer is stated explicitly as [`ChangeMask::All`].
+/// `#[non_exhaustive]`: image-space regions may join the world-space ones
+/// without breaking downstream matches.
+///
+/// **Stub:** only the world-space variants exist today, and the first
+/// implementor did not change that. `auga_fusion::change::RefDiffChangeDetector`
+/// computes image-space regions and reports them in its **own**
+/// `ChangeReport` diagnostics rather than through this enum, so a consumer
+/// holding only a `ChangeMask` still sees world boxes or [`All`](Self::All).
+/// The marker stays because the enum really is missing that arm, not
+/// because a schedule is pending.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ChangeMask {

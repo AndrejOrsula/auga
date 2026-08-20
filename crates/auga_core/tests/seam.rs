@@ -189,6 +189,13 @@ fn seam_traits_are_object_safe() {
         _: &dyn ChangeDetector,
     ) {
     }
+    // Taking the function's address is the (compile-time) assertion; there
+    // is nothing to call because eight of the nine seams have no implementor
+    // inside `auga_core`. All nine are implemented in the workspace, but the
+    // eight live in `auga_bench`, `auga_fusion` and `auga_io` — crates that
+    // depend on this one, so a test here can never reach them. `PoseBuffer`
+    // is the exception and is a `PoseSource`; one value out of nine is not
+    // enough to call the function.
     let _proof = assert_object_safe
         as fn(
             &dyn StreamSource,

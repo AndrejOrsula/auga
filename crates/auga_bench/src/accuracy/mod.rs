@@ -20,11 +20,16 @@
 //! Wall-clock exists only in [`timing`] and never influences a result.
 
 pub mod experiment;
+pub mod gt_points;
 pub mod harness;
 pub mod memory;
 pub mod timing;
 
 pub use experiment::{A2A_TARGET_RMS_M, Scenario, ScenarioReport, a2a_matrix, run_scenario};
+pub use gt_points::{
+    CoverageShortfall, CoverageSummary, GtPointAccuracy, GtPointErrorStats, SigmaGtSummary,
+    evaluate_gt_points,
+};
 pub use harness::{
     DemAccuracy, ErrorStats, EvalRegion, NadirCamera, SessionOutput, SessionParams, evaluate_dem,
     extract_dem, integrate_session, run_depth_session,
@@ -59,6 +64,16 @@ pub enum AccuracyError {
     Core(auga_core::Error),
     /// A map-model error (construction/allocation).
     Map(auga_core::MapError),
+    /// A ground-truth point cannot be scored, named by its index in the
+    /// artifact. The whole evaluation is refused — a partially
+    /// scored artifact would report a figure over a population nobody
+    /// chose.
+    UnscorablePoint {
+        /// The point's index in the artifact's `points`.
+        index: usize,
+        /// What was wrong with it.
+        what: &'static str,
+    },
 }
 
 impl core::fmt::Display for AccuracyError {
@@ -71,6 +86,9 @@ impl core::fmt::Display for AccuracyError {
             Self::Invalid(e) => write!(f, "invalid value: {e}"),
             Self::Core(e) => write!(f, "core error: {e}"),
             Self::Map(e) => write!(f, "map error: {e}"),
+            Self::UnscorablePoint { index, what } => {
+                write!(f, "ground-truth point {index} cannot be scored: {what}")
+            }
         }
     }
 }
@@ -78,7 +96,7 @@ impl core::fmt::Display for AccuracyError {
 impl core::error::Error for AccuracyError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::InvalidParams { .. } => None,
+            Self::InvalidParams { .. } | Self::UnscorablePoint { .. } => None,
             Self::Analytic(e) => Some(e),
             Self::Integrate(e) => Some(e),
             Self::Dem(e) => Some(e),

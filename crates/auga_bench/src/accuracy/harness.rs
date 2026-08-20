@@ -342,7 +342,13 @@ impl DemAccuracy {
     }
 }
 
-fn fraction(part: usize, total: usize) -> f64 {
+/// `part / total`, with `0/0 → 0.0`.
+///
+/// `pub(super)` so [`crate::accuracy::gt_points`] reports its
+/// point-population fractions through this one definition: the two
+/// harnesses have different populations, and the *convention* for turning a
+/// count into a fraction is deliberately not one of the differences.
+pub(super) fn fraction(part: usize, total: usize) -> f64 {
     if total == 0 {
         0.0
     } else {
@@ -388,7 +394,13 @@ impl core::fmt::Display for DemAccuracy {
 }
 
 /// Nearest-rank percentile of an ascending-sorted slice; `q ∈ (0, 1]`.
-fn nearest_rank(sorted: &[f64], q: f64) -> f64 {
+///
+/// `pub(super)` so [`crate::accuracy::gt_points`] computes its p95 and its
+/// median σ_gt through this one definition. The two harnesses score
+/// **different populations** — cells here, ground-truth points there — but
+/// a percentile must not come to mean two things, so the *convention*
+/// (`index = ceil(q·n) − 1`) is shared even though the statistic is not.
+pub(super) fn nearest_rank(sorted: &[f64], q: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0; // unreachable: callers guard observed > 0
     }

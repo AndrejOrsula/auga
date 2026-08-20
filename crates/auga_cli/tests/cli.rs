@@ -544,6 +544,144 @@ fn capture_without_penetration_sigma_refuses_by_name() {
     }
 }
 
+/// Records a capture session from explicit `(payload stamp ms, tip)` pairs,
+/// with the container's **record** stamps strictly increasing in entry
+/// order regardless of the payload stamps — the shape the ordering refusal
+/// exists for.
+fn write_stamped_session(name: &str, samples: &[(i64, [f64; 3])]) -> PathBuf {
+    let header = SessionHeader::new(ConfigHash::from_bytes([0; 32]), String::new());
+    let mut recorder = SessionRecorder::new(header).unwrap();
+    for (i, (ms, tip)) in samples.iter().enumerate() {
+        recorder
+            .record(&SessionEvent::Observation(Observation {
+                source: SourceId::new(1),
+                seq: i as u64,
+                stamp: Timestamp::from_nanos(i as i64 * 10_000_000),
+                payload: Payload::Poses(vec![RigidBodySample {
+                    body: BodyId::new(WAND),
+                    stamp: Timestamp::from_nanos(ms * 1_000_000),
+                    pose: Pose::<Body, World>::from_parts(
+                        BodyId::new(WAND),
+                        (),
+                        [tip[0] - P_TRUE[0], tip[1] - P_TRUE[1], tip[2] - P_TRUE[2]],
+                        Rotation::identity(),
+                    ),
+                    mean_marker_error: 2.0e-4,
+                }]),
+            }))
+            .unwrap();
+    }
+    let bytes = recorder.finish().unwrap();
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.augases"));
+    std::fs::write(&path, bytes).unwrap();
+    path
+}
+
+/// Writes an accepted pivot artifact through the real `calibrate` path.
+fn write_artifact(name: &str) -> PathBuf {
+    let pivot_session = write_session(&format!("{name}_pivot"), &pivot_poses(60, 0.0, false));
+    let artifact = fresh_path(&format!("{name}_pivot.toml"));
+    let calibrate = auga(&[
+        "calibrate",
+        "wand-pivot",
+        "--session",
+        pivot_session.to_str().unwrap(),
+        "--body",
+        "3",
+        "--output",
+        artifact.to_str().unwrap(),
+    ]);
+    assert!(calibrate.status.success(), "{calibrate:?}");
+    artifact
+}
+
+/// Runs `capture ground-truth` over a session and returns the invocation
+/// plus the output path.
+fn run_capture_cli(
+    name: &str,
+    session: &std::path::Path,
+    artifact: &std::path::Path,
+) -> (std::process::Output, PathBuf) {
+    let config = write_file(&format!("{name}_config.toml"), CAPTURE_CONFIG);
+    let output = fresh_path(&format!("{name}_gt.toml"));
+    let run = auga(&[
+        "capture",
+        "ground-truth",
+        "--session",
+        session.to_str().unwrap(),
+        "--pivot",
+        artifact.to_str().unwrap(),
+        "--config",
+        config.to_str().unwrap(),
+        "--output",
+        output.to_str().unwrap(),
+    ]);
+    (run, output)
+}
+
+/// The NULL control is the same 300 samples at rest: one contact point.
+/// Only the speed differs, so what changed the verdict is the traverse.
+#[test]
+fn capture_publishes_nothing_for_a_dragged_wand() {
+    let artifact = write_artifact("sweep");
+    for (name, speed_m_s, expected_points) in
+        [("sweep_moving", 0.0099_f64, 0), ("sweep_still", 0.0, 1)]
+    {
+        let samples: Vec<(i64, [f64; 3])> = (0..300)
+            .map(|i| {
+                (
+                    10 * i64::from(i),
+                    [0.75 + speed_m_s * 0.01 * f64::from(i), 0.75, 0.1],
+                )
+            })
+            .collect();
+        let session = write_stamped_session(name, &samples);
+        let (run, output) = run_capture_cli(name, &session, &artifact);
+        assert!(run.status.success(), "{name}: {run:?}");
+        let stdout = String::from_utf8(run.stdout).unwrap();
+        assert!(
+            stdout.contains(&format!("{expected_points} contact point(s)")),
+            "{name}: {stdout}"
+        );
+        let text = std::fs::read_to_string(&output).unwrap();
+        assert_eq!(
+            text.matches("[[points]]").count(),
+            expected_points,
+            "{name}"
+        );
+    }
+}
+
+/// The container is canonical throughout (record stamps strictly
+/// increasing); only `RigidBodySample::stamp` is displaced. The NULL
+/// control is the same session undisplaced: exit 0 and one point.
+#[test]
+fn capture_refuses_a_session_whose_sample_stamps_are_out_of_order() {
+    let artifact = write_artifact("order");
+    let tip = [0.75, 0.75, 0.1];
+    // The case a check inside the dwell scan cannot see: the *last* sample
+    // of the accepted window displaced 1 ms back.
+    let displaced: Vec<(i64, [f64; 3])> = (0..60)
+        .map(|i| (if i == 59 { 579 } else { 10 * i }, tip))
+        .collect();
+    let session = write_stamped_session("order_bad", &displaced);
+    let (run, output) = run_capture_cli("order_bad", &session, &artifact);
+    assert!(!run.status.success(), "{run:?}");
+    assert!(run.stdout.is_empty(), "{run:?}");
+    let stderr = String::from_utf8(run.stderr).unwrap();
+    assert!(stderr.contains("non-decreasing in time"), "{stderr}");
+    assert!(stderr.contains("wand sample 59"), "{stderr}");
+    assert!(!output.exists(), "output written after a refusal");
+
+    // NULL control: the same session in order.
+    let ordered: Vec<(i64, [f64; 3])> = (0..60).map(|i| (10 * i, tip)).collect();
+    let session = write_stamped_session("order_good", &ordered);
+    let (run, output) = run_capture_cli("order_good", &session, &artifact);
+    assert!(run.status.success(), "{run:?}");
+    let text = std::fs::read_to_string(&output).unwrap();
+    assert_eq!(text.matches("[[points]]").count(), 1, "{text}");
+}
+
 /// A missing or tampered pivot artifact is a nonzero exit with the reason
 /// named, and no output file.
 #[test]

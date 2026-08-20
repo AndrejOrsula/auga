@@ -1071,6 +1071,20 @@ pub struct SensorMount {
 /// the mount with the tracked-body pose:
 /// **`T_world←sensor(t) = T_world←body(t) · T_body←sensor`**.
 ///
+/// The returned [`FrameTransformUncertainty`] carries every term that reaches
+/// fusion weight, none dropped:
+/// - `pose_covariance`: the pose-buffer answer's σ (translation `sigma_t`,
+///   rotation `sigma_r`) as a 6×6 diagonal, **plus** the lever-arm coupling
+///   — body rotational uncertainty acting on the mount offset `L` adds
+///   `(sigma_r·|L|)²` of translational variance (the standard `δp = δθ × r`
+///   term), folded conservatively and isotropically;
+/// - `calibration_covariance`: the mount extrinsics `covariance`, rotated
+///   into the world frame by the body orientation (`R·Σ·Rᵀ` on each 3×3
+///   block);
+/// - `stamp_std_dev`: the acquisition clock uncertainty, passed in
+///   (`clock_std_dev`) — this function carries it and computes nothing
+///   about it.
+///
 /// # Errors
 ///
 /// Propagates the [`PoseBuffer::at`] failure for `mount.body` at `t`

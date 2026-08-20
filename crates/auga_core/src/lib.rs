@@ -22,12 +22,17 @@
 //!   path here produces a terrain surface, free space, a DEM height or a
 //!   [`GeometryObs`].
 //!
+//! The capture and evaluation tools share the [`ground_truth`] record format.
+//!
 //! # Features
 //!
 //! - `serde` (default): `serde` derives on the plain-data types
-//!   (identifiers, time, [`FrameInstance`]).
+//!   (identifiers, time, [`FrameInstance`]) and the [`ground_truth`] format
+//!   types.
 //! - `config` (default, implies `serde`): the [`config`] module and its
-//!   `auga_derive`/`toml` dependencies. Feature-gated so the
+//!   `auga_derive`/`toml` dependencies, and the TOML reader
+//!   [`GroundTruthFile::parse`](ground_truth::GroundTruthFile::parse).
+//!   Feature-gated so the
 //!   `--no-default-features`/wasm32 builds keep proving the minimal core
 //!   carries no `std::io` surface at all; adds no
 //!   dependencies.
@@ -46,6 +51,8 @@ pub mod config;
 mod descriptor;
 mod error;
 mod frame;
+#[cfg(feature = "serde")]
+pub mod ground_truth;
 pub mod hull;
 mod id;
 pub mod map;
