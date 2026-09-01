@@ -7,14 +7,19 @@ rust-version.workspace = true
 license.workspace = true
 
 [features]
-ros = []
+ros = ["dep:zenoh"]
 
 [dependencies]
 auga_core = { path = "../auga_core", version = "0.1.0" }
 blake3 = { workspace = true }
 natnet = { workspace = true }
+zenoh = { workspace = true, optional = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
 auga_bench = { path = "../auga_bench" }
 auga_fusion = { path = "../auga_fusion", version = "0.1.0" }
+
+[[example]]
+name = "ros_publish"
+required-features = ["ros"]

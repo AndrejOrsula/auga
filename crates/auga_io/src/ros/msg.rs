@@ -4,7 +4,7 @@
 //!
 //! # What these types are, and what they are not
 //!
-//! Upstream message definitions are described from their documented `.msg` files, not from an installed message package.
+//! These Rust structs mirror upstream ROS `.msg` definitions; they are not a wire format. This module provides no CDR serializer, type-support hash, or topic name. No automated check compares the definitions with upstream message files.
 //!
 //! The one exception is [`PointCloud2`], whose `data` field *is* a raw byte
 //! buffer by definition: its layout is self-describing through

@@ -12,8 +12,13 @@
 //! [`DemCell::Unobserved`] carries a [`UnobservedReason`] and **no height,
 //! no σ and no source field at all**: the unknown cannot be encoded as a
 //! plausible zero/NaN/default, and code cannot read an estimate out of an
-//! unobserved cell without first matching on the variant. Any future
-//! inpainting is a separate, labelled view — never a substitute.
+//! unobserved cell without first matching on the variant. That structural
+//! rule holds for every reason, but *unobserved* and *unknown* are not
+//! coextensive: a `…NotRepresentable` reason reports evidence that **was**
+//! measured and that the `f32` report cannot carry, so there is nothing
+//! missing to encode rather than nothing known — read each variant's own
+//! doc for which it is. Inpainting is represented by a separate labelled view,
+//! never a substitute.
 
 use std::sync::Arc;
 
@@ -90,12 +95,25 @@ impl NonEmptySourceMask {
 /// A measured surface estimate for one DEM column.
 ///
 /// Exists **only** inside [`DemCell::Observed`] / [`DemCell::Stale`] — an
-/// unobserved column has no value of this type to offer. All three fields
-/// carry their honesty in their types: σ is strictly positive and finite,
-/// provenance is non-empty.
+/// unobserved column has no value of this type to offer. Two of the three
+/// fields carry their honesty in their own types: σ is strictly positive
+/// and finite ([`PositiveFinite`]), provenance is non-empty
+/// ([`NonEmptySourceMask`]). The height does **not** — see its field doc
+/// for where that invariant is kept instead.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceEstimate {
     /// Surface height, metres, world frame.
+    ///
+    /// **Finite — kept by the producer, not by the type.** `f32` admits
+    /// `±inf` and `NaN`, and this field is `pub`, so nothing here refuses
+    /// them; the invariant is that the extraction never writes one.
+    /// `auga_fusion::dem::classify` — the only writer of this field on any
+    /// path a `DemView` can reach — reports
+    /// [`UnobservedReason::HeightNotRepresentable`] instead when the
+    /// solved height does not narrow to a finite `f32`, exactly as it
+    /// reports [`UnobservedReason::SigmaNotRepresentable`] when σ fails
+    /// [`PositiveFinite`]. Code that builds a `SurfaceEstimate` by hand
+    /// owes the same check.
     pub height: f32,
     /// Composed 1-σ height uncertainty, metres — the five-term composition
     /// of (`σ_voxel, σ_interp, σ_pose, σ_calib, σ_age`), never
@@ -122,6 +140,37 @@ pub enum UnobservedReason {
     /// *adjacent* observed voxels exists (for example, a column with a single
     /// observed voxel).
     NoCrossing,
+    /// A crossing **was** found and solved, and its height has no finite
+    /// `f32` representation — so the estimate cannot be *reported*, even
+    /// though the evidence for it exists.
+    ///
+    /// The extraction solves the crossing in `f64` and
+    /// [`SurfaceEstimate::height`] is `f32`, so a column high enough on a
+    /// large-enough voxel lattice narrows to `±inf`. No measurement
+    /// produced `±∞ m`, so the column reports no estimate rather than
+    /// shipping one. Distinct from
+    /// [`Self::NoCrossing`] on purpose: nothing is missing from the
+    /// *evidence* here, and a consumer that conflated the two would
+    /// blame the sensor for a numeric range.
+    HeightNotRepresentable,
+    /// A crossing **was** found and solved, and its composed 1-σ has no
+    /// strictly positive, finite `f32` representation — so the estimate
+    /// cannot be *reported*, even though the evidence for it exists.
+    ///
+    /// Two configurations reaching this refusal, each admitted
+    /// by the constructor that validates it and each re-runnable — they
+    /// are examples, not an enumeration: a plumbed `pose_std_m` of
+    /// `1e200`, finite and non-negative, whose **square** overflows `f64`
+    /// to `inf`; and a `voxel_size` of `1e-45`, finite and positive, which
+    /// rounds the composed σ to `0.0_f32`.
+    ///
+    /// What is refused is shipping the measured height beside a σ nothing
+    /// computed, so the whole cell degrades rather
+    /// than half of it. Distinct from [`Self::NoCrossing`] for the same
+    /// reason as [`Self::HeightNotRepresentable`]: nothing is missing from
+    /// the *evidence* here, and a consumer that conflated the two would
+    /// blame the sensor for a numeric range.
+    SigmaNotRepresentable,
 }
 
 /// One DEM cell — the contract the case study depends on.

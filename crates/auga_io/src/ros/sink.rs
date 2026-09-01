@@ -374,6 +374,18 @@ pub struct SinkStats {
     pub skipped_by_rate: u64,
     /// Offers whose timestamp preceded the last recorded attempt.
     pub skipped_non_monotonic: u64,
+    /// **This counts refusals a publisher *reports*.** It is incremented on
+    /// [`PublishError::WouldBlock`] and on nothing else, so a transport that
+    /// loses a sample without saying so leaves it at `0`.
+    /// [`ZenohRosPublisher`](crate::ros::transport::ZenohRosPublisher) is
+    /// such a transport: zenoh 1.10 has no `try_put`, `CongestionControl::Drop`
+    /// is the only total form of `put`, and it returns no signal when the
+    /// transmission queue discards a sample — so on that publisher this
+    /// field reads `0` whether or not anything was lost. The measured
+    /// disclosure is in that module's *"Non-blocking, and what this
+    /// implementation can and cannot report"* section.
+    /// [`BoundedQueuePublisher`] does report the refusal, and there this
+    /// count is exact.
     pub dropped: u64,
     /// Due updates lost to a hard transport failure.
     pub transport_failures: u64,
@@ -392,6 +404,18 @@ impl SinkStats {
     /// Whether every offer is accounted for by exactly one outcome — the
     /// identity the [module docs](self) state. False would mean a drop went
     /// uncounted, which is the failure the contract forbids.
+    ///
+    /// **Read what this closes over: offers, not deliveries.** It is
+    /// arithmetic over the counters this sink incremented, so it is `true`
+    /// exactly when every offer produced one outcome *here*. A loss the
+    /// publisher never reported is invisible to it and does not make it
+    /// `false` — with
+    /// [`ZenohRosPublisher`](crate::ros::transport::ZenohRosPublisher) it is
+    /// `true` unconditionally, because [`dropped`](Self::dropped) cannot
+    /// move on that transport. A consumer of
+    /// [`sink_status`](crate::ros::diagnostics::sink_status)'s
+    /// `accounting_closed` key must read it as *"this sink's own accounting
+    /// is consistent"* and **not** as *"nothing was lost"*.
     #[must_use]
     pub const fn accounts_for_every_offer(&self) -> bool {
         self.offered

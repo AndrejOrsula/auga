@@ -1,9 +1,6 @@
 //! Cameras, decode, NatNet adapter, pose buffer, clock and record/replay
 //! for `auga`.
 
-//! Nothing in this crate has placed a message on a wire,
-//! and no test here claims a consumer received anything.
-
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

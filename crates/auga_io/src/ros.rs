@@ -2,12 +2,15 @@
 //! Sinks use independent rate limits and non-blocking emission with drop
 //! accounting.
 
+pub mod cdr;
 pub mod cloud;
 pub mod diagnostics;
 pub mod grid_map;
 pub mod msg;
 pub mod sink;
+pub mod transport;
 
+pub use cdr::{CDR_LE_ENCAPSULATION, CdrError, CdrWriter, ENCAPSULATION_LEN, encode};
 pub use cloud::{CLOUD_FIELDS, CLOUD_POINT_STEP, point_cloud2};
 pub use diagnostics::{
     PROVENANCE_ABSENCE_KEY, PROVENANCE_ABSENCE_NOTE, dem_status, diagnostic_array, sink_status,
@@ -23,6 +26,10 @@ pub use msg::{
 pub use sink::{
     BoundedQueuePublisher, DemRosSink, EmitOutcome, PublishError, RosMessage, RosPublisher,
     RosSink, SinkStats,
+};
+pub use transport::{
+    ATTACHMENT_LEN, DIAGNOSTIC_ARRAY, GRID_MAP, POINT_CLOUD2, RosSession, RosTopic, RosTypeSupport,
+    SourceTimestamp, TransportError, ZenohRosPublisher, rmw_attachment, type_support_for,
 };
 
 use auga_core::Timestamp;

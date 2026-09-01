@@ -308,8 +308,9 @@ pub struct DemAccuracy {
     pub observed: usize,
     /// Cells classified `Stale` (measured but old; not scored, counted).
     pub stale: usize,
-    /// Cells with no estimate: `Unobserved` (either reason) or never
-    /// extracted at all.
+    /// Cells with no estimate: `Unobserved` (**any** reason — the count is
+    /// reason-agnostic and `UnobservedReason` is `#[non_exhaustive]`) or
+    /// never extracted at all.
     pub unobserved: usize,
     /// Error statistics over the `Observed` cells; `None` iff
     /// `observed == 0` — never a fabricated number.
@@ -414,9 +415,8 @@ pub(super) fn nearest_rank(sorted: &[f64], q: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
-/// Scores the view's DEM against closed-form truth over `region`
-/// (module docs: truth at column centres, `Observed`-only statistics,
-/// gaps always counted).
+//DEM classification rejects heights that cannot be represented as finite f32
+//values before they enter accuracy statistics.
 #[must_use]
 pub fn evaluate_dem(
     view: &DemView,
@@ -433,11 +433,19 @@ pub fn evaluate_dem(
         let (x, y) = ((column.x as f64 + 0.5) * v, (column.y as f64 + 0.5) * v);
         match view.cell(column) {
             Some(DemCell::Observed { estimate, .. }) => {
+                // Unchecked on purpose, not by omission: `classify` is the
+                // whole writer set of this height and it validates — see
+                // this function's doc for why a guard here would be dead
+                // code and why the open inlet is `scene.dem_height`.
                 signed.push(f64::from(estimate.height) - scene.dem_height(x, y));
             }
             Some(DemCell::Stale { .. }) => stale += 1,
             Some(DemCell::Unobserved { .. }) | None => unobserved += 1,
-            #[allow(unreachable_patterns)] // DemCell is #[non_exhaustive]
+            // `DemCell` is *not* `#[non_exhaustive]`, so the arms above
+            // are exhaustive and this one is unreachable today — which is
+            // why the `allow` is needed at all. Kept as defence against a
+            // fourth variant, not because a wildcard is required.
+            #[allow(unreachable_patterns)]
             Some(_) => unobserved += 1,
         }
     }

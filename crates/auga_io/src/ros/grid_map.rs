@@ -32,8 +32,9 @@
 //! [`DemWindow::data_index`] is that rule, and its unit tests pin all four
 //! corners by hand.
 //!
-//! This is the convention as documented by `grid_map`; **it has not been
-//! checked against a live consumer** (see the [module docs](super)).
+//! This is the convention as documented by `grid_map`.
+//!
+//! The round-trip checks stock-consumer deserialization and NaN preservation. It does not validate index orientation against upstream `grid_map`; `DemWindow::data_index` unit tests are the only check of that convention.
 
 use auga_core::{DemCell, DemColumn};
 

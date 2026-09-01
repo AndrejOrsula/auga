@@ -559,9 +559,13 @@ fn column_containing(x: f64, y: f64, voxel_size: f64) -> Option<DemColumn> {
 /// [`AccuracyError::InvalidParams`] when `voxel_size` is not finite and
 /// positive; [`AccuracyError::UnscorablePoint`] naming the offending point's
 /// index when its position is not finite or lies outside the representable
-/// column range, when its `sigma_gt_m` is negative or not finite, or when a
-/// DEM estimate is not finite. Nothing is scored partially: a refused
-/// artifact yields no statistic at all.
+/// column range, or when its `sigma_gt_m` is negative or not finite. The
+/// same variant also carries `error_of`'s refusal of a non-finite DEM
+/// height — **no longer reachable through a [`DemView`]** since
+/// `auga_fusion::dem::classify` gained its finiteness check, and kept as
+/// defence rather than as a documented outcome (that function's own doc
+/// has the writer set). Nothing is scored partially: a refused artifact
+/// yields no statistic at all.
 pub fn evaluate_gt_points(
     file: &GroundTruthFile,
     view: &DemView,
@@ -610,7 +614,11 @@ pub fn evaluate_gt_points(
                 sigma_gt_m,
             }),
             DemCell::Unobserved { .. } => unobserved += 1,
-            #[allow(unreachable_patterns)] // DemCell is #[non_exhaustive]
+            // `DemCell` is *not* `#[non_exhaustive]`, so the arms above
+            // are exhaustive and this one is unreachable today — which is
+            // why the `allow` is needed at all. Kept as defence against a
+            // fourth variant, not because a wildcard is required.
+            #[allow(unreachable_patterns)]
             _ => unobserved += 1,
         }
     }
@@ -641,20 +649,8 @@ fn check_sigma(index: usize, point: &GtPoint) -> Result<f64, AccuracyError> {
     Ok(sigma)
 }
 
-/// The signed height error, refusing a non-finite result rather than
-/// letting it into a statistic. The truth `z` is checked by the caller;
-/// the DEM height is checked **here**, because a [`DemView`] can report
-/// one that is not finite.
-///
-/// **Reachable through public API, and killed by a test.**
-/// `auga_fusion::dem::classify` validates the σ it reports through
-/// `PositiveFinite` and degrades to `Unobserved` when that fails, but
-/// narrows the height with a bare `height: raw.height as f32`, so a
-/// [`DemCell::Observed`] can carry a non-finite height beside a finite σ.
-/// [`auga_core::map::MapParams`] documents `voxel_size` as "finite and
-/// positive" and nothing more, and at `1e38` a crossing five voxels up
-/// overflows `f32`. `tests::a_dem_height_that_is_not_finite_is_refused` covers non-finite heights.
-/// Finite heights can still overflow during error calculation; reject non-finite errors.
+//DEM classification rejects heights that cannot be represented as finite f32
+//values before they enter accuracy statistics.
 fn error_of(index: usize, dem_height_m: f64, truth_z_m: f64) -> Result<f64, AccuracyError> {
     let error = dem_height_m - truth_z_m;
     if !error.is_finite() {
@@ -802,39 +798,8 @@ mod tests {
         assert!(!equal.is_below_sigma_gt());
     }
 
-    /// **[`error_of`]'s guard is reachable through public API, and this
-    /// kills it.** It pins the seam property that makes it reachable, so
-    /// that `error_of`'s doc cannot go stale silently.
-    ///
-    /// `auga_fusion::dem::classify` validates the σ it reports —
-    /// `PositiveFinite::new`, degrading to `Unobserved` when that fails —
-    /// but narrows the crossing height with a bare
-    /// `height: raw.height as f32`. So a [`DemCell::Observed`] can carry a
-    /// height that is not finite beside a σ that is. Reaching it needs
-    /// only `Map::new` → `allocate` → two `set_voxel`s straddling a sign
-    /// change → [`DemView::rebuild`], at a `voxel_size` of `1e38` —
-    /// [`auga_core::map::MapParams`] documents that field as "finite and
-    /// positive" and nothing more. Measured here: the crossing height is
-    /// `4.999_999_840_142_846e38 m` in `f64`, above `f32::MAX`
-    /// (`3.402_823_5e38`), so the narrowing yields `inf`, while the σ
-    /// beside it narrows to a finite `3.114_782_3e32`.
-    ///
-    /// The
-    /// third block below is what the refusal is worth: a single infinite
-    /// error makes every field of the headline statistic infinite.
-    ///
-    /// **Control**, because a refusal that cannot succeed proves nothing:
-    /// the identical construction one decade down, at `1e37`, keeps the
-    /// height representable and the same artifact evaluates to `Ok` over
-    /// one `Observed` point. The refusal is caused by the overflow, not
-    /// by the shape of the fixture.
-    ///
-    /// If `auga_fusion` ever adds the finiteness check `classify` is
-    /// missing, the first assertion fails rather than this test passing
-    /// for a new reason — at which point `error_of`'s doc is wrong and
-    /// must be rewritten.
     #[test]
-    fn a_dem_height_that_is_not_finite_is_refused() {
+    fn a_dem_height_that_cannot_be_represented_is_unobserved_at_the_seam() {
         use auga_core::map::{BlockId, Map, MapParams, SDF_FIXED_ONE, Voxel, VoxelIndex};
         use auga_core::{Duration, Timestamp};
         use auga_fusion::dem::{DemSigmaInputs, DemView, DemViewParams};
@@ -882,36 +847,41 @@ mod tests {
         // non-finite operand.
         let file = GroundTruthFile::parse(ONE_POINT_AT_THE_ORIGIN).expect("valid artifact");
 
-        // 1. The premise: the frozen seam really does produce it.
+        // 1. The seam refuses at the source, naming what happened: a
+        //    crossing was found and its height cannot be reported.
         let view = crossing_view(1e38);
         let cell = view
             .cell(DemColumn::new(0, 0))
             .expect("the column was extracted");
-        let DemCell::Observed { estimate, .. } = cell else {
-            panic!("a fresh crossing is Observed, not {cell:?}");
-        };
-        assert!(
-            !estimate.height.is_finite(),
-            "premise: classify narrows the height unchecked, so it is inf here, not {}",
-            estimate.height
-        );
-        assert!(
-            estimate.sigma.get().is_finite(),
-            "and the σ beside it is finite — that asymmetry is the gap"
-        );
-
-        // 2. This guard, and no other, is what refuses the evaluation.
         assert_eq!(
-            evaluate_gt_points(&file, &view, 1e38),
-            Err(AccuracyError::UnscorablePoint {
-                index: 0,
-                what: "the DEM height is not finite",
-            })
+            cell,
+            DemCell::Unobserved {
+                reason: auga_core::UnobservedReason::HeightNotRepresentable,
+            },
+            "classify must not report a height it cannot narrow, and must not \
+             call it NoCrossing"
+        );
+        assert!(
+            cell.estimate().is_none(),
+            "the expected DEM cell has no estimate"
         );
 
-        // 3. What the refusal is worth: without it, one such error is a
-        //    headline figure of `inf` — a number with an honest type and
-        //    no measurement behind it.
+        // 2. So the evaluation succeeds and counts the point honestly —
+        //    one unobserved point, no observed population, no statistic.
+        let scored = evaluate_gt_points(&file, &view, 1e38).expect("nothing left to refuse");
+        assert_eq!(
+            (scored.observed, scored.stale, scored.unobserved),
+            (0, 0, 1)
+        );
+        assert_eq!(scored.outside_domain, 0, "the column *was* extracted");
+        assert!(
+            scored.observed_errors.is_none(),
+            "no Observed point, so no error statistic — never a zero-filled one"
+        );
+
+        // 3. What that is worth: had the height reached the population,
+        //    one such error would be a headline figure of `inf` — a number
+        //    with an honest type and no measurement behind it.
         let unguarded =
             GtPointErrorStats::over(&population(&[(f64::INFINITY, 0.0)])).expect("non-empty");
         for (name, value) in [
@@ -944,10 +914,52 @@ mod tests {
         );
     }
 
+    /// The instrument on [`error_of`]'s guard, called directly because
+    /// nothing reaches it any more (see that function's doc).
+    ///
+    /// It claims exactly what it measures: **the guard works when it is
+    /// called**, not that any path calls it. The second half is the
+    /// other half of the same claim and the reason the guard has exactly
+    /// one trigger — with `dem_height_m` bounded by `f32::MAX` (it is
+    /// always an `f64::from(f32)`) and `truth_z_m` finite (the caller
+    /// checks it), the subtraction cannot overflow to `±inf`, at either
+    /// extreme of both operands.
+    #[test]
+    fn error_of_refuses_only_a_non_finite_height() {
+        for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            assert_eq!(
+                error_of(7, bad, 0.0),
+                Err(AccuracyError::UnscorablePoint {
+                    index: 7,
+                    what: "the DEM height is not finite",
+                }),
+                "{bad} must not become an error statistic"
+            );
+        }
+        // The widest operands the caller can hand it, both signs, are
+        // scored rather than refused: no false positive hides in here.
+        for (height, truth) in [
+            (f64::from(f32::MAX), f64::MIN),
+            (f64::from(f32::MIN), f64::MAX),
+            (f64::from(f32::MAX), f64::MAX),
+            (f64::from(f32::MIN), f64::MIN),
+            (0.0, 0.0),
+        ] {
+            let error = error_of(0, height, truth).expect("finite − finite cannot overflow here");
+            assert!(error.is_finite(), "{height} − {truth} = {error}");
+        }
+        // The predicate is on the *difference*, not on either operand:
+        // two finite `f64`s whose difference overflows are refused too.
+        // That case is what the `f32::MAX` bound above rules out for
+        // every caller — it is why the guard has one trigger and not two.
+        assert!(error_of(0, f64::MAX, f64::MIN).is_err());
+        assert_eq!(error_of(0, 2.5, 0.5), Ok(2.0));
+    }
+
     /// A minimal valid ground-truth artifact: one point at the origin,
     /// σ_gt exactly zero, no coverage
-    /// plan. Used by the reachability test above, where the only quantity
-    /// that may be non-finite is the DEM's own height.
+    /// plan. Used by the seam test above, where the only quantity that
+    /// could have been non-finite is the DEM's own height.
     const ONE_POINT_AT_THE_ORIGIN: &str = r#"format_version = 1
 unplanned_points = 0
 coverage = []

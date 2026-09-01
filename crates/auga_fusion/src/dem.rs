@@ -41,6 +41,30 @@
 //! `NoCrossing` otherwise) — never a plausible height. Inpainting, if it
 //! ever exists, is a separate labelled view.
 //!
+//! # A crossing still has to survive the report's precision
+//!
+//! The scan solves the height in `f64`;
+//! [`SurfaceEstimate::height`](auga_core::SurfaceEstimate::height) is
+//! `f32`. On a large enough voxel lattice a perfectly good `f64` height
+//! narrows to `±inf` — `(gz + ½)·voxel_size` passes `f32::MAX` well
+//! inside the `voxel_size` range
+//! [`MapParams`](auga_core::map::MapParams) admits ("finite and
+//! positive"). `±∞ m` is not a measurement, so that column is
+//! [`Unobserved`](auga_core::DemCell::Unobserved) with reason
+//! [`HeightNotRepresentable`](auga_core::UnobservedReason::HeightNotRepresentable)
+//! — *not* `NoCrossing`, because the evidence is not what is missing.
+//!
+//! The two report-precision checks are deliberately symmetric: σ through
+//! [`PositiveFinite::new`](auga_core::PositiveFinite::new), the height
+//! through `f32::is_finite`. Both degrade the whole cell rather than
+//! reporting half an estimate, both name the quantity the report cannot
+//! carry —
+//! [`SigmaNotRepresentable`](auga_core::UnobservedReason::SigmaNotRepresentable)
+//! and `HeightNotRepresentable`, never `NoCrossing` — and neither panics.
+//! Together they are what makes the height in a `DemView`-produced
+//! [`SurfaceEstimate`] finite by construction — the type does not enforce
+//! it, [`DemView`]'s classification step does.
+//!
 //! The honesty above is not only a property of this extraction. The three
 //! cell shapes are enforced by [`DemCell`]'s own
 //! definition, and the snippets below are the check a reader can run. On
@@ -535,6 +559,14 @@ impl DemView {
     /// Turns a classification-free record into a [`DemCell`] using the
     /// current `now` and the plumbed σ inputs (module docs: the five-term
     /// composition and the Stale rule).
+    ///
+    /// **The only writer of
+    /// [`SurfaceEstimate::height`](auga_core::SurfaceEstimate::height) on
+    /// any path a [`DemView`] can reach**, and the reason a consumer may
+    /// treat that height as finite: both narrowings to the reported `f32`
+    /// are checked here, and either failure degrades the cell to
+    /// [`DemCell::Unobserved`] rather than reporting a value nothing
+    /// measured (module docs).
     fn classify(&self, record: &ColumnRecord) -> DemCell {
         let Some(raw) = &record.surface else {
             return DemCell::Unobserved {
@@ -562,15 +594,34 @@ impl DemView {
             + sigma_age * sigma_age;
         #[allow(clippy::cast_possible_truncation)] // reported precision is f32 by contract
         let sigma_f32 = var_total.sqrt() as f32;
-        // var_interp > 0 and every other term is finite and >= 0, so this
-        // succeeds for any state reachable through the scan; the fallback
-        // refuses to report an estimate whose σ is invalid rather than
-        // fabricate one — and never panics.
+        // The fallback refuses to report an estimate whose σ is invalid
+        // rather than fabricate one — and never panics. It is
+        // reachable: `pose_std_m = 1e200` passes `DemSigmaInputs::new`
+        // and squares to `inf`; `voxel_size = 1e-45` passes `MapParams`
+        // and rounds `sigma_f32` to 0.0. The `Err` arm below names what
+        // happened rather than blaming the sensor: reaching this call at
+        // all needs `record.surface` to be `Some` — the `let … else`
+        // above — so a crossing *was* found and only its σ is
+        // unreportable.
+
         match PositiveFinite::new(sigma_f32) {
             Ok(sigma_pf) => {
                 #[allow(clippy::cast_possible_truncation)] // f32 report precision by contract
+                let height = raw.height as f32;
+                // Symmetric with the σ check above, and for the same
+                // reason: the scan solves in f64 and reports in f32, so a
+                // large-enough lattice narrows a real height to ±inf (and
+                // any non-finite raw height would carry through). ±∞ m is
+                // not a measurement — degrade the whole cell rather than
+                // report one. The reason is *not* `NoCrossing`: the
+                // crossing was found, only the report cannot carry it.
+                if !height.is_finite() {
+                    return DemCell::Unobserved {
+                        reason: UnobservedReason::HeightNotRepresentable,
+                    };
+                }
                 let estimate = SurfaceEstimate {
-                    height: raw.height as f32,
+                    height,
                     sigma: sigma_pf,
                     sources: raw.sources,
                 };
@@ -581,7 +632,7 @@ impl DemView {
                 }
             }
             Err(_) => DemCell::Unobserved {
-                reason: UnobservedReason::NoCrossing,
+                reason: UnobservedReason::SigmaNotRepresentable,
             },
         }
     }
@@ -833,6 +884,292 @@ mod tests {
         assert_eq!(
             surface_from_pair(&upper, &lower, Timestamp::ORIGIN, 0.05, 0.2),
             None
+        );
+    }
+
+    /// The report-precision half of the honesty contract, at the one
+    /// function that writes a reported height.
+    ///
+    /// `classify` is exercised directly on a hand-built [`ColumnRecord`]
+    /// so that each arm is chosen by exactly one varied quantity — the
+    /// solved `f64` height — with σ, provenance and age held fixed. The
+    /// *public-API* route to the same refusal (a `voxel_size` of `1e38`
+    /// through `Map` → `DemView::rebuild`) is pinned end-to-end by
+    /// `auga_bench::accuracy::gt_points`'s
+    /// `a_dem_height_that_cannot_be_represented_is_unobserved_at_the_seam`.
+    #[test]
+    fn a_height_that_does_not_narrow_to_a_finite_f32_is_refused() {
+        let view = DemView::new(
+            DemViewParams {
+                stale_after: Duration::from_secs(60),
+                sigma: DemSigmaInputs::new(0.0, 0.0, 0.0).expect("finite, non-negative"),
+            },
+            Timestamp::ORIGIN,
+        )
+        .expect("valid params");
+        let crossing_at = |height: f64| ColumnRecord {
+            surface: Some(RawSurface {
+                height,
+                var_voxel: 0.0,
+                // Strictly positive, as `surface_from_pair` guarantees: σ
+                // is then finite and > 0, so the σ arm never fires here
+                // and the height is the only thing under test.
+                var_interp: 1e-6,
+                sources: NonEmptySourceMask::new(0b1).expect("non-empty"),
+                last_update: Timestamp::ORIGIN,
+            }),
+            saw_observed: true,
+        };
+
+        // Above `f32::MAX` the narrowing yields ±inf; a non-finite solved
+        // height would carry through. Neither is reportable.
+        for height in [
+            1.0e39_f64,
+            -1.0e39,
+            f64::MAX,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            assert_eq!(
+                view.classify(&crossing_at(height)),
+                DemCell::Unobserved {
+                    reason: UnobservedReason::HeightNotRepresentable
+                },
+                "{height} narrows to {} and must not be reported as a measurement",
+                height as f32
+            );
+        }
+
+        // Control, because a refusal that cannot succeed proves nothing:
+        // the identical record one decade down is `Observed`, its height
+        // finite, its σ untouched by any of this.
+        for height in [1.0e38_f64, -1.0e38, 0.0, 3.402_823_4e38] {
+            let cell = view.classify(&crossing_at(height));
+            let DemCell::Observed { estimate, age } = cell else {
+                panic!("a fresh, representable crossing is Observed, not {cell:?}");
+            };
+            assert!(estimate.height.is_finite(), "{}", estimate.height);
+            assert!(estimate.sigma.get().is_finite() && estimate.sigma.get() > 0.0);
+            assert_eq!(age, Duration::ZERO);
+        }
+
+        // The new reason does not absorb the old ones: a record with no
+        // surface at all still says which kind of nothing it found.
+        for (saw_observed, expected) in [
+            (true, UnobservedReason::NoCrossing),
+            (false, UnobservedReason::NeverObserved),
+        ] {
+            assert_eq!(
+                view.classify(&ColumnRecord {
+                    surface: None,
+                    saw_observed
+                }),
+                DemCell::Unobserved { reason: expected }
+            );
+        }
+    }
+
+    /// The σ half of the same report-precision contract, at the same
+    /// function — the sibling of the height test above.
+    ///
+    /// `classify` is driven directly on a hand-built [`ColumnRecord`] so
+    /// that the arm is chosen by exactly one varied quantity — the
+    /// composed variance — with the height, provenance and age held fixed
+    /// and ordinary. The *public-API* routes to the same refusal are run
+    /// end-to-end by `the_sigma_refusal_is_reachable_through_the_public_api`
+    /// below.
+    #[test]
+    fn a_sigma_that_does_not_narrow_to_a_positive_finite_f32_is_refused() {
+        let view = DemView::new(
+            DemViewParams {
+                stale_after: Duration::from_secs(60),
+                sigma: DemSigmaInputs::new(0.0, 0.0, 0.0).expect("finite, non-negative"),
+            },
+            Timestamp::ORIGIN,
+        )
+        .expect("valid params");
+        let crossing_with = |var_interp: f64| ColumnRecord {
+            surface: Some(RawSurface {
+                // Finite and ordinary, so the height check never fires and
+                // σ is the only thing under test.
+                height: 0.25,
+                var_voxel: 0.0,
+                var_interp,
+                sources: NonEmptySourceMask::new(0b1).expect("non-empty"),
+                last_update: Timestamp::ORIGIN,
+            }),
+            saw_observed: true,
+        };
+
+        // `PositiveFinite` refuses on both sides, and both sides are here:
+        // a σ that narrows to `±inf` or `NaN`, and one that narrows to a
+        // non-positive `0.0`. Neither is a reportable uncertainty.
+        for var_total in [f64::INFINITY, f64::MAX, f64::NAN, 0.0, 1e-100] {
+            assert_eq!(
+                view.classify(&crossing_with(var_total)),
+                DemCell::Unobserved {
+                    reason: UnobservedReason::SigmaNotRepresentable
+                },
+                "var_total {var_total} composes a sigma the report cannot carry \
+                 and must not be shipped beside a measured height"
+            );
+        }
+
+        // Control, because a refusal that cannot succeed proves nothing:
+        // the identical record with a representable variance is
+        // `Observed`, its σ finite and strictly positive, its height
+        // untouched by any of this.
+        for var_total in [1e-12, 1e-6, 1.0, 1e30] {
+            let cell = view.classify(&crossing_with(var_total));
+            let DemCell::Observed { estimate, age } = cell else {
+                panic!("a fresh crossing with a representable sigma is Observed, not {cell:?}");
+            };
+            assert!(estimate.sigma.get().is_finite() && estimate.sigma.get() > 0.0);
+            assert_eq!(estimate.height, 0.25);
+            assert_eq!(age, Duration::ZERO);
+        }
+
+        // The new reason absorbs neither neighbour. A record with no
+        // surface at all still says which kind of nothing it found …
+        for (saw_observed, expected) in [
+            (true, UnobservedReason::NoCrossing),
+            (false, UnobservedReason::NeverObserved),
+        ] {
+            assert_eq!(
+                view.classify(&ColumnRecord {
+                    surface: None,
+                    saw_observed
+                }),
+                DemCell::Unobserved { reason: expected }
+            );
+        }
+        // … and an unreportable *height* beside a reportable σ still
+        // reports the height's own reason.
+        assert_eq!(
+            view.classify(&ColumnRecord {
+                surface: Some(RawSurface {
+                    height: 1.0e39,
+                    var_voxel: 0.0,
+                    var_interp: 1e-6,
+                    sources: NonEmptySourceMask::new(0b1).expect("non-empty"),
+                    last_update: Timestamp::ORIGIN,
+                }),
+                saw_observed: true,
+            }),
+            DemCell::Unobserved {
+                reason: UnobservedReason::HeightNotRepresentable
+            }
+        );
+        // When *both* are unreportable the σ check runs first, so σ names
+        // the cell. The precedence is incidental rather than contractual;
+        // it is pinned here so that reordering the two checks is visible
+        // rather than silent.
+        assert_eq!(
+            view.classify(&crossing_with(f64::INFINITY)),
+            DemCell::Unobserved {
+                reason: UnobservedReason::SigmaNotRepresentable
+            }
+        );
+        assert_eq!(
+            view.classify(&ColumnRecord {
+                surface: Some(RawSurface {
+                    height: f64::INFINITY,
+                    var_voxel: 0.0,
+                    var_interp: f64::INFINITY,
+                    sources: NonEmptySourceMask::new(0b1).expect("non-empty"),
+                    last_update: Timestamp::ORIGIN,
+                }),
+                saw_observed: true,
+            }),
+            DemCell::Unobserved {
+                reason: UnobservedReason::SigmaNotRepresentable
+            }
+        );
+    }
+
+    /// The σ refusal is reachable through the public API, run rather than
+    /// asserted: the two configurations the classification step's own
+    /// comment names, each differing from one shared control in exactly
+    /// one input.
+    ///
+    /// **Existential.** These two configurations reach the arm. Nothing
+    /// here claims they are the only ones, and nothing here claims any
+    /// configuration cannot.
+    #[test]
+    fn the_sigma_refusal_is_reachable_through_the_public_api() {
+        use auga_core::map::MapParams;
+
+        // One observed column holding a sign change between two adjacent
+        // observed voxels — a genuine crossing — at a caller-chosen voxel
+        // size and caller-chosen plumbed pose σ. Fixed-point sdf is set
+        // directly, so the encoding step varies with nothing.
+        let cell_of = |voxel_size: f32, pose_std_m: f64| -> DemCell {
+            let mut map = Map::new(MapParams {
+                voxel_size,
+                truncation_voxels: 4.0,
+                block_capacity: 8,
+                bounds: None,
+            })
+            .expect("finite and positive is all MapParams asks of voxel_size");
+            let stamp = Timestamp::from_nanos(1_000);
+            let id = BlockId::new(0, 0, 0);
+            let block = map.allocate(id, stamp).expect("capacity 8");
+            for (lz, sdf) in [(2_u8, 16_384_i16), (1, -16_384)] {
+                let vi = VoxelIndex::new(4, 4, lz).expect("all coordinates < 8");
+                block.set_voxel(
+                    vi,
+                    Voxel {
+                        sdf,
+                        weight: 1,
+                        sources: 0b1,
+                        ..Voxel::default()
+                    },
+                );
+            }
+            map.record_observation(id, stamp);
+            let mut view = DemView::new(
+                DemViewParams {
+                    stale_after: Duration::from_secs(60),
+                    sigma: DemSigmaInputs::new(pose_std_m, 0.0, 0.0)
+                        .expect("finite and >= 0 is all DemSigmaInputs asks"),
+                },
+                stamp,
+            )
+            .expect("valid params");
+            view.rebuild(&map);
+            view.cell(DemColumn::new(4, 4))
+                .expect("the column was extracted")
+        };
+
+        // The control: ordinary voxel size, ordinary plumbed σ. The
+        // crossing is found and reported.
+        let control = cell_of(0.05, 0.0);
+        let DemCell::Observed { estimate, .. } = control else {
+            panic!("the shared control must be a reported crossing, not {control:?}");
+        };
+        assert!(estimate.sigma.get() > 0.0 && estimate.sigma.get().is_finite());
+
+        // Route 1 — `pose_std_m` differs from the control and nothing
+        // else. `DemSigmaInputs::new` admits it (finite, >= 0); the
+        // composition squares it, and the square overflows `f64`.
+        assert!(1e200_f64.is_finite() && (1e200_f64 * 1e200_f64).is_infinite());
+        assert_eq!(
+            cell_of(0.05, 1e200),
+            DemCell::Unobserved {
+                reason: UnobservedReason::SigmaNotRepresentable
+            }
+        );
+
+        // Route 2 — `voxel_size` differs from the control and nothing
+        // else. `MapParams` admits it (finite, positive); every variance
+        // term scales with it, and the composed σ rounds to `0.0_f32`.
+        assert!(1e-45_f32.is_finite() && 1e-45_f32 > 0.0);
+        assert_eq!(
+            cell_of(1e-45, 0.0),
+            DemCell::Unobserved {
+                reason: UnobservedReason::SigmaNotRepresentable
+            }
         );
     }
 

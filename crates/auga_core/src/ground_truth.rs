@@ -546,7 +546,9 @@ captured = 1
     /// The relocation must not have moved the serialised form. A file the
     /// **pre-relocation** binary wrote parses here and re-serialises to the
     /// same bytes — which pins, in one assertion, every field name, every
-    /// field *order*, the flat `stratum` string, the nesting, and (because
+    /// field *order in the emitted file* (declaration order is a separate
+    /// question and the module doc measures it), the flat `stratum` string,
+    /// the nesting, and (because
     /// [`GroundTruthFile::parse`] compares it) the value of
     /// [`OUTPUT_FORMAT_VERSION`].
     #[test]
