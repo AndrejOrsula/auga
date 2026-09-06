@@ -1,3 +1,8 @@
+#![allow(
+    clippy::unwrap_used,
+    reason = "the integration oracle unwraps only values whose shape it has already asserted"
+)]
+
 use auga_bench::analytic::{AnalyticScene, InclinedPlane, SphereOnPlane};
 use auga_core::map::{BlockId, Map, MapParams, SDF_FIXED_ONE, VoxelIndex, sdf_to_fixed};
 use auga_core::{

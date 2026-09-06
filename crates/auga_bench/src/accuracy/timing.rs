@@ -39,16 +39,16 @@ impl fmt::Display for EnvLabel {
 }
 
 /// Times one call — the harness's latency hook. Returns the closure's
-/// value and the measured wall-clock duration (bench exemption, module
-/// docs).
+/// value and the measured wall-clock duration (a site the wall-clock allowlist
+/// names; module docs).
 pub fn time<T>(f: impl FnOnce() -> T) -> (T, Duration) {
     let start = Instant::now();
     let value = f();
     (value, start.elapsed())
 }
 
-/// A running wall-clock stopwatch for multi-stage measurements (bench
-/// exemption, module docs).
+/// A running wall-clock stopwatch for multi-stage measurements (a site the
+/// wall-clock allowlist names; module docs).
 #[derive(Debug)]
 pub struct Stopwatch {
     start: Instant,
@@ -78,7 +78,12 @@ mod tests {
     fn time_returns_the_value_and_a_duration() {
         let ((), d) = time(|| ());
         // Zero is legal (coarse clocks); negativity is unrepresentable.
-        assert!(d <= Duration::from_secs(60), "sanity: not absurd");
+        // `from_mins(1)` is the same value as the `from_secs(60)` this line
+        // used to construct -- checked, not assumed -- and is stable at the
+        // workspace's declared MSRV (1.92), so the bound is unchanged and the
+        // repair does not depend on the workspace lint policy staying as it
+        // is.
+        assert!(d <= Duration::from_mins(1), "sanity: not absurd");
     }
 
     #[test]

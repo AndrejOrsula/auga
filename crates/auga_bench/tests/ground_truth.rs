@@ -2,6 +2,11 @@
 //! loaded: a real file, written to disk, opened by
 //! [`auga_bench::ground_truth::load`].
 
+#![allow(
+    clippy::unwrap_used,
+    reason = "the artifact integration test unwraps only its own validated fixture values"
+)]
+
 use std::path::PathBuf;
 
 use auga_bench::ground_truth::{LoadError, load};

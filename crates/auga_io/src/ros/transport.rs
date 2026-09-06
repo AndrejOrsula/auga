@@ -591,8 +591,11 @@ mod tests {
     /// mention of an instrument is an instance of it. The key would simply
     /// stop matching, and a subscriber
     /// whose own hash had moved would receive nothing on the old key. The
-    /// instrument for that half is a live round trip
-    /// (`cargo run --example ros_publish --features ros`), not this test.
+    /// instrument for that half is a live round trip, and it is three runs
+    /// rather than one, because the example publishes one `--kind` per run
+    /// and this array has three keys:
+    /// `cargo run --example ros_publish --features ros -- --kind gridmap`,
+    /// and the same with `--kind cloud` and `--kind health` — not this test.
     const OBSERVED: [(&str, &str); 3] = [
         (
             "kx_da",

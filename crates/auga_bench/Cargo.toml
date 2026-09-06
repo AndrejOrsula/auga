@@ -13,3 +13,9 @@ golden = []
 [dependencies]
 auga_core = { path = "../auga_core", version = "0.1.0" }
 auga_fusion = { path = "../auga_fusion", version = "0.1.0" }
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+natnet = { workspace = true }
