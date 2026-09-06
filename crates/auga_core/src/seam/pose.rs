@@ -1000,7 +1000,10 @@ impl Interval {
 /// `π` is what is reported (also catching a non-finite input).
 fn geodesic_from_chord(chord: f64) -> f64 {
     if chord < core::f64::consts::SQRT_2 {
-        4.0 * (0.5 * chord).asin()
+        // `libm::asin`, not `f64::asin`: the latter dispatches to the platform
+        // libm and its last-ULP results differ between glibc versions, which
+        // reached the pinned dynamics digest through the swept geometry.
+        4.0 * libm::asin(0.5 * chord)
     } else {
         PI
     }

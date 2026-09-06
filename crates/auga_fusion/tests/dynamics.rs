@@ -1976,7 +1976,42 @@ fn render_geometry_carries_its_uncertainty_and_uses_max_inflation() {
 /// The encoding below lists its fields one by one (a bounded region: the
 /// body of `digest`).
 const PINNED_SWEEP_DIGEST: &str =
-    "18a5aae348efa2f3087827fca0a69640ef6afccae4af35a8c7195b1ca4a2c4a7";
+    "23f87db0972769d6f8854e0f4c67e9d9eb4f8993b67f109a82a87e851cca267f";
+
+/// Feeds a float to the digest at a fixed, documented resolution instead of
+/// bit-for-bit.
+///
+/// `to_bits()` made this digest sensitive to the last ULP of every intermediate
+/// value, and last-ULP results are **not portable across hosts**: with the same
+/// rustc 1.98.1 and the same LLVM, two hosts
+/// produced different digests from identical source. The discrepancy
+/// accumulates across the full floating-point computation, not in a single
+/// trigonometric call. A bitwise digest of accumulated floating point is the
+/// wrong instrument for the question being asked.
+///
+/// Nothing this test guards lives in the last bit. Its own failure message says
+/// what it is for — *"if it moves, the swept geometry moved"* — and swept
+/// geometry moves in millimetres. Nine significant digits is about `1e-9`
+/// relative, so on metre-scale coordinates it resolves a **nanometre**: six
+/// orders below the smallest change worth catching, and several above the noise
+/// it must ignore. Scientific notation makes that relative rather than
+/// absolute, so it holds for `sigma_t` and inflations alike whatever their unit.
+///
+/// `+ 0.0` normalises `-0.0` to `0.0`, which would otherwise format differently
+/// and reintroduce a difference that means nothing.
+fn qf(x: impl Into<f64>) -> String {
+    let x: f64 = x.into();
+    format!("{:.8e}", x + 0.0)
+}
+
+/// The same, for the `f32` fields (the AABB corners are `f32`).
+///
+/// Six significant digits, not nine: an `f32` carries about 7.2 decimal digits,
+/// so nine would preserve its noise instead of discarding it. Six is still far
+/// finer than any geometric change this test is meant to notice.
+fn qf32(x: f32) -> String {
+    format!("{:.5e}", x + 0.0)
+}
 
 fn digest(mask: &HullMask) -> String {
     let mut h = blake3::Hasher::new();
@@ -1989,15 +2024,15 @@ fn digest(mask: &HullMask) -> String {
     for e in mask.exclusions() {
         h.update(&e.body.get().to_le_bytes());
         for v in e.volume.volume.min() {
-            h.update(&v.to_bits().to_le_bytes());
+            h.update(qf32(v).as_bytes());
         }
         for v in e.volume.volume.max() {
-            h.update(&v.to_bits().to_le_bytes());
+            h.update(qf32(v).as_bytes());
         }
         h.update(&e.volume.from.as_nanos().to_le_bytes());
         h.update(&e.volume.until.as_nanos().to_le_bytes());
-        h.update(&e.bridge_m.to_bits().to_le_bytes());
-        h.update(&e.max_inflation_m.to_bits().to_le_bytes());
+        h.update(qf(e.bridge_m).as_bytes());
+        h.update(qf(e.max_inflation_m).as_bytes());
     }
     for w in mask.uncovered() {
         h.update(&w.body.get().to_le_bytes());
@@ -2008,14 +2043,14 @@ fn digest(mask: &HullMask) -> String {
     for r in mask.renders() {
         h.update(&r.body.get().to_le_bytes());
         h.update(&r.stamp.as_nanos().to_le_bytes());
-        h.update(&r.hull.sigma_t().to_bits().to_le_bytes());
-        h.update(&r.hull.sigma_r().to_bits().to_le_bytes());
-        h.update(&r.total_dilation_m().to_bits().to_le_bytes());
+        h.update(qf(r.hull.sigma_t()).as_bytes());
+        h.update(qf(r.hull.sigma_r()).as_bytes());
+        h.update(qf(r.total_dilation_m()).as_bytes());
         for part in r.hull.parts() {
             for c in part.center() {
-                h.update(&c.to_bits().to_le_bytes());
+                h.update(qf(c).as_bytes());
             }
-            h.update(&part.inflation().to_bits().to_le_bytes());
+            h.update(qf(part.inflation()).as_bytes());
         }
     }
     h.finalize().to_hex().to_string()

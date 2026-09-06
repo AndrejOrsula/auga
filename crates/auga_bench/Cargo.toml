@@ -13,6 +13,7 @@ golden = []
 [dependencies]
 auga_core = { path = "../auga_core", version = "0.1.0" }
 auga_fusion = { path = "../auga_fusion", version = "0.1.0" }
+libm = { version = "0.2", default-features = false }
 
 [lints]
 workspace = true

@@ -95,8 +95,12 @@ impl CircleTrajectory {
     pub fn position_at(&self, t: Timestamp) -> [f64; 3] {
         let theta = self.theta(t);
         [
-            self.centre[0] + self.radius * theta.cos(),
-            self.centre[1] + self.radius * theta.sin(),
+            // Plain arithmetic, not `mul_add`, for the same reason
+            // `auga_io/src/clock/fiducial.rs` gives: an FMA and its soft-float
+            // fallback round differently, so a fused multiply-add would put
+            // back exactly the host dependence the `libm` calls remove.
+            self.centre[0] + self.radius * libm::cos(theta),
+            self.centre[1] + self.radius * libm::sin(theta),
             self.centre[2],
         ]
     }
@@ -212,8 +216,8 @@ impl CircleTrajectory {
 /// of `π` (min) falls inside the interval; otherwise the endpoints bound.
 fn cos_bounds(a: f64, b: f64) -> (f64, f64) {
     let tau = core::f64::consts::TAU;
-    let end_min = a.cos().min(b.cos());
-    let end_max = a.cos().max(b.cos());
+    let end_min = libm::cos(a).min(libm::cos(b));
+    let end_max = libm::cos(a).max(libm::cos(b));
     // Smallest multiple of 2π that is >= a.
     let first_peak = (a / tau).ceil() * tau;
     let max = if first_peak <= b { 1.0 } else { end_max };
@@ -245,8 +249,8 @@ mod tests {
             let mut smax = f64::NEG_INFINITY;
             for i in 0..=10_000 {
                 let t = a + (b - a) * f64::from(i) / 10_000.0;
-                smin = smin.min(t.cos());
-                smax = smax.max(t.cos());
+                smin = smin.min(libm::cos(t));
+                smax = smax.max(libm::cos(t));
             }
             assert!((min - smin).abs() < 1e-6, "[{a}, {b}] min {min} vs {smin}");
             assert!((max - smax).abs() < 1e-6, "[{a}, {b}] max {max} vs {smax}");

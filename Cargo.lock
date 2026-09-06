@@ -155,6 +155,7 @@ version = "0.1.0"
 dependencies = [
  "auga_core",
  "auga_fusion",
+ "libm",
  "natnet",
 ]
 
@@ -177,6 +178,7 @@ version = "0.1.0"
 dependencies = [
  "auga_derive",
  "blake3",
+ "libm",
  "nalgebra",
  "serde",
  "thiserror",
