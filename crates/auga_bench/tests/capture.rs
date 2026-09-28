@@ -69,6 +69,48 @@ fn multicast_capture(
     capture
 }
 
+/// Synchronized synthetic unicast sender for byte-bound controls.
+///
+/// The capture's NAT_CONNECT hello is the readiness handshake. The data
+/// socket uses port zero, so these tests do not rely on a reused fixed port
+/// or an arbitrary sender sleep.
+fn unicast_capture_with_payloads(
+    payloads: Vec<Vec<u8>>,
+    bounds: Bounds,
+) -> auga_bench::capture::net::Capture {
+    let server = UdpSocket::bind(SocketAddrV4::new(LOOPBACK, 0)).expect("server bind");
+    let server_addr = match server.local_addr().expect("server addr") {
+        std::net::SocketAddr::V4(a) => a,
+        other => panic!("unexpected addr {other}"),
+    };
+    let server_thread = std::thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let (len, client) = server.recv_from(&mut buf).expect("hello");
+        assert_eq!(
+            &buf[..len],
+            &[0x00, 0x00, 0x05, 0x00, b'P', b'i', b'n', b'g', 0x00]
+        );
+        for payload in payloads {
+            server.send_to(&payload, client).expect("stream");
+        }
+    });
+
+    let cfg = CaptureConfig {
+        iface: LOOPBACK,
+        mode: Mode::Unicast {
+            server: server_addr,
+            data_port: 0,
+        },
+        bounds,
+    };
+    let result = run_capture(&cfg);
+    server_thread.join().expect("sender thread");
+    result.expect("unicast capture")
+}
+
 #[test]
 fn multicast_loopback_capture_bounds_hashes_and_sanitizes() {
     let payloads = synthetic_stream();
@@ -113,14 +155,144 @@ fn multicast_loopback_capture_bounds_hashes_and_sanitizes() {
 fn multicast_loopback_byte_bound_stops_capture() {
     let payloads: Vec<Vec<u8>> = (0..20).map(synthetic::frame_packet).collect();
     let one = payloads[0].len();
-    // Budget for ~3 packets.
-    let capture = multicast_capture(42198, bounds(2_000, 1000, 3 * one), payloads);
+    // Budget for exactly three packets; no fourth datagram may be retained.
+    let capture = multicast_capture(42198, bounds(2_000, 1000, 3 * one), payloads.clone());
     assert_eq!(capture.stop, StopReason::ByteBudget);
     let total: usize = capture.records.iter().map(|r| r.bytes.len()).sum();
-    assert!(total >= 3 * one, "stops only once the budget is crossed");
+    assert_eq!(
+        total,
+        3 * one,
+        "stored payloads stay within the byte budget"
+    );
+    assert_eq!(capture.records.len(), 3);
+    assert_eq!(
+        capture.records.iter().map(|r| &r.bytes).collect::<Vec<_>>(),
+        payloads[..3].iter().collect::<Vec<_>>(),
+        "exact-fit records retain raw datagrams in order"
+    );
+}
+
+#[test]
+fn hard_byte_bound_rejects_oversized_payloads_and_stores_exact_fits() {
+    let repeated = vec![0xA5; 32];
+    let rejected_repeated =
+        unicast_capture_with_payloads(vec![repeated.clone()], bounds(2_000, 100, 4));
+    assert_eq!(rejected_repeated.stop, StopReason::ByteBudget);
+    assert!(rejected_repeated.records.is_empty());
+
+    let exact_repeated =
+        unicast_capture_with_payloads(vec![repeated.clone()], bounds(2_000, 100, 32));
+    assert_eq!(exact_repeated.stop, StopReason::ByteBudget);
+    assert_eq!(exact_repeated.records.len(), 1);
+    assert_eq!(exact_repeated.records[0].bytes, repeated);
+    assert_eq!(
+        exact_repeated
+            .records
+            .iter()
+            .map(|record| record.bytes.len())
+            .sum::<usize>(),
+        32
+    );
+
+    let composed: Vec<u8> = (0..=254).map(|value| value as u8).collect();
+    let rejected_composed =
+        unicast_capture_with_payloads(vec![composed.clone()], bounds(2_000, 100, 10));
+    assert_eq!(rejected_composed.stop, StopReason::ByteBudget);
+    assert!(rejected_composed.records.is_empty());
+
+    let exact_composed =
+        unicast_capture_with_payloads(vec![composed.clone()], bounds(2_000, 100, 255));
+    assert_eq!(exact_composed.stop, StopReason::ByteBudget);
+    assert_eq!(exact_composed.records.len(), 1);
+    assert_eq!(exact_composed.records[0].bytes, composed);
+    assert_eq!(
+        exact_composed
+            .records
+            .iter()
+            .map(|record| record.bytes.len())
+            .sum::<usize>(),
+        255
+    );
+}
+
+#[test]
+fn cumulative_byte_bound_stores_exact_fit_and_omits_first_overflow() {
+    let first = vec![0x11; 12];
+    let second = vec![0x22; 20];
+    let exact =
+        unicast_capture_with_payloads(vec![first.clone(), second.clone()], bounds(2_000, 100, 32));
+    assert_eq!(exact.stop, StopReason::ByteBudget);
+    assert_eq!(exact.records.len(), 2);
+    assert_eq!(exact.records[0].bytes, first);
+    assert_eq!(exact.records[1].bytes, second);
+    assert_eq!(
+        exact
+            .records
+            .iter()
+            .map(|record| record.bytes.len())
+            .sum::<usize>(),
+        32
+    );
+
+    let oversized_first = vec![0x33; 20];
+    let later_smaller = vec![0x44; 5];
+    let overflow =
+        unicast_capture_with_payloads(vec![oversized_first, later_smaller], bounds(2_000, 100, 10));
+    assert_eq!(overflow.stop, StopReason::ByteBudget);
     assert!(
-        capture.records.len() < 20,
-        "did not consume the whole stream"
+        overflow.records.is_empty(),
+        "the first over-budget datagram stops capture before a later smaller one"
+    );
+}
+
+#[test]
+fn cumulative_byte_bound_rejects_fitting_crossing_packet() {
+    let first = vec![0x6A; 6];
+    let crossing = vec![0x6B; 6];
+    let later = vec![0x6C; 1];
+    let capture =
+        unicast_capture_with_payloads(vec![first.clone(), crossing, later], bounds(2_000, 100, 10));
+    assert_eq!(capture.stop, StopReason::ByteBudget);
+    assert_eq!(capture.records.len(), 1);
+    assert_eq!(capture.records[0].bytes, first);
+    assert_eq!(
+        capture
+            .records
+            .iter()
+            .map(|record| record.bytes.len())
+            .sum::<usize>(),
+        6,
+        "the fitting prefix is retained and the crossing packet is omitted"
+    );
+}
+
+#[test]
+fn packet_count_precedes_exact_byte_fit_but_not_oversized_payload() {
+    let exact = vec![0x55; 32];
+    let packet_limited = unicast_capture_with_payloads(vec![exact.clone()], bounds(2_000, 1, 32));
+    assert_eq!(packet_limited.stop, StopReason::PacketCount);
+    assert_eq!(packet_limited.records.len(), 1);
+    assert_eq!(packet_limited.records[0].bytes, exact);
+
+    let oversized = vec![0x66; 255];
+    let byte_limited = unicast_capture_with_payloads(vec![oversized], bounds(2_000, 1, 10));
+    assert_eq!(byte_limited.stop, StopReason::ByteBudget);
+    assert!(byte_limited.records.is_empty());
+}
+
+#[test]
+fn zero_length_datagram_counts_as_packet_without_payload_bytes() {
+    let capture = unicast_capture_with_payloads(vec![Vec::new()], bounds(2_000, 1, 10));
+    assert_eq!(capture.stop, StopReason::PacketCount);
+    assert_eq!(capture.records.len(), 1);
+    assert!(capture.records[0].bytes.is_empty());
+    assert_eq!(
+        capture
+            .records
+            .iter()
+            .map(|record| record.bytes.len())
+            .sum::<usize>(),
+        0
     );
 }
 
@@ -138,6 +310,29 @@ fn duration_bound_stops_an_idle_capture() {
     let capture = run_capture(&cfg).expect("idle capture");
     assert_eq!(capture.stop, StopReason::Duration);
     assert!(capture.records.is_empty());
+}
+
+#[test]
+fn refusal_for_each_zero_bound() {
+    let cases = [
+        bounds(0, 1, 1 << 20),
+        bounds(120, 0, 1 << 20),
+        bounds(120, 1000, 0),
+    ];
+    for bounds in cases {
+        let cfg = CaptureConfig {
+            iface: LOOPBACK,
+            mode: Mode::Multicast {
+                group: TEST_GROUP,
+                port: 0,
+            },
+            bounds,
+        };
+        assert!(matches!(
+            run_capture(&cfg),
+            Err(auga_bench::capture::net::CaptureError::Config(_))
+        ));
+    }
 }
 
 #[test]

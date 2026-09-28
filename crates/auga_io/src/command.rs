@@ -1,6 +1,9 @@
-//! This module is **sans-io**: it re-exposes the `natnet` command *builders*
-//! and structures a Tier-1 write as the canary-first + re-read obligation, but
-//! it owns no socket and transmits nothing. Here the gate is only *built and surfaced*.
+//! This module is **sans-io**: it re-exposes the `natnet` command builders and
+//! immutable validated [`Request`] values, and structures a Tier-1 write as
+//! the canary-first + re-read obligation, but it owns no socket and transmits
+//! nothing. `auga_io` deliberately does not enable `natnet`'s `net` feature —
+//! the data path stays receive-only, and a separate transport may send only
+//! the validated requests through its safe command boundary.
 //!
 //! # The gate, restated at the auga boundary
 //!
@@ -14,8 +17,9 @@
 //!   canary-first + re-read obligation in its type.
 
 pub use natnet::command::{
-    CanaryStep, CommandError, CommandResponse, PropertyValue, SetProperty, Tier1Write, Tier2Grant,
-    Tier2Property, Tier2Write, Verified, WriteTier, classify_property,
+    CanaryStep, CommandError, CommandResponse, ProgressLog, ProgressPhase, ProgressRecord,
+    PropertyValue, Request, SetProperty, Tier1Write, Tier2Grant, Tier2Property, Tier2Write,
+    Verified, WriteTier, classify_property, connect_request, get_property, request_modeldef,
 };
 
 /// Structures a **Tier-1** per-camera `Enabled` write across `serials` as the

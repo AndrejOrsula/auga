@@ -11,7 +11,7 @@ use auga_core::{
     Body, BodyId, MarkerSample, Observation, Payload, Pose, RigidBodySample, Rotation, SourceError,
     SourceId, Timestamp, World,
 };
-use natnet::{FrameOfData, RigidBody, Version};
+use natnet::{FrameOfData, ParsePolicy, RigidBody, Version};
 
 /// Maps a point from Motive's Y-up frame into the `World` Z-up frame:
 /// `(x, y, z) → (x, -z, y)` (a +90° rotation about X). Returns `f64`, the
@@ -104,6 +104,13 @@ impl NatNetDecoder {
         Timestamp::from_nanos((frame.timing.timestamp * 1.0e9) as i64)
     }
 
+    /// Decodes one FrameOfData datagram with the negotiated layout and strict
+    /// validation.
+    fn parse_frame(&self, datagram: &[u8]) -> Result<FrameOfData, SourceError> {
+        FrameOfData::parse_with_policy(datagram, self.protocol, ParsePolicy::Strict)
+            .map_err(|e| SourceError::Decode(e.to_string()))
+    }
+
     /// Decodes a FrameOfData datagram into a **tracking** [`Observation`]
     /// (a [`Payload::Poses`]). Tracking-invalid rigid bodies are omitted
     /// (a gap, not a stale repeat).
@@ -113,8 +120,7 @@ impl NatNetDecoder {
     /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
     /// at this protocol version, or if a body's orientation is degenerate.
     pub fn decode_frame(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
-        let frame = FrameOfData::parse(datagram, self.protocol)
-            .map_err(|e| SourceError::Decode(e.to_string()))?;
+        let frame = self.parse_frame(datagram)?;
         let mut poses = Vec::new();
         for rb in &frame.rigid_bodies {
             if !rb.tracking_valid() {
@@ -147,8 +153,7 @@ impl NatNetDecoder {
     /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
     /// at this protocol version.
     pub fn decode_markers(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
-        let frame = FrameOfData::parse(datagram, self.protocol)
-            .map_err(|e| SourceError::Decode(e.to_string()))?;
+        let frame = self.parse_frame(datagram)?;
         let mut markers = Vec::new();
         for ms in &frame.marker_sets {
             for &p in &ms.markers {

@@ -245,6 +245,72 @@ fn invalid_params_are_rejected() {
 }
 
 #[test]
+fn derived_truncation_must_be_finite_and_positive() {
+    const DERIVED_ERROR: &str = "voxel_size * truncation_voxels must be finite and positive";
+
+    // These products are independently constructed here so the expected
+    // rejection follows the representability contract, not a constructor
+    // threshold or a duplicated implementation detail.
+    for (voxel_size, truncation_voxels) in [
+        (f32::MAX, 2.0_f32),
+        (1e38_f32, 4.0_f32),
+        (1e-30_f32, 1e-30_f32),
+        (1e-20_f32, 1e-30_f32),
+    ] {
+        let derived = voxel_size * truncation_voxels;
+        assert!(
+            !derived.is_finite() || derived <= 0.0,
+            "fixture must be non-representable: {voxel_size} * {truncation_voxels} = {derived}"
+        );
+        let result = Map::new(MapParams {
+            voxel_size,
+            truncation_voxels,
+            block_capacity: 1,
+            bounds: None,
+        });
+        assert!(
+            matches!(result, Err(MapError::InvalidParams { what }) if what == DERIVED_ERROR),
+            "derived product {voxel_size} * {truncation_voxels} must be rejected: {result:?}"
+        );
+    }
+
+    // Finite controls, including the smallest representable positive f32,
+    // remain valid. A zero-capacity map still constructs without storage.
+    for (voxel_size, truncation_voxels) in [
+        (f32::MAX, 1.0_f32),
+        (1e38_f32, 3.0_f32),
+        (f32::from_bits(1), 1.0_f32),
+    ] {
+        let derived = voxel_size * truncation_voxels;
+        assert!(
+            derived.is_finite() && derived > 0.0,
+            "fixture must be finite and positive: {voxel_size} * {truncation_voxels} = {derived}"
+        );
+        let map = Map::new(MapParams {
+            voxel_size,
+            truncation_voxels,
+            block_capacity: 0,
+            bounds: None,
+        })
+        .expect("finite positive derived truncation is valid");
+        assert_eq!(map.truncation_distance(), derived);
+        assert_eq!(map.block_capacity(), 0);
+        assert!(map.is_empty());
+    }
+}
+
+#[test]
+fn zero_capacity_map_remains_valid_and_exhausts_on_allocation() {
+    let mut map = Map::new(params(None, 0)).expect("zero capacity is valid");
+    assert_eq!(map.block_capacity(), 0);
+    assert!(map.is_empty());
+    assert!(matches!(
+        map.allocate(BlockId::new(0, 0, 0), Timestamp::ORIGIN),
+        Err(MapError::PoolExhausted { capacity: 0 })
+    ));
+}
+
+#[test]
 fn voxel_index_bounds_are_checked() {
     assert!(VoxelIndex::new(7, 7, 7).is_some());
     assert!(VoxelIndex::new(8, 0, 0).is_none());

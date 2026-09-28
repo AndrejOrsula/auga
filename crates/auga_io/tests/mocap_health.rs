@@ -159,6 +159,9 @@ fn pose(body: u32, x: f64) -> Pose<Body, World> {
     Pose::<Body, World>::from_parts(BodyId::new(body), (), [x, 0.0, 0.5], Rotation::identity())
 }
 
+/// The observation pair one scripted frame produces: the poses payload and
+/// the markers payload, both decoded from the *same* datagram by the frozen
+/// strict negotiated decoder.
 fn observations(src: &SyntheticNatNetSource, s: &Scripted) -> [Observation; 2] {
     let true_time = f64::from(s.frame) / RATE_HZ;
     let rover = PlannedTracking::tracked(BodyId::new(ROVER), pose(ROVER, 1.0), s.rover_residual);

@@ -76,7 +76,9 @@ pub struct MapParams {
     /// Voxel edge length in metres. Must be finite and positive.
     pub voxel_size: f32,
     /// Truncation distance in **voxels**. Must be finite and
-    /// positive; metres are `truncation_voxels · voxel_size`.
+    /// positive. The derived metre distance,
+    /// `voxel_size * truncation_voxels`, must also be finite and positive;
+    /// representable positive subnormals are valid.
     pub truncation_voxels: f32,
     /// Worst-case number of simultaneously allocated blocks. Sizes the
     /// slab pool and the hash table up front; the map never grows past it.
@@ -134,8 +136,9 @@ impl Map {
     /// # Errors
     ///
     /// [`MapError::InvalidParams`] when `voxel_size` or
-    /// `truncation_voxels` is not finite and positive, or
-    /// `block_capacity` exceeds the handle space (`u32`).
+    /// `truncation_voxels` is not finite and positive, when their derived
+    /// metre distance is not finite and positive, or when `block_capacity`
+    /// exceeds the handle space (`u32`).
     pub fn new(params: MapParams) -> Result<Self, MapError> {
         if !(params.voxel_size.is_finite() && params.voxel_size > 0.0) {
             return Err(MapError::InvalidParams {
@@ -145,6 +148,12 @@ impl Map {
         if !(params.truncation_voxels.is_finite() && params.truncation_voxels > 0.0) {
             return Err(MapError::InvalidParams {
                 what: "truncation_voxels must be finite and positive",
+            });
+        }
+        let truncation_distance = params.voxel_size * params.truncation_voxels;
+        if !(truncation_distance.is_finite() && truncation_distance > 0.0) {
+            return Err(MapError::InvalidParams {
+                what: "voxel_size * truncation_voxels must be finite and positive",
             });
         }
         let pool = SlabPool::new(params.block_capacity).ok_or(MapError::InvalidParams {

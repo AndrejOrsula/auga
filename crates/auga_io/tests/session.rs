@@ -21,7 +21,7 @@ use auga_io::session::{
     stream_hash,
 };
 use auga_io::synthetic::SyntheticNatNetSource;
-use natnet::{FrameOfData, Version};
+use natnet::{Decoder, Message, Version};
 
 // The pinned artifacts
 
@@ -115,6 +115,7 @@ fn mocap_datagrams() -> Vec<Vec<u8>> {
         .collect()
 }
 
+/// The mocap observations, decoded back through the strict negotiated decoder.
 fn mocap_observations() -> Vec<SessionEvent> {
     let source = SyntheticNatNetSource::new(
         SourceId::new(MOCAP_SOURCE),
@@ -133,21 +134,31 @@ fn mocap_observations() -> Vec<SessionEvent> {
 /// is the quantity the min-delay envelope recovers.
 fn mocap_clock_event() -> SessionEvent {
     let datagrams = mocap_datagrams();
-    let first = FrameOfData::parse(&datagrams[0], Version::V4_1).expect("parse");
-    let evidence = natnet_stamp_evidence(&first, CAMERA_CLOCK_HZ);
+    let decoder = Decoder::new(Version::V4_1).expect("supported NatNet layout");
+    let first_decoded = decoder
+        .parse(&datagrams[0])
+        .expect("strictly parse first frame");
+    let first = match first_decoded.message() {
+        Message::FrameOfData(frame) => frame.as_ref(),
+        other => panic!("expected FrameOfData, got {other:?}"),
+    };
+    let evidence = natnet_stamp_evidence(first, CAMERA_CLOCK_HZ);
     let declaration = ClockDeclaration::new(1e-6, 5e-3).expect("positive, finite");
     let mut estimator = ClockEstimator::new(SourceId::new(MOCAP_SOURCE), evidence, declaration);
 
     for (i, dg) in datagrams.iter().enumerate() {
-        let frame = FrameOfData::parse(dg, Version::V4_1).expect("parse");
+        let decoded = decoder.parse(dg).expect("strictly parse frame");
+        let frame = match decoded.message() {
+            Message::FrameOfData(frame) => frame.as_ref(),
+            other => panic!("expected FrameOfData, got {other:?}"),
+        };
         // A one-sided jitter pattern: every frame is at least 2 ms late and
         // some are later. Fixed, not random — the fixture carries no RNG.
         let jitter_us = [0_i64, 350, 90, 1_200, 40, 700, 0, 220, 980, 60, 130, 410][i % 12];
         let true_secs = 1.0 + (i as f64) * FRAME_PERIOD_SECS;
         let receive_ns = ((true_secs + 0.002) * 1e9) as i64 + jitter_us * 1_000;
-        let sample =
-            natnet_delay_sample(&frame, Timestamp::from_nanos(receive_ns), CAMERA_CLOCK_HZ)
-                .expect("the synthetic clock yields a delay sample");
+        let sample = natnet_delay_sample(frame, Timestamp::from_nanos(receive_ns), CAMERA_CLOCK_HZ)
+            .expect("the synthetic clock yields a delay sample");
         estimator.observe(sample);
     }
     estimator.report().session_event()

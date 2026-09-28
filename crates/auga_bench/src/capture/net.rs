@@ -73,7 +73,9 @@ pub struct Bounds {
     pub duration: Duration,
     /// Maximum number of datagrams to record.
     pub max_packets: usize,
-    /// Maximum total payload bytes to record.
+    /// Maximum sum of complete UDP payload bytes to record. A datagram that
+    /// would exceed the remaining capacity is omitted before it is copied or
+    /// appended.
     pub max_bytes: usize,
 }
 
@@ -96,7 +98,8 @@ pub enum StopReason {
     Duration,
     /// The packet-count bound was reached.
     PacketCount,
-    /// The byte bound was reached (the packet that crossed it is kept).
+    /// The byte bound was reached by an exact-fit packet, or the next packet
+    /// would exceed the remaining capacity and is omitted.
     ByteBudget,
 }
 
@@ -269,7 +272,9 @@ fn open_socket(cfg: &CaptureConfig) -> Result<UdpSocket, CaptureError> {
 /// Every received datagram is stored **raw** with its receive time
 /// (monotonic ns since capture start) and source address. Malformed,
 /// runt or size-lying datagrams are stored like any other; the framing
-/// peek feeds telemetry only.
+/// peek feeds telemetry only. The stored payload-byte total never exceeds
+/// `cfg.bounds.max_bytes`: a datagram that does not fit in the remaining
+/// capacity is omitted and stops the capture with [`StopReason::ByteBudget`].
 pub fn run_capture(cfg: &CaptureConfig) -> Result<Capture, CaptureError> {
     validate(cfg)?;
     let sock = open_socket(cfg)?;
@@ -287,6 +292,13 @@ pub fn run_capture(cfg: &CaptureConfig) -> Result<Capture, CaptureError> {
         }
         match sock.recv_from(&mut buf) {
             Ok((len, src)) => {
+                // Check the prospective total before copying the received
+                // payload out of the reusable buffer or appending a record.
+                // A checked sum keeps the bound hard even at usize limits.
+                let prospective_total = match total_bytes.checked_add(len) {
+                    Some(total) if total <= cfg.bounds.max_bytes => total,
+                    Some(_) | None => break StopReason::ByteBudget,
+                };
                 let recv_mono_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
                 let source = match src {
                     std::net::SocketAddr::V4(v4) => v4,
@@ -298,7 +310,7 @@ pub fn run_capture(cfg: &CaptureConfig) -> Result<Capture, CaptureError> {
                     }
                 };
                 let bytes = buf.get(..len).unwrap_or(&buf).to_vec();
-                total_bytes += bytes.len();
+                total_bytes = prospective_total;
                 records.push(PacketRecord {
                     recv_mono_ns,
                     source,

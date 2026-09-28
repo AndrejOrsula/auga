@@ -27,7 +27,7 @@ use auga_io::{
     FiducialObservation, OffsetBasis, SourceClockReport, StampEvidence, SyntheticNatNetSource,
     Unestimable, natnet_delay_sample, natnet_stamp_evidence,
 };
-use natnet::{FrameOfData, Version};
+use natnet::{Decoder, FrameOfData, Message, Version};
 
 /// The deliberately injected software-clock offset, seconds.
 const INJECTED_OFFSET_SECS: f64 = 0.030;
@@ -118,7 +118,14 @@ fn wire_stream() -> Vec<(FrameOfData, Timestamp)> {
                 .datagram(f.frame_number, f.true_time.as_secs_f64(), &f.bodies)
                 .expect("checked synthetic datagram");
             let observation = src.decode(&dg).expect("emitted bytes decode");
-            let frame = FrameOfData::parse(&dg, Version::V4_1).expect("emitted bytes parse");
+            let decoded = Decoder::new(Version::V4_1)
+                .expect("supported NatNet layout")
+                .parse(&dg)
+                .expect("strictly parse emitted bytes");
+            let frame = match decoded.into_message() {
+                Message::FrameOfData(frame) => *frame,
+                other => panic!("expected FrameOfData, got {other:?}"),
+            };
             let local = observation.stamp + Duration::from_nanos((j * 1e9).round() as i64);
             (frame, local)
         })

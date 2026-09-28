@@ -1,3 +1,8 @@
+//! A **synthetic NatNet pose source**: closed-form `World`-frame
+//! trajectories → real NatNet 4.1 wire bytes → the strict negotiated decoder →
+//! [`RigidBodySample`](auga_core::RigidBodySample)s, for exercising the pose
+//! pipeline end to end with exact ground truth.
+//!
 //! This is the **inverse companion** to [`mocap`](crate::mocap): where the
 //! decoder converts Motive Y-up → `World` Z-up, this converts `World` →
 //! Motive so a caller can drive [`natnet::SyntheticServer`] with poses
@@ -12,6 +17,11 @@
 //! **No cached pose.** The source holds no "current pose"; it
 //! only converts and decodes. Poses live in a [`PoseBuffer`](auga_core::PoseBuffer),
 //! answered by `at(t)`.
+
+//! The bytes are real NatNet wire
+//! bytes produced by `natnet`'s own checked serializer, and they come
+//! back through the strict negotiated decoder — no shortcut around the wire, and the
+//! external crate stays external.
 
 use auga_core::{Body, BodyId, Observation, Pose, Rotation, SourceError, SourceId, World};
 use natnet::{MarkerSet, PlannedBody, SyntheticServer, Version};
@@ -163,7 +173,7 @@ impl SyntheticNatNetSource {
     /// `true_time_secs`, or `None` for a scheduled dropout (a
     /// present-but-untracked body). The pose is converted `World` → Motive so
     /// that decoding it back reproduces the `World` pose.
-    #[must_use]
+    #[must_use = "handle the checked NatNet encoding result"]
     pub fn datagram(
         &self,
         frame_number: i32,
@@ -191,7 +201,7 @@ impl SyntheticNatNetSource {
     /// `mean_marker_error` the tracker reports, and named marker sets carry
     /// reconstructed centroids. `bodies` and `marker_sets` are emitted in the
     /// order given; the bytes are a pure function of the arguments.
-    #[must_use]
+    #[must_use = "handle the checked NatNet encoding result"]
     pub fn planned_datagram(
         &self,
         frame_number: i32,
@@ -233,15 +243,20 @@ impl SyntheticNatNetSource {
         frame.to_datagram(self.server.version)
     }
 
+    /// Decodes an emitted datagram back into a tracking [`Observation`]
+    /// (`Payload::Poses`) via the strict negotiated decoder — dropouts omitted.
+    ///
     /// # Errors
     ///
     /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
-    /// (it always is for bytes this source emits) or an orientation is
-    /// degenerate.
+    /// or an orientation is degenerate.
     pub fn decode(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
         self.decoder.decode_frame(datagram)
     }
 
+    /// Decodes an emitted datagram into a **markers** [`Observation`]
+    /// (`Payload::Markers`) via the same strict negotiated decoder.
+    ///
     /// # Errors
     ///
     /// As [`decode`](Self::decode).
