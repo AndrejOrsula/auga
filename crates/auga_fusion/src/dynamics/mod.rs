@@ -31,7 +31,7 @@
 //!
 //! There is no conversion from anything in this module into geometry
 //! evidence — it does not compile. On the channel this workspace builds on
-//! (`rust-toolchain.toml` says `channel = "stable"`), `rustdoc` checks only
+//! (`rust-toolchain.toml` says `channel = "1.98.1"`), `rustdoc` checks only
 //! that a `compile_fail` snippet *fails*, never that it failed for the
 //! annotated reason; the code check exists but is nightly-gated, so it runs
 //! only under nightly or `RUSTC_BOOTSTRAP=1` — and even there it asks only

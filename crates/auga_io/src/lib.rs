@@ -31,6 +31,10 @@ pub use mocap::health::{
     MarkerHealth, MocapHealthMonitor, MocapHealthRegistry, Residual, SourceMocapHealth,
     TrackingValidity,
 };
+pub use mocap::transport::{
+    DecodedNatNetFrame, DeliveryMode, NatNetIdentity, NatNetSession, NatNetTransportConfig,
+    TransportError,
+};
 pub use mocap::{
     NatNetDecoder, body_id_for, world_point_from_motive, world_pose_from_rigid_body,
     world_rotation_from_motive,

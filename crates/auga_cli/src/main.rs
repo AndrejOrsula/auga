@@ -10,10 +10,13 @@ mod calibrate;
 mod capture;
 mod pivot_artifact;
 
+use std::fs;
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
+use auga::config::DeploymentConfig;
+use auga::{replay_session, run_session};
 use auga_core::BodyId;
 use auga_core::config::ConfigSchema;
 use auga_core::config::demo::DemoConfig;
@@ -51,6 +54,36 @@ enum Command {
         /// The capture operation to run.
         #[command(subcommand)]
         command: CaptureCommand,
+    },
+    /// Run a bounded receive-only NatNet session.
+    Run {
+        /// Deployment TOML.
+        #[arg(long)]
+        config: PathBuf,
+        /// Output AUGASES session path.
+        #[arg(long)]
+        output: PathBuf,
+        /// Optional bound overriding limits.max_frames.
+        #[arg(long)]
+        max_frames: Option<usize>,
+    },
+    /// Replay an AUGASES session and write deterministic AUGAEXP/1 bytes.
+    Replay {
+        /// Input AUGASES session path.
+        #[arg(long)]
+        session: PathBuf,
+        /// Output export path.
+        #[arg(long)]
+        output: PathBuf,
+    },
+    /// Export replayed products as deterministic AUGAEXP/1 bytes.
+    Export {
+        /// Input AUGASES session path.
+        #[arg(long)]
+        session: PathBuf,
+        /// Output export path.
+        #[arg(long)]
+        output: PathBuf,
     },
 }
 
@@ -137,7 +170,13 @@ fn run(cli: &Cli) -> Result<(), String> {
             // `write!` instead of `print!`: a closed stdout (broken pipe)
             // must be an error exit, not a panic.
             let mut stdout = std::io::stdout().lock();
-            write!(stdout, "{}", DemoConfig::schema()).map_err(|e| e.to_string())
+            write!(
+                stdout,
+                "{}\n{}",
+                DemoConfig::schema(),
+                DeploymentConfig::schema()
+            )
+            .map_err(|e| e.to_string())
         }
         Command::Calibrate {
             command:
@@ -161,6 +200,49 @@ fn run(cli: &Cli) -> Result<(), String> {
         } => {
             let mut stdout = std::io::stdout().lock();
             capture::run_capture(session, pivot, config, output, &mut stdout)
+        }
+        Command::Run {
+            config,
+            output,
+            max_frames,
+        } => {
+            let summary = run_session(config, output, *max_frames).map_err(|e| e.to_string())?;
+            let mut stdout = std::io::stdout().lock();
+            writeln!(
+                stdout,
+                "recorded frames={} valid_poses={} bytes={} config_hash={}",
+                summary.frames,
+                summary.valid_poses,
+                summary.bytes,
+                summary.config_hash.to_hex()
+            )
+            .map_err(|e| e.to_string())
+        }
+        Command::Replay { session, output } | Command::Export { session, output } => {
+            let bytes = fs::read(session).map_err(|e| e.to_string())?;
+            let products = replay_session(&bytes).map_err(|e| e.to_string())?;
+            fs::write(output, &products.export.bytes).map_err(|e| e.to_string())?;
+            let mut stdout = std::io::stdout().lock();
+            writeln!(
+                stdout,
+                "exported poses={} exclusions={} health_records={} ros_records={} bytes={} session_hash={} pose_hash={} exclusion_hash={} health_hash={} ros_hash={}",
+                products.poses.count,
+                products.exclusions.count,
+                products.health.count,
+                products.ros.count,
+                products.export.bytes.len(),
+                products
+                    .session_hash
+                    .as_bytes()
+                    .iter()
+                    .map(|b| format!("{b:02x}"))
+                    .collect::<String>(),
+                products.poses.hash.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                products.exclusions.hash.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                products.health.hash.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+                products.ros.hash.iter().map(|b| format!("{b:02x}")).collect::<String>(),
+            )
+            .map_err(|e| e.to_string())
         }
     }
 }

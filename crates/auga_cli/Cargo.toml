@@ -11,6 +11,7 @@ name = "auga"
 path = "src/main.rs"
 
 [dependencies]
+auga = { path = "../auga", version = "0.1.0" }
 auga_core = { path = "../auga_core", version = "0.1.0" }
 auga_io = { path = "../auga_io", version = "0.1.0" }
 clap = { workspace = true }
@@ -18,6 +19,10 @@ nalgebra = { workspace = true }
 serde = { workspace = true }
 thiserror = { workspace = true }
 toml = { workspace = true }
+
+[dev-dependencies]
+blake3 = { workspace = true }
+natnet = { workspace = true }
 
 [lints]
 workspace = true

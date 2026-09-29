@@ -12,7 +12,7 @@ ros = ["dep:zenoh"]
 [dependencies]
 auga_core = { path = "../auga_core", version = "0.1.0" }
 blake3 = { workspace = true }
-natnet = { workspace = true }
+natnet = { workspace = true, features = ["net"] }
 zenoh = { workspace = true, optional = true }
 thiserror = { workspace = true }
 

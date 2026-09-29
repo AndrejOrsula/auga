@@ -1,14 +1,21 @@
 #![allow(clippy::unwrap_used, reason = "tests may panic on a failed contract")]
 
-use std::path::PathBuf;
+use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
+use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::thread;
+use std::time::Duration as StdDuration;
 
+use auga::config::DeploymentConfig;
 use auga_core::config::ConfigHash;
 use auga_core::{
-    Body, BodyId, Observation, Payload, Pose, Recorder, RigidBodySample, Rotation, SessionEvent,
-    SourceId, Timestamp, World,
+    Body, BodyId, ClockModel, Duration, Observation, Payload, Pose, Probability, Recorder,
+    RigidBodySample, Rotation, SessionEvent, SourceId, Timestamp, World,
 };
-use auga_io::session::{SessionHeader, SessionRecorder};
+use auga_io::session::{SessionHeader, SessionRecorder, SessionReplayer, stream_hash};
+use natnet::{
+    ConnectionInfo, DataSet, ModelDef, RigidBodyDef, ServerInfo, SyntheticServer, Version,
+};
 
 /// Runs the compiled `auga` binary with `args`.
 fn auga(args: &[&str]) -> std::process::Output {
@@ -37,6 +44,888 @@ fn unknown_subcommand_fails_with_nonzero_exit() {
     let output = auga(&["frobnicate"]);
     assert!(!output.status.success());
     assert!(!output.stderr.is_empty());
+}
+
+/// A complete corrected-stamp session for the compiled replay/export
+/// process checks. The body moves and one empty pose frame records a gap;
+/// no terrain product is fabricated.
+fn write_pipeline_session(name: &str) -> PathBuf {
+    let mut config = DeploymentConfig::example();
+    config.body.id = 7;
+    "loopback".clone_into(&mut config.identity.application_name);
+    "1.0.0.0".clone_into(&mut config.identity.server_version);
+    "4.1.0.0".clone_into(&mut config.identity.protocol_version);
+    config.identity.modeldef_digest = "00".repeat(32);
+    "127.0.0.1:1510".clone_into(&mut config.identity.server_endpoint);
+    config.clock.observed_tier = 2;
+    "unestimated:insufficient_samples".clone_into(&mut config.clock.observed_basis);
+    config.clock.observed_sigma_secs = 0.005;
+    let canonical = config.canonical_toml().unwrap();
+    let hash = ConfigHash::of(&config).unwrap();
+    let header = SessionHeader::new(hash, canonical).with_calibration(Vec::new());
+    let mut recorder = SessionRecorder::new(header).unwrap();
+    recorder
+        .record(&SessionEvent::Clock {
+            source: SourceId::new(1),
+            model: ClockModel {
+                offset: Duration::ZERO,
+                drift_ppm: 0.0,
+                confidence: Probability::new(0.5).unwrap(),
+                updated: Timestamp::ORIGIN,
+            },
+        })
+        .unwrap();
+    for (seq, nanos) in [0_i64, 10_000_000, 20_000_000, 50_000_000]
+        .into_iter()
+        .enumerate()
+    {
+        let payload = if seq == 2 {
+            Payload::Poses(Vec::new())
+        } else {
+            Payload::Poses(vec![RigidBodySample {
+                body: BodyId::new(7),
+                stamp: Timestamp::from_nanos(nanos),
+                pose: Pose::<Body, World>::from_parts(
+                    BodyId::new(7),
+                    (),
+                    [seq as f64 * 0.01, 0.0, 0.0],
+                    Rotation::identity(),
+                ),
+                mean_marker_error: 0.001,
+            }])
+        };
+        recorder
+            .record(&SessionEvent::Observation(Observation {
+                source: SourceId::new(1),
+                seq: seq as u64,
+                stamp: Timestamp::from_nanos(nanos),
+                payload,
+            }))
+            .unwrap();
+        recorder
+            .record(&SessionEvent::Observation(Observation {
+                source: SourceId::new(1),
+                seq: seq as u64,
+                stamp: Timestamp::from_nanos(nanos),
+                payload: Payload::Markers(Vec::new()),
+            }))
+            .unwrap();
+    }
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.augases"));
+    std::fs::write(&path, recorder.finish().unwrap()).unwrap();
+    path
+}
+
+#[test]
+fn compiled_replay_and_export_are_repeatable_and_nonempty() {
+    let session = write_pipeline_session("spine_process");
+    let replay_out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("spine_replay.augaexp");
+    let export_out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("spine_export.augaexp");
+    let replay = auga(&[
+        "replay",
+        "--session",
+        session.to_str().unwrap(),
+        "--output",
+        replay_out.to_str().unwrap(),
+    ]);
+    assert!(replay.status.success(), "{replay:?}");
+    let export = auga(&[
+        "export",
+        "--session",
+        session.to_str().unwrap(),
+        "--output",
+        export_out.to_str().unwrap(),
+    ]);
+    assert!(export.status.success(), "{export:?}");
+    let replay_bytes = std::fs::read(replay_out).unwrap();
+    let export_bytes = std::fs::read(export_out).unwrap();
+    assert!(replay_bytes.starts_with(b"AUGAEXP/1"));
+    assert!(!replay_bytes.is_empty());
+    assert_eq!(replay_bytes, export_bytes);
+    let products = auga::replay_session(&std::fs::read(&session).unwrap()).unwrap();
+    assert_eq!(products.poses.count, 3);
+    assert_eq!(products.exclusions.count, 5);
+    assert_eq!(products.health.count, 1);
+    assert_eq!(products.ros.count, 3);
+    assert_eq!(
+        u32::from_le_bytes(products.poses.records[0..4].try_into().unwrap()),
+        7
+    );
+    assert_eq!(
+        i64::from_le_bytes(products.poses.records[4..12].try_into().unwrap()),
+        0
+    );
+    assert_eq!(
+        f64::from_bits(u64::from_le_bytes(
+            products.poses.records[12..20].try_into().unwrap()
+        )),
+        0.0
+    );
+    let third = 2 * 76;
+    assert_eq!(
+        i64::from_le_bytes(
+            products.poses.records[third + 4..third + 12]
+                .try_into()
+                .unwrap()
+        ),
+        50_000_000
+    );
+    assert_eq!(
+        f64::from_bits(u64::from_le_bytes(
+            products.poses.records[third + 12..third + 20]
+                .try_into()
+                .unwrap()
+        )),
+        0.03
+    );
+    let stdout = String::from_utf8(export.stdout).unwrap();
+    assert!(stdout.contains("poses="), "{stdout}");
+    assert!(stdout.contains("session_hash="), "{stdout}");
+    assert!(
+        stdout
+            .contains("pose_hash=bedce4118b0f5cb308d1b5dd3c70fe35aa6ae00ad1632c4e3449dd0eb22678c8")
+    );
+    assert!(stdout.contains(
+        "exclusion_hash=14aa038715fd3a08ab4f46930bb114da9efea9f952866335ba50ec7d3ac39919"
+    ));
+    assert!(
+        stdout.contains(
+            "health_hash=b08bc139c128189f0c467d2ad55e44ece5c0a37dab52a6537180e85f22c5963a"
+        )
+    );
+    assert!(
+        stdout
+            .contains("ros_hash=c0512d26fcbaeedae82f01b7213d6e5233d5c85471d5e904b525b41a78bef4dc")
+    );
+    assert!(stdout.contains("ros_records=3"), "{stdout}");
+}
+
+#[test]
+fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
+    let command_server =
+        UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
+    let command_addr = match command_server.local_addr().unwrap() {
+        std::net::SocketAddr::V4(addr) => addr,
+        other => panic!("unexpected command address {other}"),
+    };
+    let data_server = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
+    let data_port = match data_server.local_addr().unwrap() {
+        std::net::SocketAddr::V4(addr) => addr.port(),
+        other => panic!("unexpected data address {other}"),
+    };
+    command_server
+        .set_read_timeout(Some(StdDuration::from_secs(2)))
+        .unwrap();
+    let info = ServerInfo {
+        application_name: "LoopbackMotive".to_owned(),
+        server_version: Version::new(3, 1, 2, 1),
+        protocol_version: Version::V4_1,
+        // The loopback server intentionally has no usable source clock. The
+        // run path must therefore use its documented deterministic receive
+        // seam, which we set below to 20 Hz so the source-time dropout gap
+        // remains wider than the pose reach bound.
+        high_res_clock_frequency: 0,
+        connection: ConnectionInfo {
+            data_port,
+            multicast: false,
+            multicast_group: [0, 0, 0, 0],
+        },
+    };
+    let modeldef = ModelDef {
+        datasets: vec![DataSet::RigidBody(RigidBodyDef {
+            name: "loop-body".to_owned(),
+            id: 7,
+            parent_id: -1,
+            offset: [0.0; 3],
+            tail: vec![0, 0, 0, 0],
+        })],
+    };
+    let info_datagram = info.to_datagram().unwrap();
+    let modeldef_datagram = modeldef.to_datagram(Version::V4_1).unwrap();
+    let command_thread = thread::spawn(move || {
+        let mut request = vec![0_u8; 65_507];
+        let (_, peer) = command_server.recv_from(&mut request).unwrap();
+        command_server.send_to(&info_datagram, peer).unwrap();
+        let (_, peer) = command_server.recv_from(&mut request).unwrap();
+        command_server.send_to(&modeldef_datagram, peer).unwrap();
+        thread::sleep(StdDuration::from_millis(60));
+        let source = SyntheticServer::new(Version::V4_1, 0);
+        for (frame, time) in [
+            (0_i32, 0.00_f64),
+            (1, 0.05),
+            (2, 0.10),
+            (3, 0.15),
+            (4, 0.20),
+            (5, 0.25),
+        ] {
+            let wire = if matches!(frame, 2 | 3) {
+                source
+                    .datagram(frame, time, &[natnet::PlannedBody::dropout(7)])
+                    .unwrap()
+            } else {
+                source
+                    .datagram(
+                        frame,
+                        time,
+                        &[natnet::PlannedBody::tracked(
+                            7,
+                            [frame as f32 * 0.01, 0.0, 0.0],
+                            [0.0, 0.0, 0.0, 1.0],
+                        )],
+                    )
+                    .unwrap()
+            };
+            data_server
+                .send_to(&wire, SocketAddrV4::new(Ipv4Addr::LOCALHOST, data_port))
+                .unwrap();
+        }
+    });
+    let mut config = DeploymentConfig::example();
+    config.source.interface = "127.0.0.1".to_owned();
+    config.source.server = "127.0.0.2".to_owned();
+    config.source.command_port = command_addr.port();
+    config.source.data_port = data_port;
+    config.source.body_name = "loop-body".to_owned();
+    config.body.name = "loop-body".to_owned();
+    config.source.nominal_rate_hz = 20.0;
+    config.pose.max_extrapolation_ms = 60;
+    config.limits.max_frames = 6;
+    let config_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("loopback_run.toml");
+    let session_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("loopback_run.augases");
+    remove_file_if_present(&session_path);
+    std::fs::write(&config_path, config.canonical_toml().unwrap()).unwrap();
+    let run = auga(&[
+        "run",
+        "--config",
+        config_path.to_str().unwrap(),
+        "--output",
+        session_path.to_str().unwrap(),
+    ]);
+    command_thread.join().unwrap();
+    assert!(run.status.success(), "{run:?}");
+    let run_stdout = String::from_utf8(run.stdout).unwrap();
+    assert!(
+        run_stdout.contains("recorded frames=6 valid_poses=4"),
+        "{run_stdout}"
+    );
+    assert!(
+        session_path.is_file(),
+        "run did not create {session_path:?}"
+    );
+    let session = std::fs::read(&session_path).unwrap();
+    assert!(session.starts_with(b"AUGASES\0"));
+    assert!(session.len() > 100);
+    let session_replayer = SessionReplayer::open(&session).unwrap();
+    let expected_config_hash =
+        *blake3::hash(session_replayer.header().config_toml.as_bytes()).as_bytes();
+    assert!(session_replayer.header().calibration.is_empty());
+    let expected_calibration_hash = *blake3::hash(&[]).as_bytes();
+    let expected_session_hash = stream_hash(session_replayer.events()).unwrap();
+    assert_eq!(
+        expected_config_hash,
+        *session_replayer.config_hash().as_bytes()
+    );
+    assert_eq!(
+        expected_calibration_hash,
+        *session_replayer.calibration_hash().as_bytes()
+    );
+
+    // Both compiled consumers read the exact AUGASES image emitted by the
+    // compiled run. The export process is not fed a direct fixture or the
+    // replay process's derived bytes: those bytes are AUGAEXP, not AUGASES.
+    let replay_path =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("loopback_run_replay.augaexp");
+    let replay_repeat_path =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("loopback_run_replay_repeat.augaexp");
+    let export_path =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("loopback_run_export.augaexp");
+    remove_file_if_present(&replay_path);
+    remove_file_if_present(&replay_repeat_path);
+    remove_file_if_present(&export_path);
+    let replay = auga(&[
+        "replay",
+        "--session",
+        session_path.to_str().unwrap(),
+        "--output",
+        replay_path.to_str().unwrap(),
+    ]);
+    let replay_repeat = auga(&[
+        "replay",
+        "--session",
+        session_path.to_str().unwrap(),
+        "--output",
+        replay_repeat_path.to_str().unwrap(),
+    ]);
+    let export = auga(&[
+        "export",
+        "--session",
+        session_path.to_str().unwrap(),
+        "--output",
+        export_path.to_str().unwrap(),
+    ]);
+    assert!(replay.status.success(), "{replay:?}");
+    assert!(replay_repeat.status.success(), "{replay_repeat:?}");
+    assert!(export.status.success(), "{export:?}");
+    let replay_bytes = std::fs::read(&replay_path).unwrap();
+    let replay_repeat_bytes = std::fs::read(&replay_repeat_path).unwrap();
+    let export_bytes = std::fs::read(&export_path).unwrap();
+    assert!(replay_bytes.starts_with(b"AUGAEXP/1"));
+    assert_eq!(replay_bytes, replay_repeat_bytes);
+    assert_eq!(replay_bytes, export_bytes);
+
+    // This is the run-derived oracle. The supplemental fixture above proves
+    // the same product family encoders, but cannot prove that run wrote the
+    // corrected observations that the compiled consumers then read.
+    let replay_export = parse_export(&replay_bytes).unwrap();
+    let exported_export = parse_export(&export_bytes).unwrap();
+    assert_eq!(replay_export, exported_export);
+    assert_eq!(replay_export.source_id, 1);
+    assert_eq!(replay_export.body_id, 7);
+    assert_eq!(replay_export.high_res_clock_frequency, 0);
+    assert_eq!(replay_export.identity[0], "loop-body");
+    assert_eq!(replay_export.identity[1], "4.1.0.0");
+    assert_eq!(replay_export.identity[2], "LoopbackMotive");
+    assert_eq!(replay_export.identity[3], "3.1.2.1");
+    assert_eq!(
+        replay_export.identity[4],
+        "50e34e8dd8af03e196b4ff3c06f9d292b283097e61f2931da229665dffe89db9"
+    );
+    assert_eq!(
+        replay_export.identity[5],
+        format!("127.0.0.2:{}", command_addr.port())
+    );
+    assert_eq!(replay_export.config_hash, expected_config_hash);
+    assert_eq!(
+        replay_export.config_hash,
+        *session_replayer.config_hash().as_bytes()
+    );
+    assert_eq!(replay_export.calibration_hash, expected_calibration_hash);
+    assert_eq!(
+        replay_export.calibration_hash,
+        *session_replayer.calibration_hash().as_bytes()
+    );
+    assert_eq!(
+        replay_export.session_hash,
+        *expected_session_hash.as_bytes()
+    );
+
+    let expected_poses = expected_pose_records();
+    let expected_exclusions = expected_exclusion_records();
+    let expected_health = expected_health_records();
+    let poses = replay_export.family(1);
+    let exclusions = replay_export.family(2);
+    let health = replay_export.family(3);
+    let ros = replay_export.family(4);
+    assert_eq!(poses.count, 4);
+    assert_eq!(exclusions.count, 25);
+    assert_eq!(health.count, 1);
+    assert_eq!(ros.count, 3);
+    assert_eq!(poses.records, expected_poses);
+    assert_eq!(exclusions.records, expected_exclusions);
+    assert_eq!(health.records, expected_health);
+    assert_eq!(family_hash(1, poses.records), poses.hash);
+    assert_eq!(family_hash(2, exclusions.records), exclusions.hash);
+    assert_eq!(family_hash(3, health.records), health.hash);
+    assert_eq!(
+        digest_hex(&poses.hash),
+        "47ae34e75f3c71da0d155ab83324b2c782223624a97ff39c2c87dd50fb77019c"
+    );
+    assert_eq!(
+        digest_hex(&exclusions.hash),
+        "468dff233602bdf856da9515a21d85ae928c5572cddf3a9fc90971dd99eaeeb4"
+    );
+    assert_eq!(
+        digest_hex(&health.hash),
+        "b1d293efe90c14a3c6240774e6a0d1e1a8a81a972d2c5f702abdbb865c8722e2"
+    );
+    assert_eq!(
+        digest_hex(&ros.hash),
+        "d0115f6facc80251034d337242a9a77da0b21dea0789e2259fbe77e42eeed1a6"
+    );
+
+    let pose_stamps: Vec<i64> = expected_poses
+        .chunks_exact(76)
+        .map(|record| i64::from_le_bytes(record[4..12].try_into().unwrap()))
+        .collect();
+    assert_eq!(pose_stamps, [0, 50_000_000, 200_000_000, 250_000_000]);
+    let gaps = pose_gap_windows(exclusions.records);
+    assert!(!gaps.is_empty(), "the dropout gap must be materialized");
+    assert_eq!(gaps.first().unwrap().0, 50_000_000);
+    assert_eq!(gaps.last().unwrap().1, 200_000_000);
+    assert!(gaps.iter().all(|(_, _, reason)| *reason == 1));
+    assert_eq!(gaps.len(), 15);
+    parse_ros_records(ros.records);
+
+    let replay_stdout = String::from_utf8(replay.stdout).unwrap();
+    let export_stdout = String::from_utf8(export.stdout).unwrap();
+    for stdout in [&replay_stdout, &export_stdout] {
+        assert!(
+            stdout.contains("exported poses=4 exclusions=25 health_records=1 ros_records=3"),
+            "{stdout}"
+        );
+        assert!(stdout.contains(&format!(
+            "session_hash={}",
+            digest_hex(&replay_export.session_hash)
+        )));
+        assert!(stdout.contains(&format!("pose_hash={}", digest_hex(&poses.hash))));
+        assert!(stdout.contains(&format!("exclusion_hash={}", digest_hex(&exclusions.hash))));
+        assert!(stdout.contains(&format!("health_hash={}", digest_hex(&health.hash))));
+        assert!(stdout.contains(&format!("ros_hash={}", digest_hex(&ros.hash))));
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedExport<'a> {
+    config_hash: [u8; 32],
+    calibration_hash: [u8; 32],
+    session_hash: [u8; 32],
+    source_id: u32,
+    body_id: u32,
+    high_res_clock_frequency: u64,
+    identity: Vec<String>,
+    families: Vec<ParsedFamily<'a>>,
+}
+
+impl ParsedExport<'_> {
+    fn family(&self, tag: u8) -> &ParsedFamily<'_> {
+        self.families
+            .iter()
+            .find(|family| family.tag == tag)
+            .unwrap_or_else(|| panic!("missing AUGAEXP family tag {tag}"))
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+struct ParsedFamily<'a> {
+    tag: u8,
+    count: u64,
+    hash: [u8; 32],
+    records: &'a [u8],
+}
+
+struct ExportReader<'a> {
+    bytes: &'a [u8],
+    cursor: usize,
+}
+
+impl<'a> ExportReader<'a> {
+    fn new(bytes: &'a [u8]) -> Self {
+        Self { bytes, cursor: 0 }
+    }
+
+    fn take(&mut self, length: usize) -> Result<&'a [u8], String> {
+        let end = self
+            .cursor
+            .checked_add(length)
+            .ok_or_else(|| "AUGAEXP cursor overflow".to_owned())?;
+        if end > self.bytes.len() {
+            return Err(format!(
+                "AUGAEXP truncated at {}: need {length} bytes, have {}",
+                self.cursor,
+                self.bytes.len().saturating_sub(self.cursor)
+            ));
+        }
+        let result = &self.bytes[self.cursor..end];
+        self.cursor = end;
+        Ok(result)
+    }
+
+    fn array<const N: usize>(&mut self) -> Result<[u8; N], String> {
+        self.take(N).and_then(|bytes| {
+            bytes
+                .try_into()
+                .map_err(|_| format!("AUGAEXP expected {N} bytes"))
+        })
+    }
+
+    fn u8(&mut self) -> Result<u8, String> {
+        Ok(self.array::<1>()?[0])
+    }
+
+    fn u32(&mut self) -> Result<u32, String> {
+        Ok(u32::from_le_bytes(self.array()?))
+    }
+
+    fn u64(&mut self) -> Result<u64, String> {
+        Ok(u64::from_le_bytes(self.array()?))
+    }
+
+    fn string(&mut self) -> Result<String, String> {
+        let length = usize::try_from(self.u32()?)
+            .map_err(|_| "AUGAEXP string length overflow".to_owned())?;
+        if length > 1024 {
+            return Err(format!("AUGAEXP string exceeds test bound: {length}"));
+        }
+        String::from_utf8(self.take(length)?.to_vec())
+            .map_err(|error| format!("AUGAEXP identity is not UTF-8: {error}"))
+    }
+
+    fn is_empty(&self) -> bool {
+        self.cursor == self.bytes.len()
+    }
+}
+
+/// Parse and validate the complete bounded AUGAEXP payload, including the
+/// family bytes and their domain-separated hashes. Header metadata alone is
+/// not sufficient: every family must have the expected framing and payload.
+fn parse_export(bytes: &[u8]) -> Result<ParsedExport<'_>, String> {
+    let mut reader = ExportReader::new(bytes);
+    if reader.array::<9>()? != *b"AUGAEXP/1" {
+        return Err("AUGAEXP magic/version mismatch".to_owned());
+    }
+    if reader.u32()? != 1 {
+        return Err("AUGAEXP wire version mismatch".to_owned());
+    }
+    let config_hash = reader.array()?;
+    let calibration_hash = reader.array()?;
+    let session_hash = reader.array()?;
+    let source_id = reader.u32()?;
+    let body_id = reader.u32()?;
+    let high_res_clock_frequency = reader.u64()?;
+    let identity = (0..6)
+        .map(|_| reader.string())
+        .collect::<Result<Vec<_>, _>>()?;
+    let family_count = reader.u32()?;
+    if family_count != 4 {
+        return Err(format!(
+            "AUGAEXP family count is {family_count}, expected 4"
+        ));
+    }
+    let mut families = Vec::with_capacity(4);
+    for _ in 0..family_count {
+        let tag = reader.u8()?;
+        let count = reader.u64()?;
+        let hash = reader.array()?;
+        let length = usize::try_from(reader.u64()?)
+            .map_err(|_| "AUGAEXP family length overflow".to_owned())?;
+        let records = reader.take(length)?;
+        if !matches!(tag, 1..=4) {
+            return Err(format!("AUGAEXP unknown family tag {tag}"));
+        }
+        if family_hash(tag, records) != hash {
+            return Err(format!(
+                "AUGAEXP family {tag} hash does not cover its payload"
+            ));
+        }
+        families.push(ParsedFamily {
+            tag,
+            count,
+            hash,
+            records,
+        });
+    }
+    if !reader.is_empty() {
+        return Err("AUGAEXP has trailing bytes".to_owned());
+    }
+    let tags: Vec<u8> = families.iter().map(|family| family.tag).collect();
+    if tags != [1, 2, 3, 4] {
+        return Err(format!(
+            "AUGAEXP family tags are {tags:?}; expected canonical serialized order [1, 2, 3, 4]"
+        ));
+    }
+    Ok(ParsedExport {
+        config_hash,
+        calibration_hash,
+        session_hash,
+        source_id,
+        body_id,
+        high_res_clock_frequency,
+        identity,
+        families,
+    })
+}
+
+fn family_hash(tag: u8, records: &[u8]) -> [u8; 32] {
+    let domain = match tag {
+        1 => b"AUGAEXP/1/poses".as_slice(),
+        2 => b"AUGAEXP/1/exclusions".as_slice(),
+        3 => b"AUGAEXP/1/health".as_slice(),
+        4 => b"AUGAEXP/1/ros-cdr".as_slice(),
+        other => panic!("unknown AUGAEXP family tag {other}"),
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(domain);
+    hasher.update(&[0]);
+    hasher.update(records);
+    *hasher.finalize().as_bytes()
+}
+
+fn expected_pose_records() -> Vec<u8> {
+    let mut records = Vec::with_capacity(4 * 76);
+    let h = core::f64::consts::FRAC_1_SQRT_2;
+    for (stamp, frame) in [
+        (0_i64, 0.0_f32),
+        (50_000_000, 1.0_f32),
+        (200_000_000, 4.0_f32),
+        (250_000_000, 5.0_f32),
+    ] {
+        put_u32(&mut records, 7);
+        put_i64(&mut records, stamp);
+        let x = f64::from(frame * 0.01_f32);
+        for value in [x, 0.0, 0.0, h, h, 0.0, 0.0, 0.0] {
+            put_u64(&mut records, value.to_bits());
+        }
+    }
+    records
+}
+
+struct ExpectedExclusionVolume {
+    from: i64,
+    until: i64,
+    min: [u32; 3],
+    max: [u32; 3],
+    bridge: u64,
+    inflation: u64,
+}
+
+fn expected_exclusion_records() -> Vec<u8> {
+    // Independent expected AABB bytes for the 10 covered 10-ms substeps.
+    // The 15 following rows are the deliberate 50--200 ms pose-gap windows.
+    let volumes = [
+        ExpectedExclusionVolume {
+            from: 0,
+            until: 10_000_000,
+            min: [0xbf03a28b, 0xbebb7e6d, 0xbed51806],
+            max: [0x3f04a8af, 0x3ebb7e6d, 0x3ed51806],
+            bridge: 0x3fc0bec710278623,
+            inflation: 0x3fc154072909ad80,
+        },
+        ExpectedExclusionVolume {
+            from: 10_000_000,
+            until: 20_000_000,
+            min: [0xbf109d44, 0xbed67a04, 0xbef0139d],
+            max: [0x3f12a98d, 0x3ed67a04, 0x3ef0139d],
+            bridge: 0x3fc0bec710278623,
+            inflation: 0x3fc812ecef2ead14,
+        },
+        ExpectedExclusionVolume {
+            from: 20_000_000,
+            until: 30_000_000,
+            min: [0xbf109d44, 0xbed67a04, 0xbef0139d],
+            max: [0x3f132ca0, 0x3ed67a04, 0x3ef0139d],
+            bridge: 0x3fc0bec710278623,
+            inflation: 0x3fc812ecef2ead14,
+        },
+        ExpectedExclusionVolume {
+            from: 30_000_000,
+            until: 40_000_000,
+            min: [0xbf101a31, 0xbed67a04, 0xbef0139d],
+            max: [0x3f132ca0, 0x3ed67a04, 0x3ef0139d],
+            bridge: 0x3fc0bec710278623,
+            inflation: 0x3fc812ecef2ead13,
+        },
+        ExpectedExclusionVolume {
+            from: 40_000_000,
+            until: 50_000_000,
+            min: [0xbf021953, 0xbebb7e6d, 0xbed51806],
+            max: [0x3f0631e7, 0x3ebb7e6d, 0x3ed51806],
+            bridge: 0x3fc0bec710278623,
+            inflation: 0x3fc154072909ad80,
+        },
+        ExpectedExclusionVolume {
+            from: 200_000_000,
+            until: 210_000_000,
+            min: [0xbef2ca33, 0xbebb7e6d, 0xbed51806],
+            max: [0x3f0ee620, 0x3ebb7e6d, 0x3ed51806],
+            bridge: 0x3fc0bec710278623,
+            inflation: 0x3fc154072909ad80,
+        },
+        ExpectedExclusionVolume {
+            from: 210_000_000,
+            until: 220_000_000,
+            min: [0xbf065fd3, 0xbed67a04, 0xbef0139d],
+            max: [0x3f1ce6fe, 0x3ed67a04, 0x3ef0139d],
+            bridge: 0x3fc0bec710278623,
+            inflation: 0x3fc812ecef2ead11,
+        },
+        ExpectedExclusionVolume {
+            from: 220_000_000,
+            until: 230_000_000,
+            min: [0xbf065fd3, 0xbed67a04, 0xbef0139d],
+            max: [0x3f1d6a10, 0x3ed67a04, 0x3ef0139d],
+            bridge: 0x3fc0bec710278623,
+            inflation: 0x3fc812ecef2ead11,
+        },
+        ExpectedExclusionVolume {
+            from: 230_000_000,
+            until: 240_000_000,
+            min: [0xbf05dcc1, 0xbed67a04, 0xbef0139d],
+            max: [0x3f1d6a10, 0x3ed67a04, 0x3ef0139d],
+            bridge: 0x3fc0bec710278623,
+            inflation: 0x3fc812ecef2ead11,
+        },
+        ExpectedExclusionVolume {
+            from: 240_000_000,
+            until: 250_000_000,
+            min: [0xbeefb7c5, 0xbebb7e6d, 0xbed51806],
+            max: [0x3f106f57, 0x3ebb7e6d, 0x3ed51806],
+            bridge: 0x3fc0bec710278623,
+            inflation: 0x3fc154072909ad78,
+        },
+    ];
+    let mut records = Vec::with_capacity(940);
+    for volume in volumes {
+        records.extend_from_slice(&[1]);
+        put_u32(&mut records, 7);
+        put_i64(&mut records, volume.from);
+        put_i64(&mut records, volume.until);
+        for bits in volume.min.into_iter().chain(volume.max) {
+            put_u32(&mut records, bits);
+        }
+        put_u64(&mut records, volume.bridge);
+        put_u64(&mut records, volume.inflation);
+    }
+    for from in (50_000_000_i64..200_000_000).step_by(10_000_000) {
+        records.extend_from_slice(&[2]);
+        put_u32(&mut records, 7);
+        put_i64(&mut records, from);
+        put_i64(&mut records, from + 10_000_000);
+        records.push(1);
+    }
+    records
+}
+
+fn expected_health_records() -> Vec<u8> {
+    let mut records = Vec::with_capacity(418);
+    records.extend_from_slice(b"CLK1");
+    records.push(3);
+    let basis = b"unestimated:no_source_stamp";
+    put_u32(&mut records, basis.len() as u32);
+    records.extend_from_slice(basis);
+    put_u64(&mut records, 0x3f77a5f4d3ebc68b);
+    put_u32(&mut records, 1);
+    for value in [12_u64, 6, 0, 0, 0, 6, 0, 0, 0] {
+        put_u64(&mut records, value);
+    }
+    put_option_u64(&mut records, Some(0));
+    put_option_u64(&mut records, Some(5));
+    put_option_i64(&mut records, Some(50_000_000));
+    for _ in 0..3 {
+        records.extend_from_slice(&[1]);
+        for value in [0_u64, 0, 0, 6, 6] {
+            put_u64(&mut records, value);
+        }
+    }
+    put_option_u64(&mut records, Some(0));
+    put_option_i64(&mut records, Some(250_000_000));
+    put_u64(&mut records, 1);
+    put_u32(&mut records, 7);
+    records.push(1);
+    put_i64(&mut records, 250_000_000);
+    put_u64(&mut records, 5);
+    for value in [6_u64, 4, 2, 2, 0, 0] {
+        put_u64(&mut records, value);
+    }
+    records.push(1);
+    put_u64(&mut records, 0);
+    records.push(1);
+    put_u64(&mut records, 0);
+    put_i64(&mut records, 0);
+    put_i64(&mut records, 250_000_000);
+    records.push(1);
+    put_i64(&mut records, 200_000_000);
+    records.extend_from_slice(&[0; 10]);
+    records
+}
+
+fn parse_ros_records(records: &[u8]) {
+    let mut reader = ExportReader::new(records);
+    for (name, length) in [
+        ("grid_map_msgs/msg/GridMap", 504_usize),
+        ("sensor_msgs/msg/PointCloud2", 161),
+        ("diagnostic_msgs/msg/DiagnosticArray", 730),
+    ] {
+        let found = reader.string().unwrap();
+        assert_eq!(found, name);
+        let payload_length = usize::try_from(reader.u64().unwrap()).unwrap();
+        assert_eq!(payload_length, length);
+        assert!(
+            !reader.take(payload_length).unwrap().is_empty(),
+            "ROS CDR payload for {name} is empty"
+        );
+    }
+    assert!(reader.is_empty(), "ROS family has trailing bytes");
+}
+
+fn put_u32(out: &mut Vec<u8>, value: u32) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_u64(out: &mut Vec<u8>, value: u64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_i64(out: &mut Vec<u8>, value: i64) {
+    out.extend_from_slice(&value.to_le_bytes());
+}
+
+fn put_option_u64(out: &mut Vec<u8>, value: Option<u64>) {
+    match value {
+        Some(value) => {
+            out.push(1);
+            put_u64(out, value);
+        }
+        None => out.push(0),
+    }
+}
+
+fn put_option_i64(out: &mut Vec<u8>, value: Option<i64>) {
+    match value {
+        Some(value) => {
+            out.push(1);
+            put_i64(out, value);
+        }
+        None => out.push(0),
+    }
+}
+
+fn remove_file_if_present(path: &Path) {
+    match std::fs::remove_file(path) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => panic!("cannot remove stale fixture {}: {error}", path.display()),
+    }
+    assert!(
+        !path.exists(),
+        "fixture path still exists: {}",
+        path.display()
+    );
+}
+
+/// Hex rendering for the fixed-width family digests printed by the CLI.
+fn digest_hex(digest: &[u8; 32]) -> String {
+    digest.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+/// Decodes the bounded exclusion-family records enough to prove the gap arm.
+/// Tag 2 is `UncoveredWindow`; its final byte is the explicit `PoseGap`
+/// reason. The test does not treat a nonempty family as proof of a gap.
+fn pose_gap_windows(records: &[u8]) -> Vec<(i64, i64, u8)> {
+    let mut cursor = 0_usize;
+    let mut gaps = Vec::new();
+    while cursor < records.len() {
+        let tag = records[cursor];
+        cursor += 1;
+        match tag {
+            1 => {
+                assert!(records.len() - cursor >= 60, "truncated exclusion record");
+                cursor += 60;
+            }
+            2 => {
+                assert!(records.len() - cursor >= 21, "truncated gap record");
+                let body = u32::from_le_bytes(records[cursor..cursor + 4].try_into().unwrap());
+                assert_eq!(body, 7);
+                let from = i64::from_le_bytes(records[cursor + 4..cursor + 12].try_into().unwrap());
+                let until =
+                    i64::from_le_bytes(records[cursor + 12..cursor + 20].try_into().unwrap());
+                let reason = records[cursor + 20];
+                gaps.push((from, until, reason));
+                cursor += 21;
+            }
+            other => panic!("unknown exclusion record tag {other}"),
+        }
+    }
+    gaps
 }
 
 /// The wand body id recorded into the fixtures.

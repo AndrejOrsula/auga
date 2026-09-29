@@ -1,9 +1,9 @@
 //! This module is **sans-io**: it re-exposes the `natnet` command builders and
 //! immutable validated [`Request`] values, and structures a Tier-1 write as
 //! the canary-first + re-read obligation, but it owns no socket and transmits
-//! nothing. `auga_io` deliberately does not enable `natnet`'s `net` feature —
-//! the data path stays receive-only, and a separate transport may send only
-//! the validated requests through its safe command boundary.
+//! nothing. The receive-only NatNet adapter enables `natnet`'s `net` feature
+//! in `mocap::transport`; this command module remains send-free and never
+//! invokes those write-capable socket APIs.
 //!
 //! # The gate, restated at the auga boundary
 //!

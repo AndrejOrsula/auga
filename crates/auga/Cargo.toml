@@ -7,6 +7,16 @@ rust-version.workspace = true
 license.workspace = true
 
 [dependencies]
+auga_core = { path = "../auga_core", version = "0.1.0" }
+auga_fusion = { path = "../auga_fusion", version = "0.1.0" }
+auga_io = { path = "../auga_io", version = "0.1.0" }
+blake3 = { workspace = true }
+serde = { workspace = true }
+thiserror = { workspace = true }
+
+[features]
+default = ["ros"]
+ros = ["auga_io/ros"]
 
 [lints]
 workspace = true

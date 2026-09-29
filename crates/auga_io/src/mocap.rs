@@ -6,6 +6,7 @@
 
 pub mod contact;
 pub mod health;
+pub mod transport;
 
 use auga_core::{
     Body, BodyId, MarkerSample, Observation, Payload, Pose, RigidBodySample, Rotation, SourceError,
@@ -106,32 +107,31 @@ impl NatNetDecoder {
 
     /// Decodes one FrameOfData datagram with the negotiated layout and strict
     /// validation.
-    fn parse_frame(&self, datagram: &[u8]) -> Result<FrameOfData, SourceError> {
+    /// Parses one datagram exactly once for callers that need to share the
+    /// immutable frame between clock, pose and health products.
+    pub fn parse_frame(&self, datagram: &[u8]) -> Result<FrameOfData, SourceError> {
         FrameOfData::parse_with_policy(datagram, self.protocol, ParsePolicy::Strict)
             .map_err(|e| SourceError::Decode(e.to_string()))
     }
 
-    /// Decodes a FrameOfData datagram into a **tracking** [`Observation`]
-    /// (a [`Payload::Poses`]). Tracking-invalid rigid bodies are omitted
-    /// (a gap, not a stale repeat).
-    ///
-    /// # Errors
-    ///
-    /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
-    /// at this protocol version, or if a body's orientation is degenerate.
-    pub fn decode_frame(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
-        let frame = self.parse_frame(datagram)?;
+    /// Decodes a previously parsed frame using the caller's corrected stamp.
+    /// The frame is not parsed again.
+    pub fn decode_parsed_frame(
+        &self,
+        frame: &FrameOfData,
+        stamp: Timestamp,
+    ) -> Result<Observation, SourceError> {
         let mut poses = Vec::new();
         for rb in &frame.rigid_bodies {
             if !rb.tracking_valid() {
-                continue; // honest gap
+                continue;
             }
             let body = body_id_for(rb.id);
             let pose = world_pose_from_rigid_body(rb, body)
                 .map_err(|e| SourceError::Decode(e.to_string()))?;
             poses.push(RigidBodySample {
                 body,
-                stamp: Self::stamp(&frame),
+                stamp,
                 pose,
                 mean_marker_error: f64::from(rb.mean_marker_error),
             });
@@ -139,21 +139,18 @@ impl NatNetDecoder {
         Ok(Observation {
             source: self.source,
             seq: frame.frame_number.max(0) as u64,
-            stamp: Self::stamp(&frame),
+            stamp,
             payload: Payload::Poses(poses),
         })
     }
 
-    /// Decodes a FrameOfData datagram into a **markers** [`Observation`]
-    /// (a [`Payload::Markers`]): every marker-set point, re-expressed in the
-    /// `World` frame. Markers are tracking diagnostics, never geometry.
-    ///
-    /// # Errors
-    ///
-    /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
-    /// at this protocol version.
-    pub fn decode_markers(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
-        let frame = self.parse_frame(datagram)?;
+    /// Decodes marker data from a previously parsed frame using the caller's
+    /// corrected stamp. The frame is not parsed again.
+    pub fn decode_markers_parsed_frame(
+        &self,
+        frame: &FrameOfData,
+        stamp: Timestamp,
+    ) -> Result<Observation, SourceError> {
         let mut markers = Vec::new();
         for ms in &frame.marker_sets {
             for &p in &ms.markers {
@@ -166,9 +163,35 @@ impl NatNetDecoder {
         Ok(Observation {
             source: self.source,
             seq: frame.frame_number.max(0) as u64,
-            stamp: Self::stamp(&frame),
+            stamp,
             payload: Payload::Markers(markers),
         })
+    }
+
+    /// Decodes a FrameOfData datagram into a **tracking** [`Observation`]
+    /// (a [`Payload::Poses`]). Tracking-invalid rigid bodies are omitted
+    /// (a gap, not a stale repeat).
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
+    /// at this protocol version, or if a body's orientation is degenerate.
+    pub fn decode_frame(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
+        let frame = self.parse_frame(datagram)?;
+        self.decode_parsed_frame(&frame, Self::stamp(&frame))
+    }
+
+    /// Decodes a FrameOfData datagram into a **markers** [`Observation`]
+    /// (a [`Payload::Markers`]): every marker-set point, re-expressed in the
+    /// `World` frame. Markers are tracking diagnostics, never geometry.
+    ///
+    /// # Errors
+    ///
+    /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
+    /// at this protocol version.
+    pub fn decode_markers(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
+        let frame = self.parse_frame(datagram)?;
+        self.decode_markers_parsed_frame(&frame, Self::stamp(&frame))
     }
 }
 

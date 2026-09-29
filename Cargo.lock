@@ -148,6 +148,14 @@ dependencies = [
 [[package]]
 name = "auga"
 version = "0.1.0"
+dependencies = [
+ "auga_core",
+ "auga_fusion",
+ "auga_io",
+ "blake3",
+ "serde",
+ "thiserror",
+]
 
 [[package]]
 name = "auga_bench"
@@ -163,10 +171,13 @@ dependencies = [
 name = "auga_cli"
 version = "0.1.0"
 dependencies = [
+ "auga",
  "auga_core",
  "auga_io",
+ "blake3",
  "clap",
  "nalgebra",
+ "natnet",
  "serde",
  "thiserror",
  "toml 0.9.12+spec-1.1.0",
