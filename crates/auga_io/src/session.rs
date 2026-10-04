@@ -608,11 +608,22 @@ impl SessionReplayer {
     ///
     /// # Errors
     ///
-    /// [`SessionFormatError`] for a stream that is truncated, mis-magicked,
-    /// of an unsupported version, corrupt (checksum or calibration hash), out
-    /// of canonical order, or carrying a record this format version does not
-    /// define. Nothing partial is returned.
+    /// [`SessionFormatError`] for a stream shorter than its 8-byte magic
+    /// (`Truncated`), a stream with at least 8 bytes of foreign magic
+    /// (`BadMagic`), or a valid-magic stream that is truncated, has a bad
+    /// checksum, uses an unsupported version, is corrupt (calibration hash),
+    /// is out of canonical order, or carries a record this format version
+    /// does not define. The checksum of a valid-magic stream is verified
+    /// before any other header field is trusted. Nothing partial is returned.
     pub fn open(bytes: &[u8]) -> Result<Self, SessionFormatError> {
+        if bytes.len() < MAGIC.len() {
+            return Err(SessionFormatError::Truncated {
+                what: "session magic",
+            });
+        }
+        if bytes[..MAGIC.len()] != MAGIC {
+            return Err(SessionFormatError::BadMagic);
+        }
         if bytes.len() < HEADER_LEN + CHECKSUM_LEN {
             return Err(SessionFormatError::Truncated {
                 what: "session header",
@@ -623,12 +634,10 @@ impl SessionReplayer {
         if *blake3::hash(body).as_bytes() != stored_checksum {
             return Err(SessionFormatError::ChecksumMismatch);
         }
-
         let mut cur = Cursor::new(body);
-        let magic = cur.take("session header", 8)?;
-        if magic != MAGIC {
-            return Err(SessionFormatError::BadMagic);
-        }
+        // The magic was checked above; the checksum now protects all other
+        // fields before the cursor reads them.
+        let _magic = cur.take("session header", MAGIC.len())?;
         let format_version = cur.u32("session header")?;
         if format_version != FORMAT_VERSION {
             return Err(SessionFormatError::UnsupportedVersion {

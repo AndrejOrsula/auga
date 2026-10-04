@@ -15,7 +15,11 @@ use serde::{Deserialize, Serialize};
 
 /// This is facade provenance, not a change to the AUGASES v1 event/container
 /// format. A replay must see this marker before treating stamps as corrected.
-pub const CORRECTED_STAMP_PROVENANCE: &str = "auga-session-stamp-corrected-v1";
+pub const CORRECTED_STAMP_PROVENANCE: &str = "auga-session-stamp-affine-v2";
+
+/// Legacy marker for timestamps recorded with the earlier corrected-stamp
+/// mapping. Replay refuses it in AUGASES v1 sessions.
+pub const LEGACY_CORRECTED_STAMP_PROVENANCE: &str = "auga-session-stamp-corrected-v1";
 
 /// Full deployment configuration consumed by `auga run`, replay and export.
 #[derive(ConfigSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
@@ -731,6 +735,7 @@ fn clock_basis_label(report: &SourceClockReport) -> String {
                 Unestimable::InsufficientSamples { .. } => "insufficient_samples",
                 Unestimable::ZeroSourceSpan => "zero_source_span",
                 Unestimable::NonFiniteStamp => "non_finite_stamp",
+                Unestimable::MappingOutOfRange => "mapping_out_of_range",
                 Unestimable::FiducialNotConverged(_) => "fiducial_not_converged",
                 _ => "unknown",
             };
@@ -754,6 +759,7 @@ fn validate_clock_basis(tier: u8, basis: &str) -> Result<(), TransportError> {
                     | "insufficient_samples"
                     | "zero_source_span"
                     | "non_finite_stamp"
+                    | "mapping_out_of_range"
                     | "fiducial_not_converged"
             ) && (tier == ClockTier::SourceClock.number()
                 || tier == ClockTier::ArrivalOnly.number())

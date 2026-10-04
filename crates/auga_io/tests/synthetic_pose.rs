@@ -10,8 +10,12 @@
 )]
 
 use auga_bench::analytic::{CircleTrajectory, SyntheticPoseSession};
-use auga_core::{BodyId, Duration, Payload, PoseBuffer, PoseError, PoseSource, Timestamp};
+use auga_core::{
+    Body, BodyId, Duration, Payload, Pose, PoseBuffer, PoseError, PoseSource, Rotation, Timestamp,
+    World,
+};
 use auga_io::SyntheticNatNetSource;
+use auga_io::mocap::NatNetDecoder;
 use natnet::Version;
 
 const OFFSET_MS: i64 = 5;
@@ -149,6 +153,28 @@ fn a_query_inside_the_dropout_is_a_gap() {
     // buffer time lies between the 25 ms and 35 ms samples).
     let normal = Timestamp::from_nanos(30 * 1_000_000);
     assert!(buf.at(BodyId::new(3), normal).unwrap().interpolated);
+}
+
+#[test]
+fn nonfinite_tracked_wire_position_is_rejected() {
+    let source = SyntheticNatNetSource::new(auga_core::SourceId::new(1), Version::V4_1, 0, 0.0);
+    let finite =
+        Pose::<Body, World>::from_parts(BodyId::new(3), (), [1.0, 2.0, 3.0], Rotation::identity());
+    let bytes = source
+        .datagram(1, 0.0, &[(BodyId::new(3), Some(finite))])
+        .expect("finite wire frame");
+    let decoder = NatNetDecoder::new(auga_core::SourceId::new(1), Version::V4_1);
+    for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+        let mut frame = decoder.parse_frame(&bytes).expect("parse finite frame");
+        frame.rigid_bodies[0].position[0] = value;
+        let malformed = frame
+            .to_datagram(Version::V4_1)
+            .expect("encode malformed frame");
+        let error = source
+            .decode(&malformed)
+            .expect_err("non-finite tracked position must refuse");
+        assert!(error.to_string().contains("finite"), "{error}");
+    }
 }
 
 fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {

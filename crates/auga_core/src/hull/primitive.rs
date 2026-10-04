@@ -247,14 +247,16 @@ impl Primitive {
     /// `row = [R[a][0], R[a][1], R[a][2]]` is the world axis `a` expressed in
     /// the primitive's local frame (rows of a rotation matrix are orthonormal
     /// too), so this returns `max over p in S of ⟨row, p⟩` — the exact
-    /// half-width of the shape's shadow on that axis:
+    /// half-width of the shape's shadow on that axis. The formula is the
+    /// support function for **any** `row`, unit or not: every arm scales
+    /// linearly with `row`'s length.
     ///
     /// | shape | half-width |
     /// |---|---|
     /// | box | `Σⱼ |rowⱼ|·hⱼ` |
     /// | cylinder | `√(row₀² + row₁²)·r + |row₂|·h` |
-    /// | capsule | `|row₂|·h + r` |
-    /// | sphere | `r` |
+    /// | capsule | `|row₂|·h + |row|·r` |
+    /// | sphere | `|row|·r` |
     ///
     /// Exact, not bounded: an axis-aligned box of a *rotated* cylinder is
     /// tight, so the outward rounding this module does elsewhere is the only
@@ -270,8 +272,10 @@ impl Primitive {
             Self::Cylinder(c) => {
                 (rx * rx + ry * ry).sqrt() * c.radius() + rz.abs() * c.half_height()
             }
-            Self::Capsule(c) => rz.abs() * c.half_height() + c.radius(),
-            Self::Sphere(s) => s.radius(),
+            Self::Capsule(c) => {
+                rz.abs() * c.half_height() + (rx * rx + ry * ry + rz * rz).sqrt() * c.radius()
+            }
+            Self::Sphere(s) => (rx * rx + ry * ry + rz * rz).sqrt() * s.radius(),
         }
     }
 }

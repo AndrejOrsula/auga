@@ -127,6 +127,12 @@ impl NatNetDecoder {
                 continue;
             }
             let body = body_id_for(rb.id);
+            let translation = world_point_from_motive(rb.position);
+            if translation.iter().any(|value| !value.is_finite()) {
+                return Err(SourceError::Decode(
+                    "tracked rigid-body position is not finite".to_owned(),
+                ));
+            }
             let pose = world_pose_from_rigid_body(rb, body)
                 .map_err(|e| SourceError::Decode(e.to_string()))?;
             poses.push(RigidBodySample {

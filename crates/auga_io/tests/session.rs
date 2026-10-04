@@ -8,9 +8,9 @@
 
 use auga_core::config::{ConfigHash, demo::DemoConfig, to_canonical_toml};
 use auga_core::{
-    Body, BodyId, Buf, Covariance6, DepthBuf, ImageBuf, MarkerSample, Observation, Payload,
-    PixelFormat, Pose, PoseBuffer, PoseError, PoseSource, PositiveFinite, Recorder, Replayer,
-    RigidBodySample, Rotation, Sensor, SensorMount, SessionError, SessionEvent, SourceId,
+    Body, BodyId, Buf, Covariance6, DepthBuf, Duration, ImageBuf, MarkerSample, Observation,
+    Payload, PixelFormat, Pose, PoseBuffer, PoseError, PoseSource, PositiveFinite, Recorder,
+    Replayer, RigidBodySample, Rotation, Sensor, SensorMount, SessionError, SessionEvent, SourceId,
     Timestamp, ValidityMask, World,
 };
 use auga_io::clock::{
@@ -27,12 +27,12 @@ use natnet::{Decoder, Message, Version};
 
 /// BLAKE3 over the canonical encoding of the replayed event stream of
 /// [`fixture_events`].
-const PINNED_STREAM_HASH: &str = "1936ef7e23e02fb46294fe69b1489d35866dd6d703306408996fa3d92a1d3fe3";
+const PINNED_STREAM_HASH: &str = "c1a05c64861b7fe5066c7bcaa22755b05dc7fbf31a1d9976ce1236a57359e5d2";
 
 /// BLAKE3 over the whole container image (header, config, calibration,
 /// canonically ordered events, checksum) written from [`fixture_events`].
 const PINNED_CONTAINER_HASH: &str =
-    "d0285960896b6eaf6f94a514e83f9c42390b172b6d644a944604c46045576ebb";
+    "5274520433c2768a7995a7adb6e5f9661246bb0c66df9291c6d213c3651923e5";
 
 const PINNED_CALIBRATION_HASH: &str =
     "4df9d398bf225bf0848bf93c26674fad31d20b33fd90a8ca621cd0376c597315";
@@ -463,6 +463,65 @@ fn container_is_version_stamped_with_config_and_calibration_hashes() {
     );
 }
 
+/// The low-level v1 reader remains able to inspect an older recorded image;
+/// timing provenance is a facade concern and is not certified by opening the
+/// container alone.
+const HISTORICAL_V1_FIXTURE_HEX: &str = "41554741534553000100000000000000813d151348b9504206940a7b03eaa17a88cb1089324e1d0428bae9a2ca1b8069af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f32623d0000000000000002000000000000005b636c6f636b5d0a7374616d705f70726f76656e616e6365203d2022617567612d73657373696f6e2d7374616d702d636f727265637465642d7631220a00010000000000200001000000000000000000000018000000eb32a4f8ffffffff000000000089a3c0000000000000d03f01ffffffffffffff7f01000000040000000000000051000000030100000007000000ffffffffffffff7f000000000000f03f00000000000000c00000000000000840000000000000f03f000000000000000000000000000000000000000000000000000000000000c03f6e322ef6c6924afee4e7afa543f00c3187eb625b1464e914d7498f07757fc36c";
+
+#[test]
+fn low_level_reader_keeps_legacy_v1_container_readable() {
+    let container: Vec<u8> = HISTORICAL_V1_FIXTURE_HEX
+        .as_bytes()
+        .chunks_exact(2)
+        .map(|pair| {
+            u8::from_str_radix(std::str::from_utf8(pair).expect("fixture ASCII"), 16)
+                .expect("fixture hex")
+        })
+        .collect();
+    assert_eq!(container.len(), 344);
+    assert_eq!(
+        blake3::hash(&container).to_hex().to_string(),
+        "0d93b192d351656d4a31827590546ffa865fc5d4ebf8a0b138ef3d69ce3fdb5b"
+    );
+
+    let replayer =
+        SessionReplayer::open(&container).expect("low-level v1 reader opens legacy image");
+    assert_eq!(replayer.format_version(), FORMAT_VERSION);
+    assert_eq!(
+        replayer.header().config_toml,
+        "[clock]\nstamp_provenance = \"auga-session-stamp-corrected-v1\"\n"
+    );
+    assert!(replayer.config_hash_matches_config());
+    assert_eq!(replayer.events().len(), 2);
+    match &replayer.events()[0] {
+        SessionEvent::Clock { source, model } => {
+            assert_eq!(*source, SourceId::new(1));
+            assert_eq!(model.offset, Duration::from_nanos(-123_456_789));
+            assert_eq!(model.drift_ppm.to_bits(), (-2_500.5_f64).to_bits());
+            assert_eq!(model.confidence.get().to_bits(), 0.25_f64.to_bits());
+            assert_eq!(model.updated, Timestamp::from_nanos(9_007_199_254_740_993));
+        }
+        other => panic!("unexpected legacy clock event {other:?}"),
+    }
+    match &replayer.events()[1] {
+        SessionEvent::Observation(observation) => {
+            assert_eq!(observation.source, SourceId::new(1));
+            assert_eq!(observation.seq, 4);
+            assert_eq!(observation.stamp, Timestamp::from_nanos(i64::MAX));
+            let Payload::Poses(samples) = &observation.payload else {
+                panic!("unexpected legacy payload");
+            };
+            assert_eq!(samples.len(), 1);
+            assert_eq!(samples[0].body, BodyId::new(7));
+            assert_eq!(samples[0].stamp, Timestamp::from_nanos(i64::MAX));
+            assert_eq!(samples[0].pose.translation(), [1.0, -2.0, 3.0]);
+            assert_eq!(samples[0].pose.rotation(), Rotation::identity());
+            assert_eq!(samples[0].mean_marker_error.to_bits(), 0.125_f64.to_bits());
+        }
+        other => panic!("unexpected legacy event {other:?}"),
+    }
+}
+
 // Regression: `(stamp, source_id, seq)` order, no arrival dependence
 
 /// Three genuinely different arrival orders of one event multiset, and one
@@ -733,8 +792,8 @@ fn clock_models_round_trip_bit_for_bit() {
         recorded.1.confidence.get().to_bits()
     );
 
-    // The estimator really did have something to fit: the recorded offset is
-    // a correction, not a zero left over from an unestimated source.
+    // The estimator really did have something to fit: the recorded affine
+    // intercept is not zero left over from an unestimated source.
     assert_ne!(
         recorded.1.offset,
         auga_core::Duration::ZERO,
@@ -817,6 +876,46 @@ fn every_payload_kind_round_trips_exactly() {
 }
 
 // Integrity, refusal, and the honest statement of the cross-machine claim
+
+/// Foreign input is identified by magic before the reader checks a session
+/// checksum. Valid-magic corruption and short-input errors keep their order.
+#[test]
+fn magic_precedes_checksum_without_changing_other_validation() {
+    let mut foreign = b"AUGACAP\0".to_vec();
+    foreign.resize(96 + 32, 0);
+    assert!(matches!(
+        SessionReplayer::open(&foreign),
+        Err(SessionFormatError::BadMagic)
+    ));
+
+    let packet = SyntheticNatNetSource::new(SourceId::new(1), Version::V4_1, 10_000_000, 0.0)
+        .datagram(0, 0.0, &[])
+        .expect("encode synthetic NatNet packet");
+    assert!(matches!(
+        SessionReplayer::open(&packet),
+        Err(SessionFormatError::BadMagic)
+    ));
+
+    let container = record(&fixture_events());
+    let mut bad_magic_without_checksum_repair = container.clone();
+    bad_magic_without_checksum_repair[0] ^= 1;
+    assert!(matches!(
+        SessionReplayer::open(&bad_magic_without_checksum_repair),
+        Err(SessionFormatError::BadMagic)
+    ));
+
+    let mut corrupt_valid_magic = container;
+    corrupt_valid_magic[96] ^= 1;
+    assert!(matches!(
+        SessionReplayer::open(&corrupt_valid_magic),
+        Err(SessionFormatError::ChecksumMismatch)
+    ));
+
+    assert!(matches!(
+        SessionReplayer::open(b"AUGASES"),
+        Err(SessionFormatError::Truncated { .. })
+    ));
+}
 
 #[test]
 fn corruption_and_truncation_are_refused() {

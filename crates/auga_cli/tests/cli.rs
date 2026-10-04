@@ -116,6 +116,37 @@ fn write_pipeline_session(name: &str) -> PathBuf {
     path
 }
 
+/// Decode the deterministic exclusion fixture's semantic gap records. The
+/// live loopback test below checks receive timing only; PoseGap meaning is
+/// pinned here on a recorded session with a fixed interval schedule.
+fn pose_gap_windows(records: &[u8]) -> Vec<(i64, i64, u8)> {
+    let mut cursor = 0_usize;
+    let mut gaps = Vec::new();
+    while cursor < records.len() {
+        let tag = records[cursor];
+        cursor += 1;
+        match tag {
+            1 => {
+                assert!(records.len() - cursor >= 60, "truncated volume exclusion");
+                cursor += 60;
+            }
+            2 => {
+                assert!(records.len() - cursor >= 21, "truncated uncovered interval");
+                let body = u32::from_le_bytes(records[cursor..cursor + 4].try_into().unwrap());
+                assert_eq!(body, 7, "fixture gap body changed");
+                let from = i64::from_le_bytes(records[cursor + 4..cursor + 12].try_into().unwrap());
+                let until =
+                    i64::from_le_bytes(records[cursor + 12..cursor + 20].try_into().unwrap());
+                let reason = records[cursor + 20];
+                gaps.push((from, until, reason));
+                cursor += 21;
+            }
+            other => panic!("unknown exclusion record tag {other}"),
+        }
+    }
+    gaps
+}
+
 #[test]
 fn compiled_replay_and_export_are_repeatable_and_nonempty() {
     let session = write_pipeline_session("spine_process");
@@ -147,6 +178,15 @@ fn compiled_replay_and_export_are_repeatable_and_nonempty() {
     assert_eq!(products.exclusions.count, 5);
     assert_eq!(products.health.count, 1);
     assert_eq!(products.ros.count, 3);
+    assert_eq!(
+        pose_gap_windows(&products.exclusions.records),
+        vec![
+            (10_000_000, 20_000_000, 1),
+            (20_000_000, 30_000_000, 1),
+            (30_000_000, 40_000_000, 1),
+            (40_000_000, 50_000_000, 1),
+        ]
+    );
     assert_eq!(
         u32::from_le_bytes(products.poses.records[0..4].try_into().unwrap()),
         7
@@ -221,9 +261,8 @@ fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
         server_version: Version::new(3, 1, 2, 1),
         protocol_version: Version::V4_1,
         // The loopback server intentionally has no usable source clock. The
-        // run path must therefore use its documented deterministic receive
-        // seam, which we set below to 20 Hz so the source-time dropout gap
-        // remains wider than the pose reach bound.
+        // run path must therefore use the measured monotonic receive seam;
+        // nominal_rate_hz below remains provenance only.
         high_res_clock_frequency: 0,
         connection: ConnectionInfo {
             data_port,
@@ -329,6 +368,21 @@ fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
         expected_calibration_hash,
         *session_replayer.calibration_hash().as_bytes()
     );
+    let mut recorded_pose_samples = Vec::new();
+    for event in session_replayer.events() {
+        if let SessionEvent::Observation(observation) = event
+            && let Payload::Poses(samples) = &observation.payload
+        {
+            for sample in samples {
+                assert_eq!(
+                    sample.stamp, observation.stamp,
+                    "contained rigid-body stamp must equal its observation stamp"
+                );
+                recorded_pose_samples.push((sample.body.get(), observation.stamp.as_nanos()));
+            }
+        }
+    }
+    assert_eq!(recorded_pose_samples.len(), 4);
 
     // Both compiled consumers read the exact AUGASES image emitted by the
     // compiled run. The export process is not fed a direct fixture or the
@@ -409,58 +463,59 @@ fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
         *expected_session_hash.as_bytes()
     );
 
-    let expected_poses = expected_pose_records();
-    let expected_exclusions = expected_exclusion_records();
-    let expected_health = expected_health_records();
     let poses = replay_export.family(1);
     let exclusions = replay_export.family(2);
     let health = replay_export.family(3);
     let ros = replay_export.family(4);
     assert_eq!(poses.count, 4);
-    assert_eq!(exclusions.count, 25);
+    assert!(exclusions.count > 0);
     assert_eq!(health.count, 1);
     assert_eq!(ros.count, 3);
-    assert_eq!(poses.records, expected_poses);
-    assert_eq!(exclusions.records, expected_exclusions);
-    assert_eq!(health.records, expected_health);
+    assert!(!poses.records.is_empty());
+    assert!(!exclusions.records.is_empty());
+    assert!(!health.records.is_empty());
     assert_eq!(family_hash(1, poses.records), poses.hash);
     assert_eq!(family_hash(2, exclusions.records), exclusions.hash);
     assert_eq!(family_hash(3, health.records), health.hash);
-    assert_eq!(
-        digest_hex(&poses.hash),
-        "47ae34e75f3c71da0d155ab83324b2c782223624a97ff39c2c87dd50fb77019c"
-    );
-    assert_eq!(
-        digest_hex(&exclusions.hash),
-        "468dff233602bdf856da9515a21d85ae928c5572cddf3a9fc90971dd99eaeeb4"
-    );
-    assert_eq!(
-        digest_hex(&health.hash),
-        "b1d293efe90c14a3c6240774e6a0d1e1a8a81a972d2c5f702abdbb865c8722e2"
-    );
-    assert_eq!(
-        digest_hex(&ros.hash),
-        "d0115f6facc80251034d337242a9a77da0b21dea0789e2259fbe77e42eeed1a6"
-    );
-
-    let pose_stamps: Vec<i64> = expected_poses
+    let pose_stamps: Vec<i64> = poses
+        .records
         .chunks_exact(76)
         .map(|record| i64::from_le_bytes(record[4..12].try_into().unwrap()))
         .collect();
-    assert_eq!(pose_stamps, [0, 50_000_000, 200_000_000, 250_000_000]);
-    let gaps = pose_gap_windows(exclusions.records);
-    assert!(!gaps.is_empty(), "the dropout gap must be materialized");
-    assert_eq!(gaps.first().unwrap().0, 50_000_000);
-    assert_eq!(gaps.last().unwrap().1, 200_000_000);
-    assert!(gaps.iter().all(|(_, _, reason)| *reason == 1));
-    assert_eq!(gaps.len(), 15);
+    let exported_pose_samples: Vec<(u32, i64)> = poses
+        .records
+        .chunks_exact(76)
+        .map(|record| {
+            (
+                u32::from_le_bytes(record[0..4].try_into().unwrap()),
+                i64::from_le_bytes(record[4..12].try_into().unwrap()),
+            )
+        })
+        .collect();
+    assert_eq!(
+        exported_pose_samples, recorded_pose_samples,
+        "exported pose stamps must retain the observation/sample chain"
+    );
+    assert_eq!(pose_stamps.len(), 4);
+    assert!(
+        pose_stamps[0] > 0,
+        "first stamp must be measured after origin"
+    );
+    assert!(pose_stamps.windows(2).all(|pair| pair[1] >= pair[0]));
+    assert!(
+        pose_stamps.last().unwrap() - pose_stamps[0] < 100_000_000,
+        "loopback receive span must not be synthesized from the 20 Hz nominal rate"
+    );
     parse_ros_records(ros.records);
 
     let replay_stdout = String::from_utf8(replay.stdout).unwrap();
     let export_stdout = String::from_utf8(export.stdout).unwrap();
     for stdout in [&replay_stdout, &export_stdout] {
         assert!(
-            stdout.contains("exported poses=4 exclusions=25 health_records=1 ros_records=3"),
+            stdout.contains(&format!(
+                "exported poses={} exclusions={} health_records={} ros_records={}",
+                poses.count, exclusions.count, health.count, ros.count
+            )),
             "{stdout}"
         );
         assert!(stdout.contains(&format!(
@@ -650,184 +705,6 @@ fn family_hash(tag: u8, records: &[u8]) -> [u8; 32] {
     *hasher.finalize().as_bytes()
 }
 
-fn expected_pose_records() -> Vec<u8> {
-    let mut records = Vec::with_capacity(4 * 76);
-    let h = core::f64::consts::FRAC_1_SQRT_2;
-    for (stamp, frame) in [
-        (0_i64, 0.0_f32),
-        (50_000_000, 1.0_f32),
-        (200_000_000, 4.0_f32),
-        (250_000_000, 5.0_f32),
-    ] {
-        put_u32(&mut records, 7);
-        put_i64(&mut records, stamp);
-        let x = f64::from(frame * 0.01_f32);
-        for value in [x, 0.0, 0.0, h, h, 0.0, 0.0, 0.0] {
-            put_u64(&mut records, value.to_bits());
-        }
-    }
-    records
-}
-
-struct ExpectedExclusionVolume {
-    from: i64,
-    until: i64,
-    min: [u32; 3],
-    max: [u32; 3],
-    bridge: u64,
-    inflation: u64,
-}
-
-fn expected_exclusion_records() -> Vec<u8> {
-    // Independent expected AABB bytes for the 10 covered 10-ms substeps.
-    // The 15 following rows are the deliberate 50--200 ms pose-gap windows.
-    let volumes = [
-        ExpectedExclusionVolume {
-            from: 0,
-            until: 10_000_000,
-            min: [0xbf03a28b, 0xbebb7e6d, 0xbed51806],
-            max: [0x3f04a8af, 0x3ebb7e6d, 0x3ed51806],
-            bridge: 0x3fc0bec710278623,
-            inflation: 0x3fc154072909ad80,
-        },
-        ExpectedExclusionVolume {
-            from: 10_000_000,
-            until: 20_000_000,
-            min: [0xbf109d44, 0xbed67a04, 0xbef0139d],
-            max: [0x3f12a98d, 0x3ed67a04, 0x3ef0139d],
-            bridge: 0x3fc0bec710278623,
-            inflation: 0x3fc812ecef2ead14,
-        },
-        ExpectedExclusionVolume {
-            from: 20_000_000,
-            until: 30_000_000,
-            min: [0xbf109d44, 0xbed67a04, 0xbef0139d],
-            max: [0x3f132ca0, 0x3ed67a04, 0x3ef0139d],
-            bridge: 0x3fc0bec710278623,
-            inflation: 0x3fc812ecef2ead14,
-        },
-        ExpectedExclusionVolume {
-            from: 30_000_000,
-            until: 40_000_000,
-            min: [0xbf101a31, 0xbed67a04, 0xbef0139d],
-            max: [0x3f132ca0, 0x3ed67a04, 0x3ef0139d],
-            bridge: 0x3fc0bec710278623,
-            inflation: 0x3fc812ecef2ead13,
-        },
-        ExpectedExclusionVolume {
-            from: 40_000_000,
-            until: 50_000_000,
-            min: [0xbf021953, 0xbebb7e6d, 0xbed51806],
-            max: [0x3f0631e7, 0x3ebb7e6d, 0x3ed51806],
-            bridge: 0x3fc0bec710278623,
-            inflation: 0x3fc154072909ad80,
-        },
-        ExpectedExclusionVolume {
-            from: 200_000_000,
-            until: 210_000_000,
-            min: [0xbef2ca33, 0xbebb7e6d, 0xbed51806],
-            max: [0x3f0ee620, 0x3ebb7e6d, 0x3ed51806],
-            bridge: 0x3fc0bec710278623,
-            inflation: 0x3fc154072909ad80,
-        },
-        ExpectedExclusionVolume {
-            from: 210_000_000,
-            until: 220_000_000,
-            min: [0xbf065fd3, 0xbed67a04, 0xbef0139d],
-            max: [0x3f1ce6fe, 0x3ed67a04, 0x3ef0139d],
-            bridge: 0x3fc0bec710278623,
-            inflation: 0x3fc812ecef2ead11,
-        },
-        ExpectedExclusionVolume {
-            from: 220_000_000,
-            until: 230_000_000,
-            min: [0xbf065fd3, 0xbed67a04, 0xbef0139d],
-            max: [0x3f1d6a10, 0x3ed67a04, 0x3ef0139d],
-            bridge: 0x3fc0bec710278623,
-            inflation: 0x3fc812ecef2ead11,
-        },
-        ExpectedExclusionVolume {
-            from: 230_000_000,
-            until: 240_000_000,
-            min: [0xbf05dcc1, 0xbed67a04, 0xbef0139d],
-            max: [0x3f1d6a10, 0x3ed67a04, 0x3ef0139d],
-            bridge: 0x3fc0bec710278623,
-            inflation: 0x3fc812ecef2ead11,
-        },
-        ExpectedExclusionVolume {
-            from: 240_000_000,
-            until: 250_000_000,
-            min: [0xbeefb7c5, 0xbebb7e6d, 0xbed51806],
-            max: [0x3f106f57, 0x3ebb7e6d, 0x3ed51806],
-            bridge: 0x3fc0bec710278623,
-            inflation: 0x3fc154072909ad78,
-        },
-    ];
-    let mut records = Vec::with_capacity(940);
-    for volume in volumes {
-        records.extend_from_slice(&[1]);
-        put_u32(&mut records, 7);
-        put_i64(&mut records, volume.from);
-        put_i64(&mut records, volume.until);
-        for bits in volume.min.into_iter().chain(volume.max) {
-            put_u32(&mut records, bits);
-        }
-        put_u64(&mut records, volume.bridge);
-        put_u64(&mut records, volume.inflation);
-    }
-    for from in (50_000_000_i64..200_000_000).step_by(10_000_000) {
-        records.extend_from_slice(&[2]);
-        put_u32(&mut records, 7);
-        put_i64(&mut records, from);
-        put_i64(&mut records, from + 10_000_000);
-        records.push(1);
-    }
-    records
-}
-
-fn expected_health_records() -> Vec<u8> {
-    let mut records = Vec::with_capacity(418);
-    records.extend_from_slice(b"CLK1");
-    records.push(3);
-    let basis = b"unestimated:no_source_stamp";
-    put_u32(&mut records, basis.len() as u32);
-    records.extend_from_slice(basis);
-    put_u64(&mut records, 0x3f77a5f4d3ebc68b);
-    put_u32(&mut records, 1);
-    for value in [12_u64, 6, 0, 0, 0, 6, 0, 0, 0] {
-        put_u64(&mut records, value);
-    }
-    put_option_u64(&mut records, Some(0));
-    put_option_u64(&mut records, Some(5));
-    put_option_i64(&mut records, Some(50_000_000));
-    for _ in 0..3 {
-        records.extend_from_slice(&[1]);
-        for value in [0_u64, 0, 0, 6, 6] {
-            put_u64(&mut records, value);
-        }
-    }
-    put_option_u64(&mut records, Some(0));
-    put_option_i64(&mut records, Some(250_000_000));
-    put_u64(&mut records, 1);
-    put_u32(&mut records, 7);
-    records.push(1);
-    put_i64(&mut records, 250_000_000);
-    put_u64(&mut records, 5);
-    for value in [6_u64, 4, 2, 2, 0, 0] {
-        put_u64(&mut records, value);
-    }
-    records.push(1);
-    put_u64(&mut records, 0);
-    records.push(1);
-    put_u64(&mut records, 0);
-    put_i64(&mut records, 0);
-    put_i64(&mut records, 250_000_000);
-    records.push(1);
-    put_i64(&mut records, 200_000_000);
-    records.extend_from_slice(&[0; 10]);
-    records
-}
-
 fn parse_ros_records(records: &[u8]) {
     let mut reader = ExportReader::new(records);
     for (name, length) in [
@@ -847,38 +724,6 @@ fn parse_ros_records(records: &[u8]) {
     assert!(reader.is_empty(), "ROS family has trailing bytes");
 }
 
-fn put_u32(out: &mut Vec<u8>, value: u32) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put_u64(out: &mut Vec<u8>, value: u64) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put_i64(out: &mut Vec<u8>, value: i64) {
-    out.extend_from_slice(&value.to_le_bytes());
-}
-
-fn put_option_u64(out: &mut Vec<u8>, value: Option<u64>) {
-    match value {
-        Some(value) => {
-            out.push(1);
-            put_u64(out, value);
-        }
-        None => out.push(0),
-    }
-}
-
-fn put_option_i64(out: &mut Vec<u8>, value: Option<i64>) {
-    match value {
-        Some(value) => {
-            out.push(1);
-            put_i64(out, value);
-        }
-        None => out.push(0),
-    }
-}
-
 fn remove_file_if_present(path: &Path) {
     match std::fs::remove_file(path) {
         Ok(()) => {}
@@ -895,37 +740,6 @@ fn remove_file_if_present(path: &Path) {
 /// Hex rendering for the fixed-width family digests printed by the CLI.
 fn digest_hex(digest: &[u8; 32]) -> String {
     digest.iter().map(|byte| format!("{byte:02x}")).collect()
-}
-
-/// Decodes the bounded exclusion-family records enough to prove the gap arm.
-/// Tag 2 is `UncoveredWindow`; its final byte is the explicit `PoseGap`
-/// reason. The test does not treat a nonempty family as proof of a gap.
-fn pose_gap_windows(records: &[u8]) -> Vec<(i64, i64, u8)> {
-    let mut cursor = 0_usize;
-    let mut gaps = Vec::new();
-    while cursor < records.len() {
-        let tag = records[cursor];
-        cursor += 1;
-        match tag {
-            1 => {
-                assert!(records.len() - cursor >= 60, "truncated exclusion record");
-                cursor += 60;
-            }
-            2 => {
-                assert!(records.len() - cursor >= 21, "truncated gap record");
-                let body = u32::from_le_bytes(records[cursor..cursor + 4].try_into().unwrap());
-                assert_eq!(body, 7);
-                let from = i64::from_le_bytes(records[cursor + 4..cursor + 12].try_into().unwrap());
-                let until =
-                    i64::from_le_bytes(records[cursor + 12..cursor + 20].try_into().unwrap());
-                let reason = records[cursor + 20];
-                gaps.push((from, until, reason));
-                cursor += 21;
-            }
-            other => panic!("unknown exclusion record tag {other}"),
-        }
-    }
-    gaps
 }
 
 /// The wand body id recorded into the fixtures.

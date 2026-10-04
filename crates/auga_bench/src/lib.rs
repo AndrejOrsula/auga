@@ -46,4 +46,10 @@ pub mod capture;
 pub mod fidelity;
 pub mod golden;
 pub mod ground_truth;
+pub mod holdout;
 pub mod synthetic;
+
+pub use holdout::{
+    EvaluationManifest, EvaluationOutcome, LeakedPoint, ManifestError, ManifestIdentity,
+    MapContributionLineage, SessionRole, SessionRoleEntry, evaluate_holdout,
+};

@@ -51,7 +51,7 @@ const SYNC_SIGMA_SECS: f64 = 1e-6;
 // Determinism pin — filled from the first green run. A change to the
 // trajectory, the schedule, the wire encoding, the jitter stream, the tier
 // classification or any reported number moves it, LOUDLY.
-const PINNED_REPORT_DIGEST: u64 = 1_368_619_530_446_738_594;
+const PINNED_REPORT_DIGEST: u64 = 12_563_004_998_375_011_373;
 
 // Fixtures
 
@@ -75,6 +75,13 @@ fn session() -> SyntheticPoseSession {
 
 fn declaration() -> ClockDeclaration {
     ClockDeclaration::new(SYNC_SIGMA_SECS, LATENCY_BOUND_SECS).unwrap()
+}
+
+fn source_evidence() -> StampEvidence {
+    StampEvidence {
+        hardware_sync: false,
+        source_clock_period_secs: Some(1.0 / CLOCK_HZ as f64),
+    }
 }
 
 /// Positive-only arrival jitter, seconds, for frame `i`.
@@ -189,7 +196,13 @@ fn tier1_estimator() -> ClockEstimator {
     let (mut frame, local) = stream.into_iter().next().expect("frames");
     frame.timing.precision_timestamp_secs = 1_700_000_000;
     frame.timing.precision_timestamp_fractional_secs = 500_000_000;
-    let evidence = natnet_stamp_evidence(&frame, CLOCK_HZ);
+    let mut evidence = natnet_stamp_evidence(&frame, CLOCK_HZ);
+    assert!(frame.timing.precision_timestamp_secs != 0);
+    assert!(frame.timing.precision_timestamp_fractional_secs != 0);
+    assert!(!evidence.hardware_sync);
+    // A populated NatNet precision field is inspectable evidence, not a
+    // source/session mapping. Tier 1 requires the explicit external mapping.
+    evidence.hardware_sync = true;
     assert_eq!(evidence.tier(), ClockTier::HardwareSync);
     let mut est = ClockEstimator::new(SourceId::new(1), evidence, declaration());
     est.observe_natnet(&frame, local, CLOCK_HZ);
@@ -253,30 +266,306 @@ fn the_injected_offset_is_recovered_from_the_wire() {
 #[test]
 fn the_recovered_model_puts_the_stream_back_on_the_camera_timeline() {
     let report = tier2_estimator().report();
-    // The model carries the *correction*, i.e. the negation of the delay.
-    assert_eq!(
-        report.model.offset,
-        Duration::from_nanos(-29_999_587),
-        "the model carries the correction, not the delay"
+    // The model is an affine source-domain map. Its intercept is the local
+    // delay at source zero, so the sign is the sign of the fitted delay.
+    assert!(
+        (report.model.offset.as_secs_f64() - INJECTED_OFFSET_SECS).abs() < 1e-6,
+        "the model offset is {} s",
+        report.model.offset.as_secs_f64()
     );
 
+    // Applied to the camera mid-exposure source stamp, the model lands every
+    // frame on the local session receive domain represented by Motive's
+    // software stamp.
     let mut worst = 0.0_f64;
     for (frame, _) in &wire_stream() {
-        let delivered = frame.timing.timestamp;
         let camera = natnet_delay_sample(frame, Timestamp::ORIGIN, CLOCK_HZ)
             .unwrap()
             .source_stamp_secs;
-        let mapped = report.session_stamp(delivered).as_secs_f64();
-        worst = worst.max((mapped - camera).abs());
+        let mapped = report.session_stamp(camera).as_secs_f64();
+        worst = worst.max((mapped - frame.timing.timestamp).abs());
     }
     // One camera tick: the mid-exposure stamp is quantised to a whole tick,
-    // so no correction can land closer than the channel's own resolution.
+    // so no affine mapping can land closer than the channel's own resolution.
     let tolerance = 1.0 / CLOCK_HZ as f64;
     assert!(
         worst <= tolerance,
-        "worst residual after correction {worst:e} s > {tolerance:e} s"
+        "worst residual after affine mapping {worst:e} s > {tolerance:e} s"
     );
-    println!("worst post-correction residual over 240 frames: {worst:e} s");
+    println!("worst post-mapping residual over 240 frames: {worst:e} s");
+}
+
+#[test]
+fn independent_epochs_keep_source_mapping_and_move_with_local_rebase() {
+    let mut original = ClockEstimator::new(SourceId::new(15), source_evidence(), declaration());
+    let mut rebased = ClockEstimator::new(SourceId::new(16), source_evidence(), declaration());
+    const LOCAL_REBASE_NS: i64 = 123_456_789;
+    for i in 0..8_i64 {
+        let source = 5_000.0 + i as f64;
+        let local = 20_000_000_000 + i * 1_001_000_000;
+        original.observe(DelaySample {
+            local_receive: Timestamp::from_nanos(local),
+            source_stamp_secs: source,
+        });
+        rebased.observe(DelaySample {
+            local_receive: Timestamp::from_nanos(local + LOCAL_REBASE_NS),
+            source_stamp_secs: source,
+        });
+    }
+    let first = original.report();
+    let second = rebased.report();
+    assert_eq!(first.model.drift_ppm, second.model.drift_ppm);
+    assert_eq!(
+        second.model.offset.as_nanos() - first.model.offset.as_nanos(),
+        LOCAL_REBASE_NS
+    );
+    let first_mapped = first
+        .try_session_stamp(5_003.0)
+        .expect("original source epoch maps");
+    let second_mapped = second
+        .try_session_stamp(5_003.0)
+        .expect("rebased local epoch maps");
+    assert_eq!(
+        second_mapped.as_nanos() - first_mapped.as_nanos(),
+        LOCAL_REBASE_NS
+    );
+}
+
+#[test]
+fn finite_software_epoch_changes_do_not_enter_camera_mapping() {
+    let stream = wire_stream();
+    let evidence = stream
+        .first()
+        .map(|(frame, _)| natnet_stamp_evidence(frame, CLOCK_HZ))
+        .expect("frames");
+    let mut original = ClockEstimator::new(SourceId::new(17), evidence, declaration())
+        .with_window(N_FRAMES)
+        .expect("window");
+    let mut software_rebased = ClockEstimator::new(SourceId::new(18), evidence, declaration())
+        .with_window(N_FRAMES)
+        .expect("window");
+    for ((frame, local), _) in stream.iter().zip(0..N_FRAMES) {
+        original.observe_natnet(frame, *local, CLOCK_HZ);
+        let mut shifted = frame.clone();
+        shifted.timing.timestamp += 1_000.0;
+        software_rebased.observe_natnet(&shifted, *local, CLOCK_HZ);
+    }
+    let first = original.report();
+    let second = software_rebased.report();
+    assert_eq!(first.model, second.model);
+    assert_eq!(first.basis, second.basis);
+    assert_eq!(
+        first.try_session_stamp(12_345.0).expect("original mapping"),
+        second
+            .try_session_stamp(12_345.0)
+            .expect("software-rebased mapping")
+    );
+}
+
+#[test]
+fn declared_latency_changes_tier_two_sigma_without_changing_the_fit() {
+    let small_latency = ClockDeclaration::new(SYNC_SIGMA_SECS, 1e-3).expect("declaration");
+    let large_latency = ClockDeclaration::new(SYNC_SIGMA_SECS, 50e-3).expect("declaration");
+    let mut small = ClockEstimator::new(SourceId::new(19), source_evidence(), small_latency);
+    let mut large = ClockEstimator::new(SourceId::new(20), source_evidence(), large_latency);
+    for i in 0..8_i64 {
+        let sample = DelaySample {
+            local_receive: Timestamp::from_nanos(20_000_000_000 + i * 1_001_000_000),
+            source_stamp_secs: i as f64,
+        };
+        small.observe(sample);
+        large.observe(sample);
+    }
+    let small_report = small.report();
+    let large_report = large.report();
+    assert_eq!(small_report.model.offset, large_report.model.offset);
+    assert_eq!(small_report.model.drift_ppm, large_report.model.drift_ppm);
+    assert!(large_report.stamp_std_dev > small_report.stamp_std_dev);
+    let expected_delta_sq = (50e-3_f64.powi(2) - 1e-3_f64.powi(2)) / 3.0;
+    let actual_delta_sq =
+        large_report.stamp_std_dev.get().powi(2) - small_report.stamp_std_dev.get().powi(2);
+    assert!((actual_delta_sq - expected_delta_sq).abs() < 1e-18);
+}
+
+#[test]
+fn an_unrepresentable_fitted_mapping_falls_back_honestly() {
+    let mut estimator = ClockEstimator::new(SourceId::new(21), source_evidence(), declaration());
+    for i in 0..8_i64 {
+        estimator.observe(DelaySample {
+            local_receive: Timestamp::from_nanos(20_000_000_000 + i * 1_000_000_000),
+            source_stamp_secs: 1_000_000_000_000.0 + i as f64,
+        });
+    }
+
+    let report = estimator.report();
+    assert_eq!(report.tier, ClockTier::SourceClock);
+    assert_eq!(
+        report.unestimable(),
+        Some(Unestimable::MappingOutOfRange),
+        "a fitted but unrepresentable affine model must be refused"
+    );
+    assert_eq!(report.estimated_offset(), None);
+    assert_eq!(report.model.offset, Duration::ZERO);
+    assert_eq!(report.model.drift_ppm, 0.0);
+    let arrival_sigma = LATENCY_BOUND_SECS / 3.0_f64.sqrt();
+    assert!(
+        (report.stamp_std_dev.get() - arrival_sigma).abs() < 1e-12,
+        "fallback sigma {} must retain honest arrival uncertainty {arrival_sigma}",
+        report.stamp_std_dev.get()
+    );
+}
+
+#[test]
+fn mapping_out_of_range_recovers_after_window_turnover() {
+    let mut estimator = ClockEstimator::new(SourceId::new(22), source_evidence(), declaration())
+        .with_window(8)
+        .expect("non-zero window");
+
+    // The fit is valid in floating point but its intercept is about -10^12 s,
+    // outside the signed nanosecond session domain. It must remain an honest
+    // identity fallback until the bounded window no longer contains it.
+    for i in 0..8_i64 {
+        estimator.observe(DelaySample {
+            local_receive: Timestamp::from_nanos(20_000_000_000 + i * 1_000_000_000),
+            source_stamp_secs: 1_000_000_000_000.0 + i as f64,
+        });
+    }
+    let fallback = estimator.report();
+    assert_eq!(fallback.unestimable(), Some(Unestimable::MappingOutOfRange));
+    assert_eq!(fallback.estimated_offset(), None);
+    assert_eq!(fallback.model.offset, Duration::ZERO);
+    assert!((fallback.stamp_std_dev.get() - LATENCY_BOUND_SECS / 3.0_f64.sqrt()).abs() < 1e-12);
+
+    // Eight representable samples turn the bounded window over. The same
+    // estimator must then recover a real source-clock model, not remain stuck
+    // in the earlier refusal state.
+    for i in 0..8_i64 {
+        estimator.observe(DelaySample {
+            local_receive: Timestamp::from_nanos(30_000_000_000 + i * 1_000_000_000),
+            source_stamp_secs: i as f64,
+        });
+    }
+    let recovered = estimator.report();
+    assert_eq!(recovered.unestimable(), None);
+    assert_eq!(recovered.estimated_offset(), Some(Duration::from_secs(30)));
+    assert_eq!(recovered.model.offset, Duration::from_secs(30));
+}
+
+#[test]
+fn observed_source_extrema_bound_reordered_mapping() {
+    // The newest sample is the reference at 9_223_372_000 s, while a
+    // reordered maximum at +50 s maps just below i64::MIN under the fitted
+    // negative-slope model. The old `reference - span` probe checks a lower
+    // unobserved point instead and therefore misses this endpoint.
+    let source_secs = [
+        9_223_371_910.0,
+        9_223_371_920.0,
+        9_223_371_930.0,
+        9_223_371_940.0,
+        9_223_371_950.0,
+        9_223_371_960.0,
+        9_223_372_050.0,
+        9_223_372_000.0,
+    ];
+    let local_nanos = [
+        -9_223_371_910_000_000_000_i64,
+        -9_223_371_920_000_000_000,
+        -9_223_371_930_000_000_000,
+        -9_223_371_940_000_000_000,
+        -9_223_371_950_000_000_000,
+        -9_223_371_960_000_000_000,
+        -9_223_372_035_000_000_000,
+        -9_223_372_000_000_000_000,
+    ];
+    let mut estimator = ClockEstimator::new(SourceId::new(23), source_evidence(), declaration());
+    for (source_stamp_secs, local_nanos) in source_secs.into_iter().zip(local_nanos) {
+        estimator.observe(DelaySample {
+            source_stamp_secs,
+            local_receive: Timestamp::from_nanos(local_nanos),
+        });
+    }
+    let report = estimator.report();
+    assert_eq!(report.unestimable(), Some(Unestimable::MappingOutOfRange));
+    assert_eq!(report.estimated_offset(), None);
+    assert_eq!(report.model.offset, Duration::ZERO);
+    assert_eq!(report.model.drift_ppm, 0.0);
+
+    // The same affine trend with shuffled source observations remains valid
+    // when the actual maximum is the newest sample and all extrema map.
+    let mut reordered = ClockEstimator::new(SourceId::new(24), source_evidence(), declaration());
+    for source_stamp_secs in [3.0, 1.0, 6.0, 0.0, 4.0, 2.0, 5.0, 7.0] {
+        reordered.observe(DelaySample {
+            source_stamp_secs,
+            local_receive: Timestamp::from_nanos(
+                20_000_000_000 + (source_stamp_secs as i64) * 1_000_000_000,
+            ),
+        });
+    }
+    let valid = reordered.report();
+    assert_eq!(valid.unestimable(), None);
+    for source_stamp_secs in 0..=7 {
+        let mapped = valid
+            .try_session_stamp(source_stamp_secs as f64)
+            .expect("valid reordered extrema must map");
+        assert_eq!(
+            mapped,
+            Timestamp::from_nanos(20_000_000_000 + source_stamp_secs * 1_000_000_000)
+        );
+    }
+}
+
+#[test]
+fn monotonic_local_reordered_source_max_falls_back_before_report() {
+    // Endpoint case: receives are monotonic and
+    // all fit in signed nanoseconds; the source maximum arrives second and
+    // is not the serialized newest-sample reference.
+    let source_secs = [
+        372_501_i64,
+        831_477,
+        153_573,
+        91_718,
+        271_787,
+        108_202,
+        98_126,
+        723_111,
+    ];
+    let local_secs = [
+        24_116_514_i64,
+        2_730_359_736,
+        4_816_948_167,
+        5_711_867_517,
+        7_126_708_712,
+        8_393_486_441,
+        9_100_000_000,
+        9_200_000_000,
+    ];
+    assert!(local_secs.windows(2).all(|pair| pair[0] <= pair[1]));
+
+    let mut estimator = ClockEstimator::new(SourceId::new(91), source_evidence(), declaration())
+        .with_window(source_secs.len())
+        .expect("nonzero window");
+    for (&source, &local) in source_secs.iter().zip(local_secs.iter()) {
+        estimator.observe(DelaySample {
+            local_receive: Timestamp::from_nanos(
+                local
+                    .checked_mul(1_000_000_000)
+                    .expect("representable local time"),
+            ),
+            source_stamp_secs: source as f64,
+        });
+    }
+
+    let report = estimator.report();
+    assert_eq!(report.tier, ClockTier::SourceClock);
+    assert_eq!(
+        report.unestimable(),
+        Some(Unestimable::MappingOutOfRange),
+        "the actual source maximum must refuse the fit before publication"
+    );
+    assert_eq!(report.estimated_offset(), None);
+    assert_eq!(report.model.offset, Duration::ZERO);
+    assert_eq!(report.model.drift_ppm, 0.0);
+    assert!((report.stamp_std_dev.get() - LATENCY_BOUND_SECS / 3.0_f64.sqrt()).abs() < 1e-12);
 }
 // Source tier reporting
 
@@ -331,7 +620,7 @@ fn a_source_with_no_usable_stamp_carries_inflated_sigma_and_no_offset() {
     let tier2 = tier2_estimator().report();
     let tier3 = tier3_estimator_fed_the_same_samples().report();
 
-    // The tier-2 source *does* recover the injected offset from exactly the
+    // The tier-2 source *does* recover the injected delay from exactly the
     // same delay samples — so the samples are not the reason tier 3 declines.
     assert_eq!(tier2.tier, ClockTier::SourceClock);
     let recovered = tier2
@@ -339,8 +628,8 @@ fn a_source_with_no_usable_stamp_carries_inflated_sigma_and_no_offset() {
         .expect("tier 2 estimates")
         .as_nanos();
     assert!(
-        (recovered + 30_000_000).abs() < 1_000,
-        "tier 2 correction {recovered} ns (should be about −30 ms)"
+        (recovered - 30_000_000).abs() < 1_000,
+        "tier 2 affine offset {recovered} ns (should be about +30 ms)"
     );
 
     // Tier 3, handed the identical samples, must still refuse.
@@ -364,12 +653,11 @@ fn a_source_with_no_usable_stamp_carries_inflated_sigma_and_no_offset() {
         "σ {} s, expected {expected_sigma} s",
         tier3.stamp_std_dev.get()
     );
-    // …and it is genuinely an *inflation*: four orders of magnitude above the
-    // estimated source's, and it drags confidence down with it.
+    // Tier 2 retains the declared latency RMS in addition to tick and fit
+    // terms, so it cannot claim more certainty than arrival-only fallback.
     let ratio = tier3.stamp_std_dev.get() / tier2.stamp_std_dev.get();
-    assert!(ratio > 1e4, "inflation ratio only {ratio:e}");
-    assert!(tier3.model.confidence.get() < 0.2);
-    assert!(tier2.model.confidence.get() > 0.99);
+    assert!(ratio <= 1.0, "tier-2 σ dropped below arrival σ: {ratio:e}");
+    assert!(tier3.model.confidence.get() >= tier2.model.confidence.get());
 
     println!(
         "tier 2: offset {:>10} ns, σ {:.6e} s, confidence {:.6}\n\

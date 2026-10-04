@@ -74,6 +74,10 @@ pub enum ClockError {
     /// The requested window length is zero — a bounded window of nothing.
     #[error("clock window must hold at least one sample")]
     EmptyWindow,
+    /// The checked affine mapping or timestamp conversion cannot be
+    /// represented on the signed nanosecond session timeline.
+    #[error("clock mapping is out of range: {0}")]
+    MappingOutOfRange(&'static str),
 }
 
 // Tier classification
@@ -83,8 +87,8 @@ pub enum ClockError {
 /// ([`SourceClockReport::tier`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClockTier {
-    /// **Tier 1** — hardware sync or PTP. The source already places its
-    /// stamps on a synchronised timeline, so there is nothing to estimate;
+    /// **Tier 1** — explicit hardware/session mapping. The source already
+    /// places its stamps on a synchronised timeline, so there is nothing to estimate;
     /// σ is the caller's declared synchronisation bound
     /// ([`ClockDeclaration::sync_sigma_secs`]), because how good a
     /// grandmaster is cannot be read off the stream.
@@ -114,10 +118,9 @@ impl ClockTier {
 /// tier is decided from (never a caller declaration of the tier itself).
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct StampEvidence {
-    /// A hardware-synchronised (PTP) timeline is present *and populated* on
-    /// the stream. For NatNet ≥ 4.1 this is a non-zero precision timestamp;
-    /// the field being merely *present in the bitstream* is not evidence —
-    /// Motive writes zeros when PTP is not configured.
+    /// A hardware-synchronised timeline has been explicitly mapped to the
+    /// session. A populated protocol field is not enough: the source origin
+    /// and session origin must be known to the caller.
     pub hardware_sync: bool,
     /// Tick period of an independent source clock, seconds (`> 0`), when the
     /// stream carries one. `None` = arrival time only.
@@ -196,32 +199,30 @@ impl DelaySample {
 ///
 /// The envelope is the line `d_min(x) = min_delay_secs + drift·(x −
 /// reference_secs)` lying below the whole `(source stamp, delay)` scatter.
-/// The correction it implies is its **negation** — see
-/// [`SourceClockReport::session_stamp`] — because a source whose stamps run
-/// `min_delay_secs` late is put back by subtracting exactly that.
+/// The source-to-session affine mapping it implies is `M(x) = x + a +
+/// b(x − x_ref)`, serialized with zero-reference intercept `a − b·x_ref` —
+/// see [`SourceClockReport::session_stamp`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EnvelopeFit {
     /// The fitted **minimum delay** at [`reference_secs`](Self::reference_secs),
     /// seconds. This is the quantity a deliberately injected delay is
     /// recovered as, so it is reported with the sign of a delay: positive
-    /// when the delivered stamps run late.
+    /// when the source-to-session delay is positive.
     ///
     /// **What it is, honestly.** A one-way measurement cannot separate a
     /// clock offset from the minimum transport or propagation latency, so
     /// this number is their sum.
     pub min_delay_secs: f64,
     /// Envelope slope, dimensionless (seconds of delay per second of source
-    /// clock) — the clock-rate difference. `× −1e6` is
-    /// [`ClockModel::drift_ppm`], which carries the sign of the *correction*.
+    /// clock) — the clock-rate difference. `× 1e6` is
+    /// [`ClockModel::drift_ppm`], with the sign of the fitted affine map.
     pub drift: f64,
     /// Source abscissa the minimum delay and drift are referenced to (the
     /// newest sample's source stamp), seconds.
     ///
-    /// [`SourceClockReport::session_stamp`] evaluates the drift term against
-    /// a *delivered* stamp rather than a source stamp; the two differ by the
-    /// delay itself, so that substitution costs a second-order
-    /// `drift × min_delay` term — 1 ns at 0.1 ppm and a 30 ms delay, below
-    /// the [σ floor](STAMP_SIGMA_FLOOR_SECS) this module will report.
+    /// The reference is retained for auditability and for deriving the
+    /// serialized zero-reference intercept; operational mapping does not carry
+    /// this hidden fit reference.
     pub reference_secs: f64,
     /// Number of delay samples in the window the fit came from.
     pub samples: usize,
@@ -269,6 +270,9 @@ pub enum Unestimable {
     ZeroSourceSpan,
     /// A stamp in the window was NaN or infinite.
     NonFiniteStamp,
+    /// The fitted affine model or its uncertainty cannot be represented
+    /// without saturating the signed nanosecond session timeline.
+    MappingOutOfRange,
     /// The source is tier 3 and continuous fiducial alignment did not
     /// converge — a flat objective is a body that was not moving, and the
     /// estimator only claims an offset whenever anything moves.
@@ -279,9 +283,9 @@ pub enum Unestimable {
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum OffsetBasis {
-    /// Tier 1: the stamps are already synchronised, so the correction is
-    /// zero **by construction, not by estimation**, and σ is the declared
-    /// synchronisation bound.
+    /// Tier 1: the stamps are already synchronised, so the affine model is
+    /// the identity **by construction, not by estimation**, and σ is the
+    /// declared synchronisation bound.
     HardwareSync,
     /// Tier 2: fitted to the min-delay envelope.
     MinDelayEnvelope(EnvelopeFit),
@@ -345,34 +349,54 @@ impl SourceClockReport {
         }
     }
 
-    /// The session instant of an observation this source **delivered**
-    /// stamped `delivered_secs` on its own clock:
+    /// The session instant of an observation stamped `source_secs` on the
+    /// source clock:
     ///
     /// ```text
-    /// t_session = delivered + offset + drift_ppm·1e−6 · (delivered − reference)
+    /// t_session = source + offset + drift_ppm·1e−6 · source
     /// ```
     ///
     /// # The one convention, stated once
     ///
-    /// [`ClockModel::offset`] is the **correction added to this source's
-    /// delivered stamp** to place the observation on the session timeline.
-    /// A source whose stamps run late therefore carries a *negative* offset
-    /// — which is why [`Duration`] is signed. What "delivered stamp" means is
-    /// a property of the source, and every tier states it. For tier 1 the
-    /// mapping is the identity and the honest content is in
-    /// [`stamp_std_dev`](Self::stamp_std_dev).
+    /// [`ClockModel::offset`] is the affine intercept that maps the source
+    /// clock to the session clock. For a delay-envelope fit `d(x) = a +
+    /// b(x − x_ref)`, the frozen fields are `offset = a − b·x_ref` and
+    /// `drift_ppm = b·1e6`; no fit reference is needed at use time.
+    /// What timestamp is supplied is a property of the source, and every tier
+    /// states it:
     ///
-    /// The two estimated tiers agree in sign and meaning: subtract what the
-    /// source is late by.
+    /// - **tier 1** — already synchronised; the affine model is the identity;
+    /// - **tier 2** — the camera mid-exposure source stamp, mapped to session
+    ///   time by the fitted affine model;
+    /// - **tier 3, aligned** — the arrival stamp, corrected by
+    ///   `−`[`FiducialEstimate::offset_secs`];
+    /// - **tier 3, unestimated** — the arrival stamp, uncorrected. The
+    ///   mapping is the identity and the honest content is in
+    ///   [`stamp_std_dev`](Self::stamp_std_dev).
+    ///
+    /// The infallible method retains its historical precondition: callers must
+    /// provide finite values and a representable result. Operational receive
+    /// paths use [`Self::try_session_stamp`] and refuse otherwise.
     #[must_use]
-    pub fn session_stamp(&self, delivered_secs: f64) -> Timestamp {
-        let reference = match self.basis {
-            OffsetBasis::MinDelayEnvelope(fit) => fit.reference_secs,
-            _ => 0.0,
-        };
-        let offset = self.model.offset.as_secs_f64();
+    pub fn session_stamp(&self, source_secs: f64) -> Timestamp {
+        timestamp_from_secs(affine_secs(source_secs, &self.model))
+    }
+
+    /// Checked operational form of [`Self::session_stamp`].
+    ///
+    /// Non-finite source values, non-finite model fields and affine results
+    /// outside the signed nanosecond timeline are refused rather than
+    /// saturated into a plausible-looking timestamp.
+    pub fn try_session_stamp(&self, source_secs: f64) -> Result<Timestamp, ClockError> {
+        if !source_secs.is_finite() {
+            return Err(ClockError::Invalid(InvalidValue::NonFinite));
+        }
         let drift = self.model.drift_ppm * 1e-6;
-        timestamp_from_secs(delivered_secs + offset + drift * (delivered_secs - reference))
+        if !drift.is_finite() {
+            return Err(ClockError::MappingOutOfRange("non-finite drift"));
+        }
+        let mapped = affine_secs(source_secs, &self.model);
+        timestamp_from_secs_checked(mapped)
     }
 
     /// This report as the frozen [`SessionEvent::Clock`] the session records.
@@ -420,8 +444,10 @@ impl SourceClockReport {
 /// "maximise the line's value at the centroid abscissa subject to staying
 /// below every point", whose answer is the **lower convex hull** of the
 /// scatter evaluated at that abscissa. So the fit is computed, not iterated:
-/// a monotone-chain lower hull (`O(n)` on the already time-sorted window) and
-/// one edge lookup. Deterministic, allocation-bounded, no tolerance to tune.
+/// a source-abscissa sort (`O(n log n)`), then a monotone-chain lower hull and
+/// one edge lookup (`O(n)`). The receive-order window may be source-reordered,
+/// so the sort is part of the bounded fit. Deterministic, allocation-bounded,
+/// no tolerance to tune.
 ///
 /// # Degeneracy
 ///
@@ -489,9 +515,9 @@ impl ClockEstimator {
         self.evidence
     }
 
-    /// Replaces the stamp evidence — a stream that gains or loses PTP changes
-    /// tier, and the report must follow the stream rather than a startup
-    /// snapshot.
+    /// Replaces the stamp evidence. A populated PTP field remains inspectable
+    /// evidence, but changes the tier only when the caller also supplies the
+    /// explicit source-to-session mapping represented by `hardware_sync`.
     pub fn set_evidence(&mut self, evidence: StampEvidence) {
         self.evidence = evidence;
     }
@@ -554,14 +580,12 @@ impl ClockEstimator {
             OffsetBasis::HardwareSync => {
                 (Duration::ZERO, 0.0, self.declaration.sync_sigma_secs.get())
             }
-            // Negated: the model carries the *correction*, and a source whose
-            // stamps run late is put back by subtracting what it is late by
-            // (see `SourceClockReport::session_stamp`).
-            OffsetBasis::MinDelayEnvelope(fit) => (
-                duration_from_secs(-fit.min_delay_secs),
-                -fit.drift * 1e6,
-                self.envelope_sigma(&fit),
-            ),
+            OffsetBasis::MinDelayEnvelope(fit) => {
+                let (offset, drift_ppm) = self
+                    .source_model(&fit)
+                    .expect("classify validates the source affine model");
+                (offset, drift_ppm, self.envelope_sigma(&fit))
+            }
             OffsetBasis::FiducialAlignment(est) => {
                 (duration_from_secs(-est.offset_secs), 0.0, est.sigma_secs)
             }
@@ -602,7 +626,13 @@ impl ClockEstimator {
         match self.evidence.tier() {
             ClockTier::HardwareSync => (ClockTier::HardwareSync, OffsetBasis::HardwareSync),
             ClockTier::SourceClock => match self.fit() {
-                Ok(fit) => (ClockTier::SourceClock, OffsetBasis::MinDelayEnvelope(fit)),
+                Ok(fit) if self.source_model(&fit).is_ok() => {
+                    (ClockTier::SourceClock, OffsetBasis::MinDelayEnvelope(fit))
+                }
+                Ok(_) => (
+                    ClockTier::SourceClock,
+                    OffsetBasis::Unestimated(Unestimable::MappingOutOfRange),
+                ),
                 // The one reclassification: a stamp channel proven to be the
                 // arrival channel *is* arrival-only, whatever the stream
                 // advertised.
@@ -640,16 +670,71 @@ impl ClockEstimator {
         fit_min_delay_envelope(&window)
     }
 
-    /// Tier-2 σ: the measured support sensitivity of the envelope combined in
-    /// quadrature with the quantisation σ of the source clock's own ticks
-    /// (`period/√12`, the standard uniform-quantisation figure).
+    /// Converts a valid envelope fit into the serialized affine model.
+    fn source_model(&self, fit: &EnvelopeFit) -> Result<(Duration, f64), Unestimable> {
+        if !fit.min_delay_secs.is_finite()
+            || !fit.drift.is_finite()
+            || !fit.reference_secs.is_finite()
+        {
+            return Err(Unestimable::MappingOutOfRange);
+        }
+        let offset_secs = fit.min_delay_secs - fit.drift * fit.reference_secs;
+        let drift_ppm = fit.drift * 1e6;
+        let sigma = self.envelope_sigma(fit);
+        if !offset_secs.is_finite()
+            || !drift_ppm.is_finite()
+            || !fit.support_sensitivity_secs.is_finite()
+            || !fit.span_secs.is_finite()
+            || !sigma.is_finite()
+        {
+            return Err(Unestimable::MappingOutOfRange);
+        }
+        let offset =
+            duration_from_secs_checked(offset_secs).map_err(|_| Unestimable::MappingOutOfRange)?;
+        // Check the affine map at the source origin and the actual observed
+        // extrema. The newest sample is only a reference for the serialized
+        // fit; source samples may arrive out of order, so `reference ± span`
+        // is not necessarily an observed endpoint. The operational receive
+        // path must never rely on saturating casts.
+        let (mut min_source_secs, mut max_source_secs) = (f64::INFINITY, f64::NEG_INFINITY);
+        for sample in &self.samples {
+            let source_secs = sample.source_stamp_secs;
+            if !source_secs.is_finite() {
+                return Err(Unestimable::MappingOutOfRange);
+            }
+            min_source_secs = min_source_secs.min(source_secs);
+            max_source_secs = max_source_secs.max(source_secs);
+        }
+        if !min_source_secs.is_finite() || !max_source_secs.is_finite() {
+            return Err(Unestimable::MappingOutOfRange);
+        }
+        for source_secs in [0.0, min_source_secs, max_source_secs] {
+            timestamp_from_secs_checked(affine_secs(
+                source_secs,
+                &ClockModel {
+                    offset,
+                    drift_ppm,
+                    confidence: confidence_from_sigma(sigma),
+                    updated: Timestamp::ORIGIN,
+                },
+            ))
+            .map_err(|_| Unestimable::MappingOutOfRange)?;
+        }
+        Ok((offset, drift_ppm))
+    }
+
+    /// Tier-2 σ: measured support sensitivity, source tick quantisation and
+    /// declared one-way latency RMS combined in quadrature.
     fn envelope_sigma(&self, fit: &EnvelopeFit) -> f64 {
         let quantisation = self
             .evidence
             .source_clock_period_secs
             .filter(|p| p.is_finite() && *p > 0.0)
             .map_or(0.0, |p| p / 12.0_f64.sqrt());
-        (fit.support_sensitivity_secs * fit.support_sensitivity_secs + quantisation * quantisation)
+        let latency = self.arrival_sigma();
+        (fit.support_sensitivity_secs * fit.support_sensitivity_secs
+            + quantisation * quantisation
+            + latency * latency)
             .sqrt()
     }
 
@@ -697,10 +782,10 @@ pub fn confidence_from_sigma(sigma_secs: f64) -> Probability {
 
 /// The stamp evidence a decoded NatNet frame carries.
 ///
-/// - **Tier 1** when the NatNet ≥ 4.1 precision timestamp is *populated*.
-///   Motive writes an all-zero precision timestamp when PTP is not
-///   configured (the empty-lab fixture and the synthetic server both do), and
-///   a zero field is the absence of evidence, not evidence of synchronisation.
+/// - NatNet ≥ 4.1 precision fields remain inspectable on the decoded frame.
+///   They do **not** become tier 1: the protocol fields do not establish the
+///   source/session origin mapping. An explicit caller mapping must set
+///   `hardware_sync`.
 /// - **Tier 2** when the server publishes a camera high-resolution clock: a
 ///   non-zero SERVERINFO frequency. Deliberately *not* conditioned on the
 ///   mid-exposure tick count being non-zero — zero is a legitimate tick count
@@ -711,12 +796,10 @@ pub fn confidence_from_sigma(sigma_secs: f64) -> Probability {
 ///   ([`Unestimable::ZeroSourceSpan`]: every sample at the same abscissa).
 /// - **Tier 3** otherwise.
 #[must_use]
-pub fn natnet_stamp_evidence(frame: &FrameOfData, high_res_clock_frequency: u64) -> StampEvidence {
-    let ptp = frame.timing.precision_timestamp_secs != 0
-        || frame.timing.precision_timestamp_fractional_secs != 0;
+pub fn natnet_stamp_evidence(_frame: &FrameOfData, high_res_clock_frequency: u64) -> StampEvidence {
     let period = (high_res_clock_frequency > 0).then(|| 1.0 / (high_res_clock_frequency as f64));
     StampEvidence {
-        hardware_sync: ptp,
+        hardware_sync: false,
         source_clock_period_secs: period,
     }
 }
@@ -861,6 +944,7 @@ const fn unestimable_tag(reason: &Unestimable) -> u8 {
         Unestimable::ZeroSourceSpan => 3,
         Unestimable::NonFiniteStamp => 4,
         Unestimable::FiducialNotConverged(_) => 5,
+        Unestimable::MappingOutOfRange => 6,
     }
 }
 
@@ -913,6 +997,9 @@ fn fit_min_delay_envelope(samples: &[DelaySample]) -> Result<EnvelopeFit, Unesti
     // is deterministic (every value here is already known finite).
     points.sort_by(|a, b| a.x.total_cmp(&b.x).then(a.y.total_cmp(&b.y)));
     let span = points[n - 1].x - points[0].x;
+    if !span.is_finite() {
+        return Err(Unestimable::MappingOutOfRange);
+    }
     if span <= 0.0 {
         return Err(Unestimable::ZeroSourceSpan);
     }
@@ -921,11 +1008,17 @@ fn fit_min_delay_envelope(samples: &[DelaySample]) -> Result<EnvelopeFit, Unesti
     // *choice of line* is the one optimal at the window centroid (see the
     // type docs): the two are the same line, read off at different points.
     let centroid = points.iter().map(|p| p.x).sum::<f64>() / (n as f64);
+    if !centroid.is_finite() {
+        return Err(Unestimable::MappingOutOfRange);
+    }
     let reference = samples[n - 1].source_stamp_secs;
 
     let (value_at_centroid, drift, support) =
         envelope_line(&points, centroid).ok_or(Unestimable::ZeroSourceSpan)?;
     let min_delay_secs = value_at_centroid + drift * (reference - centroid);
+    if !min_delay_secs.is_finite() || !drift.is_finite() {
+        return Err(Unestimable::MappingOutOfRange);
+    }
 
     // Leave-one-out sensitivity of the estimate to its own support pair.
     // Removing a support point can only let the envelope rise, so this is a
@@ -939,8 +1032,14 @@ fn fit_min_delay_envelope(samples: &[DelaySample]) -> Result<EnvelopeFit, Unesti
             .collect();
         if let Some((v, b, _)) = envelope_line(&reduced, centroid) {
             let refit = v + b * (reference - centroid);
+            if !refit.is_finite() {
+                return Err(Unestimable::MappingOutOfRange);
+            }
             sensitivity = sensitivity.max((refit - min_delay_secs).abs());
         }
+    }
+    if !sensitivity.is_finite() {
+        return Err(Unestimable::MappingOutOfRange);
     }
 
     Ok(EnvelopeFit {
@@ -977,7 +1076,8 @@ fn envelope_line(points: &[Point], at: f64) -> Option<(f64, f64, [usize; 2])> {
     if !slope.is_finite() {
         return None;
     }
-    Some((a.y + slope * (at - a.x), slope, [a.idx, b.idx]))
+    let value = a.y + slope * (at - a.x);
+    value.is_finite().then_some((value, slope, [a.idx, b.idx]))
 }
 
 /// Monotone-chain lower convex hull of points sorted by `(x, y)`.
@@ -1020,6 +1120,47 @@ fn duration_from_secs(secs: f64) -> Duration {
     #[allow(clippy::cast_possible_truncation)]
     let ns = (secs * 1e9).round() as i64;
     Duration::from_nanos(ns)
+}
+
+/// Evaluates the serialized source-domain affine model. The model's offset is
+/// already the zero-reference intercept, so no hidden fit reference belongs in
+/// this function.
+fn affine_secs(source_secs: f64, model: &ClockModel) -> f64 {
+    let drift = model.drift_ppm * 1e-6;
+    source_secs.mul_add(1.0 + drift, model.offset.as_secs_f64())
+}
+
+/// Seconds → [`Duration`] with checked nearest-nanosecond conversion.
+fn duration_from_secs_checked(secs: f64) -> Result<Duration, ClockError> {
+    rounded_nanos_checked(secs).map(Duration::from_nanos)
+}
+
+/// Seconds → [`Timestamp`] with checked nearest-nanosecond conversion.
+fn timestamp_from_secs_checked(secs: f64) -> Result<Timestamp, ClockError> {
+    rounded_nanos_checked(secs).map(Timestamp::from_nanos)
+}
+
+/// Rounds ties away from zero and refuses values outside the signed `i64`
+/// nanosecond range. Comparing against the exact `2^63` endpoint matters:
+/// `i64::MAX as f64` rounds to that unrepresentable value.
+fn rounded_nanos_checked(secs: f64) -> Result<i64, ClockError> {
+    if !secs.is_finite() {
+        return Err(ClockError::MappingOutOfRange("non-finite seconds"));
+    }
+    let nanos = secs * 1e9;
+    if !nanos.is_finite() {
+        return Err(ClockError::MappingOutOfRange(
+            "nanosecond conversion overflow",
+        ));
+    }
+    let rounded = nanos.round();
+    const I64_MIN_NS: f64 = -9_223_372_036_854_775_808.0;
+    const I64_LIMIT_NS: f64 = 9_223_372_036_854_775_808.0;
+    if rounded < I64_MIN_NS || rounded >= I64_LIMIT_NS {
+        return Err(ClockError::MappingOutOfRange("signed nanosecond range"));
+    }
+    #[allow(clippy::cast_possible_truncation)]
+    Ok(rounded as i64)
 }
 
 /// Seconds → [`Timestamp`], same rounding and saturation as
@@ -1134,7 +1275,8 @@ mod tests {
             "drift {} ppm",
             fit.drift * 1e6
         );
-        // The reported model carries the correction, so its drift is negated.
+        // The serialized model maps source seconds to session seconds, so its
+        // drift keeps the fitted delay slope's sign.
         let est = {
             let mut e =
                 ClockEstimator::new(SourceId::new(11), source_clock_evidence(), declaration())
@@ -1145,7 +1287,7 @@ mod tests {
             }
             e
         };
-        assert!((est.report().model.drift_ppm + 100.0).abs() < 1.0);
+        assert!((est.report().model.drift_ppm - 100.0).abs() < 1.0);
         // Referenced to the newest sample's abscissa (t = 1.99 s).
         let expected = 20e-3 + 1e-4 * 1.99;
         assert!(
@@ -1153,6 +1295,74 @@ mod tests {
             "min delay {} vs {expected}",
             fit.min_delay_secs
         );
+    }
+
+    #[test]
+    fn affine_intercept_tracks_a_rebased_source_origin() {
+        let mut est =
+            ClockEstimator::new(SourceId::new(12), source_clock_evidence(), declaration());
+        for i in 0..8_i64 {
+            est.observe(DelaySample {
+                local_receive: Timestamp::from_nanos(20_000_000_000 + i * 1_001_000_000),
+                source_stamp_secs: 5_000.0 + i as f64,
+            });
+        }
+        let report = est.report();
+        assert_eq!(report.model.offset.as_nanos(), -4_985_000_000_000);
+        assert!((report.model.drift_ppm - 1_000.0).abs() < 1e-6);
+        for i in 0..8_i64 {
+            let mapped = report
+                .try_session_stamp(5_000.0 + i as f64)
+                .expect("rebased source maps");
+            assert_eq!(
+                mapped,
+                Timestamp::from_nanos(20_000_000_000 + i * 1_001_000_000)
+            );
+        }
+    }
+
+    #[test]
+    fn affine_mapping_preserves_negative_drift() {
+        let mut est =
+            ClockEstimator::new(SourceId::new(13), source_clock_evidence(), declaration());
+        for i in 0..8_i64 {
+            let source = i as f64;
+            let local = 20.0 + 0.999 * source;
+            est.observe(DelaySample {
+                local_receive: timestamp_from_secs(local),
+                source_stamp_secs: source,
+            });
+        }
+        let report = est.report();
+        assert!((report.model.drift_ppm + 1_000.0).abs() < 1e-9);
+        assert_eq!(
+            report.try_session_stamp(7.0).expect("negative drift maps"),
+            timestamp_from_secs_checked(26.993).expect("representable")
+        );
+    }
+
+    #[test]
+    fn source_clock_recovers_after_the_honest_insufficient_window() {
+        let mut est =
+            ClockEstimator::new(SourceId::new(14), source_clock_evidence(), declaration());
+        for i in 0..(MIN_ENVELOPE_SAMPLES - 1) {
+            est.observe(DelaySample {
+                local_receive: timestamp_from_secs(i as f64 + 0.020),
+                source_stamp_secs: i as f64,
+            });
+        }
+        assert!(matches!(
+            est.report().unestimable(),
+            Some(Unestimable::InsufficientSamples { .. })
+        ));
+        est.observe(DelaySample {
+            local_receive: timestamp_from_secs(7.0 + 0.020),
+            source_stamp_secs: 7.0,
+        });
+        assert!(matches!(
+            est.report().basis,
+            OffsetBasis::MinDelayEnvelope(_)
+        ));
     }
 
     #[test]
@@ -1302,24 +1512,107 @@ mod tests {
             est.observe(s);
         }
         let r = est.report();
-        // The fitted delay is +25 ms; the correction the model carries is
-        // −25 ms. The two signs are the whole convention.
+        // The fitted delay is +25 ms; the affine source-to-session intercept
+        // carries the same sign.
         match r.basis {
             OffsetBasis::MinDelayEnvelope(fit) => {
                 assert!((fit.min_delay_secs - 25e-3).abs() < 1e-12);
             }
             other => panic!("expected an envelope fit, got {other:?}"),
         }
-        assert_eq!(r.model.offset, Duration::from_millis(-25));
-        // A delivered stamp of 0.525 s lands back at 0.500 s.
-        assert_eq!(r.session_stamp(0.525), Timestamp::from_nanos(500_000_000));
+        assert_eq!(r.model.offset, Duration::from_millis(25));
+        // A source stamp of 0.500 s maps to session 0.525 s.
+        assert_eq!(r.session_stamp(0.500), Timestamp::from_nanos(525_000_000));
         // And it is recorded into the session under the frozen event.
         match r.session_event() {
             SessionEvent::Clock { source, model } => {
                 assert_eq!(source, SourceId::new(5));
-                assert_eq!(model.offset, Duration::from_millis(-25));
+                assert_eq!(model.offset, Duration::from_millis(25));
             }
             other => panic!("expected a clock event, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn affine_report_maps_source_domain_without_hidden_reference() {
+        let mut est = ClockEstimator::new(SourceId::new(6), source_clock_evidence(), declaration());
+        for i in 0..8_i64 {
+            est.observe(DelaySample {
+                local_receive: Timestamp::from_nanos(20_000_000_000 + i * 1_001_000_000),
+                source_stamp_secs: i as f64,
+            });
+        }
+        let report = est.report();
+        assert_eq!(report.model.offset, Duration::from_secs(20));
+        assert!((report.model.drift_ppm - 1_000.0).abs() < 1e-9);
+        assert_eq!(
+            report.session_stamp(0.0),
+            Timestamp::from_nanos(20_000_000_000)
+        );
+        assert_eq!(
+            report.session_stamp(7.0),
+            Timestamp::from_nanos(27_007_000_000)
+        );
+    }
+
+    #[test]
+    fn checked_mapping_refuses_nonfinite_and_out_of_range_values() {
+        let report = SourceClockReport {
+            source: SourceId::new(6),
+            tier: ClockTier::ArrivalOnly,
+            basis: OffsetBasis::Unestimated(Unestimable::NoSourceStamp),
+            stamp_std_dev: PositiveFinite::new(1e-3).expect("positive"),
+            model: ClockModel {
+                offset: Duration::ZERO,
+                drift_ppm: 0.0,
+                confidence: Probability::new(0.5).expect("probability"),
+                updated: Timestamp::ORIGIN,
+            },
+        };
+        assert_eq!(
+            report.try_session_stamp(f64::NAN),
+            Err(ClockError::Invalid(InvalidValue::NonFinite))
+        );
+        assert!(matches!(
+            report.try_session_stamp(1.0e20),
+            Err(ClockError::MappingOutOfRange(_))
+        ));
+        let mut nonfinite_model = report;
+        nonfinite_model.model.drift_ppm = f64::INFINITY;
+        assert!(matches!(
+            nonfinite_model.try_session_stamp(1.0),
+            Err(ClockError::MappingOutOfRange(_))
+        ));
+    }
+
+    #[test]
+    fn checked_nanosecond_conversion_rounds_ties_away_from_zero_and_checks_endpoints() {
+        assert_eq!(
+            timestamp_from_secs_checked(0.5e-9).expect("positive tie"),
+            Timestamp::from_nanos(1)
+        );
+        assert_eq!(
+            timestamp_from_secs_checked(-0.5e-9).expect("negative tie"),
+            Timestamp::from_nanos(-1)
+        );
+        let valid_positive = f64::from_bits(0x4201_2e0b_e826_d694);
+        let valid_negative = f64::from_bits(0xc201_2e0b_e826_d695);
+        assert_eq!(
+            timestamp_from_secs_checked(valid_positive).expect("positive endpoint below limit"),
+            Timestamp::from_nanos(9_223_372_036_854_774_784)
+        );
+        assert_eq!(
+            timestamp_from_secs_checked(valid_negative).expect("negative endpoint"),
+            Timestamp::from_nanos(i64::MIN)
+        );
+        for outward in [
+            f64::from_bits(0x4201_2e0b_e826_d695),
+            f64::from_bits(0xc201_2e0b_e826_d696),
+        ] {
+            assert!(matches!(
+                timestamp_from_secs_checked(outward),
+                Err(ClockError::MappingOutOfRange(_))
+            ));
         }
     }
 

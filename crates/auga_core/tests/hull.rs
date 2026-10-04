@@ -2713,3 +2713,45 @@ fn the_derived_numbers_quoted_in_this_file_are_what_f64_computes() {
         "reaches that close must land on one inflation"
     );
 }
+
+/// [`Primitive::extent_along`] is the support function `max over p in S of
+/// ⟨row, p⟩` for **any** direction, not only a unit rotation-matrix row: the
+/// value scales linearly with `row` for every shape. The expected values are the closed-form support of each shape, computed
+/// here from the shape's dimensions rather than through `extent_along`.
+#[test]
+fn extent_along_scales_with_a_non_unit_row() {
+    let (r, h) = (0.05, 0.20);
+    let row = [0.6, 0.0, 0.8]; // unit
+    for scale in [0.5_f64, 1.0, 2.0, 3.0] {
+        let scaled = row.map(|c| c * scale);
+        let cases = [
+            (
+                "capsule",
+                Primitive::Capsule(CapsuleShape::new(r, h).unwrap()),
+                scale * (0.8 * h + r),
+            ),
+            (
+                "sphere",
+                Primitive::Sphere(SphereShape::new(r).unwrap()),
+                scale * r,
+            ),
+            (
+                "cylinder",
+                Primitive::Cylinder(CylinderShape::new(r, h).unwrap()),
+                scale * (0.6 * r + 0.8 * h),
+            ),
+            (
+                "box",
+                Primitive::Box(BoxShape::new([r, r, h]).unwrap()),
+                scale * (0.6 * r + 0.8 * h),
+            ),
+        ];
+        for (name, shape, want) in cases {
+            let got = shape.extent_along(scaled);
+            assert!(
+                (got - want).abs() <= 1e-12,
+                "{name} at |row| = {scale}: extent_along = {got}, support = {want}"
+            );
+        }
+    }
+}

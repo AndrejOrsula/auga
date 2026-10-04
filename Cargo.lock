@@ -165,6 +165,7 @@ dependencies = [
  "auga_fusion",
  "libm",
  "natnet",
+ "thiserror",
 ]
 
 [[package]]

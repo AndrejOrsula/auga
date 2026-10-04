@@ -23,6 +23,7 @@ pub mod experiment;
 pub mod gt_points;
 pub mod harness;
 pub mod memory;
+pub mod sigma_calibration;
 pub mod timing;
 
 pub use experiment::{A2A_TARGET_RMS_M, Scenario, ScenarioReport, a2a_matrix, run_scenario};
@@ -35,6 +36,12 @@ pub use harness::{
     extract_dem, integrate_session, run_depth_session,
 };
 pub use memory::MemoryReport;
+pub use sigma_calibration::{
+    BinVerdict, CalibrationError, CalibrationInput, CalibrationSample, CalibrationVariant,
+    CoverageCounts, PopulationKey, PopulationReport, PopulationVerdict, SIGMA_RATIO_MAX,
+    SIGMA_RATIO_MIN, SigmaBin, SigmaCalibration, evaluate_sigma_calibration,
+    evaluate_sigma_calibration_from_gt,
+};
 pub use timing::{EnvLabel, Stopwatch, time};
 
 use crate::analytic::AnalyticError;
