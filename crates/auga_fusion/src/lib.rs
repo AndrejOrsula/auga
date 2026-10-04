@@ -31,3 +31,6 @@ pub mod dem;
 pub mod dynamics;
 pub mod gpu;
 pub mod response;
+pub mod rgbd;
+
+pub use rgbd::{RgbdCalibration, RgbdCalibrationError, RgbdProvider};

@@ -37,6 +37,9 @@ pub enum InvalidValue {
     /// A dimension that must be non-zero is zero.
     #[error("dimension is zero")]
     ZeroDimension,
+    /// Allocation for an input-sized support buffer failed.
+    #[error("allocation failed")]
+    AllocationFailed,
 }
 
 mod sealed {
@@ -233,6 +236,44 @@ impl ValidityMask {
             bits,
             len: flags.len(),
         }
+    }
+
+    /// Builds a mask by evaluating one validity flag per sample index.
+    ///
+    /// Storage is reserved fallibly before evaluating `is_valid`, so an
+    /// allocation failure returns an error without partially invoking the
+    /// callback. Bits use the same layout as [`from_bools`](Self::from_bools).
+    ///
+    /// ```
+    /// use auga_core::ValidityMask;
+    /// let mask = ValidityMask::try_from_fn(4, |index| index % 2 == 0)
+    ///     .expect("small mask allocation");
+    /// assert_eq!(mask.get(0), Some(true));
+    /// assert_eq!(mask.get(1), Some(false));
+    /// assert_eq!(mask.count_valid(), 2);
+    /// ```
+    ///
+    /// # Errors
+    ///
+    /// [`InvalidValue::AllocationFailed`] if the mask storage cannot be
+    /// reserved.
+    pub fn try_from_fn(
+        len: usize,
+        mut is_valid: impl FnMut(usize) -> bool,
+    ) -> Result<Self, InvalidValue> {
+        let word_count = len.div_ceil(64);
+        let mut bits = Vec::new();
+        bits.try_reserve_exact(word_count)
+            .map_err(|_| InvalidValue::AllocationFailed)?;
+        bits.resize(word_count, 0_u64);
+        for index in 0..len {
+            if is_valid(index)
+                && let Some(word) = bits.get_mut(index / 64)
+            {
+                *word |= 1 << (index % 64);
+            }
+        }
+        Ok(Self { bits, len })
     }
 
     /// The validity of sample `index`, or `None` if out of range.
