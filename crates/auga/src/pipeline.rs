@@ -1447,6 +1447,45 @@ impl ExportBundle {
     }
 }
 
+/// The health monitor replay folds a recorded session into: the recorded
+/// source's descriptor and the recorded [`HealthPolicy`](auga_io::HealthPolicy).
+/// Shared with [`crate::inspect`] so both fold the same way.
+pub(crate) fn replay_health_monitor(
+    config: &DeploymentConfig,
+) -> Result<MocapHealthMonitor, ExportError> {
+    let source = SourceId::new(config.source.source_id);
+    let descriptor = SourceDescriptor {
+        source,
+        provenance: DeviceProvenance {
+            vendor: Some(config.identity.application_name.clone()),
+            model: Some(config.identity.protocol_version.clone()),
+            serial: None,
+            firmware: Some(config.identity.server_version.clone()),
+            deployment: Some(config.source.deployment.clone()),
+        },
+        capabilities: CapabilitySet::from_slice(&[
+            Capability::OpticalTracking,
+            Capability::Pose,
+            Capability::Markers,
+        ]),
+        nominal_rate_hz: Some(
+            PositiveFinite::new(config.source.nominal_rate_hz)
+                .map_err(|e| ExportError::Pipeline(e.to_string()))?,
+        ),
+        calibration: Some(auga_core::CalibrationRef::new(
+            config.calibration.reference.clone(),
+        )),
+    };
+    let policy = auga_io::HealthPolicy::new(
+        config.health.residual_spike_m,
+        config.health.degraded_gap_frames,
+        Duration::from_millis(config.health.down_after_ms as i64),
+        Duration::from_millis(config.health.max_frame_interval_ms as i64),
+    )
+    .map_err(|e| ExportError::Pipeline(e.to_string()))?;
+    MocapHealthMonitor::new(&descriptor, policy).map_err(|e| ExportError::Pipeline(e.to_string()))
+}
+
 /// Replays a complete `AUGASES` byte image and recomputes all products.
 pub fn replay_session(bytes: &[u8]) -> Result<ReplayProducts, ExportError> {
     let replayer = SessionReplayer::open(bytes).map_err(|e| ExportError::Session(e.to_string()))?;
@@ -1482,37 +1521,7 @@ pub fn replay_session(bytes: &[u8]) -> Result<ReplayProducts, ExportError> {
         stream_hash(replayer.events()).map_err(|e| ExportError::Session(e.to_string()))?;
     let source = SourceId::new(config.source.source_id);
     let body = BodyId::new(config.body.id);
-    let descriptor = SourceDescriptor {
-        source,
-        provenance: DeviceProvenance {
-            vendor: Some(config.identity.application_name.clone()),
-            model: Some(config.identity.protocol_version.clone()),
-            serial: None,
-            firmware: Some(config.identity.server_version.clone()),
-            deployment: Some(config.source.deployment.clone()),
-        },
-        capabilities: CapabilitySet::from_slice(&[
-            Capability::OpticalTracking,
-            Capability::Pose,
-            Capability::Markers,
-        ]),
-        nominal_rate_hz: Some(
-            PositiveFinite::new(config.source.nominal_rate_hz)
-                .map_err(|e| ExportError::Pipeline(e.to_string()))?,
-        ),
-        calibration: Some(auga_core::CalibrationRef::new(
-            config.calibration.reference.clone(),
-        )),
-    };
-    let policy = auga_io::HealthPolicy::new(
-        config.health.residual_spike_m,
-        config.health.degraded_gap_frames,
-        Duration::from_millis(config.health.down_after_ms as i64),
-        Duration::from_millis(config.health.max_frame_interval_ms as i64),
-    )
-    .map_err(|e| ExportError::Pipeline(e.to_string()))?;
-    let mut health_monitor = MocapHealthMonitor::new(&descriptor, policy)
-        .map_err(|e| ExportError::Pipeline(e.to_string()))?;
+    let mut health_monitor = replay_health_monitor(&config)?;
     let mut poses = PoseBuffer::new()
         .with_max_extrapolation(Duration::from_millis(
             config.pose.max_extrapolation_ms as i64,

@@ -75,7 +75,8 @@ pub enum ClockError {
     #[error("clock window must hold at least one sample")]
     EmptyWindow,
     /// The checked affine mapping or timestamp conversion cannot be
-    /// represented on the signed nanosecond session timeline.
+    /// represented on the signed nanosecond session timeline, or the mapped
+    /// rate is not positive.
     #[error("clock mapping is out of range: {0}")]
     MappingOutOfRange(&'static str),
 }
@@ -271,7 +272,8 @@ pub enum Unestimable {
     /// A stamp in the window was NaN or infinite.
     NonFiniteStamp,
     /// The fitted affine model or its uncertainty cannot be represented
-    /// without saturating the signed nanosecond session timeline.
+    /// without saturating the signed nanosecond session timeline, or the
+    /// fitted rate is not positive and would reverse time.
     MappingOutOfRange,
     /// The source is tier 3 and continuous fiducial alignment did not
     /// converge — a flat objective is a body that was not moving, and the
@@ -384,8 +386,9 @@ impl SourceClockReport {
 
     /// Checked operational form of [`Self::session_stamp`].
     ///
-    /// Non-finite source values, non-finite model fields and affine results
-    /// outside the signed nanosecond timeline are refused rather than
+    /// Non-finite source values, non-finite model fields, a zero or negative
+    /// mapped rate (`1 + drift ≤ 0`, which would reverse time) and affine
+    /// results outside the signed nanosecond timeline are refused rather than
     /// saturated into a plausible-looking timestamp.
     pub fn try_session_stamp(&self, source_secs: f64) -> Result<Timestamp, ClockError> {
         if !source_secs.is_finite() {
@@ -394,6 +397,9 @@ impl SourceClockReport {
         let drift = self.model.drift_ppm * 1e-6;
         if !drift.is_finite() {
             return Err(ClockError::MappingOutOfRange("non-finite drift"));
+        }
+        if 1.0 + drift <= 0.0 {
+            return Err(ClockError::MappingOutOfRange("non-positive rate"));
         }
         let mapped = affine_secs(source_secs, &self.model);
         timestamp_from_secs_checked(mapped)
@@ -719,6 +725,9 @@ impl ClockEstimator {
                 },
             ))
             .map_err(|_| Unestimable::MappingOutOfRange)?;
+        }
+        if 1.0 + fit.drift <= 0.0 {
+            return Err(Unestimable::MappingOutOfRange);
         }
         Ok((offset, drift_ppm))
     }

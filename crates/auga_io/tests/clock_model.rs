@@ -515,6 +515,38 @@ fn observed_source_extrema_bound_reordered_mapping() {
 }
 
 #[test]
+fn a_time_reversing_fitted_mapping_is_refused() {
+    let mut estimator = ClockEstimator::new(SourceId::new(25), source_evidence(), declaration());
+    for i in 0..8_i64 {
+        estimator.observe(DelaySample {
+            local_receive: Timestamp::from_nanos(20_000_000_000 - i * 1_000_000_000),
+            source_stamp_secs: i as f64,
+        });
+    }
+    let report = estimator.report();
+    assert_eq!(report.unestimable(), Some(Unestimable::MappingOutOfRange));
+    assert_eq!(report.estimated_offset(), None);
+    assert_eq!(report.model.offset, Duration::ZERO);
+    assert_eq!(report.model.drift_ppm, 0.0);
+}
+
+#[test]
+fn a_non_positive_rate_model_is_refused_at_use() {
+    // A model can also arrive from a recorded session; the checked operational
+    // stamp must refuse a zero or reversed rate rather than map through it.
+    let valid = tier2_estimator().report();
+    assert!(valid.try_session_stamp(5_003.0).is_ok());
+    for drift_ppm in [-1e6, -2e6] {
+        let mut reversed = valid;
+        reversed.model.drift_ppm = drift_ppm;
+        assert!(
+            reversed.try_session_stamp(5_003.0).is_err(),
+            "drift_ppm {drift_ppm} must be refused"
+        );
+    }
+}
+
+#[test]
 fn monotonic_local_reordered_source_max_falls_back_before_report() {
     // Endpoint case: receives are monotonic and
     // all fit in signed nanoseconds; the source maximum arrives second and

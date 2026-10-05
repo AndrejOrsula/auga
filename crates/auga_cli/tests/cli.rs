@@ -50,6 +50,11 @@ fn unknown_subcommand_fails_with_nonzero_exit() {
 /// process checks. The body moves and one empty pose frame records a gap;
 /// no terrain product is fabricated.
 fn write_pipeline_session(name: &str) -> PathBuf {
+    write_pipeline_session_with(name, |_| {})
+}
+
+/// [`write_pipeline_session`] with a caller adjustment to the recorded config.
+fn write_pipeline_session_with(name: &str, adjust: impl FnOnce(&mut DeploymentConfig)) -> PathBuf {
     let mut config = DeploymentConfig::example();
     config.body.id = 7;
     "loopback".clone_into(&mut config.identity.application_name);
@@ -60,6 +65,7 @@ fn write_pipeline_session(name: &str) -> PathBuf {
     config.clock.observed_tier = 2;
     "unestimated:insufficient_samples".clone_into(&mut config.clock.observed_basis);
     config.clock.observed_sigma_secs = 0.005;
+    adjust(&mut config);
     let canonical = config.canonical_toml().unwrap();
     let hash = ConfigHash::of(&config).unwrap();
     let header = SessionHeader::new(hash, canonical).with_calibration(Vec::new());
@@ -320,12 +326,12 @@ fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
         }
     });
     let mut config = DeploymentConfig::example();
-    config.source.interface = "127.0.0.1".to_owned();
-    config.source.server = "127.0.0.2".to_owned();
+    "127.0.0.1".clone_into(&mut config.source.interface);
+    "127.0.0.2".clone_into(&mut config.source.server);
     config.source.command_port = command_addr.port();
     config.source.data_port = data_port;
-    config.source.body_name = "loop-body".to_owned();
-    config.body.name = "loop-body".to_owned();
+    "loop-body".clone_into(&mut config.source.body_name);
+    "loop-body".clone_into(&mut config.body.name);
     config.source.nominal_rate_hz = 20.0;
     config.pose.max_extrapolation_ms = 60;
     config.limits.max_frames = 6;
@@ -346,6 +352,12 @@ fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
     assert!(
         run_stdout.contains("recorded frames=6 valid_poses=4"),
         "{run_stdout}"
+    );
+    assert!(run_stdout.contains("stop=frame_limit"), "{run_stdout}");
+    let run_stderr = String::from_utf8(run.stderr).unwrap();
+    assert!(
+        run_stderr.contains("body=loop-body natnet_id=7"),
+        "{run_stderr}"
     );
     assert!(
         session_path.is_file(),
@@ -527,6 +539,335 @@ fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
         assert!(stdout.contains(&format!("health_hash={}", digest_hex(&health.hash))));
         assert!(stdout.contains(&format!("ros_hash={}", digest_hex(&ros.hash))));
     }
+}
+
+/// Runs a short loopback take, allowing the sender to stop before the
+/// configured frame limit or the recorder to reach a deliberately small cap.
+fn run_short_loopback_take(
+    name: &str,
+    max_frames: usize,
+    max_events: usize,
+    sent_frames: &[(i32, f64, bool)],
+) -> (std::process::Output, PathBuf) {
+    run_short_loopback_take_with(name, max_frames, max_events, sent_frames, &[])
+}
+
+/// [`run_short_loopback_take`] with extra `auga run` arguments.
+fn run_short_loopback_take_with(
+    name: &str,
+    max_frames: usize,
+    max_events: usize,
+    sent_frames: &[(i32, f64, bool)],
+    extra_args: &[&str],
+) -> (std::process::Output, PathBuf) {
+    let command_server =
+        UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
+    let command_addr = match command_server.local_addr().unwrap() {
+        std::net::SocketAddr::V4(addr) => addr,
+        other => panic!("unexpected command address {other}"),
+    };
+    let data_server = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
+    let data_port = match data_server.local_addr().unwrap() {
+        std::net::SocketAddr::V4(addr) => addr.port(),
+        other => panic!("unexpected data address {other}"),
+    };
+    command_server
+        .set_read_timeout(Some(StdDuration::from_secs(2)))
+        .unwrap();
+    let info = ServerInfo {
+        application_name: "LoopbackMotive".to_owned(),
+        server_version: Version::new(3, 1, 2, 1),
+        protocol_version: Version::V4_1,
+        high_res_clock_frequency: 0,
+        connection: ConnectionInfo {
+            data_port,
+            multicast: false,
+            multicast_group: [0, 0, 0, 0],
+        },
+    };
+    let modeldef = ModelDef {
+        datasets: vec![DataSet::RigidBody(RigidBodyDef {
+            name: "loop-body".to_owned(),
+            id: 7,
+            parent_id: -1,
+            offset: [0.0; 3],
+            tail: vec![0, 0, 0, 0],
+        })],
+    };
+    let info_datagram = info.to_datagram().unwrap();
+    let modeldef_datagram = modeldef.to_datagram(Version::V4_1).unwrap();
+    let sent_frames = sent_frames.to_vec();
+    let command_thread = thread::spawn(move || {
+        let mut request = vec![0_u8; 65_507];
+        let (_, peer) = command_server.recv_from(&mut request).unwrap();
+        command_server.send_to(&info_datagram, peer).unwrap();
+        let (_, peer) = command_server.recv_from(&mut request).unwrap();
+        command_server.send_to(&modeldef_datagram, peer).unwrap();
+        thread::sleep(StdDuration::from_millis(60));
+        let source = SyntheticServer::new(Version::V4_1, 0);
+        for (frame, time, valid) in sent_frames {
+            let body = if valid {
+                natnet::PlannedBody::tracked(
+                    7,
+                    [frame as f32 * 0.01, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                )
+            } else {
+                natnet::PlannedBody::dropout(7)
+            };
+            let wire = source.datagram(frame, time, &[body]).unwrap();
+            data_server
+                .send_to(&wire, SocketAddrV4::new(Ipv4Addr::LOCALHOST, data_port))
+                .unwrap();
+        }
+    });
+    let mut config = DeploymentConfig::example();
+    "127.0.0.1".clone_into(&mut config.source.interface);
+    "127.0.0.2".clone_into(&mut config.source.server);
+    config.source.command_port = command_addr.port();
+    config.source.data_port = data_port;
+    "loop-body".clone_into(&mut config.source.body_name);
+    "loop-body".clone_into(&mut config.body.name);
+    config.source.nominal_rate_hz = 20.0;
+    config.limits.max_frames = max_frames;
+    config.limits.max_events = max_events;
+    config.limits.timeout_ms = 120;
+    let config_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.toml"));
+    let session_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.augases"));
+    remove_file_if_present(&session_path);
+    std::fs::write(&config_path, config.canonical_toml().unwrap()).unwrap();
+    let mut args = vec![
+        "run",
+        "--config",
+        config_path.to_str().unwrap(),
+        "--output",
+        session_path.to_str().unwrap(),
+    ];
+    args.extend_from_slice(extra_args);
+    let run = auga(&args);
+    command_thread.join().unwrap();
+    (run, session_path)
+}
+
+#[test]
+fn run_timeout_writes_and_replays_the_received_frames() {
+    let (run, session_path) = run_short_loopback_take(
+        "run_early_stop",
+        6,
+        4096,
+        &[(0, 0.0, true), (1, 0.05, true)],
+    );
+    assert!(!run.status.success(), "{run:?}");
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    assert!(
+        stdout.contains("recorded frames=2 valid_poses=2"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("stop=early"), "{stdout}");
+    let stderr = String::from_utf8(run.stderr).unwrap();
+    assert!(stderr.contains("transport"), "{stderr}");
+    assert!(
+        stderr.contains(&session_path.display().to_string()),
+        "{stderr}"
+    );
+    let image = std::fs::read(&session_path).unwrap();
+    let replay = SessionReplayer::open(&image).unwrap();
+    let pose_count = replay
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::Observation(observation) => match &observation.payload {
+                Payload::Poses(samples) => Some(samples.len()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .sum::<usize>();
+    assert_eq!(pose_count, 2);
+    let replay_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("run_early_replay.augaexp");
+    remove_file_if_present(&replay_path);
+    let replay_run = auga(&[
+        "replay",
+        "--session",
+        session_path.to_str().unwrap(),
+        "--output",
+        replay_path.to_str().unwrap(),
+    ]);
+    assert!(replay_run.status.success(), "{replay_run:?}");
+}
+
+#[test]
+fn run_recorder_limit_writes_accepted_events_and_reports_early_stop() {
+    let (run, session_path) = run_short_loopback_take(
+        "run_recorder_limit",
+        6,
+        2,
+        &[(0, 0.0, true), (1, 0.05, true), (2, 0.10, true)],
+    );
+    assert!(!run.status.success(), "{run:?}");
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    assert!(stdout.contains("stop=early"), "{stdout}");
+    assert!(
+        String::from_utf8(run.stderr)
+            .unwrap()
+            .contains("recorder full")
+    );
+    let image = std::fs::read(session_path).unwrap();
+    let replay = SessionReplayer::open(&image).unwrap();
+    assert_eq!(replay.events().len(), 2);
+    // The reported pose count must match the poses actually written, even
+    // though the recorder refused the rest of the frame.
+    let pose_count = replay
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::Observation(observation) => match &observation.payload {
+                Payload::Poses(samples) => Some(samples.len()),
+                _ => None,
+            },
+            _ => None,
+        })
+        .sum::<usize>();
+    assert_eq!(pose_count, 1);
+    assert!(
+        stdout.contains("recorded frames=1 valid_poses=1"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn run_recorder_refusal_before_pose_reports_no_recorded_frame() {
+    // With room for one event the first frame's clock event is accepted and its
+    // pose observation refused: the session holds no frame, and the summary
+    // must not claim one.
+    let (run, session_path) = run_short_loopback_take(
+        "run_recorder_refusal_before_pose",
+        6,
+        1,
+        &[(0, 0.0, true), (1, 0.05, true)],
+    );
+    assert!(!run.status.success(), "{run:?}");
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    assert!(
+        stdout.contains("recorded frames=0 valid_poses=0"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("stop=early"), "{stdout}");
+    let image = std::fs::read(session_path).unwrap();
+    let replay = SessionReplayer::open(&image).unwrap();
+    assert_eq!(replay.events().len(), 1);
+    assert!(
+        replay
+            .events()
+            .iter()
+            .all(|event| !matches!(event, SessionEvent::Observation(_)))
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn run_dangling_output_symlink_is_refused_before_contacting_server() {
+    let command_server =
+        UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
+    command_server
+        .set_read_timeout(Some(StdDuration::from_millis(100)))
+        .unwrap();
+    let command_port = match command_server.local_addr().unwrap() {
+        std::net::SocketAddr::V4(addr) => addr.port(),
+        other => panic!("unexpected command address {other}"),
+    };
+    let mut config = DeploymentConfig::example();
+    "127.0.0.1".clone_into(&mut config.source.interface);
+    "127.0.0.2".clone_into(&mut config.source.server);
+    config.source.command_port = command_port;
+    "loop-body".clone_into(&mut config.source.body_name);
+    "loop-body".clone_into(&mut config.body.name);
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+    let config_path = dir.join("run_dangling_output.toml");
+    let output_path = dir.join("run_dangling_output.augases");
+    let missing_target = dir.join("run_dangling_output.missing");
+    remove_file_if_present(&output_path);
+    remove_file_if_present(&missing_target);
+    std::fs::write(&config_path, config.canonical_toml().unwrap()).unwrap();
+    std::os::unix::fs::symlink(&missing_target, &output_path).unwrap();
+    let run = auga(&[
+        "run",
+        "--config",
+        config_path.to_str().unwrap(),
+        "--output",
+        output_path.to_str().unwrap(),
+    ]);
+    assert!(!run.status.success(), "{run:?}");
+    assert!(
+        String::from_utf8(run.stderr)
+            .unwrap()
+            .contains("already exists")
+    );
+    assert!(!missing_target.exists());
+    let mut packet = [0_u8; 64];
+    assert!(command_server.recv_from(&mut packet).is_err());
+    std::fs::remove_file(&output_path).unwrap();
+}
+
+#[test]
+fn run_existing_output_is_refused_before_contacting_server() {
+    let command_server =
+        UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
+    command_server
+        .set_read_timeout(Some(StdDuration::from_millis(100)))
+        .unwrap();
+    let command_port = match command_server.local_addr().unwrap() {
+        std::net::SocketAddr::V4(addr) => addr.port(),
+        other => panic!("unexpected command address {other}"),
+    };
+    let mut config = DeploymentConfig::example();
+    "127.0.0.1".clone_into(&mut config.source.interface);
+    "127.0.0.2".clone_into(&mut config.source.server);
+    config.source.command_port = command_port;
+    "loop-body".clone_into(&mut config.source.body_name);
+    "loop-body".clone_into(&mut config.body.name);
+    let config_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("run_existing_output.toml");
+    let output_path =
+        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("run_existing_output.augases");
+    let original = b"preserve existing file";
+    std::fs::write(&config_path, config.canonical_toml().unwrap()).unwrap();
+    std::fs::write(&output_path, original).unwrap();
+    let run = auga(&[
+        "run",
+        "--config",
+        config_path.to_str().unwrap(),
+        "--output",
+        output_path.to_str().unwrap(),
+    ]);
+    assert!(!run.status.success(), "{run:?}");
+    assert!(
+        String::from_utf8(run.stderr)
+            .unwrap()
+            .contains("already exists")
+    );
+    assert_eq!(std::fs::read(&output_path).unwrap(), original);
+    let mut packet = [0_u8; 64];
+    assert!(command_server.recv_from(&mut packet).is_err());
+}
+
+#[test]
+fn run_zero_valid_poses_writes_session_but_exits_nonzero() {
+    let (run, session_path) =
+        run_short_loopback_take("run_zero_poses", 1, 4096, &[(0, 0.0, false)]);
+    assert!(!run.status.success(), "{run:?}");
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    assert!(
+        stdout.contains("recorded frames=1 valid_poses=0"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("stop=frame_limit"), "{stdout}");
+    assert!(
+        String::from_utf8(run.stderr)
+            .unwrap()
+            .contains("no valid pose")
+    );
+    let image = std::fs::read(session_path).unwrap();
+    assert!(SessionReplayer::open(&image).is_ok());
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -1442,4 +1783,152 @@ fn capture_refuses_a_missing_or_tampered_artifact() {
             "{artifact:?}: output written after a refusal"
         );
     }
+}
+
+/// Frames 0..22 at the fixture's 20 Hz nominal rate: one periodic progress
+/// report after the connection report.
+fn progress_take_frames() -> Vec<(i32, f64, bool)> {
+    (0..22).map(|f| (f, f64::from(f) * 0.05, true)).collect()
+}
+
+/// Off a terminal (and with `--plain`) `auga run` keeps its line protocol:
+/// the connection line, then `progress …` lines, with no terminal control.
+#[test]
+fn run_progress_lines_are_plain_off_a_terminal_and_with_plain() {
+    for (name, extra) in [
+        ("run_progress_pipe", &[][..]),
+        ("run_progress_plain", &["--plain"][..]),
+    ] {
+        let (run, session_path) =
+            run_short_loopback_take_with(name, 22, 4096, &progress_take_frames(), extra);
+        assert!(run.status.success(), "{name}: {run:?}");
+        let stderr = String::from_utf8(run.stderr).unwrap();
+        let lines: Vec<&str> = stderr.lines().collect();
+        assert_eq!(
+            lines.first().copied(),
+            Some("connected body=loop-body natnet_id=7"),
+            "{name}: {stderr}"
+        );
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.starts_with("progress frames=20 valid_poses=20 events=")),
+            "{name}: {stderr}"
+        );
+        assert!(!stderr.contains('\x1b'), "{name}: {stderr:?}");
+        let stdout = String::from_utf8(run.stdout).unwrap();
+        assert!(
+            stdout.contains("recorded frames=22 valid_poses=22"),
+            "{stdout}"
+        );
+        remove_file_if_present(&session_path);
+    }
+}
+
+#[test]
+fn inspect_reports_a_recorded_session_and_writes_html() {
+    let session = write_pipeline_session("inspect_spine");
+    let html = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("inspect_spine.html");
+    remove_file_if_present(&html);
+    let output = auga(&[
+        "inspect",
+        "--session",
+        session.to_str().unwrap(),
+        "--html",
+        html.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("replay        ACCEPTED: poses=3"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("(NatNet id 7)"), "{stdout}");
+    assert!(
+        stdout.contains("gaps          1 runs, 1 frames"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("every map cell is Unobserved"), "{stdout}");
+    assert!(
+        stdout.contains(&format!("HTML report written to {}", html.display())),
+        "{stdout}"
+    );
+    let report = std::fs::read_to_string(&html).unwrap();
+    assert!(report.starts_with("<!doctype html>"), "{report}");
+    assert!(report.contains("default-src 'none'"), "{report}");
+    assert!(report.contains("ACCEPTED"), "{report}");
+    // Self-contained: nothing is fetched from anywhere.
+    assert!(!report.contains("http://") && !report.contains("https://"));
+    remove_file_if_present(&html);
+}
+
+#[test]
+fn inspect_html_escapes_a_hostile_body_name() {
+    let hostile = "<script>alert(\"x\")</script>&'";
+    let session = write_pipeline_session_with("inspect_hostile", |config| {
+        hostile.clone_into(&mut config.body.name);
+        hostile.clone_into(&mut config.source.body_name);
+    });
+    let html = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("inspect_hostile.html");
+    remove_file_if_present(&html);
+    let output = auga(&[
+        "inspect",
+        "--session",
+        session.to_str().unwrap(),
+        "--html",
+        html.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let report = std::fs::read_to_string(&html).unwrap();
+    assert!(!report.contains(hostile), "{report}");
+    assert!(!report.contains("<script>alert"), "{report}");
+    assert!(report.contains("&lt;script&gt;alert"), "{report}");
+    remove_file_if_present(&html);
+}
+
+#[test]
+fn inspect_text_report_cannot_carry_terminal_escapes() {
+    let hostile = "leo\u{1b}[2J\u{1b}]0;owned\u{7}";
+    let session = write_pipeline_session_with("inspect_escape", |config| {
+        hostile.clone_into(&mut config.body.name);
+        hostile.clone_into(&mut config.source.body_name);
+    });
+    let output = auga(&["inspect", "--session", session.to_str().unwrap()]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        !stdout.contains('\u{1b}') && !stdout.contains('\u{7}'),
+        "{stdout:?}"
+    );
+    assert!(stdout.contains("leo?[2J?]0;owned?"), "{stdout}");
+}
+
+#[test]
+fn inspect_refuses_an_existing_html_path() {
+    let session = write_pipeline_session("inspect_existing");
+    let html = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("inspect_existing.html");
+    std::fs::write(&html, b"keep me").unwrap();
+    let output = auga(&[
+        "inspect",
+        "--session",
+        session.to_str().unwrap(),
+        "--html",
+        html.to_str().unwrap(),
+    ]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    let stderr = String::from_utf8(output.stderr).unwrap();
+    assert!(stderr.contains("already exists"), "{stderr}");
+    assert_eq!(std::fs::read(&html).unwrap(), b"keep me");
+    remove_file_if_present(&html);
+}
+
+#[test]
+fn inspect_fails_on_a_corrupt_session() {
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("inspect_corrupt.augases");
+    std::fs::write(&path, b"not an AUGASES container").unwrap();
+    let output = auga(&["inspect", "--session", path.to_str().unwrap()]);
+    assert!(!output.status.success(), "{output:?}");
+    assert!(output.stdout.is_empty(), "{output:?}");
+    assert!(!output.stderr.is_empty(), "{output:?}");
 }
