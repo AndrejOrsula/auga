@@ -401,11 +401,22 @@ pub fn census(window: &DemWindow, cells: &[(DemColumn, DemCell)]) -> DemCensus {
 /// than writing a NaN under a `state` code that says "measured".
 /// [`RosEncodeError::WindowTooLarge`] when the layout's strides do not fit
 /// `u32`.
+/// [`RosEncodeError::InvalidWindow`] when the finite window inputs derive a
+/// non-finite extent or pose.
 pub fn grid_map(
     window: &DemWindow,
     cells: &[(DemColumn, DemCell)],
     header: Header,
 ) -> Result<GridMap, RosEncodeError> {
+    #[allow(clippy::cast_precision_loss)]
+    let (sx, sy) = (window.size_x as f64, window.size_y as f64);
+    let (length_x, length_y) = (sx * window.resolution_m, sy * window.resolution_m);
+    let (cx, cy) = window.centre_m();
+    if ![length_x, length_y, cx, cy].into_iter().all(f64::is_finite) {
+        return Err(RosEncodeError::InvalidWindow {
+            what: "derived grid extent or pose is not finite",
+        });
+    }
     let (placed, _) = window.place(cells);
 
     let n = window.cells();
@@ -457,15 +468,12 @@ pub fn grid_map(
         })
         .collect();
 
-    let (cx, cy) = window.centre_m();
-    #[allow(clippy::cast_precision_loss)]
-    let (sx, sy) = (window.size_x as f64, window.size_y as f64);
     Ok(GridMap {
         header,
         info: GridMapInfo {
             resolution: window.resolution_m,
-            length_x: sx * window.resolution_m,
-            length_y: sy * window.resolution_m,
+            length_x,
+            length_y,
             pose: Pose {
                 position: Point {
                     x: cx,

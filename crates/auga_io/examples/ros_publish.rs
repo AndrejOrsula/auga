@@ -393,8 +393,8 @@ fn main() {
     println!("[ros_publish] reports_congestion_drops={reports_drops}");
 
     // The two attachment controls need a raw zenoh publisher on the same key:
-    // `ZenohRosPublisher` always attaches its own well-formed 77 bytes, which
-    // is the behaviour under test.
+    // `ZenohRosPublisher` always attaches its own well-formed current-format
+    // attachment, which is the behavior under test.
     let raw = session
         .zenoh()
         .declare_publisher(topic.key_expr())
@@ -464,7 +464,7 @@ fn main() {
                 Route::Counted(sink) => sink.emit_message(&msg, t).map_err(|e| e.to_string()),
                 Route::Direct(p) => p.try_publish(&msg).map_err(|e| e.to_string()),
             },
-            // Same key, same well-formed 77-byte attachment, a body no CDR
+            // Same key, same well-formed attachment, a body no CDR
             // reader can parse: `header.frame_id`'s length prefix, at body
             // offset 12, claims 0x7fffffff bytes. Offset 12 is the same for
             // all three types because all three begin with a `Header`.

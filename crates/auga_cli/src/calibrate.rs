@@ -410,7 +410,8 @@ pub fn run_wand_pivot(
         let artifact = crate::pivot_artifact::PivotArtifact::from_accepted(&fit, body, &replayer)
             .map_err(|e| e.to_string())?;
         let text = artifact.to_toml().map_err(|e| e.to_string())?;
-        std::fs::write(path, text)
+        let mut file = crate::create_new_output(path, "pivot artifact")?;
+        file.write_all(text.as_bytes())
             .map_err(|e| format!("cannot write pivot artifact {}: {e}", path.display()))?;
     }
     let [px, py, pz] = fit.tip_offset_m;

@@ -420,6 +420,305 @@ fn the_gap_and_the_spike_degrade_the_source_while_they_last() {
     assert_eq!(states, expected);
 }
 
+/// A delayed poses payload for a closed frame is continuity evidence, but it
+/// cannot make a body valid again or reset its current gap.
+#[test]
+fn a_delayed_closed_frame_pose_does_not_clear_the_current_body_gap() {
+    let src = SyntheticNatNetSource::new(SourceId::new(SOURCE), Version::V4_1, 1_000_000, 0.0);
+    let mut monitor = monitor();
+
+    let frame_1 = Scripted {
+        frame: 1,
+        tool_tracked: true,
+        rover_residual: NOMINAL_RESIDUAL,
+        wand_markers: 3,
+    };
+    let frame_2 = Scripted {
+        frame: 2,
+        tool_tracked: false,
+        rover_residual: NOMINAL_RESIDUAL,
+        wand_markers: 3,
+    };
+    let frame_1_observations = observations(&src, &frame_1);
+    for obs in &frame_1_observations {
+        monitor.observe(obs).expect("frame 1 folds");
+    }
+    for obs in observations(&src, &frame_2) {
+        monitor.observe(&obs).expect("frame 2 folds");
+    }
+
+    // The delayed observation carries the original frame 1 stamp and valid
+    // tool pose, after frame 2 already established a one-frame gap.
+    monitor
+        .observe(&frame_1_observations[0])
+        .expect("closed-frame continuity is counted");
+
+    let report = monitor.report();
+    let tool = report.body(BodyId::new(TOOL)).expect("tool was seen");
+    assert_eq!(tool.validity.gap_frames(), 1);
+    assert_eq!(tool.pose_frames, 2);
+    assert_eq!(tool.valid_frames, 1);
+    assert_eq!(tool.gap_frames, 1);
+    assert_eq!(tool.last_valid, frame_1_observations[0].stamp);
+    assert_eq!(report.continuity.observations, 5);
+    assert_eq!(report.continuity.frames, 2);
+    assert_eq!(report.continuity.last_seq, Some(2));
+    assert_eq!(report.continuity.out_of_order, 1);
+    assert!(report.reasons.out_of_order);
+}
+
+/// A delayed marker payload contributes stream continuity evidence without
+/// replacing the newest marker counts or timestamp.
+#[test]
+fn a_delayed_closed_frame_marker_does_not_replace_latest_marker_health() {
+    let src = SyntheticNatNetSource::new(SourceId::new(SOURCE), Version::V4_1, 1_000_000, 0.0);
+    let mut monitor = monitor();
+    let frame_1 = Scripted {
+        frame: 1,
+        tool_tracked: true,
+        rover_residual: NOMINAL_RESIDUAL,
+        wand_markers: 1,
+    };
+    let frame_2 = Scripted {
+        frame: 2,
+        tool_tracked: true,
+        rover_residual: NOMINAL_RESIDUAL,
+        wand_markers: 3,
+    };
+    let mut old_markers = observations(&src, &frame_1)
+        .into_iter()
+        .find(|obs| matches!(obs.payload, Payload::Markers(_)))
+        .expect("frame 1 marker payload");
+    if let Payload::Markers(markers) = &mut old_markers.payload {
+        for marker in markers {
+            marker.label = Some(10);
+        }
+    }
+    let mut frame_2_observations = observations(&src, &frame_2);
+    if let Payload::Markers(markers) = &mut frame_2_observations[1].payload {
+        for (marker, label) in markers.iter_mut().zip([20, 21, 22]) {
+            marker.label = Some(label);
+        }
+    }
+    for obs in observations(&src, &frame_1)
+        .into_iter()
+        .chain(frame_2_observations)
+    {
+        monitor.observe(&obs).expect("current frames fold");
+    }
+    let latest = monitor.report().markers;
+    assert_eq!(latest.total.latest(), Some(3));
+    assert_eq!(latest.distinct_labels_latest, Some(3));
+    assert!(
+        latest
+            .latest_stamp
+            .is_some_and(|stamp| stamp.as_nanos() > old_markers.stamp.as_nanos())
+    );
+
+    monitor
+        .observe(&old_markers)
+        .expect("closed-frame marker remains continuity evidence");
+
+    let report = monitor.report();
+    assert_eq!(report.markers.total.latest(), latest.total.latest());
+    assert_eq!(report.markers.labelled.latest(), latest.labelled.latest());
+    assert_eq!(
+        report.markers.unlabelled.latest(),
+        latest.unlabelled.latest()
+    );
+    assert_eq!(
+        report.markers.distinct_labels_latest,
+        latest.distinct_labels_latest
+    );
+    assert_eq!(report.markers.latest_stamp, latest.latest_stamp);
+    assert_eq!(report.markers.distinct_labels_latest, Some(3));
+    assert_eq!(
+        report.markers.total,
+        MarkerCount::Reported {
+            latest: 3,
+            min: 1,
+            max: 3,
+            frames: 3,
+            empty_frames: 0,
+        }
+    );
+    assert_eq!(report.continuity.out_of_order, 1);
+    assert!(report.reasons.out_of_order);
+}
+
+#[test]
+fn a_first_delayed_marker_payload_initializes_marker_latest_fields() {
+    let src = SyntheticNatNetSource::new(SourceId::new(SOURCE), Version::V4_1, 1_000_000, 0.0);
+    let mut monitor = monitor();
+    let frame_1 = Scripted {
+        frame: 1,
+        tool_tracked: true,
+        rover_residual: NOMINAL_RESIDUAL,
+        wand_markers: 2,
+    };
+    let frame_2 = Scripted {
+        frame: 2,
+        tool_tracked: true,
+        rover_residual: NOMINAL_RESIDUAL,
+        wand_markers: 0,
+    };
+    let first = observations(&src, &frame_1);
+    let delayed = &first[1];
+    let mut delayed = delayed.clone();
+    if let Payload::Markers(markers) = &mut delayed.payload {
+        for (marker, label) in markers.iter_mut().zip([40, 41]) {
+            marker.label = Some(label);
+        }
+    }
+    let Payload::Markers(delayed_labels) = &delayed.payload else {
+        panic!("the delayed observation contains markers");
+    };
+    assert_eq!(
+        delayed_labels
+            .iter()
+            .filter_map(|marker| marker.label)
+            .collect::<Vec<_>>(),
+        [40, 41]
+    );
+
+    monitor.observe(&first[0]).expect("frame 1 pose folds");
+    let second = observations(&src, &frame_2);
+    monitor.observe(&second[0]).expect("newer frame pose folds");
+    assert_eq!(monitor.report().markers.latest_stamp, None);
+    assert_eq!(monitor.report().markers.distinct_labels_latest, None);
+
+    monitor
+        .observe(&delayed)
+        .expect("first marker payload initializes marker evidence");
+
+    let markers = monitor.report().markers;
+    assert_eq!(
+        markers.total,
+        MarkerCount::Reported {
+            latest: 2,
+            min: 2,
+            max: 2,
+            frames: 1,
+            empty_frames: 0,
+        }
+    );
+    assert_eq!(
+        markers.labelled,
+        MarkerCount::Reported {
+            latest: 2,
+            min: 2,
+            max: 2,
+            frames: 1,
+            empty_frames: 0,
+        }
+    );
+    assert_eq!(
+        markers.unlabelled,
+        MarkerCount::Reported {
+            latest: 0,
+            min: 0,
+            max: 0,
+            frames: 1,
+            empty_frames: 1,
+        }
+    );
+    assert_eq!(markers.distinct_labels_latest, Some(2));
+    assert_eq!(markers.latest_stamp, Some(delayed.stamp));
+    assert_eq!(monitor.report().continuity.frames, 2);
+    assert_eq!(monitor.report().continuity.out_of_order, 1);
+}
+
+#[test]
+fn a_withheld_closed_frame_marker_updates_cumulative_counts_only() {
+    let src = SyntheticNatNetSource::new(SourceId::new(SOURCE), Version::V4_1, 1_000_000, 0.0);
+    let mut monitor = monitor();
+    let frame_1 = Scripted {
+        frame: 1,
+        tool_tracked: true,
+        rover_residual: NOMINAL_RESIDUAL,
+        wand_markers: 0,
+    };
+    let frame_2 = Scripted {
+        frame: 2,
+        tool_tracked: true,
+        rover_residual: NOMINAL_RESIDUAL,
+        wand_markers: 3,
+    };
+    let first = observations(&src, &frame_1);
+    let second = observations(&src, &frame_2);
+    for obs in [&first[0], &second[0], &second[1]] {
+        monitor.observe(obs).expect("available payload folds");
+    }
+    let latest = monitor.report().markers;
+    let withheld = &first[1];
+    assert_eq!(latest.total.latest(), Some(3));
+    assert_eq!(
+        latest.total,
+        MarkerCount::Reported {
+            latest: 3,
+            min: 3,
+            max: 3,
+            frames: 1,
+            empty_frames: 0,
+        }
+    );
+
+    monitor
+        .observe(withheld)
+        .expect("withheld old marker payload contributes evidence");
+
+    let markers = monitor.report().markers;
+    assert_eq!(
+        markers.total,
+        MarkerCount::Reported {
+            latest: 3,
+            min: 0,
+            max: 3,
+            frames: 2,
+            empty_frames: 1,
+        }
+    );
+    assert_eq!(
+        markers.labelled,
+        MarkerCount::Reported {
+            latest: 0,
+            min: 0,
+            max: 0,
+            frames: 2,
+            empty_frames: 2,
+        }
+    );
+    assert_eq!(
+        markers.unlabelled,
+        MarkerCount::Reported {
+            latest: 3,
+            min: 0,
+            max: 3,
+            frames: 2,
+            empty_frames: 1,
+        }
+    );
+    assert_eq!(
+        markers.distinct_labels_latest,
+        latest.distinct_labels_latest
+    );
+    assert_eq!(markers.latest_stamp, latest.latest_stamp);
+    assert_eq!(monitor.report().continuity.out_of_order, 1);
+}
+
+#[test]
+fn inclusive_frame_count_returns_none_when_range_exceeds_u64() {
+    use auga_io::mocap::health::FrameContinuity;
+
+    let continuity = FrameContinuity {
+        frames: 2,
+        first_seq: Some(0),
+        last_seq: Some(u64::MAX),
+        ..FrameContinuity::default()
+    };
+    assert_eq!(continuity.expected_frames(), None);
+}
+
 #[test]
 fn the_dropout_and_the_spike_survive_record_then_replay() {
     let observations = session_observations();

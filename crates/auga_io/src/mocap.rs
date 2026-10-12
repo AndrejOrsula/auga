@@ -100,9 +100,27 @@ impl NatNetDecoder {
 
     /// Provisional session stamp for a frame: its software timestamp
     /// (seconds) placed on the session timeline.
-    fn stamp(frame: &FrameOfData) -> Timestamp {
+    fn stamp(frame: &FrameOfData) -> Result<Timestamp, SourceError> {
+        let nanos = frame.timing.timestamp * 1.0e9;
+        // `i64::MAX as f64` rounds up to 2^63, so that upper endpoint is
+        // exclusive while `i64::MIN` remains representable.
+        let upper_exclusive = -(i64::MIN as f64);
+        if !nanos.is_finite() || nanos < i64::MIN as f64 || nanos >= upper_exclusive {
+            return Err(SourceError::Decode(
+                "frame timestamp is not representable in nanoseconds".to_owned(),
+            ));
+        }
         #[allow(clippy::cast_possible_truncation)]
-        Timestamp::from_nanos((frame.timing.timestamp * 1.0e9) as i64)
+        Ok(Timestamp::from_nanos(nanos as i64))
+    }
+
+    fn validate_frame_number(frame: &FrameOfData) -> Result<(), SourceError> {
+        if frame.frame_number < 0 {
+            return Err(SourceError::Decode(
+                "frame number must be non-negative".to_owned(),
+            ));
+        }
+        Ok(())
     }
 
     /// Decodes one FrameOfData datagram with the negotiated layout and strict
@@ -121,6 +139,7 @@ impl NatNetDecoder {
         frame: &FrameOfData,
         stamp: Timestamp,
     ) -> Result<Observation, SourceError> {
+        Self::validate_frame_number(frame)?;
         let mut poses = Vec::new();
         for rb in &frame.rigid_bodies {
             if !rb.tracking_valid() {
@@ -144,7 +163,7 @@ impl NatNetDecoder {
         }
         Ok(Observation {
             source: self.source,
-            seq: frame.frame_number.max(0) as u64,
+            seq: frame.frame_number as u64,
             stamp,
             payload: Payload::Poses(poses),
         })
@@ -157,6 +176,7 @@ impl NatNetDecoder {
         frame: &FrameOfData,
         stamp: Timestamp,
     ) -> Result<Observation, SourceError> {
+        Self::validate_frame_number(frame)?;
         let mut markers = Vec::new();
         for ms in &frame.marker_sets {
             for &p in &ms.markers {
@@ -168,7 +188,7 @@ impl NatNetDecoder {
         }
         Ok(Observation {
             source: self.source,
-            seq: frame.frame_number.max(0) as u64,
+            seq: frame.frame_number as u64,
             stamp,
             payload: Payload::Markers(markers),
         })
@@ -181,10 +201,13 @@ impl NatNetDecoder {
     /// # Errors
     ///
     /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
-    /// at this protocol version, or if a body's orientation is degenerate.
+    /// at this protocol version, its timestamp is non-finite or cannot be
+    /// represented in nanoseconds, its frame number is negative, or a body's
+    /// orientation is degenerate.
     pub fn decode_frame(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
         let frame = self.parse_frame(datagram)?;
-        self.decode_parsed_frame(&frame, Self::stamp(&frame))
+        let stamp = Self::stamp(&frame)?;
+        self.decode_parsed_frame(&frame, stamp)
     }
 
     /// Decodes a FrameOfData datagram into a **markers** [`Observation`]
@@ -194,10 +217,12 @@ impl NatNetDecoder {
     /// # Errors
     ///
     /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
-    /// at this protocol version.
+    /// at this protocol version, its timestamp is non-finite or cannot be
+    /// represented in nanoseconds, or its frame number is negative.
     pub fn decode_markers(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
         let frame = self.parse_frame(datagram)?;
-        self.decode_markers_parsed_frame(&frame, Self::stamp(&frame))
+        let stamp = Self::stamp(&frame)?;
+        self.decode_markers_parsed_frame(&frame, stamp)
     }
 }
 

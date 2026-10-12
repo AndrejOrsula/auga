@@ -64,13 +64,23 @@ pub const CLOUD_FIELDS: [(&str, u32); 5] = [
 /// [`RosEncodeError::NonFiniteMeasurement`] when a measured cell carries a
 /// non-finite height or σ. The cloud declares `is_dense = true`, so the
 /// encoder refuses such a cell instead of writing a NaN point under that
-/// declaration.
+/// declaration. [`RosEncodeError::WindowTooLarge`] when the measured points'
+/// `row_step` bytes do not fit `u32`.
 pub fn point_cloud2(
     window: &DemWindow,
     cells: &[(DemColumn, DemCell)],
     header: Header,
 ) -> Result<PointCloud2, RosEncodeError> {
     let (placed, _) = window.place(cells);
+    // Refuse an unrepresentable row before building any point data: every
+    // placed cell with an estimate becomes one point below.
+    let measured = placed
+        .iter()
+        .filter(|cell| cell.and_then(|c| c.estimate()).is_some())
+        .count();
+    row_step(
+        u32::try_from(measured).map_err(|_| RosEncodeError::WindowTooLarge { cells: measured })?,
+    )?;
 
     let mut data: Vec<u8> = Vec::new();
     let mut points = 0_u32;
@@ -108,13 +118,22 @@ pub fn point_cloud2(
             }
             let (cx, cy) = window.column_centre_m(column);
             #[allow(clippy::cast_possible_truncation)] // f32 point precision by contract
-            for value in [
-                cx as f32,
-                cy as f32,
-                estimate.height,
-                variance,
-                state.code(),
-            ] {
+            let (cx, cy) = (cx as f32, cy as f32);
+            if !cx.is_finite() {
+                return Err(RosEncodeError::NonFiniteMeasurement {
+                    x: column.x,
+                    y: column.y,
+                    what: "point-cloud x coordinate after f32 conversion",
+                });
+            }
+            if !cy.is_finite() {
+                return Err(RosEncodeError::NonFiniteMeasurement {
+                    x: column.x,
+                    y: column.y,
+                    what: "point-cloud y coordinate after f32 conversion",
+                });
+            }
+            for value in [cx, cy, estimate.height, variance, state.code()] {
                 data.extend_from_slice(&value.to_le_bytes());
             }
             points = points.saturating_add(1);
@@ -138,10 +157,20 @@ pub fn point_cloud2(
         fields,
         is_bigendian: false,
         point_step: CLOUD_POINT_STEP,
-        row_step: CLOUD_POINT_STEP.saturating_mul(points),
+        row_step: row_step(points)?,
         data,
         is_dense: true,
     })
+}
+
+/// `row_step` of a one-row cloud of `points` points, refused when it does not
+/// fit `u32`: a saturated value would describe fewer bytes than `data` holds.
+fn row_step(points: u32) -> Result<u32, RosEncodeError> {
+    CLOUD_POINT_STEP
+        .checked_mul(points)
+        .ok_or(RosEncodeError::WindowTooLarge {
+            cells: usize::try_from(points).unwrap_or(usize::MAX),
+        })
 }
 
 #[cfg(test)]
@@ -248,5 +277,20 @@ mod tests {
 
     fn header() -> Header {
         super::super::header(auga_core::Timestamp::ORIGIN, "map").expect("valid header")
+    }
+
+    #[test]
+    fn row_step_is_exact_until_it_no_longer_fits_u32() {
+        assert_eq!(row_step(0), Ok(0));
+        assert_eq!(row_step(3), Ok(3 * CLOUD_POINT_STEP));
+        let largest = u32::MAX / CLOUD_POINT_STEP;
+        assert_eq!(row_step(largest), Ok(largest * CLOUD_POINT_STEP));
+        assert_eq!(
+            row_step(largest + 1),
+            Err(RosEncodeError::WindowTooLarge {
+                cells: usize::try_from(largest + 1).expect("fits usize")
+            })
+        );
+        assert!(row_step(u32::MAX).is_err());
     }
 }

@@ -26,8 +26,11 @@ use zenoh::qos::CongestionControl;
 use super::cdr;
 use super::sink::{PublishError, RosMessage, RosPublisher};
 
-/// Length of the `rmw_zenoh_cpp` attachment this module emits.
-pub const ATTACHMENT_LEN: usize = 77;
+/// Length of the current `rmw_zenoh_cpp` attachment format.
+///
+/// Use this constant for fixed-size buffers receiving [`rmw_attachment`];
+/// its return type changed from 77 to 33 bytes with the current format.
+pub const ATTACHMENT_LEN: usize = 8 + 8 + 1 + 16;
 
 /// The type-support identity `rmw_zenoh_cpp` puts in a key expression.
 ///
@@ -236,24 +239,24 @@ pub enum SourceTimestamp {
     Fixed(i64),
 }
 
-/// Builds the 77-byte `rmw_zenoh_cpp` attachment.
+/// Builds the current 33-byte `rmw_zenoh_cpp` attachment.
 ///
-/// See the [module docs](self) for the layout and its provenance.
+/// The layout is defined by the pinned Jazzy `rmw_zenoh_cpp` 0.2.11
+/// attachment helper: two little-endian `i64` values, then byte `16` and the
+/// 16-byte GID. See the [module docs](self) for compatibility and provenance.
 ///
 /// ```
 /// use auga_io::ros::transport::{ATTACHMENT_LEN, rmw_attachment};
 ///
 /// let a = rmw_attachment(251, 1_788_267_099_550_491_513, &[0xAB; 16]);
 /// assert_eq!(a.len(), ATTACHMENT_LEN);
-/// assert_eq!(a[0], 0x0f);
-/// assert_eq!(&a[1..16], b"sequence_number");
-/// assert_eq!(i64::from_le_bytes(a[16..24].try_into().unwrap()), 251);
-/// assert_eq!(a[24], 0x10);
-/// assert_eq!(&a[25..41], b"source_timestamp");
-/// assert_eq!(a[49], 0x0a);
-/// assert_eq!(&a[50..60], b"source_gid");
-/// assert_eq!(a[60], 0x10);
-/// assert_eq!(&a[61..77], &[0xAB; 16]);
+/// assert_eq!(i64::from_le_bytes(a[0..8].try_into().unwrap()), 251);
+/// assert_eq!(
+///     i64::from_le_bytes(a[8..16].try_into().unwrap()),
+///     1_788_267_099_550_491_513
+/// );
+/// assert_eq!(a[16], 0x10);
+/// assert_eq!(&a[17..33], &[0xAB; 16]);
 /// ```
 #[must_use]
 pub fn rmw_attachment(
@@ -262,25 +265,15 @@ pub fn rmw_attachment(
     source_gid: &[u8; 16],
 ) -> [u8; ATTACHMENT_LEN] {
     let mut out = [0_u8; ATTACHMENT_LEN];
-    let mut at = 0_usize;
-    let mut put = |bytes: &[u8]| {
-        for b in bytes {
-            if let Some(slot) = out.get_mut(at) {
-                *slot = *b;
-                at += 1;
-            }
-        }
-    };
-    put(&[15]);
-    put(b"sequence_number");
-    put(&sequence_number.to_le_bytes());
-    put(&[16]);
-    put(b"source_timestamp");
-    put(&source_timestamp_nanos.to_le_bytes());
-    put(&[10]);
-    put(b"source_gid");
-    put(&[16]);
-    put(source_gid);
+    let bytes = sequence_number
+        .to_le_bytes()
+        .into_iter()
+        .chain(source_timestamp_nanos.to_le_bytes())
+        .chain(core::iter::once(16))
+        .chain(source_gid.iter().copied());
+    for (slot, byte) in out.iter_mut().zip(bytes) {
+        *slot = byte;
+    }
     out
 }
 
@@ -564,6 +557,23 @@ mod tests {
     use super::*;
     use crate::ros::msg::{DiagnosticArray, Header, Time};
 
+    /// The independent current-format fixture follows the pinned
+    /// `rmw_zenoh_cpp` 0.2.11 attachment helper: two little-endian `i64`
+    /// values, then the length-prefixed 16-byte source GID. The expected
+    /// bytes are literal, not produced by `rmw_attachment`.
+    #[test]
+    fn attachment_matches_the_pinned_rmw_zenoh_cpp_0_2_11_contract() {
+        const EXPECTED: [u8; 33] = [
+            0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // sequence_number = -2
+            0xfd, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, // source_timestamp = -3
+            0x10, // source_gid length
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07, // GID start
+            0x08, 0x09, 0x0a, 0x0b, 0x0c, 0x0d, 0x0e, 0x0f, // GID end
+        ];
+        let gid = core::array::from_fn(|i| i as u8);
+        assert_eq!(rmw_attachment(-2, -3, &gid).as_slice(), EXPECTED.as_slice());
+    }
+
     /// The three keys captured off live `rmw_zenoh_cpp` publishers on
     /// a live ROS 2 system (`ros2 topic pub /kx_{da,pc,gm} <type> "{}"` under
     /// `RMW_IMPLEMENTATION=rmw_zenoh_cpp`, read by a raw zenoh subscriber on
@@ -677,61 +687,16 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_attachment_is_seventy_seven_bytes_and_decomposes_as_captured() {
-        let gid: [u8; 16] = [
-            0x76, 0xfa, 0x59, 0x2d, 0x0e, 0xd1, 0x3c, 0xa8, 0x36, 0xa7, 0x43, 0x94, 0x96, 0xe2,
-            0x97, 0x8b,
-        ];
-        let a = rmw_attachment(251, 1_788_267_099_550_491_513, &gid);
-        assert_eq!(a.len(), 77);
-        // 77 = (1+15+8) + (1+16+8) + (1+10) + (1+16) = 24 + 25 + 11 + 17
-        assert_eq!(24 + 25 + 11 + 17, ATTACHMENT_LEN);
-        assert_eq!(a[0], 0x0f);
-        assert_eq!(&a[1..16], b"sequence_number");
-        assert_eq!(i64::from_le_bytes(a[16..24].try_into().unwrap()), 251);
-        assert_eq!(a[24], 0x10);
-        assert_eq!(&a[25..41], b"source_timestamp");
-        assert_eq!(
-            i64::from_le_bytes(a[41..49].try_into().unwrap()),
-            1_788_267_099_550_491_513
-        );
-        assert_eq!(a[49], 0x0a);
-        assert_eq!(&a[50..60], b"source_gid");
-        assert_eq!(a[60], 0x10);
-        assert_eq!(&a[61..77], &gid);
-    }
-
-    #[test]
-    fn the_emitted_attachment_equals_a_captured_rmw_zenoh_cpp_attachment() {
-        const CAPTURED: &str = concat!(
-            "0f73657175656e63655f6e756d626572fb00000000000000",
-            "10736f757263655f74696d657374616d7079a339d07333d118",
-            "0a736f757263655f6769641076fa592d0ed13ca836a7439496e2978b"
-        );
-        let want: Vec<u8> = (0..CAPTURED.len() / 2)
-            .map(|i| u8::from_str_radix(&CAPTURED[i * 2..i * 2 + 2], 16).unwrap())
-            .collect();
-        assert_eq!(want.len(), 77);
-        let gid: [u8; 16] = want[61..77].try_into().unwrap();
-        let got = rmw_attachment(
-            i64::from_le_bytes(want[16..24].try_into().unwrap()),
-            i64::from_le_bytes(want[41..49].try_into().unwrap()),
-            &gid,
-        );
-        assert_eq!(got.as_slice(), want.as_slice());
-    }
-
-    /// The control on the test above, and the reason it is not vacuous:
-    /// change one input and the 77 bytes move.
+    /// The sequence is the only changed input, and only its own eight bytes
+    /// move in the current fixed-format attachment.
     #[test]
     fn a_different_sequence_number_moves_the_attachment_bytes() {
         let gid = [0_u8; 16];
         let a = rmw_attachment(1, 2, &gid);
         let b = rmw_attachment(2, 2, &gid);
         assert_ne!(a, b);
-        let differ: Vec<usize> = (0..77).filter(|i| a[*i] != b[*i]).collect();
-        assert_eq!(differ, vec![16], "only the sequence value moved");
+        let differ: Vec<usize> = (0..ATTACHMENT_LEN).filter(|i| a[*i] != b[*i]).collect();
+        assert_eq!(differ, vec![0], "only the low sequence byte moved");
     }
 
     /// The frozen seam reaches the network only if this bound

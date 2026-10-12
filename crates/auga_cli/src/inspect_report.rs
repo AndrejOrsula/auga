@@ -907,7 +907,8 @@ svg text.lbl {{ fill: #aab3c2; font-size: 12px; }} svg text.tick {{ fill: #6f7a8
 svg .grid {{ stroke: #222a38; stroke-width: 1; }} svg .path {{ fill: none; stroke: #4fc3f7; stroke-width: 2; stroke-linejoin: round; }}
 svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .series {{ fill: none; stroke: #4fc3f7; stroke-width: 1.5; }}
 .legend span {{ margin-right: 14px; color: #aab3c2; font-size: 12px; }} .sw {{ display: inline-block; width: 12px; height: 12px; border-radius: 2px; vertical-align: -1px; margin-right: 5px; }}
-.scrub {{ display: flex; gap: 12px; align-items: center; margin-top: 8px; }} .scrub input {{ flex: 1; }} #readout {{ font-variant-numeric: tabular-nums; min-width: 380px; color: #ffd54f; }}
+.scrub {{ display: flex; gap: 12px; align-items: center; margin-top: 8px; }} .scrub input {{ flex: 1; min-width: 0; }} #readout {{ font-variant-numeric: tabular-nums; min-width: 0; color: #ffd54f; }}
+@media (max-width: 600px) {{ .scrub {{ align-items: stretch; flex-direction: column; }} .scrub input {{ box-sizing: border-box; flex: none; width: 100%; }} }}
 .note {{ color: #8b95a7; font-size: 12.5px; }} .warn-card {{ border-color: #8d6e1f; color: #ffd54f; }} code {{ color: #c3e88d; }}
 </style></head><body><main>
 <h1>{}</h1>

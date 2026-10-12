@@ -156,8 +156,8 @@ fn pose_gap_windows(records: &[u8]) -> Vec<(i64, i64, u8)> {
 #[test]
 fn compiled_replay_and_export_are_repeatable_and_nonempty() {
     let session = write_pipeline_session("spine_process");
-    let replay_out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("spine_replay.augaexp");
-    let export_out = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("spine_export.augaexp");
+    let replay_out = fresh_path("spine_replay.augaexp");
+    let export_out = fresh_path("spine_export.augaexp");
     let replay = auga(&[
         "replay",
         "--session",
@@ -244,6 +244,70 @@ fn compiled_replay_and_export_are_repeatable_and_nonempty() {
             .contains("ros_hash=c0512d26fcbaeedae82f01b7213d6e5233d5c85471d5e904b525b41a78bef4dc")
     );
     assert!(stdout.contains("ros_records=3"), "{stdout}");
+}
+
+#[test]
+fn replay_and_export_refuse_existing_outputs_without_changing_them() {
+    let session = write_pipeline_session("output_collision_session");
+    let session_bytes = std::fs::read(&session).unwrap();
+    let original = b"sentinel output must survive";
+    let same_input = auga(&[
+        "replay",
+        "--session",
+        session.to_str().unwrap(),
+        "--output",
+        session.to_str().unwrap(),
+    ]);
+    assert!(!same_input.status.success(), "{same_input:?}");
+    assert_eq!(std::fs::read(&session).unwrap(), session_bytes);
+    assert!(
+        String::from_utf8(same_input.stderr)
+            .unwrap()
+            .contains(&session.display().to_string()),
+        "output error must name the path"
+    );
+
+    let sentinel = fresh_path("output_collision_sentinel");
+    std::fs::write(&sentinel, original).unwrap();
+    let export = auga(&[
+        "export",
+        "--session",
+        session.to_str().unwrap(),
+        "--output",
+        sentinel.to_str().unwrap(),
+    ]);
+    assert!(!export.status.success(), "{export:?}");
+    assert_eq!(std::fs::read(&sentinel).unwrap(), original);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let target = fresh_path("output_collision_symlink_target");
+        std::fs::write(&target, original).unwrap();
+        let alias = fresh_path("output_collision_symlink");
+        symlink(&target, &alias).unwrap();
+        let replay = auga(&[
+            "replay",
+            "--session",
+            session.to_str().unwrap(),
+            "--output",
+            alias.to_str().unwrap(),
+        ]);
+        assert!(!replay.status.success(), "{replay:?}");
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+
+        let hardlink = fresh_path("output_collision_hardlink");
+        std::fs::hard_link(&target, &hardlink).unwrap();
+        let export = auga(&[
+            "export",
+            "--session",
+            session.to_str().unwrap(),
+            "--output",
+            hardlink.to_str().unwrap(),
+        ]);
+        assert!(!export.status.success(), "{export:?}");
+        assert_eq!(std::fs::read(&target).unwrap(), original);
+    }
 }
 
 #[test]
@@ -1411,6 +1475,36 @@ fn wand_pivot_output_writes_the_artifact_on_acceptance() {
 }
 
 #[test]
+fn wand_pivot_refuses_existing_output_and_session_alias() {
+    let session = write_session("pivot_output_collision", &pivot_poses(60, 0.0, false));
+    let session_bytes = std::fs::read(&session).unwrap();
+    let sentinel = fresh_path("pivot_output_collision_sentinel.toml");
+    let original = b"keep this calibration";
+    std::fs::write(&sentinel, original).unwrap();
+    for output_path in [&sentinel, &session] {
+        let output = auga(&[
+            "calibrate",
+            "wand-pivot",
+            "--session",
+            session.to_str().unwrap(),
+            "--body",
+            "3",
+            "--output",
+            output_path.to_str().unwrap(),
+        ]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains(&output_path.display().to_string()),
+            "output error must name the path"
+        );
+    }
+    assert_eq!(std::fs::read(&sentinel).unwrap(), original);
+    assert_eq!(std::fs::read(&session).unwrap(), session_bytes);
+}
+
+#[test]
 fn wand_pivot_without_output_writes_nothing_and_says_nothing() {
     let session = write_session("pivot_artifact_none", &pivot_poses(60, 0.0, false));
     let output = auga(&[
@@ -1535,6 +1629,53 @@ fn capture_ground_truth_runs_the_full_chain() {
     ] {
         assert!(text.contains(&format!("stratum = \"{stratum}\"")), "{text}");
     }
+}
+
+#[test]
+fn ground_truth_refuses_existing_output_and_session_alias() {
+    let pivot_session = write_session("capture_collision_pivot", &pivot_poses(60, 0.0, false));
+    let artifact = fresh_path("capture_collision_pivot.toml");
+    let calibrate = auga(&[
+        "calibrate",
+        "wand-pivot",
+        "--session",
+        pivot_session.to_str().unwrap(),
+        "--body",
+        "3",
+        "--output",
+        artifact.to_str().unwrap(),
+    ]);
+    assert!(calibrate.status.success(), "{calibrate:?}");
+
+    let session = write_capture_session("capture_output_collision", &[[0.75, 0.75, 0.1]]);
+    let session_bytes = std::fs::read(&session).unwrap();
+    let config = write_file("capture_output_collision.toml", CAPTURE_CONFIG);
+    let sentinel = fresh_path("capture_output_collision_sentinel.toml");
+    let original = b"keep this capture";
+    std::fs::write(&sentinel, original).unwrap();
+    for output_path in [&sentinel, &session] {
+        let output = auga(&[
+            "capture",
+            "ground-truth",
+            "--session",
+            session.to_str().unwrap(),
+            "--pivot",
+            artifact.to_str().unwrap(),
+            "--config",
+            config.to_str().unwrap(),
+            "--output",
+            output_path.to_str().unwrap(),
+        ]);
+        assert!(!output.status.success(), "{output:?}");
+        assert!(
+            String::from_utf8(output.stderr)
+                .unwrap()
+                .contains(&output_path.display().to_string()),
+            "output error must name the path"
+        );
+    }
+    assert_eq!(std::fs::read(&sentinel).unwrap(), original);
+    assert_eq!(std::fs::read(&session).unwrap(), session_bytes);
 }
 
 #[test]

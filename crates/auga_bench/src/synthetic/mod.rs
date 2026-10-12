@@ -572,18 +572,18 @@ fn parse_manifest(text: &str) -> Result<((u32, u32), Vec<FrameLine>), SyntheticE
     Ok((resolution, frames))
 }
 
-fn parse_at<T: core::str::FromStr>(tok: &[&str], i: usize) -> Result<T, SyntheticError> {
+pub(crate) fn parse_at<T: core::str::FromStr>(tok: &[&str], i: usize) -> Result<T, SyntheticError> {
     tok.get(i)
         .ok_or_else(|| SyntheticError::Parse(format!("missing token at index {i}")))?
         .parse::<T>()
         .map_err(|_| SyntheticError::Parse(format!("unparseable token at index {i}")))
 }
 
-fn read_bytes(path: &Path) -> Result<Vec<u8>, SyntheticError> {
+pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>, SyntheticError> {
     Ok(std::fs::read(path)?)
 }
 
-fn read_f32(path: &Path, n: usize) -> Result<Vec<f32>, SyntheticError> {
+pub(crate) fn read_f32(path: &Path, n: usize) -> Result<Vec<f32>, SyntheticError> {
     let bytes = read_bytes(path)?;
     if bytes.len() != 4 * n {
         return Err(SyntheticError::Parse(format!(

@@ -1656,7 +1656,8 @@ pub fn run_capture(
         }
         .to_string()
     })?;
-    std::fs::write(output, &toml_text).map_err(|e| {
+    let mut destination = crate::create_new_output(output, "ground-truth output")?;
+    destination.write_all(toml_text.as_bytes()).map_err(|e| {
         CaptureError::OutputWrite {
             path: output.display().to_string(),
             message: e.to_string(),

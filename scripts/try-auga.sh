@@ -36,8 +36,9 @@ if [ "$seconds" -lt 1 ] || [ "$seconds" -gt 3600 ]; then
   exit 2
 fi
 mkdir -p "$out"
+set -o noclobber
 for f in demo.toml demo.augases demo.html replay1.augaexp replay2.augaexp loopback_motive.log; do
-  if [ -e "$out/$f" ]; then
+  if [ -e "$out/$f" ] || [ -L "$out/$f" ]; then
     echo "try-auga: $out/$f exists; choose a new OUT_DIR" >&2
     exit 1
   fi
@@ -50,7 +51,27 @@ bin="$CARGO_TARGET_DIR/release"
 echo "== starting the synthetic Motive (loopback 127.0.0.2)"
 "$bin/examples/loopback_motive" --config-out "$out/demo.toml" --seconds "$seconds" >"$out/loopback_motive.log" 2>&1 &
 sim=$!
-cleanup() { kill "$sim" 2>/dev/null || true; wait "$sim" 2>/dev/null || true; }
+cleanup() {
+  local pid="$sim"
+  local wait_status=0
+  [ -n "$pid" ] || return 0
+  if kill -0 "$pid" 2>/dev/null; then
+    if ! kill "$pid" 2>/dev/null && kill -0 "$pid" 2>/dev/null; then
+      echo "try-auga: could not stop simulator PID $pid" >&2
+      return 1
+    fi
+  fi
+  if wait "$pid" 2>/dev/null; then
+    wait_status=0
+  else
+    wait_status=$?
+  fi
+  sim=
+  if kill -0 "$pid" 2>/dev/null; then
+    echo "try-auga: simulator PID $pid remains after wait (status $wait_status)" >&2
+    return 1
+  fi
+}
 trap cleanup EXIT
 for _ in $(seq 1 100); do
   [ -s "$out/demo.toml" ] && break
@@ -67,10 +88,27 @@ set +e
 "$bin/auga" run --config "$out/demo.toml" --output "$out/demo.augases"
 run_status=$?
 set -e
-wait "$sim" 2>/dev/null || true
+if [ "$run_status" -eq 0 ]; then
+  if wait "$sim"; then
+    sim_status=0
+  else
+    sim_status=$?
+    echo "try-auga: simulator exited with status $sim_status" >&2
+    sim=
+    exit "$sim_status"
+  fi
+  sim=
+else
+  if ! cleanup; then
+    echo "try-auga: simulator cleanup failed after auga run status $run_status" >&2
+  fi
+fi
 trap - EXIT
 if [ ! -f "$out/demo.augases" ]; then
   echo "try-auga: auga run wrote no session (exit $run_status)" >&2
+  if [ "$run_status" -ne 0 ]; then
+    exit "$run_status"
+  fi
   exit 1
 fi
 

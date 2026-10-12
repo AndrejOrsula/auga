@@ -13,7 +13,7 @@ config = ["serde", "dep:auga_derive", "dep:toml"]
 persist = ["config"]
 
 [dependencies]
-libm = { version = "0.2", default-features = false }
+libm = { workspace = true }
 auga_derive = { path = "../auga_derive", version = "0.1.0", optional = true }
 blake3 = { workspace = true }
 nalgebra = { workspace = true }

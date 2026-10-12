@@ -300,7 +300,7 @@ where
     let bytes = recorder
         .finish()
         .map_err(|e| RunError::Record(e.to_string()))?;
-    let mut output = OpenOptions::new()
+    let output = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(output_path)
@@ -310,11 +310,9 @@ where
                 output_path.display()
             ))
         })?;
-    output.write_all(&bytes).map_err(|error| {
-        RunError::Output(format!(
-            "cannot write session to {}: {error}",
-            output_path.display()
-        ))
+    let created = created_file_id(&output);
+    write_session(output, output_path, &bytes, |path| {
+        remove_if_created(path, created)
     })?;
     Ok(RunSummary {
         frames: counts.frames,
@@ -326,6 +324,85 @@ where
         config_hash,
         stop: stop.map_or(RunStop::FrameLimit, RunStop::Early),
     })
+}
+
+/// Writes `bytes` to `output`, the file this run has just created at `path`.
+/// A failed write leaves a partial file that is not a valid session and would
+/// make a retry under the same name refuse before connecting, so it is removed
+/// with `remove` while `output` is still open — an open file's inode cannot be
+/// freed and reused by a replacement, so an identity check inside `remove`
+/// stays meaningful — and closed afterwards. The error names the write
+/// failure and, if the removal fails too, that failure. Only call this for a
+/// file the caller created.
+fn write_session<W: Write>(
+    mut output: W,
+    path: &Path,
+    bytes: &[u8],
+    remove: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> Result<(), RunError> {
+    let Err(error) = output.write_all(bytes) else {
+        return Ok(());
+    };
+    let removed = remove(path);
+    drop(output);
+    let message = match removed {
+        Ok(()) => format!(
+            "cannot write session to {}: {error}; the partial file was removed",
+            path.display()
+        ),
+        Err(remove_error) => format!(
+            "cannot write session to {}: {error}; removing the partial file also failed: {remove_error}",
+            path.display()
+        ),
+    };
+    Err(RunError::Output(message))
+}
+
+/// Identity of a file this run created (device and inode on Unix), taken from
+/// its open handle; `None` when the platform or the handle cannot say.
+type CreatedFileId = Option<(u64, u64)>;
+
+#[cfg(unix)]
+fn created_file_id(file: &fs::File) -> CreatedFileId {
+    use std::os::unix::fs::MetadataExt;
+    file.metadata().ok().map(|m| (m.dev(), m.ino()))
+}
+
+#[cfg(not(unix))]
+fn created_file_id(_file: &fs::File) -> CreatedFileId {
+    None
+}
+
+/// Removes `path` only while it still names the file this run created: a
+/// path replaced since (another process in a shared directory) is left in
+/// place and reported. Without a known identity nothing is removed. Call it
+/// while the created file is still open, so its inode cannot have been freed
+/// and reused by a replacement. A replacement between this check and the
+/// removal itself cannot be excluded without platform-specific
+/// unlink-at-handle support.
+fn remove_if_created(path: &Path, created: CreatedFileId) -> std::io::Result<()> {
+    let Some(created) = created else {
+        return Err(std::io::Error::other(
+            "the created file's identity is unknown, so it was left in place",
+        ));
+    };
+    if file_id_at(path)? != Some(created) {
+        return Err(std::io::Error::other(
+            "the path no longer names the file this run created, so it was left in place",
+        ));
+    }
+    fs::remove_file(path)
+}
+
+#[cfg(unix)]
+fn file_id_at(path: &Path) -> std::io::Result<CreatedFileId> {
+    use std::os::unix::fs::MetadataExt;
+    fs::symlink_metadata(path).map(|m| Some((m.dev(), m.ino())))
+}
+
+#[cfg(not(unix))]
+fn file_id_at(_path: &Path) -> std::io::Result<CreatedFileId> {
+    Ok(None)
 }
 
 /// Counts of what the recorder accepted, so every reported number matches the
@@ -404,4 +481,148 @@ fn record_frame(
         .map_err(|e| RunError::Record(e.to_string()))?;
     counts.events = counts.events.saturating_add(1);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{self, Write};
+    use std::path::{Path, PathBuf};
+
+    use super::{RunError, created_file_id, remove_if_created, write_session};
+
+    /// Accepts `budget` bytes, then fails every write.
+    struct FailingWriter {
+        budget: usize,
+    }
+
+    impl Write for FailingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.budget == 0 {
+                return Err(io::Error::other("disk full (test)"));
+            }
+            let n = buf.len().min(self.budget);
+            self.budget -= n;
+            Ok(n)
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("auga-run-{}-{name}", std::process::id()))
+    }
+
+    #[test]
+    fn a_failed_write_removes_the_partial_file() {
+        let path = scratch("partial");
+        std::fs::write(&path, b"par").expect("scratch file");
+        let error = write_session(
+            FailingWriter { budget: 3 },
+            &path,
+            b"partial session",
+            |p| std::fs::remove_file(p),
+        )
+        .expect_err("the write fails");
+        let RunError::Output(message) = error else {
+            panic!("expected an output error, got {error:?}");
+        };
+        assert!(message.contains("disk full (test)"), "{message}");
+        assert!(
+            message.contains("the partial file was removed"),
+            "{message}"
+        );
+        assert!(!path.exists(), "the partial file is gone");
+    }
+
+    #[test]
+    fn a_failed_removal_is_reported_with_the_write_error() {
+        let path = Path::new("/nonexistent/auga-run-test.augases");
+        let error = write_session(FailingWriter { budget: 0 }, path, b"x", |_| {
+            Err(io::Error::other("read-only (test)"))
+        })
+        .expect_err("the write fails");
+        let message = error.to_string();
+        assert!(message.contains("disk full (test)"), "{message}");
+        assert!(
+            message.contains("removing the partial file also failed: read-only (test)"),
+            "{message}"
+        );
+        assert!(
+            message.contains("/nonexistent/auga-run-test.augases"),
+            "{message}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn removal_only_takes_the_file_this_run_created() {
+        let path = scratch("identity");
+        let created = std::fs::File::create(&path).expect("scratch file");
+        let id = created_file_id(&created);
+        assert!(id.is_some());
+        // Another process replaces the path; the open handle keeps the
+        // original inode alive, so the replacement's identity differs.
+        std::fs::remove_file(&path).expect("unlink original");
+        std::fs::write(&path, b"someone else's file").expect("replacement");
+        let error = remove_if_created(&path, id).expect_err("replacement kept");
+        assert!(error.to_string().contains("no longer names"), "{error}");
+        assert_eq!(
+            std::fs::read(&path).expect("still there"),
+            b"someone else's file"
+        );
+        drop(created);
+
+        let own = std::fs::File::create(&path).expect("own file");
+        let id = created_file_id(&own);
+        drop(own);
+        remove_if_created(&path, id).expect("own file removed");
+        assert!(!path.exists());
+        assert!(remove_if_created(&path, None).is_err(), "unknown identity");
+    }
+
+    /// Fails every write and records when it is dropped.
+    struct DropFlag<'a>(&'a std::cell::Cell<bool>);
+
+    impl Write for DropFlag<'_> {
+        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
+            Err(io::Error::other("disk full (test)"))
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl Drop for DropFlag<'_> {
+        fn drop(&mut self) {
+            self.0.set(true);
+        }
+    }
+
+    #[test]
+    fn the_partial_file_is_removed_while_its_handle_is_still_open() {
+        let dropped = std::cell::Cell::new(false);
+        let removed_while_open = std::cell::Cell::new(false);
+        let _ = write_session(DropFlag(&dropped), Path::new("unused"), b"x", |_| {
+            removed_while_open.set(!dropped.get());
+            Ok(())
+        });
+        assert!(
+            removed_while_open.get(),
+            "remove ran after the handle closed"
+        );
+        assert!(dropped.get(), "the handle is closed afterwards");
+    }
+
+    #[test]
+    fn a_complete_write_keeps_the_file_and_never_removes() {
+        let mut sink = Vec::new();
+        write_session(&mut sink, Path::new("unused"), b"session", |_| {
+            panic!("nothing to remove")
+        })
+        .expect("the write succeeds");
+        assert_eq!(sink, b"session");
+    }
 }

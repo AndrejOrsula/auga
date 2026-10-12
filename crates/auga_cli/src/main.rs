@@ -105,7 +105,7 @@ enum Command {
         /// Input AUGASES session path.
         #[arg(long)]
         session: PathBuf,
-        /// Output export path.
+        /// Output export path (must not already exist).
         #[arg(long)]
         output: PathBuf,
     },
@@ -114,7 +114,7 @@ enum Command {
         /// Input AUGASES session path.
         #[arg(long)]
         session: PathBuf,
-        /// Output export path.
+        /// Output export path (must not already exist).
         #[arg(long)]
         output: PathBuf,
     },
@@ -141,7 +141,7 @@ enum CaptureCommand {
         /// Path to the capture config (TOML: `[dwell]`, `[sigma]`, `[plan]`).
         #[arg(long)]
         config: PathBuf,
-        /// Path the ground-truth TOML output is written to.
+        /// Path for new ground-truth TOML output (must not already exist).
         #[arg(long)]
         output: PathBuf,
     },
@@ -165,8 +165,8 @@ enum CalibrateCommand {
         /// Identifier of the wand rigid body inside the session.
         #[arg(long)]
         body: u32,
-        /// Optional path the pivot artifact is written to — only on
-        /// acceptance; a rejected or refused fit writes nothing.
+        /// Optional path for a new pivot artifact — only on acceptance; an
+        /// existing path, rejected fit or refused fit writes nothing.
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -277,7 +277,9 @@ fn run(cli: &Cli) -> Result<(), String> {
         Command::Replay { session, output } | Command::Export { session, output } => {
             let bytes = fs::read(session).map_err(|e| e.to_string())?;
             let products = replay_session(&bytes).map_err(|e| e.to_string())?;
-            fs::write(output, &products.export.bytes).map_err(|e| e.to_string())?;
+            let mut file = create_new_output(output, "replay export")?;
+            file.write_all(&products.export.bytes)
+                .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
             let mut stdout = std::io::stdout().lock();
             writeln!(
                 stdout,
@@ -464,6 +466,20 @@ fn refuse_existing(path: &Path) -> Result<(), String> {
             path.display()
         )),
     }
+}
+
+/// Creates an output file without following or replacing an existing path.
+fn create_new_output(path: &Path, description: &str) -> Result<fs::File, String> {
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| {
+            format!(
+                "cannot create {description} {} without replacing an existing path: {e}",
+                path.display()
+            )
+        })
 }
 
 #[cfg(test)]

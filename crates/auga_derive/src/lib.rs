@@ -367,21 +367,39 @@ impl RawParam {
     /// Absorbs one `key` / `key = value` inside `#[param(...)]`.
     fn absorb(&mut self, meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<()> {
         if meta.path.is_ident("min") {
+            if self.min.is_some() {
+                return Err(meta.error("duplicate `min` key in `#[param(...)]`"));
+            }
             self.min = Some(meta.value()?.parse()?);
             Ok(())
         } else if meta.path.is_ident("max") {
+            if self.max.is_some() {
+                return Err(meta.error("duplicate `max` key in `#[param(...)]`"));
+            }
             self.max = Some(meta.value()?.parse()?);
             Ok(())
         } else if meta.path.is_ident("default") {
+            if self.default.is_some() {
+                return Err(meta.error("duplicate `default` key in `#[param(...)]`"));
+            }
             self.default = Some(meta.value()?.parse()?);
             Ok(())
         } else if meta.path.is_ident("unit") {
+            if self.unit.is_some() {
+                return Err(meta.error("duplicate `unit` key in `#[param(...)]`"));
+            }
             self.unit = Some(meta.value()?.parse::<LitStr>()?.value());
             Ok(())
         } else if meta.path.is_ident("description") {
+            if self.description.is_some() {
+                return Err(meta.error("duplicate `description` key in `#[param(...)]`"));
+            }
             self.description = Some(meta.value()?.parse::<LitStr>()?.value());
             Ok(())
         } else if meta.path.is_ident("nested") {
+            if self.nested {
+                return Err(meta.error("duplicate `nested` key in `#[param(...)]`"));
+            }
             self.nested = true;
             Ok(())
         } else {
@@ -471,6 +489,29 @@ mod tests {
             }
         });
         assert!(msg.contains("not `#[param = ...]`"), "{msg}");
+    }
+
+    #[test]
+    fn duplicate_param_key_in_one_attribute_is_rejected() {
+        let msg = err_of(parse_quote! {
+            struct Cfg {
+                #[param(min = 0.1, min = 0.9, description = "voxel edge")]
+                voxel: f64,
+            }
+        });
+        assert!(msg.contains("duplicate `min`"), "{msg}");
+    }
+
+    #[test]
+    fn duplicate_param_key_across_attributes_is_rejected() {
+        let msg = err_of(parse_quote! {
+            struct Cfg {
+                #[param(description = "first")]
+                #[param(description = "second")]
+                voxel: f64,
+            }
+        });
+        assert!(msg.contains("duplicate `description`"), "{msg}");
     }
 
     #[test]

@@ -328,7 +328,7 @@ impl FrameContinuity {
     pub fn expected_frames(&self) -> Option<u64> {
         match (self.first_seq, self.last_seq) {
             (Some(first), Some(last)) if self.frames >= 2 && last >= first => {
-                Some(last - first + 1)
+                last.checked_sub(first)?.checked_add(1)
             }
             _ => None,
         }
@@ -392,7 +392,7 @@ impl MarkerCount {
         }
     }
 
-    fn fold(&mut self, count: usize) {
+    fn fold(&mut self, count: usize, update_latest: bool) {
         match self {
             Self::NeverReported => {
                 *self = Self::Reported {
@@ -410,7 +410,9 @@ impl MarkerCount {
                 frames,
                 empty_frames,
             } => {
-                *latest = count;
+                if update_latest {
+                    *latest = count;
+                }
                 *min = (*min).min(count);
                 *max = (*max).max(count);
                 *frames = frames.saturating_add(1);
@@ -1024,7 +1026,13 @@ impl MocapHealthMonitor {
                 found: obs.source.get(),
             });
         }
-        if let Payload::Poses(samples) = &obs.payload {
+        // A payload can report a closed frame after a newer frame is open.
+        // Keep its continuity evidence, but never let its old body readings
+        // rewrite the current per-body state.
+        let closed_frame = matches!(self.frame_seq, Some(open) if obs.seq < open);
+        if let Payload::Poses(samples) = &obs.payload
+            && !closed_frame
+        {
             self.check_body_budget(samples)?;
         }
         self.latest_stamp = Some(obs.stamp);
@@ -1038,11 +1046,15 @@ impl MocapHealthMonitor {
         match &obs.payload {
             Payload::Poses(samples) => {
                 self.fold_frame(obs);
-                self.fold_poses(obs, samples);
+                if closed_frame {
+                    self.count_duplicate_bodies(samples);
+                } else {
+                    self.fold_poses(obs, samples);
+                }
             }
             Payload::Markers(markers) => {
                 self.fold_frame(obs);
-                self.fold_markers(obs, markers);
+                self.fold_markers(obs, markers, !closed_frame);
             }
             // `Payload` is `#[non_exhaustive]`. Anything that is not tracking
             // evidence is counted and flagged, never folded into a tracking
@@ -1296,6 +1308,7 @@ impl MocapHealthMonitor {
 
     fn fold_poses(&mut self, obs: &Observation, samples: &[auga_core::RigidBodySample]) {
         self.pose_frames = self.pose_frames.saturating_add(1);
+        self.count_duplicate_bodies(samples);
 
         // The bodies this frame delivered. `check_body_budget` has already
         // proved they fit, so nothing here can fail part-way.
@@ -1306,10 +1319,6 @@ impl MocapHealthMonitor {
             // only the per-frame tally is taken once.
 
             let repeat = samples.iter().take(i).any(|o| o.body.get() == key);
-            if repeat {
-                self.continuity.duplicate_bodies =
-                    self.continuity.duplicate_bodies.saturating_add(1);
-            }
             let reading = Residual::from_reported(s.mean_marker_error);
             let accum = self.bodies.entry(key).or_insert(BodyAccum {
                 validity: TrackingValidity::Valid {
@@ -1370,19 +1379,39 @@ impl MocapHealthMonitor {
         }
     }
 
-    fn fold_markers(&mut self, obs: &Observation, markers: &[auga_core::MarkerSample]) {
+    fn count_duplicate_bodies(&mut self, samples: &[auga_core::RigidBodySample]) {
+        for (i, sample) in samples.iter().enumerate() {
+            if samples
+                .iter()
+                .take(i)
+                .any(|previous| previous.body == sample.body)
+            {
+                self.continuity.duplicate_bodies =
+                    self.continuity.duplicate_bodies.saturating_add(1);
+            }
+        }
+    }
+
+    fn fold_markers(
+        &mut self,
+        obs: &Observation,
+        markers: &[auga_core::MarkerSample],
+        update_latest: bool,
+    ) {
         let labelled = markers.iter().filter(|m| m.label.is_some()).count();
         let unlabelled = markers.len() - labelled;
-        self.markers.total.fold(markers.len());
-        self.markers.labelled.fold(labelled);
-        self.markers.unlabelled.fold(unlabelled);
+        self.markers.total.fold(markers.len(), update_latest);
+        self.markers.labelled.fold(labelled, update_latest);
+        self.markers.unlabelled.fold(unlabelled, update_latest);
         // Distinct labels in *this* frame only: a per-frame quantity, so no
         // unbounded label set is retained.
         let mut labels: Vec<u32> = markers.iter().filter_map(|m| m.label).collect();
         labels.sort_unstable();
         labels.dedup();
-        self.markers.distinct_labels_latest = Some(labels.len());
-        self.markers.latest_stamp = Some(obs.stamp);
+        if update_latest || self.markers.latest_stamp.is_none() {
+            self.markers.distinct_labels_latest = Some(labels.len());
+            self.markers.latest_stamp = Some(obs.stamp);
+        }
     }
 
     /// Re-derives the reasons and the rolled-up state after one payload.

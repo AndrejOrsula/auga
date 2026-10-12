@@ -88,6 +88,7 @@ mod tests {
     fn tier1_camera_enable_is_structured_with_a_canary() {
         let plan = plan_camera_enable(vec!["camA".into(), "camB".into()], true).expect("targets");
         let step = plan.begin();
+        assert!(step.is_canary());
         assert_eq!(step.target(), "camA");
         // A matching re-read unlocks exactly the remaining target.
         let reply = CommandResponse::value_datagram("1");

@@ -476,6 +476,41 @@ fn the_encoder_refuses_a_measurement_it_cannot_represent_honestly() {
     assert_eq!(point_cloud2(&window, &ok, h()).expect("encodes").width, 1);
 }
 
+#[test]
+fn finite_ros_inputs_that_overflow_derived_geometry_are_refused() {
+    let h = || header(Timestamp::ORIGIN, "map").expect("valid header");
+    let overflow_extent = DemWindow::new(DemColumn::new(0, 0), 2, 1, f64::MAX)
+        .expect("finite resolution and dimensions");
+    assert!(grid_map(&overflow_extent, &[], h()).is_err());
+
+    let overflow_pose = DemWindow::new(DemColumn::new(1, 0), 1, 1, f64::MAX)
+        .expect("finite resolution and dimensions");
+    assert!(grid_map(&overflow_pose, &[], h()).is_err());
+
+    use auga_core::{NonEmptySourceMask, PositiveFinite, SurfaceEstimate};
+    let cells = [(
+        DemColumn::new(1, 0),
+        DemCell::Observed {
+            estimate: SurfaceEstimate {
+                height: 1.0,
+                sigma: PositiveFinite::new(0.01).expect("positive"),
+                sources: NonEmptySourceMask::new(0b1).expect("non-empty"),
+            },
+            age: Duration::ZERO,
+        },
+    )];
+    assert!(point_cloud2(&overflow_pose, &cells, h()).is_err());
+
+    let ordinary = DemWindow::new(DemColumn::new(1, 0), 1, 1, 0.05).expect("valid");
+    assert!(grid_map(&ordinary, &[], h()).is_ok());
+    assert_eq!(
+        point_cloud2(&ordinary, &cells, h())
+            .expect("representable")
+            .width,
+        1
+    );
+}
+
 /// Determinism: the three messages are a pure function of the map,
 /// the classification instant and the window. Two independent runs produce
 /// byte-identical encodings, and the pinned digest below fixes them against

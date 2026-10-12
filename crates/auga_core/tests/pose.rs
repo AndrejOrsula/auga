@@ -154,6 +154,41 @@ fn invalid_rotations_are_rejected_not_fabricated() {
 }
 
 #[test]
+fn overflowing_squared_norms_are_rejected_not_normalised_to_zero() {
+    // Finite components whose squared norm overflows: normalising would
+    // divide by inf and return the zero quaternion as a "unit" rotation.
+    for q in [
+        [f64::MAX, 0.0, 0.0, 0.0],
+        [0.0, 0.0, 0.0, -f64::MAX],
+        [1e155, 1e155, 0.0, 0.0],
+    ] {
+        assert!(
+            matches!(
+                Rotation::from_quaternion(q[0], q[1], q[2], q[3]),
+                Err(Error::InvalidRotation(_))
+            ),
+            "{q:?}"
+        );
+    }
+    for axis in [
+        [f64::MAX, 0.0, 0.0],
+        [0.0, -f64::MAX, 0.0],
+        [1e155, 0.0, 1e155],
+    ] {
+        assert!(
+            matches!(
+                Rotation::from_axis_angle(axis, 1.0),
+                Err(Error::InvalidRotation(_))
+            ),
+            "{axis:?}"
+        );
+    }
+    // Large but representable input still normalises.
+    let r = Rotation::from_quaternion(1e150, 0.0, 0.0, 0.0).expect("normalisable");
+    assert!(r.angle().abs() < EPS);
+}
+
+#[test]
 fn rotation_quaternion_accessor_round_trips() {
     let r = Rotation::from_axis_angle([1.0, 0.0, 0.0], 0.3).expect("unit X axis is valid");
     let [w, x, y, z] = r.quaternion();

@@ -177,6 +177,88 @@ fn nonfinite_tracked_wire_position_is_rejected() {
     }
 }
 
+#[test]
+fn direct_natnet_decoder_rejects_invalid_timestamps_and_negative_frame_ids() {
+    let source = SyntheticNatNetSource::new(auga_core::SourceId::new(1), Version::V4_1, 0, 0.0);
+    let finite =
+        Pose::<Body, World>::from_parts(BodyId::new(3), (), [1.0, 2.0, 3.0], Rotation::identity());
+    let bytes = source
+        .datagram(1, 1.25, &[(BodyId::new(3), Some(finite))])
+        .expect("finite wire frame");
+    let decoder = NatNetDecoder::new(auga_core::SourceId::new(1), Version::V4_1);
+    assert_eq!(decoder.decode_frame(&bytes).expect("valid decode").seq, 1);
+    assert!(decoder.decode_markers(&bytes).is_ok());
+
+    for seconds in [
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+        f64::MAX,
+        -f64::MAX,
+    ] {
+        let mut frame = decoder.parse_frame(&bytes).expect("parse finite frame");
+        frame.timing.timestamp = seconds;
+        let malformed = frame
+            .to_datagram(Version::V4_1)
+            .expect("encode timestamp trigger");
+        assert!(
+            decoder.decode_frame(&malformed).is_err(),
+            "timestamp {seconds}"
+        );
+        assert!(
+            decoder.decode_markers(&malformed).is_err(),
+            "timestamp {seconds}"
+        );
+    }
+
+    for seconds in [1.0e10_f64, -1.0e10_f64] {
+        assert!((seconds * 1.0e9).is_finite());
+        let mut frame = decoder.parse_frame(&bytes).expect("parse finite frame");
+        frame.timing.timestamp = seconds;
+        let malformed = frame
+            .to_datagram(Version::V4_1)
+            .expect("encode finite out-of-range timestamp");
+        assert!(
+            decoder.decode_frame(&malformed).is_err(),
+            "timestamp {seconds}"
+        );
+        assert!(
+            decoder.decode_markers(&malformed).is_err(),
+            "timestamp {seconds}"
+        );
+    }
+
+    let mut negative_time = decoder.parse_frame(&bytes).expect("parse finite frame");
+    negative_time.timing.timestamp = -1.25;
+    let negative_time = negative_time
+        .to_datagram(Version::V4_1)
+        .expect("encode representable negative timestamp");
+    assert_eq!(
+        decoder
+            .decode_frame(&negative_time)
+            .expect("valid negative decode")
+            .stamp
+            .as_nanos(),
+        -1_250_000_000
+    );
+    assert_eq!(
+        decoder
+            .decode_markers(&negative_time)
+            .expect("valid negative marker decode")
+            .stamp
+            .as_nanos(),
+        -1_250_000_000
+    );
+
+    let mut frame = decoder.parse_frame(&bytes).expect("parse finite frame");
+    frame.frame_number = -1;
+    let malformed = frame
+        .to_datagram(Version::V4_1)
+        .expect("encode negative frame id");
+    assert!(decoder.decode_frame(&malformed).is_err());
+    assert!(decoder.decode_markers(&malformed).is_err());
+}
+
 fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }

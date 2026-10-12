@@ -47,9 +47,9 @@ impl Rotation {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidRotation`] if the components are non-finite or their
-    /// norm is (near) zero — such input carries no orientation and
-    /// normalising it would fabricate one.
+    /// [`Error::InvalidRotation`] if the components are non-finite, their
+    /// norm is (near) zero, or their squared norm overflows `f64` — such
+    /// input carries no orientation and normalising it would fabricate one.
     pub fn from_quaternion(w: f64, x: f64, y: f64, z: f64) -> Result<Self> {
         // Explicit guard: `Unit::try_new` rejects NaN (NaN norm fails the
         // comparison) but would accept ±inf (inf norm > eps) and then
@@ -59,7 +59,16 @@ impl Rotation {
                 "quaternion components are not finite",
             ));
         }
-        Unit::try_new(Quaternion::new(w, x, y, z), 1e-9)
+        let q = Quaternion::new(w, x, y, z);
+        // `Unit::try_new` divides by the square root of the squared norm;
+        // when that overflows to inf (components near `f64::MAX`) it would
+        // return the zero quaternion as a "unit" rotation.
+        if !q.norm_squared().is_finite() {
+            return Err(Error::InvalidRotation(
+                "quaternion components' squared norm overflows",
+            ));
+        }
+        Unit::try_new(q, 1e-9)
             .map(Self)
             .ok_or(Error::InvalidRotation(
                 "quaternion components have (near) zero or non-finite norm",
@@ -71,7 +80,8 @@ impl Rotation {
     ///
     /// # Errors
     ///
-    /// [`Error::InvalidRotation`] if `axis` is non-finite or (near) zero.
+    /// [`Error::InvalidRotation`] if `axis` is non-finite, (near) zero, or
+    /// its squared norm overflows `f64`.
     pub fn from_axis_angle(axis: [f64; 3], angle: f64) -> Result<Self> {
         if !angle.is_finite() {
             return Err(Error::InvalidRotation("angle is not finite"));
@@ -82,7 +92,13 @@ impl Rotation {
         if !(ax.is_finite() && ay.is_finite() && az.is_finite()) {
             return Err(Error::InvalidRotation("axis components are not finite"));
         }
-        let axis = Unit::try_new(Vector3::from(axis), 1e-9)
+        let axis = Vector3::from(axis);
+        // See `from_quaternion`: an overflowing squared norm would normalise
+        // the axis to zero.
+        if !axis.norm_squared().is_finite() {
+            return Err(Error::InvalidRotation("axis squared norm overflows"));
+        }
+        let axis = Unit::try_new(axis, 1e-9)
             .ok_or(Error::InvalidRotation("axis is (near) zero or non-finite"))?;
         Ok(Self(UnitQuaternion::from_axis_angle(&axis, angle)))
     }

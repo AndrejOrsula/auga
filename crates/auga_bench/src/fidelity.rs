@@ -28,7 +28,7 @@ use crate::accuracy::{
     integrate_session,
 };
 use crate::analytic::{AnalyticScene, SigmaModel};
-use crate::synthetic::{Dem, SessionFixture, SyntheticError};
+use crate::synthetic::{Dem, SessionFixture, SyntheticError, parse_at, read_bytes, read_f32};
 
 /// One rendered nadir frame: the pinhole camera plus its planar metric depth
 /// and per-pixel validity (the lean committed pass set — no RGB, normals or
@@ -458,34 +458,6 @@ fn parse_manifest(text: &str) -> Result<((u32, u32), Vec<FrameLine>), SyntheticE
     let resolution =
         resolution.ok_or_else(|| SyntheticError::Parse("manifest has no resolution".to_owned()))?;
     Ok((resolution, frames))
-}
-
-fn parse_at<T: core::str::FromStr>(tok: &[&str], i: usize) -> Result<T, SyntheticError> {
-    tok.get(i)
-        .ok_or_else(|| SyntheticError::Parse(format!("missing token at index {i}")))?
-        .parse::<T>()
-        .map_err(|_| SyntheticError::Parse(format!("unparseable token at index {i}")))
-}
-
-fn read_bytes(path: &Path) -> Result<Vec<u8>, SyntheticError> {
-    Ok(std::fs::read(path)?)
-}
-
-fn read_f32(path: &Path, n: usize) -> Result<Vec<f32>, SyntheticError> {
-    let bytes = read_bytes(path)?;
-    if bytes.len() != 4 * n {
-        return Err(SyntheticError::Parse(format!(
-            "{}: expected {} f32 ({} bytes), found {} bytes",
-            path.display(),
-            n,
-            4 * n,
-            bytes.len()
-        )));
-    }
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect())
 }
 
 /// Loads the included analytic elevation model used by the synthetic fidelity check.
