@@ -9,6 +9,7 @@ license.workspace = true
 [[bin]]
 name = "auga"
 path = "src/main.rs"
+doc = false
 
 [dependencies]
 auga = { path = "../auga", version = "0.1.0" }

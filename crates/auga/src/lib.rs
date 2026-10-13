@@ -27,4 +27,6 @@ pub use pipeline::{
     ClockEvidence, ExportBundle, ExportError, ExportIdentity, ProductFamily, ReplayProducts,
     replay_session,
 };
+#[cfg(feature = "ros")]
+pub use pipeline::{ReplaySnapshot, ReplayTimeline, replay_timeline};
 pub use run::{RunError, RunProgress, RunStop, RunSummary, run_session, run_session_with_progress};

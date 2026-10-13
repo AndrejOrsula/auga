@@ -61,6 +61,13 @@ pub enum ExportError {
         /// Configured maximum export bytes.
         limit: usize,
     },
+    /// Retained ROS snapshots exceed the configured aggregate CDR byte limit.
+    #[cfg(feature = "ros")]
+    #[error("ROS snapshots exceed configured byte limit {limit} bytes")]
+    SnapshotLimit {
+        /// Configured maximum export bytes.
+        limit: usize,
+    },
 }
 
 /// One deterministic family of materialized records.
@@ -1217,6 +1224,33 @@ pub struct RosProducts {
     pub serialized: Vec<Vec<u8>>,
 }
 
+/// One corrected observation stamp and its prefix-local ROS products.
+#[cfg(feature = "ros")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplaySnapshot {
+    /// Corrected timestamp represented by this snapshot.
+    pub stamp: Timestamp,
+    /// ROS products after folding the complete observation group at `stamp`.
+    pub ros_products: RosProducts,
+}
+
+/// Deterministic ROS publication timeline for a recorded session.
+#[cfg(feature = "ros")]
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReplayTimeline {
+    /// Ordered, strictly increasing snapshots.
+    pub snapshots: Vec<ReplaySnapshot>,
+    /// Fully validated products from the unchanged complete replay.
+    pub final_products: ReplayProducts,
+    /// Cadence-selected snapshots, including the first observation.
+    pub scheduled_samples: usize,
+    /// Cadence deadlines coalesced at later observation groups.
+    pub skipped_deadlines: u64,
+    /// `Payload::Poses` observation records without a sample for the selected body,
+    /// including records with an empty sample list.
+    pub gap_observations: usize,
+}
+
 /// All recomputed replay products and their deterministic export image.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplayProducts {
@@ -1487,7 +1521,211 @@ pub(crate) fn replay_health_monitor(
 }
 
 /// Replays a complete `AUGASES` byte image and recomputes all products.
+#[cfg(feature = "ros")]
 pub fn replay_session(bytes: &[u8]) -> Result<ReplayProducts, ExportError> {
+    replay_fold(bytes, None)
+}
+
+/// Replays a complete `AUGASES` byte image and recomputes all products.
+#[cfg(not(feature = "ros"))]
+pub fn replay_session(bytes: &[u8]) -> Result<ReplayProducts, ExportError> {
+    replay_fold(bytes)
+}
+
+#[cfg(feature = "ros")]
+/// Replays a session and selects its deterministic ROS publication timeline.
+pub fn replay_timeline(bytes: &[u8]) -> Result<ReplayTimeline, ExportError> {
+    let mut timeline = ReplayTimelineBuilder::new();
+    let final_products = replay_fold(bytes, Some(&mut timeline))?;
+    Ok(ReplayTimeline {
+        snapshots: timeline.snapshots,
+        final_products,
+        scheduled_samples: timeline.scheduled_samples,
+        skipped_deadlines: timeline.skipped_deadlines,
+        gap_observations: timeline.gap_observations,
+    })
+}
+
+#[cfg(feature = "ros")]
+struct ReplayTimelineBuilder {
+    rate: Option<CadenceRate>,
+    byte_limit: usize,
+    retained_bytes: usize,
+    anchor: Option<Timestamp>,
+    next_index: u64,
+    last_stamp: Option<Timestamp>,
+    snapshots: Vec<ReplaySnapshot>,
+    scheduled_samples: usize,
+    skipped_deadlines: u64,
+    gap_observations: usize,
+}
+
+#[cfg(feature = "ros")]
+impl ReplayTimelineBuilder {
+    fn new() -> Self {
+        Self {
+            rate: None,
+            byte_limit: 0,
+            retained_bytes: 0,
+            anchor: None,
+            next_index: 1,
+            last_stamp: None,
+            snapshots: Vec::new(),
+            scheduled_samples: 0,
+            skipped_deadlines: 0,
+            gap_observations: 0,
+        }
+    }
+
+    fn configure(&mut self, config: &DeploymentConfig) -> Result<(), ExportError> {
+        self.rate = Some(CadenceRate::new(config.ros.rate_hz)?);
+        self.byte_limit = config.limits.max_export_bytes;
+        Ok(())
+    }
+
+    fn observe_gap(&mut self) -> Result<(), ExportError> {
+        self.gap_observations = self
+            .gap_observations
+            .checked_add(1)
+            .ok_or_else(|| pipeline_error("gap observation counter overflow"))?;
+        Ok(())
+    }
+
+    fn finish_group(
+        &mut self,
+        config: &DeploymentConfig,
+        stamp: Timestamp,
+        report: &SourceMocapHealth,
+        final_group: bool,
+    ) -> Result<(), ExportError> {
+        if self.last_stamp.is_some_and(|last| stamp <= last) {
+            return Err(ExportError::Evidence(
+                "replay observation groups are not strictly increasing",
+            ));
+        }
+        self.last_stamp = Some(stamp);
+
+        let scheduled = if let Some(anchor) = self.anchor {
+            let due = self
+                .rate
+                .as_ref()
+                .ok_or_else(|| pipeline_error("timeline cadence is not configured"))?
+                .latest_due_index(anchor, stamp)?;
+            if due >= u128::from(self.next_index) {
+                let due =
+                    u64::try_from(due).map_err(|_| pipeline_error("cadence index exceeds u64"))?;
+                let skipped = due
+                    .checked_sub(self.next_index)
+                    .ok_or_else(|| pipeline_error("cadence index moved backwards"))?;
+                self.skipped_deadlines = self
+                    .skipped_deadlines
+                    .checked_add(skipped)
+                    .ok_or_else(|| pipeline_error("skipped deadline counter overflow"))?;
+                self.next_index = due
+                    .checked_add(1)
+                    .ok_or_else(|| pipeline_error("cadence index overflow"))?;
+                true
+            } else {
+                false
+            }
+        } else {
+            self.anchor = Some(stamp);
+            true
+        };
+
+        if scheduled {
+            self.scheduled_samples = self
+                .scheduled_samples
+                .checked_add(1)
+                .ok_or_else(|| pipeline_error("scheduled sample counter overflow"))?;
+        }
+        if !scheduled && !final_group {
+            return Ok(());
+        }
+
+        let (ros_products, _) = build_ros_products(config, stamp, report)?;
+        let snapshot_bytes = ros_products
+            .serialized
+            .iter()
+            .try_fold(0_usize, |total, payload| total.checked_add(payload.len()))
+            .ok_or(ExportError::SnapshotLimit {
+                limit: self.byte_limit,
+            })?;
+        let retained =
+            self.retained_bytes
+                .checked_add(snapshot_bytes)
+                .ok_or(ExportError::SnapshotLimit {
+                    limit: self.byte_limit,
+                })?;
+        if retained > self.byte_limit {
+            return Err(ExportError::SnapshotLimit {
+                limit: self.byte_limit,
+            });
+        }
+        self.retained_bytes = retained;
+        self.snapshots.push(ReplaySnapshot {
+            stamp,
+            ros_products,
+        });
+        Ok(())
+    }
+}
+
+#[cfg(feature = "ros")]
+struct CadenceRate {
+    significand: u128,
+    denominator: u128,
+}
+
+#[cfg(feature = "ros")]
+impl CadenceRate {
+    fn new(rate_hz: f64) -> Result<Self, ExportError> {
+        if !(0.000_001..=10_000.0).contains(&rate_hz) {
+            return Err(pipeline_error(
+                "ROS cadence rate is outside the validated range",
+            ));
+        }
+        let bits = rate_hz.to_bits();
+        let exponent = ((bits >> 52) & 0x7ff) as i32;
+        let fraction = bits & ((1_u64 << 52) - 1);
+        let shift = 1075_i32
+            .checked_sub(exponent)
+            .ok_or_else(|| pipeline_error("invalid ROS cadence exponent"))?;
+        if bits >> 63 != 0 || exponent == 0x7ff || !(39..=72).contains(&shift) {
+            return Err(pipeline_error("invalid ROS cadence encoding"));
+        }
+        let significand = u128::from((1_u64 << 52) | fraction);
+        let scale = 1_u128
+            .checked_shl(
+                u32::try_from(shift).map_err(|_| pipeline_error("invalid ROS cadence exponent"))?,
+            )
+            .ok_or_else(|| pipeline_error("ROS cadence denominator overflow"))?;
+        let denominator = 1_000_000_000_u128
+            .checked_mul(scale)
+            .ok_or_else(|| pipeline_error("ROS cadence denominator overflow"))?;
+        Ok(Self {
+            significand,
+            denominator,
+        })
+    }
+
+    fn latest_due_index(&self, anchor: Timestamp, stamp: Timestamp) -> Result<u128, ExportError> {
+        let elapsed = i128::from(stamp.as_nanos())
+            .checked_sub(i128::from(anchor.as_nanos()))
+            .ok_or_else(|| pipeline_error("timestamp span arithmetic overflow"))?;
+        let elapsed = u128::try_from(elapsed)
+            .map_err(|_| pipeline_error("observation timestamp precedes cadence anchor"))?;
+        let numerator = elapsed
+            .checked_mul(self.significand)
+            .ok_or_else(|| pipeline_error("ROS cadence numerator overflow"))?;
+        Ok(numerator / self.denominator)
+    }
+}
+
+fn replay_fold(
+    bytes: &[u8],
+    #[cfg(feature = "ros")] mut timeline: Option<&mut ReplayTimelineBuilder>,
+) -> Result<ReplayProducts, ExportError> {
     let replayer = SessionReplayer::open(bytes).map_err(|e| ExportError::Session(e.to_string()))?;
     if !replayer.config_hash_matches_config() {
         return Err(ExportError::Config(
@@ -1516,6 +1754,10 @@ pub fn replay_session(bytes: &[u8]) -> Result<ReplayProducts, ExportError> {
             "recorded config hash mismatch".to_owned(),
         ));
     }
+    #[cfg(feature = "ros")]
+    if let Some(builder) = timeline.as_deref_mut() {
+        builder.configure(&config)?;
+    }
 
     let session_hash =
         stream_hash(replayer.events()).map_err(|e| ExportError::Session(e.to_string()))?;
@@ -1543,6 +1785,8 @@ pub fn replay_session(bytes: &[u8]) -> Result<ReplayProducts, ExportError> {
     let mut first_clock_model: Option<auga_core::ClockModel> = None;
     let mut selected_valid = 0_usize;
     let mut pose_observations = 0_usize;
+    #[cfg(feature = "ros")]
+    let mut group_stamp: Option<Timestamp> = None;
     for event in replayer.events() {
         match event {
             SessionEvent::Clock {
@@ -1571,6 +1815,15 @@ pub fn replay_session(bytes: &[u8]) -> Result<ReplayProducts, ExportError> {
                 if last_stamp.is_none_or(|stamp| obs.stamp > stamp) {
                     last_stamp = Some(obs.stamp);
                 }
+                #[cfg(feature = "ros")]
+                if let Some(builder) = timeline.as_deref_mut() {
+                    if group_stamp.is_some_and(|stamp| stamp != obs.stamp) {
+                        let previous = group_stamp
+                            .ok_or(ExportError::Evidence("missing replay group stamp"))?;
+                        builder.finish_group(&config, previous, &health_monitor.report(), false)?;
+                    }
+                    group_stamp = Some(obs.stamp);
+                }
                 health_monitor
                     .observe(obs)
                     .map_err(|e| ExportError::Pipeline(e.to_string()))?;
@@ -1580,6 +1833,12 @@ pub fn replay_session(bytes: &[u8]) -> Result<ReplayProducts, ExportError> {
                         return Err(ExportError::Evidence(
                             "replay pose frames exceed configured frame bound",
                         ));
+                    }
+                    #[cfg(feature = "ros")]
+                    if let Some(builder) = timeline.as_deref_mut()
+                        && samples.iter().all(|sample| sample.body != body)
+                    {
+                        builder.observe_gap()?;
                     }
                     for sample in samples {
                         if sample
@@ -1617,6 +1876,12 @@ pub fn replay_session(bytes: &[u8]) -> Result<ReplayProducts, ExportError> {
             }
             _ => {}
         }
+    }
+    #[cfg(feature = "ros")]
+    if let Some(builder) = timeline.as_deref_mut()
+        && let Some(stamp) = group_stamp
+    {
+        builder.finish_group(&config, stamp, &health_monitor.report(), true)?;
     }
     if clock_events == 0 {
         return Err(ExportError::Evidence(
@@ -3776,6 +4041,59 @@ mod tests {
         assert!(
             bad_calibration.to_string().contains("calibration"),
             "{bad_calibration}"
+        );
+    }
+}
+
+#[cfg(all(test, feature = "ros"))]
+mod replay_schedule_tests {
+    use super::{CadenceRate, Timestamp};
+
+    #[test]
+    fn noninteger_rate_uses_exact_nanosecond_boundary() {
+        let cadence = CadenceRate::new(2.3).expect("valid cadence rate");
+        assert_eq!(
+            cadence
+                .latest_due_index(Timestamp::ORIGIN, Timestamp::from_nanos(434_782_608))
+                .expect("before boundary"),
+            0
+        );
+        assert_eq!(
+            cadence
+                .latest_due_index(Timestamp::ORIGIN, Timestamp::from_nanos(434_782_609))
+                .expect("at boundary"),
+            1
+        );
+    }
+
+    #[test]
+    fn sparse_jump_calculates_coalesced_deadlines_in_constant_work() {
+        let cadence = CadenceRate::new(2.3).expect("valid cadence rate");
+        assert_eq!(
+            cadence
+                .latest_due_index(Timestamp::ORIGIN, Timestamp::from_nanos(2_000_000_000))
+                .expect("sparse jump"),
+            4
+        );
+    }
+
+    #[test]
+    fn signed_timestamp_extremes_use_widened_subtraction() {
+        let start = Timestamp::from_nanos(i64::MIN);
+        let end = Timestamp::from_nanos(i64::MAX);
+        assert_eq!(
+            CadenceRate::new(0.000_001)
+                .expect("minimum rate")
+                .latest_due_index(start, end)
+                .expect("full span"),
+            18_446
+        );
+        assert_eq!(
+            CadenceRate::new(10_000.0)
+                .expect("maximum rate")
+                .latest_due_index(start, end)
+                .expect("full span"),
+            184_467_440_737_095
         );
     }
 }

@@ -222,7 +222,7 @@ impl SyntheticNatNetSource {
                 };
                 // `PlannedBody::tracked` hard-codes `mean_marker_error: 0.0`;
                 // the field is public, so the plan sets it directly and the
-                // pinned `natnet` revision is untouched.
+                // published `natnet` API is unchanged.
                 body.mean_marker_error = b.mean_marker_error;
                 body
             })

@@ -11,6 +11,7 @@ mod capture;
 mod inspect_report;
 mod live;
 mod pivot_artifact;
+mod publish_replay;
 
 use std::fs::{self, OpenOptions};
 use std::io::{IsTerminal, Write};
@@ -108,6 +109,14 @@ enum Command {
         /// Output export path (must not already exist).
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Publish a validated recorded-session timeline on the stock ROS topics.
+    ///
+    /// Requires `ZENOH_CONFIG` to name a Zenoh JSON5 configuration file. Uses
+    /// ROS domain 0 and publishes `/auga/dem`, `/auga/cloud` and `/auga/health`.
+    PublishReplay {
+        /// Input AUGASES session path.
+        session: PathBuf,
     },
     /// Export replayed products as deterministic AUGAEXP/1 bytes.
     Export {
@@ -302,6 +311,7 @@ fn run(cli: &Cli) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())
         }
+        Command::PublishReplay { session } => publish_replay::run(session),
     }
 }
 
