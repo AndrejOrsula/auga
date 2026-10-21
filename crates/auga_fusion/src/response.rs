@@ -510,4 +510,42 @@ mod tests {
             Err(ResponseError::Config(_))
         ));
     }
+
+    /// The `i128` helper follows the same half-away rule as the `i64` one
+    /// on both signs (its doc contract), even though its only caller
+    /// passes non-negative numerators: −3/2 = −1.5 rounds to −2, −5/4 =
+    /// −1.25 rounds to −1, and the positive mirror images are +2 and +1.
+    #[test]
+    fn i128_rounding_is_half_away_on_both_signs() {
+        assert_eq!(div_round_half_away_i128(3, 2), 2);
+        assert_eq!(div_round_half_away_i128(-3, 2), -2);
+        assert_eq!(div_round_half_away_i128(5, 4), 1);
+        assert_eq!(div_round_half_away_i128(-5, 4), -1);
+        assert_eq!(div_round_half_away_i128(-4, 2), -2);
+    }
+
+    /// `target_forget_seconds` must be strictly positive: zero is
+    /// rejected with its own message, not clamped up to `W_max = 1`.
+    #[test]
+    fn w_max_rejects_zero_forgetting_time() {
+        assert_eq!(
+            derive_w_max(0.0, 16.0),
+            Err(ResponseError::InvalidParams {
+                what: "target_forget_seconds must be finite and > 0",
+            })
+        );
+        // The smallest positive value is accepted (and clamps to 1).
+        assert_eq!(derive_w_max(f64::from_bits(1), 16.0), Ok(1));
+    }
+
+    /// `horizon` must be non-negative: exactly zero is legal ("reject any
+    /// positive age"), one nanosecond below is not.
+    #[test]
+    fn zero_horizon_is_valid() {
+        let p = ResponseParams {
+            horizon: Duration::ZERO,
+            ..ResponseParams::NEUTRAL
+        };
+        assert_eq!(p.validate(), Ok(()));
+    }
 }

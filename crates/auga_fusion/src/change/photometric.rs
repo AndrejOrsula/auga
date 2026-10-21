@@ -189,8 +189,20 @@ const TRIM_FLOOR: f64 = 1.0;
 const TRIM_PASSES: usize = 3;
 
 /// A re-fit is rejected if it would keep fewer than this fraction of the
-/// usable pixels — the previous fit is kept instead.
-const MIN_INLIER_FRACTION: f64 = 0.2;
+/// usable pixels — the previous fit is kept instead. The fraction is the
+/// exact ratio `numerator / denominator` (1/5 = 20 %), compared in integers
+/// by [`keeps_too_few`]: no floating-point product is truncated, so "fewer
+/// than 20 %" means exactly that.
+const MIN_INLIER_FRACTION: (u64, u64) = (1, 5);
+
+/// Whether a re-fit keeping `kept` of `total` usable pixels keeps fewer than
+/// [`MIN_INLIER_FRACTION`] of them: `kept / total < numerator / denominator`,
+/// evaluated as `kept · denominator < total · numerator` in `u128`, where
+/// neither product can overflow.
+fn keeps_too_few(kept: u64, total: u64) -> bool {
+    let (numerator, denominator) = MIN_INLIER_FRACTION;
+    u128::from(kept) * u128::from(denominator) < u128::from(total) * u128::from(numerator)
+}
 
 /// Fits `cur ≈ gain·ref + offset` robustly over the usable pixels.
 ///
@@ -199,7 +211,6 @@ const MIN_INLIER_FRACTION: f64 = 0.2;
 pub(super) fn fit_affine(hist: &JointHistogram) -> Option<AffineFit> {
     let (mut gain, mut offset, mut inliers) = hist.least_squares(|_, _| true)?;
     let reference_std = hist.reference_std();
-    let min_inliers = ((hist.total() as f64) * MIN_INLIER_FRACTION) as u64;
 
     for _ in 0..TRIM_PASSES {
         let resid = |p: u32, q: u32| f64::from(q) - (gain * f64::from(p) + offset);
@@ -209,7 +220,7 @@ pub(super) fn fit_affine(hist: &JointHistogram) -> Option<AffineFit> {
         let Some((g, o, n)) = hist.least_squares(|p, q| resid(p, q).abs() <= band) else {
             break;
         };
-        if n < min_inliers || !g.is_finite() || !o.is_finite() {
+        if keeps_too_few(n, hist.total()) || !g.is_finite() || !o.is_finite() {
             break;
         }
         gain = g;
@@ -372,8 +383,8 @@ mod tests {
     /// −d; their weighted median is +6 and the median absolute deviation
     /// about it is 0, so the trimming band floors at ±1 and a re-fit keeps
     /// only the `2·at_mean` residual-0 pixels — which again fit `ref + 50`
-    /// exactly. Whether that re-fit is accepted depends only on how many
-    /// pixels it keeps against `floor(0.2 · N)`.
+    /// exactly. Whether that re-fit is accepted depends only on whether the
+    /// pixels it keeps are fewer than 20 % of N.
     fn trimmed_to_the_mean_pixels(at_mean: usize, below: usize, d: u8) -> (Vec<u8>, Vec<u8>) {
         let mut r = Vec::new();
         let mut c = Vec::new();
@@ -390,46 +401,55 @@ mod tests {
     }
 
     /// N = 28 (10 + 2 + 2 per level, d = 30): the re-fit would keep 4 pixels,
-    /// fewer than floor(0.2 · 28) = 5, so it is rejected and the first fit
-    /// over all 28 pixels stands.
+    /// fewer than 0.2 · 28 = 5.6 (4 · 5 = 20 < 28), so it is rejected and the
+    /// first fit over all 28 pixels stands.
     #[test]
     fn a_refit_below_the_inlier_floor_is_rejected() {
         let (r, c) = trimmed_to_the_mean_pixels(2, 2, 30);
         assert_eq!(r.len(), 28);
-        assert_eq!(((28.0 * MIN_INLIER_FRACTION) as u64), 5);
+        assert!(keeps_too_few(4, 28));
         let fit = fit(&r, &c).expect("fit");
         assert_eq!((fit.gain, fit.offset, fit.inliers), (1.0, 50.0, 28));
     }
 
     /// N = 30 (10 + 3 + 2 per level, d = 30): the re-fit keeps 6 pixels,
-    /// exactly floor(0.2 · 30) = 6, which is not fewer than the floor, so it
-    /// is accepted.
+    /// exactly 0.2 · 30 = 6 (6 · 5 = 30, not fewer than 30), so it is
+    /// accepted.
     #[test]
     fn a_refit_exactly_at_the_inlier_floor_is_accepted() {
         let (r, c) = trimmed_to_the_mean_pixels(3, 2, 30);
         assert_eq!(r.len(), 30);
-        assert_eq!(((30.0 * MIN_INLIER_FRACTION) as u64), 6);
+        assert!(!keeps_too_few(6, 30));
         let fit = fit(&r, &c).expect("fit");
         assert_eq!((fit.gain, fit.offset, fit.inliers), (1.0, 50.0, 6));
     }
 
-    /// [`MIN_INLIER_FRACTION`] documents that a re-fit is "rejected if it
-    /// would keep fewer than this fraction of the usable pixels", but the
-    /// floor is truncated: with N = 34 (10 + 3 + 4 per level, d = 15) the
-    /// re-fit keeps 6 pixels = 17.6 % < 20 %, and floor(0.2 · 34) = 6 admits
-    /// it. Pinned to the documented behaviour and ignored until the
-    /// documentation or the code is corrected.
+    /// N = 34 (10 + 3 + 4 per level, d = 15): the re-fit would keep 6
+    /// pixels = 17.6 %, fewer than 0.2 · 34 = 6.8 (6 · 5 = 30 < 34), so it is
+    /// rejected and the first fit over all 34 pixels stands. A truncated
+    /// threshold, floor(0.2 · 34) = 6, admitted it.
     #[test]
-    #[ignore = "defect: MIN_INLIER_FRACTION doc says fewer than 20 % is rejected; floor(0.2 * N) admits 6 of 34 (17.6 %)"]
     fn a_refit_below_the_documented_fraction_is_rejected() {
         let (r, c) = trimmed_to_the_mean_pixels(3, 4, 15);
         assert_eq!(r.len(), 34);
+        assert!(keeps_too_few(6, 34));
         let fit = fit(&r, &c).expect("fit");
-        assert!(
-            (fit.inliers as f64) >= MIN_INLIER_FRACTION * (r.len() as f64),
-            "kept {} of {} pixels",
-            fit.inliers,
-            r.len()
-        );
+        assert_eq!((fit.gain, fit.offset, fit.inliers), (1.0, 50.0, 34));
+    }
+
+    /// The comparison at the boundary and at the extremes: exactly 20 % is
+    /// kept, one pixel fewer is not, and `u64::MAX` operands do not overflow.
+    #[test]
+    fn keeps_too_few_is_exact_at_the_fraction() {
+        assert!(!keeps_too_few(1, 5));
+        assert!(keeps_too_few(0, 1));
+        assert!(!keeps_too_few(0, 0));
+        assert!(keeps_too_few(199, 1000));
+        assert!(!keeps_too_few(200, 1000));
+        // 2^64 − 1 is divisible by 5, so u64::MAX / 5 is exactly 20 %.
+        assert_eq!(u64::MAX % 5, 0);
+        assert!(!keeps_too_few(u64::MAX, u64::MAX));
+        assert!(!keeps_too_few(u64::MAX / 5, u64::MAX));
+        assert!(keeps_too_few(u64::MAX / 5 - 1, u64::MAX));
     }
 }

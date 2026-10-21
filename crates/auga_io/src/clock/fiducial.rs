@@ -440,9 +440,14 @@ impl FiducialAligner {
         })
     }
 
-    /// Golden-section minimisation of `f` on `[lo, hi]`, a fixed number of
-    /// iterations — no tolerance, no early exit, so the arithmetic performed
-    /// is a pure function of the bracket.
+    /// Golden-section minimisation of `f` on `[lo, hi]`, stopping when the
+    /// probes round to the same nanosecond or the iteration budget ends.
+    /// If the remaining bracket's rounded endpoints span at most six
+    /// nanosecond cells, evaluates every cell at its integer-nanosecond
+    /// representative and returns the lowest objective, ties to the earliest.
+    /// Otherwise returns the bracket midpoint. No tolerance; deterministic
+    /// from the bracket, objective and iteration budget. Any failed objective
+    /// evaluation returns `AlignmentFailure::UnstableSupport`.
     fn refine(
         &self,
         lo: f64,
@@ -457,6 +462,11 @@ impl FiducialAligner {
         let mut fc = f(c).ok_or(AlignmentFailure::UnstableSupport)?;
         let mut fd = f(d).ok_or(AlignmentFailure::UnstableSupport)?;
         for _ in 0..self.refine_iterations {
+            if let Some(cell) = seconds_to_nanos(c)
+                && seconds_to_nanos(d) == Some(cell)
+            {
+                break;
+            }
             if fc < fd {
                 b = d;
                 d = c;
@@ -469,6 +479,25 @@ impl FiducialAligner {
                 fc = fd;
                 d = a + INV_PHI * (b - a);
                 fd = f(d).ok_or(AlignmentFailure::UnstableSupport)?;
+            }
+        }
+        if let (Some(first), Some(last)) = (seconds_to_nanos(a), seconds_to_nanos(b))
+            && last
+                .checked_sub(first)
+                .is_some_and(|span| (0..6).contains(&span))
+        {
+            // Include both endpoint cells: the minimising cell can intersect
+            // the bracket even when its integer representative is outside it.
+            let mut best = None;
+            for nanos in first..=last {
+                let tau = nanos as f64 / 1e9;
+                let value = f(tau).ok_or(AlignmentFailure::UnstableSupport)?;
+                if best.is_none_or(|(_, minimum)| value < minimum) {
+                    best = Some((tau, value));
+                }
+            }
+            if let Some((tau, _)) = best {
+                return Ok(tau);
             }
         }
         Ok(0.5 * (a + b))
@@ -606,6 +635,67 @@ mod tests {
         let qb = b.quaternion();
         let dot: f64 = (0..4).map(|k| qa[k] * qb[k]).sum();
         2.0 * dot.abs().min(1.0).acos()
+    }
+
+    #[test]
+    fn refinement_finds_each_nanosecond_minimum_despite_linear_tilt() {
+        let aligner = FiducialAligner::new();
+        let step = 2.0 * DEFAULT_SEARCH_BOUND_SECS / DEFAULT_COARSE_STEPS as f64;
+        let tau_at = |j: usize| j as f64 * step - DEFAULT_SEARCH_BOUND_SECS;
+        let mut misses = Vec::new();
+        let mut non_lattice = Vec::new();
+        for truth in 29_999_980..=30_000_020_i64 {
+            for tilt in [-1e-9, 1e-9] {
+                let objective = |tau| {
+                    let error = (seconds_to_nanos(tau)? - truth) as f64;
+                    Some(error * error + tilt * error)
+                };
+                let tau = aligner
+                    .refine(tau_at(129), tau_at(131), &objective)
+                    .unwrap();
+                if seconds_to_nanos(tau) != Some(truth) {
+                    misses.push((truth, tilt, seconds_to_nanos(tau)));
+                }
+                if tau.to_bits() != (truth as f64 / 1e9).to_bits() {
+                    non_lattice.push((truth, tilt, tau));
+                }
+            }
+        }
+        assert!(
+            misses.is_empty(),
+            "{} of 82 minima missed: {misses:?}",
+            misses.len()
+        );
+        assert!(
+            non_lattice.is_empty(),
+            "non-lattice offsets: {non_lattice:?}"
+        );
+    }
+
+    #[test]
+    fn refinement_lattice_ties_choose_earliest_and_evaluation_failure_is_reported() {
+        let aligner = FiducialAligner::new();
+        for (lo, hi, earliest) in [(5.1e-9, 8.9e-9, 5e-9), (-8.9e-9, -5.1e-9, -9e-9)] {
+            assert_eq!(aligner.refine(lo, hi, &|_| Some(1.0)).unwrap(), earliest);
+        }
+        // Golden probes remain answerable; only the final lattice evaluation
+        // at the first cell fails, and must retain the loop's error mapping.
+        assert_eq!(
+            aligner.refine(5.1e-9, 8.9e-9, &|tau| {
+                (seconds_to_nanos(tau)? != 5).then_some(1.0)
+            }),
+            Err(AlignmentFailure::UnstableSupport)
+        );
+        let no_iterations = FiducialAligner {
+            refine_iterations: 0,
+            ..aligner
+        };
+        assert_eq!(
+            no_iterations
+                .refine(0.0, 1e-3, &|tau| Some(tau * tau))
+                .unwrap(),
+            0.5e-3
+        );
     }
 
     #[test]

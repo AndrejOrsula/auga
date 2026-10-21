@@ -2035,4 +2035,377 @@ mod tests {
         assert_eq!(decoded.frame.frame_number, 1);
         assert_eq!(session.skipped_oversized_datagrams(), 1);
     }
+
+    fn tracked_body(id: i32) -> natnet::PlannedBody {
+        natnet::PlannedBody::tracked(id, [0.0, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])
+    }
+
+    /// Each invalid declaration, alone on an otherwise valid config, is
+    /// refused with its own message: one bad operand of a compound check must
+    /// suffice, and a check that passes must not shadow a later one.
+    #[test]
+    fn each_invalid_field_alone_is_refused_with_its_own_message() {
+        fn refused_with(config: &NatNetTransportConfig, expected: &str) -> bool {
+            matches!(
+                config.validate(),
+                Err(TransportError::InvalidConfig(message)) if message == expected
+            )
+        }
+        valid_config().validate().expect("the fixture is valid");
+
+        for interface in [Ipv4Addr::new(224, 0, 0, 1), Ipv4Addr::BROADCAST] {
+            let config = NatNetTransportConfig {
+                interface,
+                ..valid_config()
+            };
+            assert!(
+                refused_with(&config, "interface must be a specific unicast IPv4 address"),
+                "{interface}"
+            );
+        }
+        for (command_port, data_port) in [(0, 1511), (1510, 0)] {
+            let config = NatNetTransportConfig {
+                command_port,
+                data_port,
+                ..valid_config()
+            };
+            assert!(
+                refused_with(&config, "command and data ports must be nonzero"),
+                "{command_port}/{data_port}"
+            );
+        }
+        for (clock_epoch_frames, clock_window) in [(0, 8), (1, 0)] {
+            let config = NatNetTransportConfig {
+                clock_epoch_frames,
+                clock_window,
+                ..valid_config()
+            };
+            assert!(
+                refused_with(&config, "clock epoch and window must be nonzero"),
+                "{clock_epoch_frames}/{clock_window}"
+            );
+        }
+        for bad in [f64::NAN, f64::INFINITY, 0.0, -1.0] {
+            let sync = NatNetTransportConfig {
+                sync_sigma_secs: bad,
+                ..valid_config()
+            };
+            assert!(
+                refused_with(&sync, "sync_sigma_secs must be finite and positive"),
+                "{bad}"
+            );
+            let latency = NatNetTransportConfig {
+                latency_bound_secs: bad,
+                ..valid_config()
+            };
+            assert!(
+                refused_with(&latency, "latency_bound_secs must be finite and positive"),
+                "{bad}"
+            );
+            let rate = NatNetTransportConfig {
+                nominal_rate_hz: bad,
+                ..valid_config()
+            };
+            assert!(
+                refused_with(&rate, "nominal_rate_hz must be finite and positive"),
+                "{bad}"
+            );
+        }
+
+        let unicast_group = NatNetTransportConfig {
+            delivery: DeliveryMode::Multicast,
+            multicast_group: Some(Ipv4Addr::new(10, 0, 0, 1)),
+            ..valid_config()
+        };
+        assert!(refused_with(
+            &unicast_group,
+            "multicast_group must be an IPv4 multicast address"
+        ));
+        let multicast = NatNetTransportConfig {
+            delivery: DeliveryMode::Multicast,
+            multicast_group: Some(Ipv4Addr::new(239, 255, 42, 99)),
+            ..valid_config()
+        };
+        multicast
+            .validate()
+            .expect("a multicast deployment with a multicast group is valid");
+    }
+
+    /// SERVERINFO must agree with the deployment on data port, delivery mode
+    /// and multicast group; each disagreement names itself.
+    #[test]
+    fn server_info_must_match_the_configured_port_delivery_and_group() {
+        fn mismatch(result: Result<(), TransportError>, expected: &str) -> bool {
+            matches!(result, Err(TransportError::DeliveryMismatch(message)) if message == expected)
+        }
+        let unicast = valid_config();
+        let multicast = NatNetTransportConfig {
+            delivery: DeliveryMode::Multicast,
+            multicast_group: Some(Ipv4Addr::new(239, 255, 42, 99)),
+            ..valid_config()
+        };
+        let unicast_info = test_server_info(0);
+        let mut multicast_info = test_server_info(0);
+        multicast_info.connection.multicast = true;
+        multicast_info.connection.multicast_group = [239, 255, 42, 99];
+
+        validate_server_info(&unicast, &unicast_info).expect("matching unicast SERVERINFO");
+        validate_server_info(&multicast, &multicast_info).expect("matching multicast SERVERINFO");
+
+        let mut moved_port = test_server_info(0);
+        moved_port.connection.data_port = 1600;
+        assert!(mismatch(
+            validate_server_info(&unicast, &moved_port),
+            "SERVERINFO data port 1600 differs from configured 1511"
+        ));
+        assert!(mismatch(
+            validate_server_info(&unicast, &multicast_info),
+            "deployment requires unicast but server advertises multicast"
+        ));
+        assert!(mismatch(
+            validate_server_info(&multicast, &unicast_info),
+            "deployment requires multicast but server advertises unicast"
+        ));
+        let mut other_group = multicast_info.clone();
+        other_group.connection.multicast_group = [239, 255, 42, 100];
+        assert!(mismatch(
+            validate_server_info(&multicast, &other_group),
+            "configured multicast group Some(239.255.42.99) differs from SERVERINFO 239.255.42.100"
+        ));
+    }
+
+    /// Zero is a valid streaming id and a valid frame number; only negative
+    /// values are refused or dropped, and two bodies at id 0 are duplicates.
+    #[test]
+    fn streaming_id_zero_and_frame_number_zero_are_valid_identities() {
+        assert_eq!(
+            resolve_identity(&model(&[(0, "body")]), "body").expect("id 0 resolves"),
+            0
+        );
+
+        let decoder = NatNetDecoder::new(SourceId::new(1), Version::V4_1);
+        let bytes = SyntheticServer::new(Version::V4_1, 0)
+            .datagram(0, 0.01, &[tracked_body(0)])
+            .expect("synthetic frame");
+        let mut frame = decoder.parse_frame(&bytes).expect("frame 0 parses");
+        assert_eq!(frame.frame_number, 0);
+        assert_eq!(frame.rigid_bodies[0].id, 0);
+        validate_frame_identity(&frame).expect("frame 0 with body id 0 is valid");
+        let body = frame.rigid_bodies[0];
+        frame.rigid_bodies.push(body);
+        let duplicate = validate_frame_identity(&frame).expect_err("two bodies at id 0");
+        assert!(
+            matches!(
+                &duplicate,
+                TransportError::Identity(message)
+                    if message == "frame contains duplicate streaming id 0"
+            ),
+            "{duplicate:?}"
+        );
+    }
+
+    #[test]
+    fn frame_number_zero_is_received_through_the_session() {
+        let (mut session, sender, receiver_addr, _probe) = test_session();
+        let wire = SyntheticServer::new(Version::V4_1, 0)
+            .datagram(0, 0.01, &[tracked_body(7)])
+            .expect("synthetic frame");
+        sender.send_to(&wire, receiver_addr).expect("send frame");
+        let decoded = session.recv().expect("frame number 0 is not negative");
+        assert_eq!(decoded.frame.frame_number, 0);
+        assert_eq!(decoded.observation.seq, 0);
+        assert_eq!(session.received_frames, 1);
+    }
+
+    #[test]
+    fn body_id_reports_the_resolved_streaming_id() {
+        let (session, _sender, _receiver_addr, _probe) = test_session();
+        // The fixture resolves `body` to streaming id 7.
+        assert_eq!(session.body_id(), 7);
+    }
+
+    /// Every skipped datagram increments its own counter: two of each kind
+    /// queued ahead of one valid frame leave each counter at 2.
+    #[test]
+    fn skip_counters_count_every_skipped_datagram() {
+        let (mut session, sender, receiver_addr, _probe) = test_session();
+        // Everything is queued before the call; a generous budget keeps a
+        // loaded host from turning the seven queued reads into a timeout.
+        session.timeout = StdDuration::from_secs(10);
+        let valid_frame = test_frame();
+        session.max_datagram_bytes = valid_frame.len();
+        session.receive_buffer = vec![0; session.max_datagram_bytes + 1];
+        let oversized = vec![0; session.max_datagram_bytes + 1];
+        let impostor =
+            UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("impostor bind");
+        for _ in 0..2 {
+            sender
+                .send_to(&[NAT_MESSAGESTRING as u8, 0, 0, 0, b'x'], receiver_addr)
+                .expect("send MESSAGESTRING");
+            impostor
+                .send_to(&valid_frame, receiver_addr)
+                .expect("send wrong-peer frame");
+            sender
+                .send_to(&oversized, receiver_addr)
+                .expect("send oversized datagram");
+        }
+        sender
+            .send_to(&valid_frame, receiver_addr)
+            .expect("send valid frame");
+
+        let decoded = session.recv().expect("valid frame after six skips");
+        assert_eq!(decoded.frame.frame_number, 1);
+        assert_eq!(session.skipped_message_strings(), 2);
+        assert_eq!(session.skipped_wrong_peers(), 2);
+        assert_eq!(session.skipped_oversized_datagrams(), 2);
+        assert_eq!(session.skipped_server_info(), 0);
+    }
+
+    /// The call's budget covers every read after a skip. A 1 ns budget is
+    /// spent by the first read itself, so the call reports a timeout with
+    /// one skip and leaves the queued frame for the next call.
+    #[test]
+    fn a_budget_spent_after_a_skip_times_out_before_the_next_read() {
+        let (mut session, sender, receiver_addr, probe) = test_session();
+        probe
+            .set_read_timeout(Some(StdDuration::from_millis(100)))
+            .expect("arm read timeout");
+        sender
+            .send_to(&[NAT_MESSAGESTRING as u8, 0, 0, 0], receiver_addr)
+            .expect("send MESSAGESTRING");
+        sender
+            .send_to(&test_frame(), receiver_addr)
+            .expect("send frame");
+
+        session.timeout = StdDuration::from_nanos(1);
+        let error = session
+            .recv()
+            .expect_err("the budget is spent after one skip");
+        assert!(
+            matches!(
+                error,
+                TransportError::Timeout {
+                    timeout_ms: 0,
+                    skipped: 1
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(session.skipped_message_strings(), 1);
+
+        session.timeout = StdDuration::from_millis(100);
+        let decoded = session.recv().expect("the queued frame was left unread");
+        assert_eq!(decoded.frame.frame_number, 1);
+    }
+
+    /// A configured timeout of 100.001 ms reads back above any narrowed
+    /// remainder: Linux stores socket timeouts in scheduler ticks, rounding
+    /// up, so 100.001 ms reads back as a whole tick above 100 ms while a
+    /// remainder of at most 100.000 ms reads back as at most 100 ms. On a
+    /// platform that stores microseconds the two values differ directly.
+    const UNEVEN_TIMEOUT: StdDuration = StdDuration::from_micros(100_001);
+
+    #[test]
+    fn read_timeout_is_restored_when_the_narrowed_read_times_out() {
+        let (mut session, sender, receiver_addr, probe) = test_session();
+        session.timeout = UNEVEN_TIMEOUT;
+        probe
+            .set_read_timeout(Some(UNEVEN_TIMEOUT))
+            .expect("arm read timeout");
+        let armed = probe.read_timeout().expect("read timeout");
+        sender
+            .send_to(&[NAT_MESSAGESTRING as u8, 0, 0, 0], receiver_addr)
+            .expect("send MESSAGESTRING");
+
+        let error = session.recv().expect_err("silence after the skip");
+        assert!(
+            matches!(
+                error,
+                TransportError::Timeout {
+                    timeout_ms: 100,
+                    skipped: 1
+                }
+            ),
+            "{error:?}"
+        );
+        assert_eq!(probe.read_timeout().expect("read timeout"), armed);
+    }
+
+    #[test]
+    fn read_timeout_is_restored_when_the_narrowed_read_fails() {
+        let (mut session, sender, receiver_addr, probe) = test_session();
+        session.timeout = UNEVEN_TIMEOUT;
+        probe
+            .set_read_timeout(Some(UNEVEN_TIMEOUT))
+            .expect("arm read timeout");
+        let armed = probe.read_timeout().expect("read timeout");
+        // A loopback port with no listener: bound, then released.
+        let closed = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .expect("bind")
+            .local_addr()
+            .expect("closed address");
+        sender
+            .send_to(&[NAT_MESSAGESTRING as u8, 0, 0, 0], receiver_addr)
+            .expect("send MESSAGESTRING");
+
+        let mut provoked = false;
+        let error = session
+            .recv_with_callback(None, |_| {
+                if !provoked {
+                    provoked = true;
+                    // Connected to a closed loopback port, the shared socket
+                    // receives the ICMP port-unreachable reply as a pending
+                    // `ConnectionRefused` for its next receive.
+                    probe.connect(closed).expect("connect probe");
+                    probe.send(&[0]).expect("send to closed port");
+                }
+            })
+            .expect_err("the refused receive is an I/O error");
+        assert!(
+            matches!(
+                &error,
+                TransportError::Io(io) if io.kind() == std::io::ErrorKind::ConnectionRefused
+            ),
+            "{error:?}"
+        );
+        assert_eq!(session.skipped_message_strings(), 1);
+        assert_eq!(probe.read_timeout().expect("read timeout"), armed);
+    }
+
+    /// Without a clock-state change, snapshots follow the configured epoch:
+    /// the first frame, then every second frame.
+    #[test]
+    fn clock_snapshots_follow_the_epoch_cadence_without_state_changes() {
+        let (mut session, sender, receiver_addr, _probe) =
+            test_session_with_frequency_and_epoch(0, 2);
+        let source = SyntheticServer::new(Version::V4_1, 0);
+        let body = [tracked_body(7)];
+        let mut events = Vec::new();
+        let mut states = Vec::new();
+        for index in 0..4_i32 {
+            let wire = source
+                .datagram(index + 1, f64::from(index) * 0.01, &body)
+                .expect("synthetic frame");
+            sender.send_to(&wire, receiver_addr).expect("send");
+            let decoded = session
+                .recv_at(Timestamp::from_nanos(
+                    1_000_000_000 + i64::from(index) * 10_000_000,
+                ))
+                .expect("receive");
+            events.push(decoded.clock_event.is_some());
+            states.push((
+                decoded.clock_report.tier,
+                decoded.clock_report.is_estimated(),
+            ));
+        }
+        // No source clock (frequency 0): arrival-only and never estimated,
+        // so no frame changes the clock state.
+        assert!(
+            states
+                .iter()
+                .all(|state| *state == (ClockTier::ArrivalOnly, false)),
+            "{states:?}"
+        );
+        assert_eq!(events, vec![true, true, false, true]);
+    }
 }

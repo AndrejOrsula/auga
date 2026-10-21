@@ -146,4 +146,20 @@ mod tests {
         }
         assert!(seen.iter().all(|&c| c == 1));
     }
+
+    /// A unit index past one block image wraps to the same quad of the
+    /// image: 128 quads of 4 voxels tile 512 voxels, so unit `128·b + j`
+    /// owns linear voxels `4j .. 4j + 4` and never addresses voxel ≥ 512.
+    #[test]
+    fn quad_index_wraps_per_block_image() {
+        assert_eq!(quad_first_linear(128), 0);
+        assert_eq!(quad_first_linear(129), 4);
+        assert_eq!(quad_first_linear(255), 508);
+        assert_eq!(quad_first_linear(256 + 5), 20);
+        for q in 0..4 * THREADS_PER_BLOCK_IMAGE {
+            let j = usize::try_from(q % 128).expect("small");
+            assert_eq!(quad_first_linear(q), 4 * j, "unit {q}");
+            assert!(quad_first_linear(q) + VOXELS_PER_THREAD <= 512, "unit {q}");
+        }
+    }
 }

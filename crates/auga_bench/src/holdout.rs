@@ -14,6 +14,7 @@
 use std::fmt::Write as _;
 
 use auga_core::ground_truth::{GroundTruthFile, SessionIdentity};
+use auga_core::map::MapSourceProvenance;
 use auga_fusion::dem::DemView;
 use thiserror::Error;
 
@@ -67,103 +68,167 @@ impl SessionRoleEntry {
     }
 }
 
-/// The map's session and fed-contact-point contribution lineage.
-#[derive(Debug, Clone, PartialEq)]
-pub struct MapContributionLineage {
-    fused_sessions: Vec<SessionIdentity>,
-    fed_contact_point_ids: Vec<String>,
+/// The pairing is the caller's claim. What is checked is the lineage itself (non-empty, unique) and,
+/// in [`evaluate_holdout`], its agreement with the manifest.
+///
+/// `DemView::new` remains unbound and cannot be passed to
+/// [`evaluate_holdout`].
+#[derive(Debug, Clone)]
+pub struct BoundDemView {
+    view: DemView,
+    sessions: Vec<SessionIdentity>,
+    fed_ground_truth_point_ids: Vec<String>,
 }
 
-impl MapContributionLineage {
-    /// Constructs map lineage. Duplicate point ids are refused by the
-    /// manifest constructor and named in its error.
-    #[must_use]
-    pub const fn new(
-        fused_sessions: Vec<SessionIdentity>,
-        fed_contact_point_ids: Vec<String>,
-    ) -> Self {
-        Self {
-            fused_sessions,
-            fed_contact_point_ids,
+impl BoundDemView {
+    /// Pairs `view` with the sessions of `provenance` and the
+    /// ground-truth point IDs the caller states were fed as geometry.
+    ///
+    /// The caller asserts that `view` was built from exactly these sessions
+    /// and fed points; see [`BoundDemView`].
+    ///
+    /// # Errors
+    /// [`BoundViewError::MissingSessions`] when `provenance` records no
+    /// session; [`BoundViewError::DuplicateGroundTruthPointId`] when a fed
+    /// point ID repeats; [`BoundViewError::DuplicateSession`] (defensive, see
+    /// the variant); [`BoundViewError::Allocation`] when the lineage cannot
+    /// be copied.
+    pub fn from_provenance(
+        view: DemView,
+        provenance: &MapSourceProvenance,
+        mut fed_ground_truth_point_ids: Vec<String>,
+    ) -> Result<Self, BoundViewError> {
+        if provenance.spans().is_empty() {
+            return Err(BoundViewError::MissingSessions);
         }
+        let mut sessions = Vec::new();
+        sessions
+            .try_reserve_exact(provenance.spans().len())
+            .map_err(|_| BoundViewError::Allocation)?;
+        for span in provenance.spans() {
+            sessions.push(copy_session(&span.session)?);
+        }
+        sessions.sort_unstable_by(session_cmp);
+        for pair in sessions.windows(2) {
+            if let [left, right] = pair
+                && left == right
+            {
+                return Err(BoundViewError::DuplicateSession {
+                    stream_hash: copy_view_string(&right.stream_hash)?,
+                });
+            }
+        }
+        fed_ground_truth_point_ids.sort_unstable();
+        for pair in fed_ground_truth_point_ids.windows(2) {
+            if let [left, right] = pair
+                && left == right
+            {
+                return Err(BoundViewError::DuplicateGroundTruthPointId {
+                    point_id: copy_view_string(right)?,
+                });
+            }
+        }
+        Ok(Self {
+            view,
+            sessions,
+            fed_ground_truth_point_ids,
+        })
     }
+
+    /// The DEM view supplied to this bound evaluation.
+    #[must_use]
+    pub const fn view(&self) -> &DemView {
+        &self.view
+    }
+
+    /// The source sessions copied from the provenance, sorted by stream
+    /// hash, then config and calibration hash.
+    #[must_use]
+    pub fn sessions(&self) -> &[SessionIdentity] {
+        &self.sessions
+    }
+
+    /// Ground-truth point IDs fed as geometry, in stable order.
+    #[must_use]
+    pub fn fed_ground_truth_point_ids(&self) -> &[String] {
+        &self.fed_ground_truth_point_ids
+    }
+}
+
+fn copy_session(session: &SessionIdentity) -> Result<SessionIdentity, BoundViewError> {
+    Ok(SessionIdentity {
+        config_hash: copy_view_string(&session.config_hash)?,
+        calibration_hash: copy_view_string(&session.calibration_hash)?,
+        stream_hash: copy_view_string(&session.stream_hash)?,
+    })
+}
+
+fn copy_view_string(value: &str) -> Result<String, BoundViewError> {
+    let mut out = String::new();
+    out.try_reserve_exact(value.len())
+        .map_err(|_| BoundViewError::Allocation)?;
+    out.push_str(value);
+    Ok(out)
+}
+
+/// Refusal while binding an evaluated view to assembly provenance.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum BoundViewError {
+    /// No session was recorded as a source of the evaluated map.
+    #[error("evaluation view provenance has no sessions")]
+    MissingSessions,
+    /// A source session appears more than once.
+    ///
+    /// Defensive: a validated [`MapSourceProvenance`] cannot reach this,
+    /// because `MapSourceProvenance::new` already refuses two spans with one
+    /// stream hash (`PersistError::DuplicateSessionSpan`), and that is the
+    /// only way to build one.
+    #[error("evaluation view provenance repeats session {stream_hash}")]
+    DuplicateSession {
+        /// Stream hash of the repeated session.
+        stream_hash: String,
+    },
+    /// A geometry-fed ground-truth point ID appears more than once.
+    #[error("ground-truth point {point_id} appears more than once in view lineage")]
+    DuplicateGroundTruthPointId {
+        /// Repeated geometry-fed point ID.
+        point_id: String,
+    },
+    /// A required input-sized allocation could not be reserved.
+    #[error("could not reserve memory for evaluation view lineage")]
+    Allocation,
 }
 
 /// A validated evaluation manifest with deterministic ordering.
 #[derive(Debug, Clone, PartialEq)]
 pub struct EvaluationManifest {
     sessions: Vec<SessionRoleEntry>,
-    lineage: MapContributionLineage,
 }
 
 impl EvaluationManifest {
-    /// Validates roles and non-empty map lineage, then stores entries in
-    /// stable order. Duplicate sessions (including sessions assigned two
-    /// roles) and duplicate fed point ids are rejected here.
-    pub fn new(
-        mut sessions: Vec<SessionRoleEntry>,
-        lineage: Option<MapContributionLineage>,
-    ) -> Result<Self, ManifestError> {
-        let Some(mut lineage) = lineage else {
-            return Err(ManifestError::MissingLineage);
-        };
-        if lineage.fused_sessions.is_empty() && lineage.fed_contact_point_ids.is_empty() {
-            return Err(ManifestError::EmptyLineage);
-        }
-
+    /// Validates roles and stores entries in stable order (by stream hash,
+    /// then config and calibration hash).
+    ///
+    /// # Errors
+    /// [`ManifestError::DuplicateSession`] naming the stream when two entries
+    /// share a stream hash; [`ManifestError::Allocation`] when that name
+    /// cannot be copied.
+    pub fn new(mut sessions: Vec<SessionRoleEntry>) -> Result<Self, ManifestError> {
         sessions.sort_unstable_by(|left, right| session_cmp(&left.session, &right.session));
-        for index in 1..sessions.len() {
-            let duplicate = sessions
-                .get(index.wrapping_sub(1))
-                .zip(sessions.get(index))
-                .is_some_and(|(left, right)| left.session == right.session);
-            if duplicate {
-                let Some(entry) = sessions.get_mut(index) else {
-                    return Err(ManifestError::Allocation);
-                };
-                let stream_hash = std::mem::take(&mut entry.session.stream_hash);
-                return Err(ManifestError::DuplicateSession { stream_hash });
-            }
-        }
-
-        lineage.fused_sessions.sort_unstable_by(session_cmp);
-        for index in 1..lineage.fused_sessions.len() {
-            let duplicate = lineage
-                .fused_sessions
-                .get(index.wrapping_sub(1))
-                .zip(lineage.fused_sessions.get(index))
-                .is_some_and(|(left, right)| left == right);
-            if duplicate {
-                let Some(session) = lineage.fused_sessions.get_mut(index) else {
-                    return Err(ManifestError::Allocation);
-                };
-                let stream_hash = std::mem::take(&mut session.stream_hash);
-                return Err(ManifestError::DuplicateFusedSession { stream_hash });
-            }
-        }
-
-        lineage.fed_contact_point_ids.sort_unstable();
-        for index in 1..lineage.fed_contact_point_ids.len() {
-            let duplicate = lineage
-                .fed_contact_point_ids
-                .get(index.wrapping_sub(1))
-                .zip(lineage.fed_contact_point_ids.get(index))
-                .is_some_and(|(left, right)| left == right);
-            if duplicate {
-                let Some(id) = lineage.fed_contact_point_ids.get_mut(index) else {
-                    return Err(ManifestError::Allocation);
-                };
-                let duplicate_id = std::mem::take(id);
-                return Err(ManifestError::DuplicateFedPointId {
-                    point_id: duplicate_id,
+        for pair in sessions.windows(2) {
+            if let [left, right] = pair
+                && left.session.stream_hash == right.session.stream_hash
+            {
+                return Err(ManifestError::DuplicateSession {
+                    stream_hash: copy_string(&right.session.stream_hash)?,
                 });
             }
         }
 
-        Ok(Self { sessions, lineage })
+        Ok(Self { sessions })
     }
 
-    /// The role entries, sorted by session identity.
+    /// The role entries, sorted by session identity; stream hashes are unique.
     #[must_use]
     pub fn sessions(&self) -> &[SessionRoleEntry] {
         &self.sessions
@@ -207,29 +272,32 @@ pub struct LeakedPoint {
 /// Manifest construction or holdout-gate refusal.
 #[derive(Debug, Error, PartialEq)]
 pub enum ManifestError {
-    /// No contribution lineage was provided.
-    #[error("map contribution lineage is absent")]
-    MissingLineage,
-    /// Lineage contains neither fused sessions nor fed contact points.
-    #[error("map contribution lineage is empty")]
-    EmptyLineage,
-    /// A session was declared more than once, possibly under two roles.
-    #[error("session {stream_hash} has more than one declared role")]
+    /// Two manifest entries for one stream: their sessions share a stream
+    /// hash, whatever their other identity fields or roles.
+    #[error("stream {stream_hash} has more than one manifest entry")]
     DuplicateSession {
-        /// Stream hash of the repeated session.
+        /// The shared stream hash.
         stream_hash: String,
     },
-    /// A fused-session source was listed more than once.
-    #[error("fused session {stream_hash} appears more than once in lineage")]
-    DuplicateFusedSession {
-        /// Stream hash of the repeated session.
+    /// A map-contributing manifest session is absent from the evaluated view.
+    #[error("map session {stream_hash} is missing from evaluation view lineage")]
+    MissingMapSession {
+        /// Stream hash of the absent map-contributing session.
         stream_hash: String,
     },
-    /// A fed point source id was listed more than once.
-    #[error("fed contact point {point_id} appears more than once in lineage")]
-    DuplicateFedPointId {
-        /// Repeated source id.
-        point_id: String,
+    /// The evaluated view contains a session the manifest does not mark as map input.
+    #[error("evaluation view session {stream_hash} is not a map-contributing manifest session")]
+    UnexpectedViewSession {
+        /// Stream hash of the session without a map-contributing manifest role.
+        stream_hash: String,
+    },
+    /// A stream the manifest holds out appears in the evaluated view's
+    /// lineage, matched by stream hash whatever the view session's config
+    /// or calibration hash.
+    #[error("holdout session {stream_hash} appears in evaluation view lineage")]
+    HoldoutInViewLineage {
+        /// Stream hash of the held-out session found in the view lineage.
+        stream_hash: String,
     },
     /// The GT file's session was not declared in the manifest.
     #[error("ground-truth session {stream_hash} is undeclared")]
@@ -244,12 +312,6 @@ pub enum ManifestError {
         stream_hash: String,
         /// The role declared by the manifest.
         role: &'static str,
-    },
-    /// A held-out session contributed observations to the map.
-    #[error("holdout session {stream_hash} appears in fused-session lineage")]
-    HoldoutInFusedLineage {
-        /// Stream hash of the leaked session.
-        stream_hash: String,
     },
     /// Every leaking source id is included in deterministic order.
     #[error("held-out wand points contributed to map geometry: {points:?}")]
@@ -268,16 +330,26 @@ pub enum ManifestError {
     Accuracy(#[from] AccuracyError),
 }
 
-/// Checks holdout role and contribution lineage before evaluating any points.
+/// Checks held-out roles and the bound view's contribution lineage before scoring.
+///
+/// In order: the ground-truth file's session must be declared (full
+/// [`SessionIdentity`] match) as [`SessionRole::EvaluationHoldout`]; no
+/// held-out stream may appear in the view's lineage, matched by stream hash
+/// whatever the view session's other identity fields; the view's sessions
+/// must equal the manifest's [`SessionRole::ReconstructionInput`] sessions as
+/// full identities, both ways, so one stream under another header is a
+/// mismatch; and no evaluated point may be among the view's fed ground-truth
+/// point IDs.
 ///
 /// # Errors
-/// Returns a manifest error for an undeclared/non-holdout session, a session
-/// present in fused lineage, every point source id also fed as geometry, or a
-/// failure from the unchanged accuracy evaluator.
+/// Returns a manifest error for an undeclared/non-holdout session, a held-out
+/// stream in the view's lineage, any other mismatch between manifest map
+/// roles and view provenance, every evaluated point also fed as geometry, or
+/// a failure from the unchanged accuracy evaluator.
 pub fn evaluate_holdout<'a>(
     manifest: &'a EvaluationManifest,
     file: &GroundTruthFile,
-    view: &DemView,
+    view: &BoundDemView,
     voxel_size: f32,
 ) -> Result<EvaluationOutcome<'a>, ManifestError> {
     let gt_session = &file.header.session;
@@ -296,23 +368,57 @@ pub fn evaluate_holdout<'a>(
             role: entry.role.label(),
         });
     }
-    if manifest
-        .lineage
-        .fused_sessions
-        .binary_search_by(|session| session_cmp(session, gt_session))
-        .is_ok()
-    {
-        return Err(ManifestError::HoldoutInFusedLineage {
-            stream_hash: copy_string(&gt_session.stream_hash)?,
-        });
+    // View sessions sort by stream hash first, so a stream-hash search is valid.
+    for entry in &manifest.sessions {
+        if entry.role != SessionRole::EvaluationHoldout {
+            continue;
+        }
+        let stream = entry.session.stream_hash.as_str();
+        if view
+            .sessions
+            .binary_search_by(|s| s.stream_hash.as_str().cmp(stream))
+            .is_ok()
+        {
+            return Err(ManifestError::HoldoutInViewLineage {
+                stream_hash: copy_string(stream)?,
+            });
+        }
     }
-
+    for entry in &manifest.sessions {
+        let in_view = view
+            .sessions
+            .binary_search_by(|s| session_cmp(s, &entry.session))
+            .is_ok();
+        let contributes = entry.role == SessionRole::ReconstructionInput;
+        if contributes && !in_view {
+            return Err(ManifestError::MissingMapSession {
+                stream_hash: copy_string(&entry.session.stream_hash)?,
+            });
+        }
+        if in_view && !contributes {
+            return Err(ManifestError::UnexpectedViewSession {
+                stream_hash: copy_string(&entry.session.stream_hash)?,
+            });
+        }
+    }
+    for session in &view.sessions {
+        let role = manifest
+            .sessions
+            .binary_search_by(|entry| session_cmp(&entry.session, session))
+            .ok()
+            .and_then(|index| manifest.sessions.get(index))
+            .map(SessionRoleEntry::role);
+        if role != Some(SessionRole::ReconstructionInput) {
+            return Err(ManifestError::UnexpectedViewSession {
+                stream_hash: copy_string(&session.stream_hash)?,
+            });
+        }
+    }
     let mut leaked = Vec::new();
     for (index, point) in file.points.iter().enumerate() {
         let source_id = point_source_id(&gt_session.stream_hash, index)?;
-        if manifest
-            .lineage
-            .fed_contact_point_ids
+        if view
+            .fed_ground_truth_point_ids
             .binary_search(&source_id)
             .is_ok()
         {
@@ -331,7 +437,7 @@ pub fn evaluate_holdout<'a>(
         return Err(ManifestError::LeakedContactPoints { points: leaked });
     }
 
-    let accuracy = evaluate_gt_points(file, view, voxel_size)?;
+    let accuracy = evaluate_gt_points(file, &view.view, voxel_size)?;
     Ok(EvaluationOutcome {
         accuracy,
         manifest_identity: ManifestIdentity { manifest },

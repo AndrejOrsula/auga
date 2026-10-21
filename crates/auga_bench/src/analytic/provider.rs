@@ -9,8 +9,8 @@
 //! not absorbed.
 
 use auga_core::{
-    Demand, FrameInstance, GeometryObs, GeometryProvider, ProviderBatch, ProviderError, ProviderId,
-    ProviderManifest, SourceId,
+    Demand, EvidenceKind, FrameInstance, GeometryObs, GeometryProvider, ProviderBatch,
+    ProviderError, ProviderId, ProviderManifest, SourceId, UncertaintyDeclaration,
 };
 
 use super::generate::{self, EvidenceCtx};
@@ -18,6 +18,10 @@ use super::scene::AnalyticScene;
 use super::sigma::SigmaModel;
 
 /// An analytic depth-map provider over one closed-form scene.
+///
+/// Declares uncertainty model `auga_bench.analytic.sigma_model`, version `1`:
+/// the configured [`SigmaModel`] fills each depth pixel's range uncertainty;
+/// acquisition-time frame uncertainty comes from the resolved input view.
 #[derive(Debug, Clone)]
 pub struct AnalyticDepthProvider<S> {
     id: ProviderId,
@@ -63,7 +67,17 @@ impl<S: AnalyticScene + Send> GeometryProvider for AnalyticDepthProvider<S> {
     fn manifest(&self) -> ProviderManifest {
         // Name and licence are deployment *values* — nothing
         // dispatches on them.
-        ProviderManifest::new("analytic-depth (closed-form bench truth)", None)
+        ProviderManifest::new(
+            "analytic-depth (closed-form bench truth)",
+            None,
+            vec![EvidenceKind::DepthMap],
+            UncertaintyDeclaration::EstimatedModel {
+                model_id: "auga_bench.analytic.sigma_model".into(),
+                version: "1".into(),
+            },
+        )
+        // Infallible: one evidence kind and non-blank model/version literals.
+        .expect("static provider manifest satisfies validation")
     }
 
     fn demand(&self) -> Demand {

@@ -100,11 +100,15 @@ pub use seam::dem::{
     UnobservedReason,
 };
 pub use seam::derived::{DerivedView, DirtySet};
-pub use seam::dynamics::{DynCtx, DynamicsMask, DynamicsPolicy, ExclusionVolume};
+pub use seam::dynamics::{
+    DynCtx, DynamicsMask, DynamicsMaskError, DynamicsPolicy, ExclusionVolume,
+};
 pub use seam::geometry::{
-    Demand, DepthUncertainty, FrameRef, FrameTransformUncertainty, GeometryEvidence, GeometryObs,
-    GeometryProvider, Intrinsics, NormalUncertainty, OrientedPointUncertainty, ProviderBatch,
+    Demand, DepthUncertainty, EvidenceKind, FramePrior, FrameRef, FrameTransformUncertainty,
+    GeometryEvidence, GeometryObs, GeometryProvider, GeometryUncertaintyPrior, Intrinsics,
+    KindPrior, ManifestError, NormalUncertainty, OrientedPointUncertainty, ProviderBatch,
     ProviderError, ProviderManifest, RaySegment, RayUncertainty, ResolvedView,
+    UncertaintyDeclaration,
 };
 pub use seam::ingest::{
     DepthBuf, HealthState, IlluminationSample, ImageBuf, MarkerSample, Observation, Payload,

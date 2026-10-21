@@ -21,7 +21,7 @@ use super::index::BlockId;
 ///
 /// ```
 /// use auga_core::map::{BlockHash, BlockId};
-/// let mut h: BlockHash<u32> = BlockHash::with_capacity(8);
+/// let mut h: BlockHash<u32> = BlockHash::with_capacity(8).unwrap();
 /// h.insert(BlockId::new(1, 0, 0), 10);
 /// h.insert(BlockId::new(-1, 5, 2), 20);
 /// h.insert(BlockId::new(0, 0, 0), 30);
@@ -48,11 +48,15 @@ impl<V> Default for BlockHash<V> {
 impl<V> BlockHash<V> {
     /// An empty table pre-sized for `capacity` blocks, so inserts up to the
     /// stated worst case do not rehash on the hot path.
-    #[must_use]
-    pub fn with_capacity(capacity: usize) -> Self {
-        Self {
-            map: HashMap::with_capacity(capacity),
-        }
+    ///
+    /// # Errors
+    ///
+    /// Returns [`std::collections::TryReserveError`] if the requested
+    /// reservation cannot be made.
+    pub fn with_capacity(capacity: usize) -> Result<Self, std::collections::TryReserveError> {
+        let mut map = HashMap::new();
+        map.try_reserve(capacity)?;
+        Ok(Self { map })
     }
 
     /// Number of occupied entries.
@@ -149,7 +153,7 @@ mod tests {
 
     #[test]
     fn basic_map_operations() {
-        let mut h: BlockHash<&str> = BlockHash::with_capacity(4);
+        let mut h: BlockHash<&str> = BlockHash::with_capacity(4).expect("reserve table");
         let id = BlockId::new(1, 2, 3);
         assert!(h.is_empty());
         assert_eq!(h.insert(id, "a"), None);
@@ -163,8 +167,14 @@ mod tests {
 
     #[test]
     fn with_capacity_reserves_requested_slots() {
-        let h: BlockHash<()> = BlockHash::with_capacity(32);
+        let h: BlockHash<()> = BlockHash::with_capacity(32).expect("reserve table");
         assert!(h.map.capacity() >= 32);
+    }
+
+    #[test]
+    fn with_capacity_reports_reservation_failure() {
+        let result = BlockHash::<()>::with_capacity(usize::MAX);
+        assert!(result.is_err(), "huge reservation unexpectedly succeeded");
     }
 
     #[test]

@@ -1,15 +1,21 @@
 use auga_bench::analytic::{
     AnalyticScene, EvidenceCtx, InclinedPlane, SampleRegion, SigmaModel, generate,
 };
-use auga_core::map::{Map, MapParams, Voxel, sdf_from_fixed, sdf_to_fixed};
+use auga_core::map::{
+    Aabb, Map, MapParams, VOXELS_PER_BLOCK, Voxel, VoxelIndex, sdf_from_fixed, sdf_to_fixed,
+};
 use auga_core::{
     Buf, FrameInstance, FrameRef, GeometryEvidence, GeometryObs, Intrinsics, NormalUncertainty,
     Pose, PositiveFinite, ProviderId, RaySegment, RayUncertainty, Rotation, Sensor, SourceId,
     Timestamp, ValidityMask, World, seed_for,
 };
 use auga_fusion::cpu::{
-    CpuIntegrator, IntegrateError, IntegratorParams, M2_FIXED_ONE, fuse_voxel, source_bit,
+    CpuIntegrator, IntegrateError, IntegrateStats, IntegratorParams, M2_FIXED_ONE, fuse_voxel,
+    fuse_voxel_response, source_bit,
 };
+use auga_fusion::gpu::{parity_m2_tol_lsb, parity_sdf_tol_lsb};
+use auga_fusion::response::{RESP_ONE, ResponseParams};
+use std::collections::BTreeMap;
 
 /// The shared test lattice: 25 mm voxels, truncation 4 voxels = 0.1 m.
 fn test_map(block_capacity: usize) -> Map {
@@ -873,4 +879,529 @@ fn sources_bitmask_accumulates_providers() {
     let v = map.block(id).expect("allocated").voxel(vi);
     assert_eq!(v.sources, 0b0010_0100, "bits 2 and 5 set");
     assert_eq!(v.weight, 2);
+}
+
+// Exact boundaries, counters and mark-phase coverage on a unit lattice:
+// 1 m voxels (8 m blocks) and truncation 2 voxels = 2 m, so every voxel
+// centre is a half-integer and each expected value below is exact in f32
+// and f64 and derived by hand in its doc comment.
+
+/// 1 m voxels, truncation 2 m, unbounded.
+fn unit_map(block_capacity: usize) -> Map {
+    Map::new(MapParams {
+        voxel_size: 1.0,
+        truncation_voxels: 2.0,
+        block_capacity,
+        bounds: None,
+    })
+    .expect("valid params")
+}
+
+/// The neutral response with free-space carving switched on.
+fn carving_integrator() -> CpuIntegrator {
+    CpuIntegrator::with_response(
+        IntegratorParams {
+            w_max: 64,
+            w_provider: 1,
+        },
+        ResponseParams {
+            carve: true,
+            ..ResponseParams::NEUTRAL
+        },
+    )
+    .expect("valid params")
+}
+
+/// Square-pixel intrinsics `fx = fy = f`, principal point `(c, c)`.
+fn square_intrinsics(width: u32, height: u32, f: f64, c: f64) -> Intrinsics {
+    let f = PositiveFinite::new(f).expect("positive focal length");
+    Intrinsics::new(width, height, f, f, c, c).expect("valid intrinsics")
+}
+
+/// A hand-built one-camera `DepthMap` from provider 1: identity rotation
+/// (optical axis = world `+z`), optical centre at `position`, row-major
+/// `depths`, every pixel flagged valid.
+fn depth_obs(intrinsics: Intrinsics, position: [f64; 3], depths: Vec<f32>) -> GeometryObs {
+    let ctx = truth_ctx(1, 1_000);
+    let n = depths.len();
+    GeometryObs {
+        provider: ctx.provider,
+        stamp: ctx.stamp,
+        evidence: GeometryEvidence::DepthMap {
+            depth: Buf::from_vec(depths),
+            intrinsics,
+            view: Pose::from_parts(SourceId::new(1), (), position, Rotation::identity()),
+            uncertainty: auga_core::DepthUncertainty {
+                range_std_dev: Buf::from_vec(vec![ctx.sigma.range_std_m; n]),
+                view: ctx.frame,
+            },
+        },
+        validity: ValidityMask::from_bools(&vec![true; n]),
+    }
+}
+
+/// Every voxel with weight > 0 as `global voxel index → (sdf, weight)`; on
+/// the unit lattice the index is the centre minus ½.
+fn fused_voxels(map: &Map) -> BTreeMap<[i64; 3], (i16, u16)> {
+    let mut out = BTreeMap::new();
+    for (id, _, block) in map.iter_sorted() {
+        for linear in 0..VOXELS_PER_BLOCK {
+            let vi = VoxelIndex::from_linear(linear).expect("linear < 512");
+            let v = block.voxel(vi);
+            if v.weight > 0 {
+                out.insert(id.global_voxel(vi), (v.sdf, v.weight));
+            }
+        }
+    }
+    out
+}
+
+/// The allocated block ids as `[x, y, z]`, sorted.
+fn allocated_blocks(map: &Map) -> Vec<[i32; 3]> {
+    let mut ids: Vec<[i32; 3]> = map
+        .iter_sorted()
+        .map(|(id, _, _)| [id.x, id.y, id.z])
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+/// Contradiction decay fires only on a STRICT sign flip with `w` and the
+/// stored `W` both STRICTLY above their thresholds. Every
+/// expected voxel is derived by hand from the fixed-point law (half-away
+/// rounding, `W_max = 64`, `λ = ½`):
+///
+/// - prev (−4096, W 64), d = +32767, w = 1, no decay: mean =
+///   rnd(−229377/65 = −3528.88) = −3529, W = min(65, 64) = 64, m2 =
+///   rnd(36863·36296·256/32767² = 319.02) = 319.
+/// - same, decayed first (W → rnd(64·32768/65536) = 32): mean =
+///   rnd(−98305/33 = −2978.94) = −2979, W = 33, m2 =
+///   rnd(36863·35746·256/32767² = 314.18) = 314.
+/// - prev sdf 0 (a zero is not a flip), no decay: mean = rnd(32767/65 =
+///   504.11) = 504, W = 64, m2 = rnd(32767·32263·256/32767² = 252.06) = 252.
+/// - d = 0 (not a flip), no decay: mean = rnd(−262144/65 = −4032.98) =
+///   −4033, W = 64, m2 = rnd(4096·4033·256/32767² = 3.94) = 4.
+#[test]
+fn contradiction_decay_uses_strict_sign_and_thresholds() {
+    let prev = Voxel {
+        sdf: -4096,
+        weight: 64,
+        m2: 0,
+        rgb: [0; 3],
+        sources: 1,
+    };
+    let lambda_half = ResponseParams {
+        lambda_q16: RESP_ONE / 2,
+        ..ResponseParams::NEUTRAL
+    };
+    let triple = |v: Voxel| (v.sdf, v.weight, v.m2);
+    let no_decay = (-3529, 64, 319);
+    let decayed = (-2979, 33, 314);
+
+    // Control: thresholds 0, a strict flip ⇒ decay.
+    let v = fuse_voxel_response(prev, 32767, 1, 64, 1, &lambda_half);
+    assert_eq!(triple(v), decayed);
+
+    // A zero on either side is not a flip.
+    let zero_prev = Voxel { sdf: 0, ..prev };
+    let v = fuse_voxel_response(zero_prev, 32767, 1, 64, 1, &lambda_half);
+    assert_eq!(triple(v), (504, 64, 252), "stored zero is not a flip");
+    let v = fuse_voxel_response(prev, 0, 1, 64, 1, &lambda_half);
+    assert_eq!(triple(v), (-4033, 64, 4), "observed zero is not a flip");
+
+    // w equal to its threshold does not decay (strict w > w_min).
+    let w_at_min = ResponseParams {
+        contradict_w_min: 1,
+        ..lambda_half
+    };
+    let v = fuse_voxel_response(prev, 32767, 1, 64, 1, &w_at_min);
+    assert_eq!(triple(v), no_decay, "w == contradict_w_min");
+
+    // W equal to its threshold does not decay; one below it does.
+    let weight_at_min = ResponseParams {
+        contradict_weight_min: 64,
+        ..lambda_half
+    };
+    let v = fuse_voxel_response(prev, 32767, 1, 64, 1, &weight_at_min);
+    assert_eq!(triple(v), no_decay, "W == contradict_weight_min");
+    let weight_below = ResponseParams {
+        contradict_weight_min: 63,
+        ..lambda_half
+    };
+    let v = fuse_voxel_response(prev, 32767, 1, 64, 1, &weight_below);
+    assert_eq!(triple(v), decayed, "W > contradict_weight_min");
+
+    // Both conditions are required: w below its threshold blocks decay
+    // even though W clears its own.
+    let w_too_small = ResponseParams {
+        contradict_w_min: 5,
+        contradict_weight_min: 0,
+        ..lambda_half
+    };
+    let v = fuse_voxel_response(prev, 32767, 1, 64, 1, &w_too_small);
+    assert_eq!(
+        triple(v),
+        no_decay,
+        "w ≤ contradict_w_min alone blocks decay"
+    );
+}
+
+/// The depth projective rule, exactly. A 1 × 2 image (fx = fy = 1,
+/// principal point 0) at the origin looking down `+z`, both pixels 12.5 m:
+/// pixel (0, v) sees x/z ∈ [0, 1) and y/z ∈ [v, v + 1). A voxel centre
+/// (x, y, z) is fused iff 0 ≤ x < z (the right edge u = width is outside),
+/// 0 ≤ y < 2z, and d = 12.5 − z ∈ [−2, 2] (both band ends inclusive), i.e.
+/// z ∈ {10.5, …, 14.5}. d = 2, 1, 0, −1, −2 encodes to 32767, 16384
+/// (½·32767 = 16383.5 rounds away), 0, −16384, −32767. Count:
+/// Σ_{k=10}^{14} k·(2k + 1) = 210 + 253 + 300 + 351 + 406 = 1520.
+///
+/// Marks: pixel (0, 0)'s slab spans x, y ∈ [0, 14.5], pixel (0, 1)'s
+/// x ∈ [0, 14.5], y ∈ [10.5, 29], both z ∈ [10.5, 14.5]: blocks x 0..=1,
+/// y 0..=3, z 1 — 8 blocks, each holding fused voxels.
+#[test]
+fn depth_projection_fuses_exactly_the_hand_derived_voxels() {
+    let obs = depth_obs(
+        square_intrinsics(1, 2, 1.0, 0.0),
+        [0.0, 0.0, 0.0],
+        vec![12.5, 12.5],
+    );
+    let mut map = unit_map(16);
+    let stats = integrator(64, 1)
+        .integrate(&mut map, &obs)
+        .expect("supported evidence");
+
+    let mut expected = BTreeMap::new();
+    for (k, sdf) in [
+        (10, 32767),
+        (11, 16384),
+        (12, 0),
+        (13, -16384),
+        (14, -32767),
+    ] {
+        // z = k + ½; x = gx + ½ < z ⇔ gx < k; y = gy + ½ < 2z ⇔ gy ≤ 2k.
+        for gy in 0..=2 * k {
+            for gx in 0..k {
+                expected.insert([gx, gy, k], (sdf, 1_u16));
+            }
+        }
+    }
+    assert_eq!(expected.len(), 1520);
+    assert_eq!(fused_voxels(&map), expected);
+    assert_eq!(stats.fused_updates, 1520);
+    assert_eq!(stats.updated_blocks, 8);
+    assert_eq!(stats.skipped_invalid, 0);
+    assert_eq!(stats.skipped_degenerate, 0);
+    let mut blocks = Vec::new();
+    for x in 0..=1 {
+        for y in 0..=3 {
+            blocks.push([x, y, 1]);
+        }
+    }
+    assert_eq!(allocated_blocks(&map), blocks);
+}
+
+/// Only a positive finite depth is a measurement; a finite but absurd one
+/// is degenerate. Pixels [0, +∞, −1, f32::MAX], all flagged valid: the
+/// first three are each counted once as invalid; the last passes the
+/// validity rule but its slab (x up to 4·3.4e38 m) leaves the mark
+/// lattice, so it is counted once as degenerate. Nothing is marked or
+/// fused.
+#[test]
+fn depth_validity_and_degenerate_slabs_are_counted_once() {
+    let obs = depth_obs(
+        square_intrinsics(4, 1, 1.0, 0.0),
+        [0.0, 0.0, 0.0],
+        vec![0.0, f32::INFINITY, -1.0, f32::MAX],
+    );
+    let mut map = unit_map(16);
+    let stats = integrator(64, 1)
+        .integrate(&mut map, &obs)
+        .expect("supported evidence");
+    assert_eq!(stats.skipped_invalid, 3);
+    assert_eq!(stats.skipped_degenerate, 1);
+    assert_eq!(stats.fused_updates, 0);
+    assert_eq!(stats.updated_blocks, 0);
+    assert!(map.is_empty());
+}
+
+/// The point influence ball is inclusive at the truncation radius. Point
+/// (4.5, 4.5, 4.5) on a voxel centre, normal `+z`, truncation 2: the fused
+/// centres are the integer offsets o with |o|² ≤ 4 — 1 + 6 + 12 + 8 + 6 =
+/// 33 (|o|² = 0, 1, 2, 3, 4) — and d = n·(c − p) = o_z encodes to
+/// o_z/2·32767 ∈ {±32767, ±16384, 0}. The ball's AABB [2.5, 6.5]³ lies in
+/// block (0, 0, 0).
+#[test]
+fn point_influence_ball_is_inclusive_at_truncation() {
+    let obs = points_obs(1, 1_000, vec![[4.5, 4.5, 4.5]], vec![[0.0, 0.0, 1.0]]);
+    let mut map = unit_map(8);
+    let stats = integrator(64, 1)
+        .integrate(&mut map, &obs)
+        .expect("supported evidence");
+
+    let mut expected = BTreeMap::new();
+    for oz in -2_i64..=2 {
+        for oy in -2_i64..=2 {
+            for ox in -2_i64..=2 {
+                if ox * ox + oy * oy + oz * oz <= 4 {
+                    let sdf = match oz {
+                        -2 => -32767,
+                        -1 => -16384,
+                        0 => 0,
+                        1 => 16384,
+                        _ => 32767,
+                    };
+                    expected.insert([4 + ox, 4 + oy, 4 + oz], (sdf, 1_u16));
+                }
+            }
+        }
+    }
+    assert_eq!(expected.len(), 33);
+    assert_eq!(fused_voxels(&map), expected);
+    assert_eq!(stats.fused_updates, 33);
+    assert_eq!(stats.updated_blocks, 1);
+    assert_eq!(stats.skipped_invalid, 0);
+    assert_eq!(stats.skipped_degenerate, 0);
+    assert_eq!(allocated_blocks(&map), vec![[0, 0, 0]]);
+}
+
+/// A non-finite point is invalid and an out-of-lattice point degenerate,
+/// each counted exactly once; neither marks nor fuses anything.
+#[test]
+fn invalid_and_degenerate_points_are_counted_once() {
+    let up = [0.0_f32, 0.0, 1.0];
+    let obs = points_obs(
+        1,
+        1_000,
+        vec![[f32::NAN, 0.0, 0.0], [1.0e30, 0.0, 0.0]],
+        vec![up, up],
+    );
+    let mut map = unit_map(8);
+    let stats = integrator(64, 1)
+        .integrate(&mut map, &obs)
+        .expect("supported evidence");
+    assert_eq!(stats.skipped_invalid, 1);
+    assert_eq!(stats.skipped_degenerate, 1);
+    assert_eq!(stats.fused_updates, 0);
+    assert!(map.is_empty());
+}
+
+/// A masked-out ray is counted invalid once; a zero-length ray (no
+/// direction) is counted degenerate once; neither marks anything.
+#[test]
+fn invalid_and_degenerate_rays_are_counted_once() {
+    let ray = RaySegment::new([0.5, 0.5, 0.5], [0.5, 0.5, 6.5]).expect("finite");
+    let point = RaySegment::new([1.5, 1.5, 1.5], [1.5, 1.5, 1.5]).expect("finite");
+    let mut obs = rays_obs(1, 1_000, vec![ray, point]);
+    obs.validity = ValidityMask::from_bools(&[false, true]);
+    let mut map = unit_map(8);
+    let stats = integrator(64, 1)
+        .integrate(&mut map, &obs)
+        .expect("supported evidence");
+    assert_eq!(stats.skipped_invalid, 1);
+    assert_eq!(stats.skipped_degenerate, 1);
+    assert_eq!(stats.fused_updates, 0);
+    assert!(map.is_empty());
+}
+
+/// Band-only ray rule, exactly, along each axis. Ray X runs from
+/// (0.5, 8, 4.5) to (25.5, 8, 4.5): L = 25, direction `+x` exactly, band
+/// s ∈ [L − 2, L] = [23, 25]. On-line centres: x = 0.5 + s for s = 23, 24,
+/// 25 (both band ends inclusive) with d = L − s = 2, 1, 0 ⇒ 32767, 16384,
+/// 0. The perpendicular offset is (0, y − 8, z − 4.5): only y ∈ {7.5, 8.5},
+/// z = 4.5 give r² = ¼ ≤ (½)² (inclusive); the next ring has r² ≥ 1. Mark
+/// AABB: the band [23.5, 25.5] × {8} × {4.5} inflated by ½ voxel =
+/// [23, 26] × [7.5, 8.5] × [4, 5] ⇒ blocks x 2..=3, y 0..=1, z 0, every
+/// one holding fused voxels.
+///
+/// Rays Y and Z are the same ray with the axes rotated cyclically
+/// (along, face, centre) = (y, z, x) and (z, x, y), so each coordinate
+/// is in turn the ray axis, the block-face axis and the voxel-centre axis.
+#[test]
+fn band_ray_fuses_exactly_the_hand_derived_voxels_on_every_axis() {
+    // Axis permutations: (along, face, centre).
+    for (along, face, centre) in [(0_usize, 1_usize, 2_usize), (1, 2, 0), (2, 0, 1)] {
+        let place = |a: f32, f: f32, c: f32| {
+            let mut p = [0.0_f32; 3];
+            p[along] = a;
+            p[face] = f;
+            p[centre] = c;
+            p
+        };
+        let seg = RaySegment::new(place(0.5, 8.0, 4.5), place(25.5, 8.0, 4.5)).expect("finite");
+        let mut map = unit_map(16);
+        let stats = integrator(64, 1)
+            .integrate(&mut map, &rays_obs(1, 1_000, vec![seg]))
+            .expect("supported evidence");
+
+        let mut expected = BTreeMap::new();
+        for (g_along, sdf) in [(23_i64, 32767_i16), (24, 16384), (25, 0)] {
+            for g_face in [7_i64, 8] {
+                let mut g = [0_i64; 3];
+                g[along] = g_along;
+                g[face] = g_face;
+                g[centre] = 4;
+                expected.insert(g, (sdf, 1_u16));
+            }
+        }
+        assert_eq!(fused_voxels(&map), expected, "axis {along}");
+        assert_eq!(stats.fused_updates, 6, "axis {along}");
+        assert_eq!(stats.updated_blocks, 4, "axis {along}");
+        let mut blocks = Vec::new();
+        for b_along in [2, 3] {
+            for b_face in [0, 1] {
+                let mut b = [0_i32; 3];
+                b[along] = b_along;
+                b[face] = b_face;
+                blocks.push(b);
+            }
+        }
+        blocks.sort_unstable();
+        assert_eq!(allocated_blocks(&map), blocks, "axis {along}");
+    }
+}
+
+/// A carved off-axis depth sight-line is marked piecewise and the pieces
+/// cover the whole slab: the fused voxels are exactly those the per-voxel
+/// rule accepts. One pixel (fx = fy = 1, principal point −½) sees
+/// x/z, y/z ∈ [½, 3/2) from the origin; depth 60 m, so the carved slab is
+/// z ∈ [0, 62] and its AABB [0, 93] × [0, 93] × [0, 62] spans
+/// 12 × 12 × 8 = 1152 > 1024 blocks: 12 pieces.
+///
+/// Oracle, in exact integers for half-integer centres (X = 2x, Y = 2y,
+/// Z = 2z): fused iff Z ≤ 2X < 3Z, Z ≤ 2Y < 3Z and d = 60 − z ≥ −2. With
+/// carving the far free side is fused too, d clamped at +2: z ≤ 57.5 ⇒
+/// 32767; z = 58.5, 59.5, 60.5, 61.5 ⇒ d = 1.5, 0.5, −0.5, −1.5 ⇒ ±0.75·32767
+/// = ±24575.25 ⇒ ±24575 and ±0.25·32767 = ±8191.75 ⇒ ±8192.
+#[test]
+fn carved_depth_pieces_cover_every_accepted_voxel() {
+    let obs = depth_obs(
+        square_intrinsics(1, 1, 1.0, -0.5),
+        [0.0, 0.0, 0.0],
+        vec![60.0],
+    );
+    let mut map = unit_map(512);
+    let stats = carving_integrator()
+        .integrate(&mut map, &obs)
+        .expect("supported evidence");
+    assert_eq!(stats.skipped_degenerate, 0, "the carved slab is legitimate");
+
+    let mut expected = BTreeMap::new();
+    for gz in 0_i64..=61 {
+        let z2 = 2 * gz + 1;
+        let sdf = match gz {
+            58 => 24575,
+            59 => 8192,
+            60 => -8192,
+            61 => -24575,
+            _ => 32767,
+        };
+        for gy in 0_i64..100 {
+            let y2 = 2 * gy + 1;
+            if !(z2 <= 2 * y2 && 2 * y2 < 3 * z2) {
+                continue;
+            }
+            for gx in 0_i64..100 {
+                let x2 = 2 * gx + 1;
+                if z2 <= 2 * x2 && 2 * x2 < 3 * z2 {
+                    expected.insert([gx, gy, gz], (sdf, 1_u16));
+                }
+            }
+        }
+    }
+    // Independent enumeration of the same rule (a separate script) found
+    // 79 422 centres.
+    assert_eq!(expected.len(), 79_422);
+    let fused = fused_voxels(&map);
+    let missing = expected.keys().filter(|g| !fused.contains_key(*g)).count();
+    assert_eq!(missing, 0, "accepted voxels left unmarked");
+    assert_eq!(fused, expected);
+    assert_eq!(stats.fused_updates, 79_422);
+}
+
+/// Closed-form piece marks of a carved on-axis sight-line (module docs,
+/// "Mark phase"): one pixel with fx = fy = 20 and principal point ½ sees
+/// x/z, y/z ∈ [−1/40, 1/40] from the apex `t`; the slab z ∈ [0, z1] splits
+/// into P equal pieces, P = the largest per-axis block span of the whole
+/// AABB, and piece i (z ∈ z1·[i, i + 1]/P = [za, zb]) has the AABB
+/// `t ± (zb/40, zb/40, ·)` laterally and `t_z + [za, zb]` axially.
+/// Returns (P, Σ blocks over pieces).
+fn on_axis_cone_marks(t: [f64; 3], z1: f64) -> (u32, i64) {
+    let span = |lo: f64, hi: f64| (hi / 8.0).floor() as i64 - (lo / 8.0).floor() as i64 + 1;
+    let half = z1 / 40.0;
+    let largest = span(t[0] - half, t[0] + half)
+        .max(span(t[1] - half, t[1] + half))
+        .max(span(t[2], t[2] + z1));
+    let pieces = u32::try_from(largest).expect("small");
+    let mut marks = 0;
+    for i in 0..pieces {
+        let za = z1 * f64::from(i) / f64::from(pieces);
+        let zb = z1 * f64::from(i + 1) / f64::from(pieces);
+        let h = zb / 40.0;
+        marks += span(t[0] - h, t[0] + h) * span(t[1] - h, t[1] + h) * span(t[2] + za, t[2] + zb);
+    }
+    (pieces, marks)
+}
+
+/// Integrates one carved on-axis depth pixel (see [`on_axis_cone_marks`])
+/// with its apex at `APEX` into a map bounded to the column
+/// [0.5, 7.5]² × [0.5, 63.5], so only blocks (0, 0, 0..=7) can allocate.
+fn carved_budget_cone(depth: f32) -> (IntegrateStats, Map) {
+    let bounds = Aabb::new([0.5, 0.5, 0.5], [7.5, 7.5, 63.5]).expect("valid corners");
+    let mut map = Map::new(MapParams {
+        voxel_size: 1.0,
+        truncation_voxels: 2.0,
+        block_capacity: bounds.worst_case_block_count(1.0).expect("fits"),
+        bounds: Some(bounds),
+    })
+    .expect("valid params");
+    let obs = depth_obs(square_intrinsics(1, 1, 20.0, 0.5), APEX, vec![depth]);
+    let stats = carving_integrator()
+        .integrate(&mut map, &obs)
+        .expect("supported evidence");
+    (stats, map)
+}
+
+/// Apex of the budget cones, inside block (0, 0, 0) and ≥ 2.375 m from its
+/// faces.
+const APEX: [f64; 3] = [2.875, 4.375, 2.375];
+
+/// The carved-element mark budget `MAX_CARVED_MARKS = 16 · 1024 = 16384`
+/// is inclusive. At depth 1542 m (z1 = 1544 m) the 194 pieces mark exactly
+/// 16384 blocks and the element is accepted; at depth 1543 m (z1 = 1545 m)
+/// they mark 16405 and the element is refused, counted once, and marks
+/// nothing. The cone stays inside x, y block 0 up to z ≈ 72 m (lateral
+/// half-width ≤ 1.8 m), so the accepted element allocates exactly the 8
+/// in-bounds blocks (0, 0, 0..=7).
+#[test]
+fn carved_mark_budget_is_inclusive_at_16384_blocks() {
+    // Every piece AABB face of both cones lies ≥ 2 mm from a block face
+    // (checked by the separate script), so f64 rounding cannot move a mark.
+    assert_eq!(on_axis_cone_marks(APEX, 1544.0), (194, 16_384));
+    assert_eq!(on_axis_cone_marks(APEX, 1545.0), (194, 16_405));
+
+    let (stats, map) = carved_budget_cone(1542.0);
+    assert_eq!(stats.skipped_degenerate, 0, "exactly at budget: accepted");
+    assert_eq!(map.len(), 8);
+    assert!(stats.fused_updates > 0);
+
+    let (stats, map) = carved_budget_cone(1543.0);
+    assert_eq!(stats.skipped_degenerate, 1, "over budget: refused once");
+    assert_eq!(stats.fused_updates, 0);
+    assert!(map.is_empty(), "a refused element marks nothing");
+}
+
+/// The sdf tolerance
+/// is `E0 + ⌈(W_max + w)/w⌉` with `E0 = 2` (a tolerance rounds up):
+/// (64, 4) ⇒ 2 + 17 = 19; (64, 3) ⇒ 2 + ⌈67/3⌉ = 25; (32767, 32767) ⇒
+/// 2 + 2 = 4. The m2 tolerance per update is
+/// `⌈w·65534·(2E0 + e*)·256/32767²⌉ + 1`; for (32767, 32767) with e* = 4,
+/// 65534 = 2·32767 makes the numerator 32767²·2·8·256 — exactly 4096 —
+/// so 4097 per update.
+#[test]
+fn gpu_parity_tolerances_beyond_unit_weight() {
+    assert_eq!(parity_sdf_tol_lsb(64, 4), 19);
+    assert_eq!(parity_sdf_tol_lsb(64, 3), 25);
+    assert_eq!(parity_sdf_tol_lsb(32767, 32767), 4);
+    assert_eq!(parity_m2_tol_lsb(32767, 32767, 1), 4097);
+    assert_eq!(parity_m2_tol_lsb(32767, 32767, 3), 3 * 4097);
 }

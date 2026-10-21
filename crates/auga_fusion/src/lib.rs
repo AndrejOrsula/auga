@@ -32,5 +32,7 @@ pub mod dynamics;
 pub mod gpu;
 pub mod response;
 pub mod rgbd;
+pub mod weights;
 
 pub use rgbd::{RgbdCalibration, RgbdCalibrationError, RgbdProvider};
+pub use weights::{IncidenceCurve, LorentzCurve, WeightCurves};

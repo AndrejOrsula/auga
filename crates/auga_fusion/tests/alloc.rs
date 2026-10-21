@@ -236,3 +236,17 @@ fn fresh_block_metadata_uses_compaction_timestamp() {
     assert_eq!(meta.last_update, requested_time);
     assert_eq!(meta.obs_count, 0);
 }
+
+/// `mark_capacity` reports the real mark-buffer capacity: at least the
+/// requested pre-size, and at least the number of marks it holds (a
+/// `Vec` never holds more elements than its capacity).
+#[test]
+fn mark_capacity_reports_the_reserved_buffer() {
+    let mut alloc = BlockAllocator::with_mark_capacity(64);
+    assert!(alloc.mark_capacity() >= 64, "{}", alloc.mark_capacity());
+    for x in 0..100 {
+        alloc.mark_id(BlockId::new(x, 0, 0));
+    }
+    assert_eq!(alloc.marks().len(), 100);
+    assert!(alloc.mark_capacity() >= 100, "{}", alloc.mark_capacity());
+}

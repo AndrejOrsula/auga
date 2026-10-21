@@ -44,8 +44,8 @@ use auga_core::hull::{
 };
 use auga_core::map::Voxel;
 use auga_core::{
-    Aabb, Body, BodyId, Duration, DynCtx, DynamicsPolicy, Pose, PoseBuffer, PoseError, PoseSample,
-    PoseSource, PositiveFinite, RigidBodySample, Rotation, Timestamp, World,
+    Aabb, Body, BodyId, Duration, DynCtx, DynamicsMask, DynamicsPolicy, Pose, PoseBuffer,
+    PoseError, PoseSample, PoseSource, PositiveFinite, RigidBodySample, Rotation, Timestamp, World,
 };
 use auga_fusion::cpu::fuse_voxel;
 use auga_fusion::dynamics::{
@@ -757,7 +757,9 @@ fn the_seam_window_runs_from_the_previous_instant() {
     assert_eq!(second.substeps(), 5);
     assert_eq!(second.exclusions().first().unwrap().volume.from, ts(0.0));
     assert_eq!(second.exclusions().last().unwrap().volume.until, ts(50.0));
-    // The integration path sees the same count of volumes and nothing else.
+    // The integration path sees the same count of volumes, and besides them only
+    // the per-mask factor
+    // (`the_seam_projection_carries_the_configured_occupied_weight`).
     let seam = DynamicsPolicy::mask(&mut policy, &DynCtx::new(ts(100.0)));
     assert_eq!(seam.exclusions().len(), 5);
     assert_eq!(policy.last_evaluated(), Some(ts(100.0)));
@@ -2489,4 +2491,85 @@ fn a_full_domain_substep_bridges_its_midpoint_through_the_plan() {
             hi[ax]
         );
     }
+}
+
+/// A boundary before the oldest retained sample of a body whose history was
+/// evicted is reported `EvictedHistory`, its own reason — not folded into
+/// `PoseOther`, preserving its distinct reason.
+///
+/// Retention of 2 samples; stationary samples ingested at 0, 10, 20 and
+/// 30 ms, so 20 and 30 ms are retained and the history is marked evicted.
+/// `plan(10, 20)` in one 10 ms sub-step. By hand: the 10 ms boundary
+/// precedes the oldest retained sample — `PoseError::EvictedHistory` — and
+/// the 20 ms boundary is an exact retained sample. No volume, one render,
+/// one window `[10, 20] ms` reported `EvictedHistory`.
+#[test]
+fn an_evicted_boundary_is_reported_as_evicted_history() {
+    let mut poses = envelope_buffer().with_retention(
+        Duration::from_secs(3600),
+        core::num::NonZeroUsize::new(2).unwrap(),
+    );
+    for ms in [0.0, 10.0, 20.0, 30.0] {
+        ingest_at(&mut poses, ms, 0.0);
+    }
+    assert_eq!(refusal(&poses, ts(10.0)), Some(PoseError::EvictedHistory));
+    assert!(poses.at(ROVER, ts(20.0)).is_ok());
+    let hulls = [rover_hull()];
+    let mask = MocapHull::new(
+        &hulls,
+        &poses,
+        params(10, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+    )
+    .plan(ts(10.0), ts(20.0));
+    assert_eq!(mask.substeps(), 1);
+    assert!(mask.exclusions().is_empty(), "{:?}", mask.exclusions());
+    assert_eq!(
+        mask.renders().len(),
+        1,
+        "only the retained 20 ms boundary places"
+    );
+    assert_eq!(
+        mask.uncovered()
+            .iter()
+            .map(|w| (w.body, w.from, w.until, w.reason))
+            .collect::<Vec<_>>(),
+        vec![(ROVER, ts(10.0), ts(20.0), UncoveredReason::EvictedHistory)]
+    );
+}
+
+/// `HullMask::to_dynamics_mask` and `DynamicsPolicy::mask` carry the
+/// policy's configured Q0.16 occupied-weight factor to the seam unchanged, with the same volumes; the empty mask projects the neutral
+/// 65,536.
+#[test]
+fn the_seam_projection_carries_the_configured_occupied_weight() {
+    let (_traj, poses) = analytic_sweep();
+    let hulls = [rover_hull()];
+    for occupied in [32_768_u32, HullPolicyParams::SUPPRESS] {
+        let mut policy = MocapHull::new(
+            &hulls,
+            &poses,
+            params(10, GapPolicy::DropCoverage, occupied),
+        );
+        let detailed = policy.plan(ts(0.0), ts(40.0));
+        assert!(!detailed.exclusions().is_empty());
+        let projected = detailed.to_dynamics_mask();
+        assert_eq!(projected.occupied_weight_q16(), occupied);
+        let volumes: Vec<_> = detailed.exclusions().iter().map(|e| e.volume).collect();
+        assert_eq!(projected.exclusions(), volumes.as_slice());
+
+        // The same through the frozen trait, on a fresh policy.
+        let mut seam_policy = MocapHull::new(
+            &hulls,
+            &poses,
+            params(10, GapPolicy::DropCoverage, occupied),
+        );
+        let seam: DynamicsMask = DynamicsPolicy::mask(&mut seam_policy, &DynCtx::new(ts(10.0)));
+        assert_eq!(seam.occupied_weight_q16(), occupied);
+        assert!(!seam.exclusions().is_empty());
+    }
+    assert_eq!(
+        HullMask::empty().to_dynamics_mask().occupied_weight_q16(),
+        65_536
+    );
+    assert_eq!(DynamicsMask::empty().occupied_weight_q16(), 65_536);
 }

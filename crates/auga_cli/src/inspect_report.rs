@@ -8,6 +8,7 @@
 
 use std::fmt::Write as _;
 
+use crate::unicode::{is_combining_mark, is_format_char};
 use auga::config::DeploymentConfig;
 use auga::{BodyTrack, FrameSample, ReplayVerdict, SessionInspection};
 use auga_core::HealthState;
@@ -451,24 +452,33 @@ fn text_health(out: &mut String, health: &SourceMocapHealth, origin: Option<auga
 
 /// The rendered report `text` safe to write to a terminal: control and
 /// format characters are rendered visibly, except the line feeds that
-/// separate report lines. Session strings are already escaped by [`field`]
-/// as the report interpolates them, line feeds included, so a crafted string
-/// cannot fake a report line; this pass is the backstop for terminal
-/// controls.
+/// separate report lines. A combining mark at the start of the text or a
+/// report line is also rendered visibly so it cannot attach to the label
+/// before it. Session strings are already escaped by [`field`] as the report
+/// interpolates them, line feeds included, so a crafted string cannot fake a
+/// report line; this pass is the backstop for terminal controls.
 pub fn terminal_safe(text: &str) -> String {
-    escape_unsafe(text, |c| c != '\n' && unsafe_terminal_char(c))
+    let mut line_start = true;
+    escape_unsafe(text, |c, first| {
+        let leading_mark = (first || line_start) && is_combining_mark(c);
+        line_start = c == '\n';
+        (c != '\n' && unsafe_terminal_char(c)) || leading_mark
+    })
 }
 
 /// A session or command-line string as one report field: every control and
-/// format character, line feeds included, is rendered visibly.
+/// format character, line feeds included, and a leading combining mark are
+/// rendered visibly.
 pub fn field(text: &str) -> String {
-    escape_unsafe(text, unsafe_terminal_char)
+    escape_unsafe(text, |c, first| {
+        unsafe_terminal_char(c) || (first && is_combining_mark(c))
+    })
 }
 
-fn escape_unsafe(text: &str, unsafe_char: impl Fn(char) -> bool) -> String {
+fn escape_unsafe(text: &str, mut unsafe_char: impl FnMut(char, bool) -> bool) -> String {
     let mut out = String::with_capacity(text.len());
-    for c in text.chars() {
-        if unsafe_char(c) {
+    for (index, c) in text.chars().enumerate() {
+        if unsafe_char(c, index == 0) {
             let _ = write!(out, "\\u{{{:04X}}}", u32::from(c));
         } else {
             out.push(c);
@@ -481,28 +491,20 @@ fn unsafe_terminal_char(c: char) -> bool {
     c.is_control() || is_format_char(c)
 }
 
-fn is_format_char(c: char) -> bool {
-    matches!(u32::from(c),
-        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 |
-        0x08E2 | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 |
-        0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD |
-        0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 |
-        0xE0020..=0xE007F)
-}
-
 // HTML
 
-/// Escapes text for HTML element content and quoted attribute values.
+/// Escapes text for HTML element content and quoted attribute values,
+/// including a leading combining mark.
 pub fn esc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
-    for ch in text.chars() {
+    for (index, ch) in text.chars().enumerate() {
         match ch {
             '&' => out.push_str("&amp;"),
             '<' => out.push_str("&lt;"),
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
-            other if unsafe_terminal_char(other) => {
+            other if unsafe_terminal_char(other) || (index == 0 && is_combining_mark(other)) => {
                 let _ = write!(out, "\\u{{{:04X}}}", u32::from(other));
             }
             other => out.push(other),
@@ -1362,6 +1364,21 @@ mod tests {
     }
 
     #[test]
+    fn field_escapes_only_a_leading_combining_mark() {
+        assert_eq!(field("\u{0301}name"), "\\u{0301}name");
+        assert_eq!(field("a\u{0338}b"), "a\u{0338}b");
+        assert_eq!(field("\u{0338}\u{20DD}"), "\\u{0338}\u{20DD}");
+    }
+
+    #[test]
+    fn terminal_text_escapes_marks_at_line_starts_only() {
+        assert_eq!(
+            terminal_safe("\u{0301}start\n\u{0338}next\nmid\u{20DD}line"),
+            "\\u{0301}start\n\\u{0338}next\nmid\u{20DD}line"
+        );
+    }
+
+    #[test]
     fn foreign_source_count_renders_unknown_or_preserves_known_number() {
         let make_inspection = |foreign_source| SessionInspection {
             format_version: 1,
@@ -1445,6 +1462,8 @@ mod tests {
             esc("a\n\r\u{0085}\u{202E}b"),
             "a\\u{000A}\\u{000D}\\u{0085}\\u{202E}b"
         );
+        assert_eq!(esc("\u{0301}name"), "\\u{0301}name");
+        assert_eq!(esc("a\u{0338}b"), "a\u{0338}b");
     }
 
     #[test]
@@ -1568,6 +1587,26 @@ mod tests {
                 ..TrackStats::default()
             },
         }
+    }
+
+    #[test]
+    fn text_report_escapes_body_name_starting_with_a_combining_mark() {
+        let mut body = track(Vec::new(), 0, None);
+        body.body_name = "\u{0301}leo".to_owned();
+        let inspection = SessionInspection {
+            format_version: 1,
+            config_hash: String::new(),
+            config_hash_matches: true,
+            calibration_hash: String::new(),
+            stream_hash: Ok(String::new()),
+            config: Err("fixture".to_owned()),
+            events: auga::EventCounts::default(),
+            track: Some(body),
+            health: None,
+            replay: ReplayVerdict::Refused("fixture".to_owned()),
+        };
+        let text = terminal_safe(&render_text(&inspection, "fixture"));
+        assert!(text.contains("Body \\u{0301}leo (NatNet id 1)"), "{text}");
     }
 
     #[test]

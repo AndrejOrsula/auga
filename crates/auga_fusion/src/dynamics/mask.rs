@@ -59,12 +59,19 @@ pub enum UncoveredReason {
     /// [`PoseError::UnknownBody`] — this buffer has never seen the body.
     UnknownBody,
     /// Any other pose-seam or hull failure (a frame-instance mismatch, a
-    /// core error). Kept distinct so the three documented refusals above
-    /// stay individually visible.
+    /// core error). Kept distinct so the documented refusals stay
+    /// individually visible.
     PoseOther,
     /// The volume was not representable as an [`Aabb`] — refused, never
     /// clipped.
     Bounds,
+    /// [`PoseError::EvictedHistory`] — the boundary instant precedes the
+    /// oldest sample the buffer still retains for a body whose older
+    /// history was evicted under the retention bound. Refused, not
+    /// extrapolated from what is left, and kept distinct from
+    /// [`PoseOther`](Self::PoseOther) so a retention shortfall stays
+    /// visible.
+    EvictedHistory,
 }
 
 impl UncoveredReason {
@@ -74,6 +81,7 @@ impl UncoveredReason {
             HullError::Pose(PoseError::Gap) => Self::PoseGap,
             HullError::Pose(PoseError::Extrapolation) => Self::PoseExtrapolation,
             HullError::Pose(PoseError::UnknownBody(_)) => Self::UnknownBody,
+            HullError::Pose(PoseError::EvictedHistory) => Self::EvictedHistory,
             HullError::Bounds(_) => Self::Bounds,
             _ => Self::PoseOther,
         }
@@ -303,10 +311,16 @@ impl HullMask {
         self.occupied_weight_q16
     }
 
-    /// The frozen-seam projection: the exclusion volumes alone.
+    /// The frozen-seam projection: the exclusion volumes and this mask's
+    /// [`occupied_weight_q16`](Self::occupied_weight_q16), which
+    /// [`DynamicsMask::occupied_weight_q16`] carries unchanged.
+    ///
+    /// The seam has no room for [`uncovered`](Self::uncovered) or
+    /// [`renders`](Self::renders); a consumer that needs the reported
+    /// coverage loss reads this mask, not the projection.
     #[must_use]
     pub fn to_dynamics_mask(&self) -> DynamicsMask {
-        super::project(&self.exclusions)
+        super::project(&self.exclusions, self.occupied_weight_q16)
     }
 
     /// Whether some exclusion of this mask is active at `t` and contains

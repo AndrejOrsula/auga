@@ -89,10 +89,6 @@
 //! ([`MocapHull::last_evaluated`]) — no pose, sample or placement, and no
 //! per-body state of any kind — and reads only `ctx.stamp` from the
 //! context.
-//! The frozen [`DynamicsMask`] carries volumes and nothing else. Coverage
-//! status, gap provenance and render geometry are available through
-//! [`MocapHull::plan`]/[`MocapHull::mask_detailed`] — the policy's own
-//! inherent API — rather than through the frozen seam.
 //!
 //! # Sub-stepping
 //!
@@ -282,17 +278,28 @@ pub(crate) fn narrow_up(x: f64) -> f32 {
     if f64::from(v) < x { v.next_up() } else { v }
 }
 
-/// The seam projection: the exclusion volumes, and nothing else.
+/// The seam projection: the exclusion volumes and the per-mask
+/// occupied-weight factor, and nothing else.
 ///
 /// Kept here rather than on [`HullMask`] so the frozen currency
 /// ([`DynamicsMask`], [`ExclusionVolume`]) appears in exactly one place.
-pub(crate) fn project(exclusions: &[HullExclusion]) -> DynamicsMask {
-    DynamicsMask::new(
+///
+/// `occupied_weight_q16` is at most [`RESP_ONE`](crate::response::RESP_ONE)
+/// = 65,536 by construction — [`HullPolicyParams::new`] rejects a larger
+/// factor and [`HullMask::empty`] uses `RESP_ONE` — and that bound is the
+/// only thing [`DynamicsMask::with_occupied_weight_q16`] checks, so its
+/// refusal cannot happen here. The arm for it is total rather than a panic: it returns the volumes at the seam's neutral factor,
+/// exactly the projection this function made before the factor existed.
+pub(crate) fn project(exclusions: &[HullExclusion], occupied_weight_q16: u32) -> DynamicsMask {
+    let volumes = || {
         exclusions
             .iter()
             .map(|e| e.volume)
-            .collect::<Vec<ExclusionVolume>>(),
-    )
+            .collect::<Vec<ExclusionVolume>>()
+    };
+    DynamicsMask::new(volumes())
+        .with_occupied_weight_q16(occupied_weight_q16)
+        .unwrap_or_else(|_| DynamicsMask::new(volumes()))
 }
 
 #[cfg(test)]

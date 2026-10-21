@@ -272,10 +272,16 @@ struct Stored {
     mean_marker_error: f64,
 }
 
-impl Stored {
-    fn secs(&self) -> f64 {
-        self.stamp.as_secs_f64()
-    }
+/// Exact signed timestamp difference. Two `i64` stamps can span more than
+/// `i64::MAX` nanoseconds, so a saturating `Duration` is insufficient here.
+fn nanos_between(t: Timestamp, origin: Timestamp) -> i128 {
+    i128::from(t.as_nanos()) - i128::from(origin.as_nanos())
+}
+
+/// Convert only after subtracting integer stamps, preserving short intervals
+/// even when their absolute epochs collapse to the same `f64` value.
+fn seconds_between(t: Timestamp, origin: Timestamp) -> f64 {
+    nanos_between(t, origin) as f64 * 1e-9
 }
 
 /// One body's retained history: its samples, time-sorted and
@@ -768,14 +774,14 @@ impl PoseBuffer {
             },
             // Before the first sample.
             Err(0) => {
-                if first.stamp - t > self.max_extrapolation {
+                if nanos_between(first.stamp, t) > i128::from(self.max_extrapolation.as_nanos()) {
                     return Err(PoseError::Extrapolation);
                 }
                 self.extrapolate(series, body, t, Edge::Before)
             }
             // After the last sample.
             Err(idx) if idx == series.len() => {
-                if t - last.stamp > self.max_extrapolation {
+                if nanos_between(t, last.stamp) > i128::from(self.max_extrapolation.as_nanos()) {
                     return Err(PoseError::Extrapolation);
                 }
                 self.extrapolate(series, body, t, Edge::After)
@@ -788,7 +794,8 @@ impl PoseBuffer {
                 let Some((s0, s1)) = pair(series, i) else {
                     return Err(unreachable_state("bracket index (unreachable)"));
                 };
-                if s1.stamp - s0.stamp > self.max_extrapolation {
+                if nanos_between(s1.stamp, s0.stamp) > i128::from(self.max_extrapolation.as_nanos())
+                {
                     // A dropout wider than the bound splits the buffer.
                     return Err(PoseError::Gap);
                 }
@@ -868,7 +875,7 @@ impl PoseBuffer {
                 continue;
             };
             met = true;
-            if s1.stamp - s0.stamp > self.max_extrapolation {
+            if nanos_between(s1.stamp, s0.stamp) > i128::from(self.max_extrapolation.as_nanos()) {
                 // Not one continuous motion, so not evidence about the
                 // declaration either: a dropout, never a falsification.
                 dropout = true;
@@ -922,10 +929,10 @@ impl PoseBuffer {
         };
         // Elapsed span across the anchor interval (always > 0) and the
         // extrapolation reach dt (> 0), both in seconds.
-        let h = (b.stamp - a.stamp).as_secs_f64().abs();
+        let h = seconds_between(b.stamp, a.stamp).abs();
         let dt = match edge {
-            Edge::After => (t - b.stamp).as_secs_f64(),
-            Edge::Before => (b.stamp - t).as_secs_f64(),
+            Edge::After => seconds_between(t, b.stamp),
+            Edge::Before => seconds_between(b.stamp, t),
         };
         // The anchor interval must be a continuous track that has not already
         // falsified the declaration σ rests on. Same cause, same reported
@@ -977,10 +984,11 @@ impl PoseBuffer {
         let Some((s0, s1)) = pair(series, i) else {
             return Err(unreachable_state("bracket index (unreachable)"));
         };
-        let h = s1.secs() - s0.secs();
+        let h_ns = nanos_between(s1.stamp, s0.stamp);
+        let h = h_ns as f64 * 1e-9;
         // `h > 0`: exact hits are handled before we ever bracket, and equal
         // stamps are de-duplicated on ingest.
-        let alpha = (t.as_secs_f64() - s0.secs()) / h;
+        let alpha = nanos_between(t, s0.stamp) as f64 / h_ns as f64;
 
         // If the bracket's own samples already contradict the declared
         // envelope, the assumption σ rests on is false here and nothing
@@ -1063,8 +1071,8 @@ impl PoseBuffer {
     /// The second-derivative half of [`envelope_holds`](Self::envelope_holds)
     /// for the consecutive samples `a`, `b`, `c`.
     fn triple_holds(&self, a: &Stored, b: &Stored, c: &Stored) -> bool {
-        let h1 = b.secs() - a.secs();
-        let h2 = c.secs() - b.secs();
+        let h1 = seconds_between(b.stamp, a.stamp);
+        let h2 = seconds_between(c.stamp, b.stamp);
         if h1 <= 0.0 || h2 <= 0.0 {
             return true;
         }
@@ -1072,7 +1080,8 @@ impl PoseBuffer {
         // on the integer stamps, exactly as `at` decides a gap — a float
         // difference of two instants is not exact and would silently skip a
         // triple whose spacing *is* the bridging bound.
-        if b.stamp - a.stamp > self.max_extrapolation || c.stamp - b.stamp > self.max_extrapolation
+        if nanos_between(b.stamp, a.stamp) > i128::from(self.max_extrapolation.as_nanos())
+            || nanos_between(c.stamp, b.stamp) > i128::from(self.max_extrapolation.as_nanos())
         {
             return true;
         }
@@ -1290,7 +1299,7 @@ impl Interval {
     /// The geometry of the interval from sample `s0` to sample `s1`.
     fn between(s0: &Stored, s1: &Stored) -> Self {
         Self {
-            h: (s1.secs() - s0.secs()).abs(),
+            h: seconds_between(s1.stamp, s0.stamp).abs(),
             chord: distance(&s0.translation, &s1.translation),
             angle: rotation_angle(s0, s1),
         }
@@ -1928,9 +1937,9 @@ mod tests {
     }
 
     // From 2^53 ns on, adjacent integer stamps share one `f64` second value.
-    // Such a triple has no usable spacing and is skipped, not divided by zero.
+    // The integer spacing remains usable: the excessive acceleration must fail.
     #[test]
-    fn triple_with_collapsed_float_spacing_is_skipped() {
+    fn triple_with_collapsed_float_spacing_checks_integer_spacing() {
         let base = 1_i64 << 53;
         let at = |nanos: i64, x: f64| Stored {
             stamp: Timestamp::from_nanos(nanos),
@@ -1943,8 +1952,8 @@ mod tests {
             at(base + 1, 1.0e-3),
             at(base + 10_000_000, 2.0e-3),
         ];
-        assert_eq!(series[0].secs(), series[1].secs());
-        assert!(PoseBuffer::new().triple_holds(&series[0], &series[1], &series[2]));
+        assert_eq!(series[0].stamp.as_secs_f64(), series[1].stamp.as_secs_f64());
+        assert!(!PoseBuffer::new().triple_holds(&series[0], &series[1], &series[2]));
     }
 
     #[test]
@@ -2040,8 +2049,8 @@ mod tests {
             max_acceleration: 10.0,
             max_angular_acceleration: 1.0,
         };
-        let h1 = series[1].secs() - series[0].secs();
-        let h2 = series[2].secs() - series[1].secs();
+        let h1 = seconds_between(series[1].stamp, series[0].stamp);
+        let h2 = seconds_between(series[2].stamp, series[1].stamp);
         let ab = Interval {
             h: h1,
             chord: 0.0,

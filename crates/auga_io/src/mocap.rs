@@ -491,4 +491,109 @@ mod tests {
         let err = world_rotation_from_motive([0.0, 0.0, 0.0, 0.0]).unwrap_err();
         assert!(matches!(err, auga_core::Error::InvalidRotation(_)));
     }
+
+    /// `quat_mul` is the general Hamilton product. The change of frame zeroes
+    /// the left factor's `y` and `z`, so only a direct product of two
+    /// quaternions with every component non-zero reaches all sixteen terms.
+    /// Expected values: the textbook product
+    /// `(1 + 2i + 3j + 4k)(5 + 6i + 7j + 8k) = -60 + 12i + 30j + 24k`, worked
+    /// term by term below, and the unit rules `ij = k`, `jk = i`, `ki = j`,
+    /// `ji = -k`.
+    #[test]
+    fn quat_mul_is_the_hamilton_product_for_general_operands() {
+        // w = 1*5 - 2*6 - 3*7 - 4*8 = 5 - 12 - 21 - 32 = -60
+        // x = 1*6 + 2*5 + 3*8 - 4*7 = 6 + 10 + 24 - 28 = 12
+        // y = 1*7 - 2*8 + 3*5 + 4*6 = 7 - 16 + 15 + 24 = 30
+        // z = 1*8 + 2*7 - 3*6 + 4*5 = 8 + 14 - 18 + 20 = 24
+        assert_eq!(
+            quat_mul([1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]),
+            [-60.0, 12.0, 30.0, 24.0]
+        );
+        let i = [0.0, 1.0, 0.0, 0.0];
+        let j = [0.0, 0.0, 1.0, 0.0];
+        let k = [0.0, 0.0, 0.0, 1.0];
+        assert_eq!(quat_mul(i, j), k);
+        assert_eq!(quat_mul(j, k), i);
+        assert_eq!(quat_mul(k, i), j);
+        assert_eq!(quat_mul(j, i), [0.0, 0.0, 0.0, -1.0]);
+    }
+
+    /// A non-identity Motive orientation composes with the change of frame:
+    /// a body axis `v` rotates to `world_point_from_motive(R_motive · v)`,
+    /// where `R_motive · v` is worked by hand for each rotation. The 180°
+    /// case has `w = 0`, the one input where a division by the Motive `w`
+    /// would not be finite.
+    #[test]
+    fn non_identity_orientations_compose_with_the_change_of_frame() {
+        let h = core::f32::consts::FRAC_1_SQRT_2;
+        // (NatNet [x, y, z, w], [R e_x, R e_y, R e_z] in the Motive frame).
+        let cases: [([f32; 4], [[f32; 3]; 3]); 3] = [
+            // +90° about Motive +Y: x -> -z, y -> y, z -> x.
+            (
+                [0.0, h, 0.0, h],
+                [[0.0, 0.0, -1.0], [0.0, 1.0, 0.0], [1.0, 0.0, 0.0]],
+            ),
+            // 180° about Motive +X: x -> x, y -> -y, z -> -z.
+            (
+                [1.0, 0.0, 0.0, 0.0],
+                [[1.0, 0.0, 0.0], [0.0, -1.0, 0.0], [0.0, 0.0, -1.0]],
+            ),
+            // +90° about Motive +Z: x -> y, y -> -x, z -> z.
+            (
+                [0.0, 0.0, h, h],
+                [[0.0, 1.0, 0.0], [-1.0, 0.0, 0.0], [0.0, 0.0, 1.0]],
+            ),
+        ];
+        let axes = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
+        for (q_xyzw, images) in cases {
+            let rotation = world_rotation_from_motive(q_xyzw).expect("unit orientation");
+            for (axis, image) in axes.into_iter().zip(images) {
+                let actual = rotation.rotate_vector(axis);
+                let expected = world_point_from_motive(image);
+                for (a, e) in actual.into_iter().zip(expected) {
+                    assert!(
+                        (a - e).abs() < 1e-6,
+                        "{q_xyzw:?} rotates {axis:?} to {actual:?}, expected {expected:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// The provisional stamp's nanosecond range is `[-2^63, 2^63)`: `-2^63`
+    /// itself is `i64::MIN` and is kept, one `f64` step below it is refused,
+    /// and `2^63` (where `i64::MAX as f64` rounds to) is refused.
+    #[test]
+    fn the_provisional_stamp_keeps_i64_min_and_refuses_two_to_the_63() {
+        let two_63 = 2.0_f64.powi(63);
+        let mut frame = parsed_frame(Vec::new());
+
+        let lowest = -two_63 / 1.0e9;
+        // The fixture provably sits on the boundary: it multiplies back to
+        // exactly -2^63 ns.
+        assert_eq!(lowest * 1.0e9, -two_63);
+        frame.timing.timestamp = lowest;
+        assert_eq!(
+            NatNetDecoder::stamp(&frame).expect("-2^63 ns is i64::MIN"),
+            Timestamp::from_nanos(i64::MIN)
+        );
+
+        // For a negative f64, the next bit pattern up is one step further
+        // from zero.
+        let below = f64::from_bits(lowest.to_bits() + 1);
+        assert!(below * 1.0e9 < -two_63);
+        frame.timing.timestamp = below;
+        assert!(matches!(
+            NatNetDecoder::stamp(&frame),
+            Err(SourceError::Decode(_))
+        ));
+
+        let highest = two_63 / 1.0e9;
+        assert_eq!(highest * 1.0e9, two_63);
+        frame.timing.timestamp = highest;
+        assert!(matches!(
+            NatNetDecoder::stamp(&frame),
+            Err(SourceError::Decode(_))
+        ));
+    }
 }

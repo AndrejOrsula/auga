@@ -4,6 +4,11 @@
 //! Plain sequential Rust throughout — no SIMD
 //! intrinsics, no rayon, no `cubecl-cpu`, no atomics, no wall-clock.
 //!
+//! Incidence is defined by [`crate::weights`] but is
+//! neutral here because the current seam does not provide both a view and
+//! normal at the update site. Curves default to exact identity. The GPU
+//! backend does not apply these CPU-only curves.
+//!
 //! **Masked integration.** [`CpuIntegrator::integrate_masked`] takes a
 //! dynamics mask and applies it **before** the static update — see
 //! "Dynamic exclusion" below.
@@ -232,9 +237,7 @@
 //! loop exists per voxel — elements in buffer index order. No `HashMap`
 //! order, no atomics, no clock reads anywhere.
 //!
-//! The
-//! per-element σ fields and per-ray confidences carried by the evidence
-//! are *not yet* weight inputs — they pass through the seam untouched.
+//! `FreeSpaceRays` confidence and `Normals` evidence are not used by this update path. Curves default to exactly 1.0, preserving existing fusion bytes.
 //!
 //! **Recency `r(age)` — block-granular, never optional.** The age of
 //! an observation is measured against the map state it would modify:
@@ -297,8 +300,9 @@ use auga_core::map::{
 };
 use auga_core::seam::geometry::is_unit_normal;
 use auga_core::{
-    Buf, FrameInstance, FrameRef, GeometryEvidence, GeometryObs, Intrinsics, Pose, ProviderId,
-    RaySegment, Sensor, Timestamp, ValidityMask, World,
+    Buf, Covariance3, FrameInstance, FrameRef, FrameTransformUncertainty, GeometryEvidence,
+    GeometryObs, Intrinsics, OrientedPointUncertainty, Pose, ProviderId, RaySegment, Sensor,
+    Timestamp, ValidityMask, World,
 };
 
 use crate::alloc::BlockAllocator;
@@ -307,6 +311,7 @@ use crate::response::{
     ResponseError, ResponseParams, apply_factor_q16, attenuate_weight, decay_weight, derive_w_max,
     recency_q16,
 };
+use crate::weights::{LorentzCurve, WeightCurves, product_q16};
 
 /// One normalised band-unit-squared of `m2` in stored `u16` units (Q8.8).
 ///
@@ -492,7 +497,7 @@ pub fn fuse_voxel_response(
 pub struct IntegratorParams {
     /// Weight cap `W_max`, integer weight units, `≥ 1`.
     pub w_max: u16,
-    /// The provider weight `w_provider`, integer weight units, `≥ 1`.
+    /// The provider base weight `w_provider`, integer weight units, `≥ 1`.
     pub w_provider: u16,
 }
 
@@ -521,6 +526,8 @@ pub struct IntegrateStats {
     /// (inside the horizon but fully faded) — skipped and counted, never
     /// silent.
     pub faded_out_blocks: usize,
+    /// Voxels skipped because their update weight rounded to zero.
+    pub faded_out_voxels: u64,
     /// Counted once per element in the mark pass — a refused element marks
     /// no block and reaches no voxel.
     ///
@@ -608,6 +615,7 @@ pub enum IntegrateError {
 pub struct CpuIntegrator {
     params: IntegratorParams,
     response: ResponseParams,
+    weight_curves: WeightCurves,
     alloc: BlockAllocator,
     /// Reused sorted-unique snapshot of the current observation's marked
     /// blocks — the update pass traverses exactly this, in order.
@@ -658,6 +666,7 @@ impl CpuIntegrator {
         Ok(Self {
             params,
             response,
+            weight_curves: WeightCurves::NEUTRAL,
             alloc: BlockAllocator::new(),
             candidates: Vec::new(),
         })
@@ -693,6 +702,14 @@ impl CpuIntegrator {
     #[must_use]
     pub const fn response(&self) -> &ResponseParams {
         &self.response
+    }
+
+    /// Neutral defaults preserve the existing
+    /// integration result exactly.
+    #[must_use]
+    pub fn with_weight_curves(mut self, curves: WeightCurves) -> Self {
+        self.weight_curves = curves;
+        self
     }
 
     /// The two-phase allocator, exposing the cumulative bounds/unmappable
@@ -742,11 +759,7 @@ impl CpuIntegrator {
     /// [`integrate`](Self::integrate) — which is defined as exactly that
     /// call.
     ///
-    /// The mask is taken as a `HullMask` rather than the frozen
-    /// [`DynamicsMask`](auga_core::DynamicsMask) because the frozen currency
-    /// carries volumes only: it has no attenuation strength, so consuming it
-    /// here would mean *assuming* a suppression the policy states elsewhere.
-    /// A second policy family must implement the same seam.
+    /// This path continues to accept the dynamics hull policy's `HullMask`.
     ///
     /// # Errors
     ///
@@ -769,16 +782,26 @@ impl CpuIntegrator {
                 depth,
                 intrinsics,
                 view,
-                ..
-            } => self.integrate_depth(map, obs, depth, intrinsics, view, bit, mask, &mut stats)?,
+                uncertainty,
+            } => self.integrate_depth(
+                map,
+                obs,
+                depth,
+                intrinsics,
+                view,
+                uncertainty,
+                bit,
+                mask,
+                &mut stats,
+            )?,
             GeometryEvidence::OrientedSurfacePoints {
                 xyz,
                 normals,
                 frame,
-                ..
+                uncertainty,
             } => {
                 require_world_frame(frame)?;
-                self.integrate_points(map, obs, xyz, normals, bit, mask, &mut stats)?;
+                self.integrate_points(map, obs, xyz, normals, uncertainty, bit, mask, &mut stats)?;
             }
             GeometryEvidence::Normals { .. } => {
                 return Err(IntegrateError::UnsupportedEvidence {
@@ -854,6 +877,7 @@ impl CpuIntegrator {
         depth: &Buf<f32>,
         intrinsics: &Intrinsics,
         view: &Pose<Sensor, World>,
+        uncertainty: &auga_core::DepthUncertainty,
         bit: u8,
         mask: &HullMask,
         stats: &mut IntegrateStats,
@@ -868,6 +892,12 @@ impl CpuIntegrator {
         if obs.validity.len() != depth.len() {
             return Err(IntegrateError::MalformedEvidence {
                 what: "validity length != depth buffer length",
+            });
+        }
+        let geometry_active = !matches!(self.weight_curves.geometry, LorentzCurve::Neutral);
+        if geometry_active && uncertainty.range_std_dev.len() != depth.len() {
+            return Err(IntegrateError::MalformedEvidence {
+                what: "range uncertainty length != depth buffer length",
             });
         }
         let trunc = f64::from(map.truncation_distance());
@@ -939,6 +969,13 @@ impl CpuIntegrator {
         let world_to_sensor = view.inverse();
         let voxel_size = map.voxel_size();
         let w_max = self.params.w_max;
+        let pose_factor = if self.weight_curves.is_neutral() {
+            1.0
+        } else {
+            self.weight_curves
+                .pose
+                .factor(frame_pose_sigma(&uncertainty.view))
+        };
         let carve = self.response.carve;
         for &id in &self.candidates {
             let Some(w) = self.gated_weight(map, id, obs.stamp, stats) else {
@@ -973,6 +1010,34 @@ impl CpuIntegrator {
                 let Some(d_pix) = valid_depth(pixels, &obs.validity, idx) else {
                     continue; // invalid pixel: untouched (counted at mark)
                 };
+                let w = if self.weight_curves.is_neutral() {
+                    w
+                } else {
+                    let geometry_factor = if geometry_active {
+                        let Some(range_sigma) = uncertainty.range_std_dev.as_slice().get(idx)
+                        else {
+                            return Err(IntegrateError::MalformedEvidence {
+                                what: "range uncertainty missing a depth pixel",
+                            });
+                        };
+                        self.weight_curves
+                            .geometry
+                            .factor(f64::from(range_sigma.get()))
+                    } else {
+                        1.0
+                    };
+                    let ray_range = pixel_range(intrinsics, u_px, v_px, d_pix);
+                    let factor = product_q16(&[
+                        pose_factor,
+                        geometry_factor,
+                        self.weight_curves.range.factor(ray_range),
+                    ]);
+                    apply_factor_q16(w, factor)
+                };
+                if w == 0 {
+                    stats.faded_out_voxels = stats.faded_out_voxels.saturating_add(1);
+                    continue;
+                }
                 // The same element test the mark pass applied — one shared
                 // function, so acceptance cannot diverge (counted at mark).
                 if gating
@@ -1014,6 +1079,7 @@ impl CpuIntegrator {
         obs: &GeometryObs,
         xyz: &Buf<[f32; 3]>,
         normals: &Buf<[f32; 3]>,
+        uncertainty: &OrientedPointUncertainty,
         bit: u8,
         mask: &HullMask,
         stats: &mut IntegrateStats,
@@ -1026,6 +1092,12 @@ impl CpuIntegrator {
         if obs.validity.len() != xyz.len() {
             return Err(IntegrateError::MalformedEvidence {
                 what: "validity length != point count",
+            });
+        }
+        let geometry_active = !matches!(self.weight_curves.geometry, LorentzCurve::Neutral);
+        if geometry_active && uncertainty.position_covariance.len() != xyz.len() {
+            return Err(IntegrateError::MalformedEvidence {
+                what: "position uncertainty length != point count",
             });
         }
         let trunc = f64::from(map.truncation_distance());
@@ -1065,6 +1137,13 @@ impl CpuIntegrator {
         // order a GPU voxel thread reproduces).
         let voxel_size = map.voxel_size();
         let w_max = self.params.w_max;
+        let pose_factor = if self.weight_curves.is_neutral() {
+            1.0
+        } else {
+            self.weight_curves
+                .pose
+                .factor(frame_pose_sigma(&uncertainty.frame))
+        };
         for &id in &self.candidates {
             let Some(w) = self.gated_weight(map, id, obs.stamp, stats) else {
                 continue; // rejected stale or fully faded — counted
@@ -1086,6 +1165,30 @@ impl CpuIntegrator {
                     let (Some(p), Some(n)) = (finite3(points[i]), finite3(norms[i])) else {
                         continue;
                     };
+                    let w = if self.weight_curves.is_neutral() {
+                        w
+                    } else {
+                        let geometry_factor = if geometry_active {
+                            let Some(covariance) =
+                                uncertainty.position_covariance.as_slice().get(i)
+                            else {
+                                return Err(IntegrateError::MalformedEvidence {
+                                    what: "position uncertainty missing a point",
+                                });
+                            };
+                            self.weight_curves
+                                .geometry
+                                .factor(normal_projected_sigma(covariance, n))
+                        } else {
+                            1.0
+                        };
+                        let factor = product_q16(&[pose_factor, geometry_factor]);
+                        apply_factor_q16(w, factor)
+                    };
+                    if w == 0 {
+                        stats.faded_out_voxels = stats.faded_out_voxels.saturating_add(1);
+                        continue;
+                    }
                     // The mark pass's element test, shared (counted there).
                     if gating && !element_admitted(mask, points[i], obs.stamp) {
                         continue;
@@ -1447,6 +1550,48 @@ fn depth_hit_world(
     let p = view.transform_point([x, y, depth]);
     #[allow(clippy::cast_possible_truncation)] // the gate is an f32 containment test
     [p[0] as f32, p[1] as f32, p[2] as f32]
+}
+
+/// Euclidean sensor-origin-to-measured-pixel range using the pixel-centre
+/// ray, matching the location convention used by `depth_hit_world`.
+/// Squares and one `sqrt` (correctly rounded) rather than `hypot`, whose
+/// result depends on the platform's libm.
+fn pixel_range(intrinsics: &Intrinsics, u: usize, v: usize, depth: f64) -> f64 {
+    #[allow(clippy::cast_precision_loss)] // valid pixel indices fit practical image sizes
+    let (uf, vf) = (u as f64 + 0.5, v as f64 + 0.5);
+    let x = (uf - intrinsics.cx()) / intrinsics.fx() * depth;
+    let y = (vf - intrinsics.cy()) / intrinsics.fy() * depth;
+    (x * x + y * y + depth * depth).sqrt()
+}
+
+/// Largest translational standard deviation from pose plus calibration
+/// covariance; Covariance6 stores translation first, row-major.
+fn frame_pose_sigma(uncertainty: &FrameTransformUncertainty) -> f64 {
+    let pose = uncertainty.pose_covariance.as_row_major();
+    let calibration = uncertainty.calibration_covariance.as_row_major();
+    [0, 7, 14]
+        .into_iter()
+        .map(|index| pose[index] + calibration[index])
+        .fold(0.0_f64, f64::max)
+        .sqrt()
+}
+
+/// Standard deviation along a unit surface normal: `sqrt(nᵀΣn)`.
+/// An invalid quadratic form returns NaN, which the conservative curve
+/// maps to zero.
+fn normal_projected_sigma(covariance: &Covariance3, normal: [f64; 3]) -> f64 {
+    let matrix = covariance.as_row_major();
+    let mut variance = 0.0;
+    for row in 0..3 {
+        for col in 0..3 {
+            variance += normal[row] * matrix[row * 3 + col] * normal[col];
+        }
+    }
+    if variance.is_finite() && variance >= 0.0 {
+        variance.sqrt()
+    } else {
+        f64::NAN
+    }
 }
 
 /// Whether `mask` can change any outcome at all: it holds at least one

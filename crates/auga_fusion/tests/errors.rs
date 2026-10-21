@@ -5,9 +5,9 @@
 //! `Display` impls these enums carried before the migration,
 //! not captured from the code under test, and this table
 //! passed against those manual impls before they were removed. The strings
-//! are a public contract in practice: `rgbd.rs` forwards
-//! `RgbdCalibrationError`'s text into `ProviderError::Failed`, and callers
-//! print these errors verbatim.
+//! are a public contract in practice: callers print these errors verbatim.
+//! `RgbdCalibrationError` reaches them directly from `RgbdCalibration::new`;
+//! `rgbd.rs` does not format it into `ProviderError::Failed`.
 //!
 //! `RegionError` is `pub(super)` and is checked by a unit test in
 //! `src/change/regions.rs`. `GpuError` compiles only with the `gpu`

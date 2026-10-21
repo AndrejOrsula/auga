@@ -213,6 +213,10 @@ mod tests {
                 HullError::Pose(PoseError::UnknownBody(BodyId::new(3))),
                 UncoveredReason::UnknownBody,
             ),
+            (
+                HullError::Pose(PoseError::EvictedHistory),
+                UncoveredReason::EvictedHistory,
+            ),
             (HullError::Bounds(unrepresentable), UncoveredReason::Bounds),
             (
                 HullError::Pose(PoseError::BodyMismatch),
@@ -322,9 +326,10 @@ mod tests {
 /// assert_eq!(mask.attenuate(64, inside, Timestamp::from_nanos(5_000_000)), 0);
 /// assert_eq!(mask.attenuate(64, inside, Timestamp::from_nanos(20_000_000)), 64);
 ///
-/// // The frozen seam sees the volumes and nothing else.
+/// // The frozen seam sees the volumes and the per-mask factor, nothing else.
 /// let seam = DynamicsPolicy::mask(&mut policy, &DynCtx::new(Timestamp::from_nanos(10_000_000)));
 /// assert_eq!(seam.exclusions().len(), 1); // first call: one instant, one sub-step
+/// assert_eq!(seam.occupied_weight_q16(), HullPolicyParams::SUPPRESS);
 /// # Ok(())
 /// # }
 /// ```

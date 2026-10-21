@@ -50,6 +50,6 @@ pub mod holdout;
 pub mod synthetic;
 
 pub use holdout::{
-    EvaluationManifest, EvaluationOutcome, LeakedPoint, ManifestError, ManifestIdentity,
-    MapContributionLineage, SessionRole, SessionRoleEntry, evaluate_holdout,
+    BoundDemView, BoundViewError, EvaluationManifest, EvaluationOutcome, LeakedPoint,
+    ManifestError, ManifestIdentity, SessionRole, SessionRoleEntry, evaluate_holdout,
 };

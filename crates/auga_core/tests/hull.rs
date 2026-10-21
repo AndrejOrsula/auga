@@ -2671,9 +2671,10 @@ fn the_derived_numbers_quoted_in_this_file_are_what_f64_computes() {
     let (arm, dome) = (&placed.parts()[0], &placed.parts()[1]);
     let computed = dome.inflation() - arm.inflation();
     // `k·σ_r·Δreach` as the comment writes it: one product of the reach
-    // *difference*, not the difference of two products. Over the reals those are
-    // the same number and in `f64` they are not, which is the whole point of the
-    // sentence being pinned — so the pin has to compute the one it names.
+    // *difference*. The shortfall the code computes is the difference of the two
+    // rounded *inflations*; over the reals those are the same number and in `f64`
+    // they are not, which is the whole point of the sentence being pinned — so the
+    // pin has to compute the one it names.
     let product = policy.k_sigma() * sigma_r * (dome.reach() - arm.reach());
     assert_ne!(
         computed.to_bits(),
@@ -2681,14 +2682,14 @@ fn the_derived_numbers_quoted_in_this_file_are_what_f64_computes() {
         "the computed shortfall and `k·σ_r·Δreach` must differ, or the comment \
          claiming they are not the same number is wrong"
     );
-    // And the two forms must not be conflated: a product of a difference is not
-    // the difference of two products in `f64`, which is why this test computes the
-    // one the comment names. Asserting it here means a later edit cannot quietly
-    // swap them.
-    assert_ne!(
+    // Integer timestamp deltas give α = 5,000,000 / 10,000,000 = 1/2
+    // exactly here. With that σ_r, the product of the reach difference and
+    // the difference of the two reach terms happen to be bitwise equal.
+    // The rounded full-inflation difference above remains a distinct value.
+    assert_eq!(
         product.to_bits(),
         (term(dome.reach()) - term(arm.reach())).to_bits(),
-        "`k·σ_r·Δreach` and the difference of the two terms must stay distinct"
+        "`k·σ_r·Δreach` and the difference of the two terms coincide at α = 1/2"
     );
     // The magnitude that tells the two readings of "the two" apart: the
     // inflations themselves, against the two ways of writing their difference.
@@ -2699,6 +2700,10 @@ fn the_derived_numbers_quoted_in_this_file_are_what_f64_computes() {
          `f64` says {inflations_apart:e}"
     );
     let apart = (computed - product).abs() / ulp;
+    println!(
+        "shortfall versus product: {apart} ulp; product bits {}",
+        product.to_bits()
+    );
     assert!(
         (0.2..0.3).contains(&apart),
         "the comment says about a quarter of an ulp apart; `f64` says {apart}"

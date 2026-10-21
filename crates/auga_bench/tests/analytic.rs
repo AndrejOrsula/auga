@@ -711,3 +711,25 @@ fn swept_exclusion_bounds_the_arc_exactly() {
         "reversed interval rejected"
     );
 }
+
+#[test]
+fn provider_manifest_declares_sigma_model() {
+    let provider = AnalyticDepthProvider::new(
+        ProviderId::new(9),
+        SourceId::new(3),
+        sphere_on_plane(),
+        SigmaModel::truth().unwrap(),
+        20.0,
+    );
+    let manifest = provider.manifest();
+    assert_eq!(manifest.name, "analytic-depth (closed-form bench truth)");
+    assert_eq!(manifest.licence, None);
+    assert_eq!(manifest.evidence(), &[auga_core::EvidenceKind::DepthMap]);
+    assert_eq!(
+        manifest.uncertainty(),
+        &auga_core::UncertaintyDeclaration::EstimatedModel {
+            model_id: "auga_bench.analytic.sigma_model".into(),
+            version: "1".into(),
+        }
+    );
+}

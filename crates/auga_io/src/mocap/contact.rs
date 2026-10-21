@@ -475,6 +475,16 @@ mod tests {
     }
 
     #[test]
+    fn a_contact_set_returns_its_samples_in_order() {
+        let first = contact([0.0, 0.0, 0.0], [0.0, 0.0, 1.0]);
+        let second = contact([0.1, 0.2, 0.3], [1.0, 0.0, 0.0]);
+        let set = contact_set(vec![first, second]);
+        assert_eq!(set.samples(), [first, second]);
+        assert_eq!(set.samples()[1].position(), [0.1, 0.2, 0.3]);
+        assert_eq!(set.samples()[1].normal(), [1.0, 0.0, 0.0]);
+    }
+
+    #[test]
     fn a_non_unit_normal_is_refused_not_renormalised() {
         let err = ContactSample::new(
             [0.0, 0.0, 0.0],

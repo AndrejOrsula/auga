@@ -89,6 +89,15 @@ pub enum MapError {
     /// run time; this is a pool that was never built.
     #[error("block storage unavailable: {0}")]
     SlabPool(#[from] SlabPoolError),
+    /// [`Map::new`] could not reserve the block hash table for the requested
+    /// block capacity. Reported only after the slab pool was built: a
+    /// capacity outside the `u32` handle space or a failed pool reservation
+    /// is [`MapError::SlabPool`] instead.
+    #[error("block hash storage unavailable: capacity {capacity}")]
+    HashReservationFailed {
+        /// The requested block capacity.
+        capacity: usize,
+    },
 }
 
 /// Validated construction parameters for a [`Map`].
@@ -160,12 +169,20 @@ impl Map {
     ///
     /// # Errors
     ///
-    /// [`MapError::InvalidParams`] when `voxel_size` or
-    /// `truncation_voxels` is not finite and positive, or when their
-    /// derived metre distance is not finite and positive;
-    /// [`MapError::SlabPool`] when `block_capacity` exceeds the handle
-    /// space (`u32`) or its block storage cannot be reserved
-    /// ([`SlabPoolError`]).
+    /// Checked in this order; the first failure is returned:
+    ///
+    /// 1. [`MapError::InvalidParams`] when `voxel_size` or
+    ///    `truncation_voxels` is not finite and positive, or when their
+    ///    derived metre distance is not finite and positive.
+    /// 2. [`MapError::SlabPool`] when the block slab pool cannot be built:
+    ///    [`SlabPoolError::CapacityExceedsHandleSpace`] when
+    ///    `block_capacity` exceeds the `u32` handle space (checked before
+    ///    anything is allocated), [`SlabPoolError::AllocationFailed`] when
+    ///    its block storage cannot be reserved.
+    /// 3. [`MapError::HashReservationFailed`] when the block hash table
+    ///    cannot reserve `block_capacity` entries. The table is reserved only
+    ///    after the pool was built, so this error never replaces a pool
+    ///    error; the built pool is released and no partial map is kept.
     pub fn new(params: MapParams) -> Result<Self, MapError> {
         if !(params.voxel_size.is_finite() && params.voxel_size > 0.0) {
             return Err(MapError::InvalidParams {
@@ -184,8 +201,9 @@ impl Map {
             });
         }
         let pool = SlabPool::new(params.block_capacity)?;
+        let blocks = block_hash_for_capacity(params.block_capacity)?;
         Ok(Self {
-            blocks: BlockHash::with_capacity(params.block_capacity),
+            blocks,
             pool,
             bounds: params.bounds,
             voxel_size: params.voxel_size,
@@ -377,6 +395,10 @@ impl Map {
     }
 }
 
+fn block_hash_for_capacity(capacity: usize) -> Result<BlockHash<BlockEntry>, MapError> {
+    BlockHash::with_capacity(capacity).map_err(|_| MapError::HashReservationFailed { capacity })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -527,5 +549,22 @@ mod tests {
         }
         let failed = SlabPoolError::AllocationFailed { capacity: 3 };
         assert_eq!(MapError::from(failed), MapError::SlabPool(failed));
+    }
+
+    /// `usize::MAX` entries overflow the table's bucket-count computation,
+    /// so the reservation fails with `CapacityOverflow` before any
+    /// allocation is attempted — deterministic on every host. (A capacity
+    /// `Map::new` passes to the table, at most `u32::MAX`, would make a real
+    /// reservation of about 490 GB whose outcome depends on the host's
+    /// memory and overcommit policy, and `Map::new` reserves the slab pool
+    /// first, so `Map::new` itself is not driven to this error here.)
+    #[test]
+    fn map_hash_reservation_failure_is_reported() {
+        assert!(matches!(
+            block_hash_for_capacity(usize::MAX),
+            Err(MapError::HashReservationFailed {
+                capacity: usize::MAX
+            })
+        ));
     }
 }

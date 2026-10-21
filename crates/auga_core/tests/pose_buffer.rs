@@ -63,6 +63,104 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
     ((a[0] - b[0]).powi(2) + (a[1] - b[1]).powi(2) + (a[2] - b[2]).powi(2)).sqrt()
 }
 
+#[test]
+fn large_epoch_interpolation_keeps_two_nanosecond_spacing() {
+    let base = 9_000_000_000_000_000_000_i64;
+    let mut buf = PoseBuffer::new().with_motion_envelope(
+        PositiveFinite::new(1e9).unwrap(),
+        PositiveFinite::new(20.0).unwrap(),
+        PositiveFinite::new(20.0).unwrap(),
+        PositiveFinite::new(20.0).unwrap(),
+    );
+    for (offset, x) in [(0, 0.0), (2, 2.0)] {
+        buf.ingest(sample(
+            Timestamp::from_nanos(base + offset),
+            [x, 0.0, 0.0],
+            Rotation::identity(),
+        ))
+        .unwrap();
+    }
+    let answer = buf
+        .at(body(), Timestamp::from_nanos(base + 1))
+        .expect("1 ns midpoint");
+    assert_eq!(answer.pose.translation(), [1.0, 0.0, 0.0]);
+    assert_eq!(
+        buf.assess_interval(
+            body(),
+            Timestamp::from_nanos(base),
+            Timestamp::from_nanos(base + 2)
+        )
+        .unwrap(),
+        IntervalAssessment::Assessed
+    );
+    for (offset, x) in [(-1, -1.0), (3, 3.0)] {
+        let answer = buf
+            .at(body(), Timestamp::from_nanos(base + offset))
+            .expect("1 ns extrapolation");
+        assert!(dist(answer.pose.translation(), [x, 0.0, 0.0]) < 4.0 * f64::EPSILON);
+    }
+}
+
+#[test]
+fn timestamp_spans_beyond_i64_are_not_saturated_for_gap_or_reach_checks() {
+    let unlimited = || {
+        PoseBuffer::new()
+            .with_retention(Duration::from_nanos(i64::MAX), NonZeroUsize::MAX)
+            .with_max_extrapolation(Duration::from_nanos(i64::MAX))
+    };
+    let mut span = unlimited();
+    for nanos in [i64::MIN, i64::MAX] {
+        span.ingest(sample(
+            Timestamp::from_nanos(nanos),
+            [0.0; 3],
+            Rotation::identity(),
+        ))
+        .unwrap();
+    }
+    let mut before = unlimited();
+    let mut after = unlimited();
+    for nanos in [i64::MAX - 1, i64::MAX] {
+        before
+            .ingest(sample(
+                Timestamp::from_nanos(nanos),
+                [0.0; 3],
+                Rotation::identity(),
+            ))
+            .unwrap();
+    }
+    for nanos in [i64::MIN, i64::MIN + 1] {
+        after
+            .ingest(sample(
+                Timestamp::from_nanos(nanos),
+                [0.0; 3],
+                Rotation::identity(),
+            ))
+            .unwrap();
+    }
+    assert_eq!(
+        (
+            span.at(body(), Timestamp::from_nanos(0)).map(|_| ()),
+            span.assess_interval(
+                body(),
+                Timestamp::from_nanos(i64::MIN),
+                Timestamp::from_nanos(i64::MAX)
+            ),
+            before
+                .at(body(), Timestamp::from_nanos(i64::MIN))
+                .map(|_| ()),
+            after
+                .at(body(), Timestamp::from_nanos(i64::MAX))
+                .map(|_| ()),
+        ),
+        (
+            Err(PoseError::Gap),
+            Ok(IntervalAssessment::Gap(GapReason::Dropout)),
+            Err(PoseError::Extrapolation),
+            Err(PoseError::Extrapolation),
+        )
+    );
+}
+
 // --- Interpolation recovers a closed-form path ---
 
 #[test]

@@ -8,9 +8,10 @@
 //! confidence; valid pixels use the stereo model `z²·δ/(f·b)`.
 
 use auga_core::{
-    Buf, Demand, DepthBuf, DepthUncertainty, FrameInstance, GeometryEvidence, GeometryObs,
-    GeometryProvider, Intrinsics, Payload, PositiveFinite, ProviderBatch, ProviderError,
-    ProviderId, ProviderManifest, ResolvedView, SourceId, ValidityMask,
+    Buf, Demand, DepthBuf, DepthUncertainty, EvidenceKind, FrameInstance, GeometryEvidence,
+    GeometryObs, GeometryProvider, Intrinsics, Payload, PositiveFinite, ProviderBatch,
+    ProviderError, ProviderId, ProviderManifest, ResolvedView, SourceId, UncertaintyDeclaration,
+    ValidityMask,
 };
 
 /// Calibrated stereo constants for one model-neutral source.
@@ -71,6 +72,10 @@ impl RgbdCalibration {
 }
 
 /// Converts one configured source's calibrated axial metric-depth frames.
+///
+/// Declares uncertainty model `auga_fusion.rgbd.stereo_depth`, version `1`:
+/// valid pixels use calibrated stereo σ `z²·δ/(f·b)`, invalid pixels carry
+/// the `f32::MAX` sentinel, and resolved frame uncertainty passes through.
 #[derive(Debug, Clone)]
 pub struct RgbdProvider {
     id: ProviderId,
@@ -266,7 +271,17 @@ impl GeometryProvider for RgbdProvider {
     }
 
     fn manifest(&self) -> ProviderManifest {
-        ProviderManifest::new("rgbd", None)
+        ProviderManifest::new(
+            "rgbd",
+            None,
+            vec![EvidenceKind::DepthMap],
+            UncertaintyDeclaration::EstimatedModel {
+                model_id: "auga_fusion.rgbd.stereo_depth".into(),
+                version: "1".into(),
+            },
+        )
+        // Infallible: one evidence kind and non-blank model/version literals.
+        .expect("static provider manifest satisfies validation")
     }
 
     fn demand(&self) -> Demand {
@@ -317,5 +332,41 @@ impl GeometryProvider for RgbdProvider {
             ));
         }
         Ok(output)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `split_exponent` refuses everything but positive finite input.
+    #[test]
+    fn split_exponent_refuses_non_positive_and_non_finite() {
+        for x in [
+            0.0,
+            -0.0,
+            -1.0,
+            -f64::from_bits(1),
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+            f64::NAN,
+        ] {
+            assert_eq!(split_exponent(x), None, "x = {x:e}");
+        }
+    }
+
+    /// Hand-derived decompositions `x = m · 2^e`, `m ∈ [1, 2)`: normal
+    /// values, the normal boundary `f64::MIN_POSITIVE = 2⁻¹⁰²²`, and
+    /// subnormals, whose bit pattern is `k · 2⁻¹⁰⁷⁴` (1 → 2⁻¹⁰⁷⁴,
+    /// 3 → 1.5 · 2⁻¹⁰⁷³, 2⁵¹ → 2⁻¹⁰²³).
+    #[test]
+    fn split_exponent_handles_normal_boundary_and_subnormal() {
+        assert_eq!(split_exponent(1.0), Some((1.0, 0)));
+        assert_eq!(split_exponent(3.0), Some((1.5, 1)));
+        assert_eq!(split_exponent(0.375), Some((1.5, -2)));
+        assert_eq!(split_exponent(f64::MIN_POSITIVE), Some((1.0, -1022)));
+        assert_eq!(split_exponent(f64::from_bits(1)), Some((1.0, -1074)));
+        assert_eq!(split_exponent(f64::from_bits(3)), Some((1.5, -1073)));
+        assert_eq!(split_exponent(f64::from_bits(1 << 51)), Some((1.0, -1023)));
     }
 }

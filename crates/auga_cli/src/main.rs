@@ -12,6 +12,7 @@ mod inspect_report;
 mod live;
 mod pivot_artifact;
 mod publish_replay;
+mod unicode;
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, IsTerminal, Write};

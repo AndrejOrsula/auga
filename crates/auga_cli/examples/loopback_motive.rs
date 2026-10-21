@@ -19,7 +19,7 @@
 #![forbid(unsafe_code)]
 
 use std::f64::consts::TAU;
-use std::fs::{self, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::PathBuf;
@@ -170,13 +170,11 @@ fn write_new_config_with(
     let result = write(&mut file, contents);
     drop(file);
     if let Err(write_error) = result {
-        return match fs::remove_file(path) {
-            Ok(()) => Err(format!("cannot write {}: {write_error}", path.display())),
-            Err(cleanup_error) => Err(format!(
-                "cannot write {}: {write_error}; cannot remove partial config: {cleanup_error}",
-                path.display()
-            )),
-        };
+        return Err(format!(
+            "cannot write {}: {write_error}; a partial file may remain at {} and must be removed before retrying",
+            path.display(),
+            path.display()
+        ));
     }
     Ok(())
 }
@@ -275,6 +273,39 @@ fn run(args: &Args) -> Result<(), String> {
 mod tests {
     use super::{checked_max_substeps, write_new_config_with};
     use std::io;
+    use std::path::{Path, PathBuf};
+
+    /// Removes a test's temp file when dropped, so a failed assertion never
+    /// leaves it behind for a later run that reuses the PID.
+    struct RemoveFileOnDrop(PathBuf);
+
+    impl RemoveFileOnDrop {
+        /// Removes any leftover file at `path`, then guards it.
+        fn new(path: &Path) -> Self {
+            if let Err(error) = remove_if_present(path) {
+                panic!("cannot remove leftover {}: {error}", path.display());
+            }
+            Self(path.to_path_buf())
+        }
+    }
+
+    impl Drop for RemoveFileOnDrop {
+        fn drop(&mut self) {
+            // A second panic while unwinding would abort the test process.
+            if let Err(error) = remove_if_present(&self.0)
+                && !std::thread::panicking()
+            {
+                panic!("cannot remove {}: {error}", self.0.display());
+            }
+        }
+    }
+
+    fn remove_if_present(path: &Path) -> io::Result<()> {
+        match std::fs::remove_file(path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+            _ => Ok(()),
+        }
+    }
 
     #[test]
     fn rejects_duration_that_exceeds_deployment_schema_max_substeps() {
@@ -285,9 +316,10 @@ mod tests {
     }
 
     #[test]
-    fn removes_partial_config_after_write_failure() {
+    fn reports_partial_config_after_write_failure() {
         let path =
             std::env::temp_dir().join(format!("auga-loopback-config-{}.toml", std::process::id()));
+        let _cleanup = RemoveFileOnDrop::new(&path);
 
         let result = write_new_config_with(&path, b"complete config", |file, contents| {
             use std::io::Write;
@@ -295,7 +327,32 @@ mod tests {
             Err(io::Error::other("simulated write failure"))
         });
 
-        assert!(result.is_err());
-        assert!(!path.exists());
+        assert_eq!(
+            result.unwrap_err(),
+            format!(
+                "cannot write {}: simulated write failure; a partial file may remain at {} and must be removed before retrying",
+                path.display(),
+                path.display()
+            )
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"comp");
+    }
+
+    #[test]
+    fn pre_existing_config_is_left_untouched() {
+        let path = std::env::temp_dir().join(format!(
+            "auga-loopback-config-existing-{}.toml",
+            std::process::id()
+        ));
+        let _cleanup = RemoveFileOnDrop::new(&path);
+        std::fs::write(&path, b"existing config").unwrap();
+
+        let result = write_new_config_with(&path, b"replacement config", |file, contents| {
+            use std::io::Write;
+            file.write_all(contents)
+        });
+
+        assert!(result.unwrap_err().contains(&path.display().to_string()));
+        assert_eq!(std::fs::read(&path).unwrap(), b"existing config");
     }
 }

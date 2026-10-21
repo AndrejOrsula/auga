@@ -3820,4 +3820,249 @@ mod tests {
         assert_ne!(base, other_seq);
         assert_ne!(base, with_markers);
     }
+
+    /// A tracking monitor for another source, built as the registry tests
+    /// need: same capabilities and policy as [`tracking`].
+    fn tracking_for(source: u32) -> MocapHealthMonitor {
+        let capabilities = [
+            Capability::OpticalTracking,
+            Capability::Pose,
+            Capability::Markers,
+        ];
+        let d = SourceDescriptor {
+            source: SourceId::new(source),
+            ..descriptor(&capabilities)
+        };
+        MocapHealthMonitor::new(&d, policy()).expect("tracking descriptor")
+    }
+
+    #[test]
+    fn policy_accessors_return_the_declared_values() {
+        let p = policy();
+        assert_eq!(p.residual_spike_m(), 5e-3);
+        assert_eq!(p.degraded_gap_frames(), 2);
+        assert_eq!(p.down_after(), Duration::from_nanos(500_000_000));
+        assert_eq!(p.max_frame_interval(), Duration::from_nanos(25_000_000));
+    }
+
+    #[test]
+    fn marker_health_is_observed_once_any_marker_payload_arrives() {
+        assert!(!MarkerHealth::NONE.observed());
+        let mut m = tracking();
+        assert!(!m.report().markers.observed());
+        // An empty marker frame is still a marker payload.
+        m.observe(&markers(1, 0, Vec::new())).expect("folds");
+        assert!(m.report().markers.observed());
+    }
+
+    /// The digest's capability encoding: one fixed bit per role, written out
+    /// here as the stable table the function's contract promises.
+    #[test]
+    fn capability_bits_gives_each_role_its_own_stable_bit() {
+        let table = [
+            (Capability::OpticalTracking, 0b0_0000_0001_u16),
+            (Capability::Pose, 0b0_0000_0010),
+            (Capability::Markers, 0b0_0000_0100),
+            (Capability::SceneMono, 0b0_0000_1000),
+            (Capability::SceneRgb, 0b0_0001_0000),
+            (Capability::MetricDepth, 0b0_0010_0000),
+            (Capability::ReferenceVideo, 0b0_0100_0000),
+            (Capability::HardwareTimestamps, 0b0_1000_0000),
+            (Capability::Sync, 0b1_0000_0000),
+        ];
+        for (capability, bit) in table {
+            assert_eq!(
+                capability_bits(CapabilitySet::from_slice(&[capability])),
+                bit,
+                "{capability:?}"
+            );
+        }
+        let every: Vec<Capability> = table.iter().map(|(capability, _)| *capability).collect();
+        assert_eq!(capability_bits(CapabilitySet::from_slice(&every)), 0x1FF);
+        assert_eq!(capability_bits(CapabilitySet::EMPTY), 0);
+    }
+
+    /// The body bound counts **distinct new** bodies: a tabled body and a
+    /// body repeated within one payload are not new.
+    #[test]
+    fn the_body_bound_counts_only_distinct_new_bodies() {
+        let mut m = tracking().with_body_limit(2).expect("positive limit");
+        m.observe(&poses(1, 0, vec![sample(1, 0, 0.0)]))
+            .expect("one body fits");
+        m.observe(&poses(
+            2,
+            8_000_000,
+            vec![
+                sample(1, 8_000_000, 0.0),
+                sample(1, 8_000_000, 0.0),
+                sample(2, 8_000_000, 0.0),
+            ],
+        ))
+        .expect("one tabled body named twice and one new body fit a limit of 2");
+        assert_eq!(m.report().bodies.len(), 2);
+
+        let mut single = tracking().with_body_limit(1).expect("positive limit");
+        single
+            .observe(&poses(1, 0, vec![sample(5, 0, 0.0), sample(5, 0, 0.0)]))
+            .expect("one body named twice is one new body");
+        assert_eq!(single.report().bodies.len(), 1);
+    }
+
+    /// The held pose frame advances with every newer poses payload. After a
+    /// foreign payload opens frame 3, a repeat of pose frame 2 is stale: it
+    /// adds no body and rewrites no reading.
+    #[test]
+    fn the_held_pose_frame_advances_so_a_later_repeat_is_stale() {
+        let mut m = tracking();
+        m.observe(&poses(1, 0, vec![sample(ROVER, 0, 1e-3)]))
+            .expect("folds");
+        m.observe(&poses(2, 8_000_000, vec![sample(ROVER, 8_000_000, 2e-3)]))
+            .expect("folds");
+        m.observe(&Observation {
+            source: SourceId::new(1),
+            seq: 3,
+            stamp: Timestamp::from_nanos(16_000_000),
+            payload: Payload::Illumination(auga_core::IlluminationSample::new()),
+        })
+        .expect("folds");
+        m.observe(&poses(
+            2,
+            8_000_000,
+            vec![
+                sample(ROVER, 8_000_000, 9e-3),
+                sample(TOOL, 8_000_000, 1e-3),
+            ],
+        ))
+        .expect("folds");
+
+        let r = m.report();
+        assert_eq!(
+            r.bodies.iter().map(|b| b.body).collect::<Vec<_>>(),
+            vec![BodyId::new(ROVER)],
+            "a stale repeat must not table a new body"
+        );
+        assert_eq!(r.bodies[0].residual, Residual::Reported(2e-3));
+        assert_eq!(r.bodies[0].pose_frames, 2);
+        assert_eq!(r.continuity.duplicate_bodies, 0);
+    }
+
+    /// A poses payload for a closed frame folds nothing but its duplicate
+    /// count: one body named twice among three samples is one duplicate.
+    #[test]
+    fn a_closed_frame_counts_each_repeated_body_once() {
+        let mut m = tracking();
+        m.observe(&poses(1, 0, vec![sample(ROVER, 0, 1e-3)]))
+            .expect("folds");
+        m.observe(&poses(2, 8_000_000, vec![sample(ROVER, 8_000_000, 1e-3)]))
+            .expect("folds");
+        m.observe(&poses(
+            1,
+            0,
+            vec![
+                sample(ROVER, 0, 1e-3),
+                sample(ROVER, 0, 1e-3),
+                sample(TOOL, 0, 1e-3),
+            ],
+        ))
+        .expect("a closed frame folds");
+
+        let r = m.report();
+        assert_eq!(r.continuity.duplicate_bodies, 1);
+        assert_eq!(r.continuity.out_of_order, 1);
+        assert!(r.bodies.iter().all(|b| b.body != BodyId::new(TOOL)));
+    }
+
+    #[test]
+    fn registry_accessors_track_registered_sources() {
+        let mut registry = MocapHealthRegistry::new();
+        assert!(registry.is_empty());
+        assert_eq!(registry.len(), 0);
+        assert!(registry.get(SourceId::new(1)).is_none());
+
+        registry.insert(tracking_for(1));
+        registry.insert(tracking_for(2));
+        assert!(!registry.is_empty());
+        assert_eq!(registry.len(), 2);
+        assert_eq!(
+            registry.get(SourceId::new(2)).expect("registered").source(),
+            SourceId::new(2)
+        );
+        assert!(registry.get(SourceId::new(3)).is_none());
+        assert!(registry.get_mut(SourceId::new(3)).is_none());
+
+        registry
+            .get_mut(SourceId::new(1))
+            .expect("registered")
+            .observe(&poses(1, 0, vec![sample(ROVER, 0, 1e-3)]))
+            .expect("folds");
+        let frames = |registry: &MocapHealthRegistry, source: u32| {
+            registry
+                .get(SourceId::new(source))
+                .expect("registered")
+                .report()
+                .continuity
+                .frames
+        };
+        assert_eq!(frames(&registry, 1), 1);
+        assert_eq!(frames(&registry, 2), 0);
+    }
+
+    #[test]
+    fn registry_routes_replayed_observations_and_ignores_clock_events() {
+        let mut registry = MocapHealthRegistry::new();
+        registry.insert(tracking_for(1));
+        registry
+            .observe_event(&SessionEvent::Observation(poses(
+                1,
+                0,
+                vec![sample(ROVER, 0, 1e-3)],
+            )))
+            .expect("routes to source 1");
+        let report = registry.get(SourceId::new(1)).expect("registered").report();
+        assert_eq!(report.continuity.frames, 1);
+        assert_eq!(report.bodies.len(), 1);
+
+        let before = registry.digest();
+        registry
+            .observe_event(&SessionEvent::Clock {
+                source: SourceId::new(1),
+                model: auga_core::ClockModel {
+                    offset: Duration::from_nanos(17),
+                    drift_ppm: 2.0,
+                    confidence: auga_core::Probability::new(0.75).expect("valid probability"),
+                    updated: Timestamp::from_nanos(123),
+                },
+            })
+            .expect("a clock event is ignored");
+        assert_eq!(registry.digest(), before);
+
+        let mut stray = poses(2, 8_000_000, vec![sample(ROVER, 8_000_000, 1e-3)]);
+        stray.source = SourceId::new(9);
+        assert_eq!(
+            registry.observe_event(&SessionEvent::Observation(stray)),
+            Err(HealthError::UnknownSource { source_id: 9 })
+        );
+    }
+
+    #[test]
+    fn registry_digest_hashes_the_source_count_and_every_report() {
+        // FNV-1a 64 (offset basis 0xcbf29ce484222325, prime 0x100000001b3)
+        // over the empty table: only the source count 0, fed as eight
+        // little-endian zero bytes.
+        let mut empty = 0xcbf2_9ce4_8422_2325_u64;
+        for byte in 0_u64.to_le_bytes() {
+            empty ^= u64::from(byte);
+            empty = empty.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        let mut registry = MocapHealthRegistry::new();
+        assert_eq!(registry.digest(), empty);
+
+        registry.insert(tracking_for(1));
+        let registered = registry.digest();
+        assert_ne!(registered, empty);
+        registry
+            .observe(&poses(1, 0, vec![sample(ROVER, 0, 1e-3)]))
+            .expect("folds");
+        assert_ne!(registry.digest(), registered);
+    }
 }

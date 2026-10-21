@@ -112,8 +112,9 @@ impl<T: Default> SlabPool<T> {
     /// `T::default()`, allocated here and never again. A zero capacity is
     /// valid: the pool is born exhausted.
     ///
-    /// Every backing vector is reserved with `try_reserve_exact` before any
-    /// slot is initialised, so a capacity the allocator cannot serve is a
+    /// The pool has exactly `capacity` logical slots; each backing vector
+    /// reserves at least that many elements with `try_reserve_exact` before
+    /// any slot is initialised. A capacity the allocator cannot serve is a
     /// returned error, never an abort, and no partial pool is kept.
     ///
     /// # Errors
@@ -129,8 +130,8 @@ impl<T: Default> SlabPool<T> {
         generations.try_reserve_exact(capacity).map_err(failed)?;
         let mut free: Vec<u32> = Vec::new();
         free.try_reserve_exact(capacity).map_err(failed)?;
-        // Each vector now holds exactly `capacity` elements of spare room,
-        // so these fills never reallocate.
+        // Each vector now has room for at least `capacity` elements, so
+        // these fills never reallocate.
         slots.resize_with(capacity, T::default);
         live.resize(capacity, false);
         generations.resize(capacity, 0);

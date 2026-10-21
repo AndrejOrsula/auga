@@ -299,7 +299,9 @@ pub enum GeometryEvidence {
 /// - `uncertainty` (inside [`GeometryEvidence`]) and `validity` **never
 ///   default to optimistic values** — none of these types implement
 ///   `Default`, every σ is [`PositiveFinite`], and a provider that cannot
-///   estimate σ declares a conservative prior in its manifest and says so.
+///   estimate σ declares a conservative prior in its manifest through
+///   [`UncertaintyDeclaration::ConservativePrior`]; per-observation
+///   uncertainty stays required.
 #[derive(Debug, Clone)]
 pub struct GeometryObs {
     /// The emitting provider.
@@ -314,37 +316,274 @@ pub struct GeometryObs {
     pub validity: ValidityMask,
 }
 
-/// What a provider is: inputs, licence, σ model, cost.
+/// The closed set of evidence kinds a provider can declare.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum EvidenceKind {
+    /// Dense metric depth.
+    DepthMap,
+    /// Surface positions with free-side orientation.
+    OrientedSurfacePoints,
+    /// Surface orientation without range.
+    Normals,
+    /// Negative evidence of observed-free space.
+    FreeSpaceRays,
+}
+
+impl GeometryEvidence {
+    /// The evidence kind, independent of its payload.
+    #[must_use]
+    pub const fn kind(&self) -> EvidenceKind {
+        match self {
+            Self::DepthMap { .. } => EvidenceKind::DepthMap,
+            Self::OrientedSurfacePoints { .. } => EvidenceKind::OrientedSurfacePoints,
+            Self::Normals { .. } => EvidenceKind::Normals,
+            Self::FreeSpaceRays { .. } => EvidenceKind::FreeSpaceRays,
+        }
+    }
+}
+
+/// Conservative frame-resolution standard deviations, required for every
+/// evidence kind. Each scalar must be finite and strictly positive.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct FramePrior {
+    /// Translation standard deviation, metres.
+    pub translation_std_dev_m: PositiveFinite<f64>,
+    /// Rotation standard deviation, radians.
+    pub rotation_std_dev_rad: PositiveFinite<f64>,
+    /// Acquisition timestamp standard deviation, seconds.
+    pub stamp_std_dev_s: PositiveFinite<f64>,
+}
+
+/// A conservative uncertainty prior in the units of one evidence kind.
+#[derive(Debug, Clone, PartialEq)]
+pub enum KindPrior {
+    /// Depth range uncertainty.
+    DepthMap {
+        /// Range standard deviation, metres.
+        range_std_dev_m: PositiveFinite<f64>,
+    },
+    /// Surface position and free-side orientation uncertainty.
+    OrientedSurfacePoints {
+        /// Position standard deviation, metres.
+        position_std_dev_m: PositiveFinite<f64>,
+        /// Normal standard deviation, radians.
+        normal_std_dev_rad: PositiveFinite<f64>,
+    },
+    /// Surface orientation uncertainty.
+    Normals {
+        /// Angular standard deviation, radians.
+        angular_std_dev_rad: PositiveFinite<f64>,
+    },
+    /// Confidence in negative evidence; zero confidence is permitted.
+    FreeSpaceRays {
+        /// Probability in the closed interval `[0, 1]`.
+        confidence: Probability,
+    },
+}
+
+impl KindPrior {
+    /// The evidence kind whose uncertainty this prior describes.
+    #[must_use]
+    pub const fn kind(&self) -> EvidenceKind {
+        match self {
+            Self::DepthMap { .. } => EvidenceKind::DepthMap,
+            Self::OrientedSurfacePoints { .. } => EvidenceKind::OrientedSurfacePoints,
+            Self::Normals { .. } => EvidenceKind::Normals,
+            Self::FreeSpaceRays { .. } => EvidenceKind::FreeSpaceRays,
+        }
+    }
+}
+
+/// A required frame prior plus a non-empty, unique set of evidence priors.
 ///
-/// **Two of the four are absent**: there is no field for a declared σ
-/// model and none for a cost class.
+/// Construction validates this set; [`ProviderManifest::new`] checks that
+/// it matches the provider's declared evidence kinds exactly.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GeometryUncertaintyPrior {
+    frame: FramePrior,
+    kinds: Vec<KindPrior>,
+}
+
+impl GeometryUncertaintyPrior {
+    /// Refuses empty or duplicate kinds and stores priors sorted by kind.
+    pub fn new(frame: FramePrior, mut kinds: Vec<KindPrior>) -> Result<Self, ManifestError> {
+        if kinds.is_empty() {
+            return Err(ManifestError::EmptyPrior);
+        }
+        kinds.sort_unstable_by_key(KindPrior::kind);
+        for pair in kinds.windows(2) {
+            if let [a, b] = pair
+                && a.kind() == b.kind()
+            {
+                return Err(ManifestError::DuplicatePrior { kind: a.kind() });
+            }
+        }
+        Ok(Self { frame, kinds })
+    }
+
+    /// The required frame-resolution prior.
+    #[must_use]
+    pub const fn frame(&self) -> &FramePrior {
+        &self.frame
+    }
+
+    /// Evidence priors in ascending [`EvidenceKind`] order.
+    #[must_use]
+    pub fn kinds(&self) -> &[KindPrior] {
+        &self.kinds
+    }
+}
+
+/// How a provider obtains its required per-observation uncertainty.
 ///
-/// The gap matters: a provider that cannot estimate its uncertainty should
-/// declare a conservative prior in its manifest and say so, which makes
-/// this type the place that declaration lives —
-/// [`GeometryObs`] repeats it above — and there is nowhere here to put
-/// one. The gap is load-bearing rather than hypothetical: for example,
-/// `auga_bench::analytic::AnalyticDepthProvider` holds a real `SigmaModel`
-/// in a private field and cannot state it through this
-/// type, so a consumer reading a manifest learns nothing about the σ of
-/// the evidence it is about to receive.
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// No default exists. A conservative prior is an explicit declaration;
+/// per-observation uncertainty remains required on every evidence payload.
+#[derive(Debug, Clone, PartialEq)]
+pub enum UncertaintyDeclaration {
+    /// The provider computes per-observation uncertainty with this model.
+    EstimatedModel {
+        /// Stable model identifier; must not be blank.
+        model_id: String,
+        /// Model version; must not be blank.
+        version: String,
+    },
+    /// Explicit conservative priors for exactly the declared evidence kinds.
+    ConservativePrior(GeometryUncertaintyPrior),
+}
+
+/// Invalid provider evidence or uncertainty declaration.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ManifestError {
+    /// No evidence kind was declared.
+    #[error("provider must declare at least one evidence kind")]
+    NoEvidenceKinds,
+    /// The same evidence kind was declared twice.
+    #[error("duplicate evidence kind: {kind:?}")]
+    DuplicateEvidenceKind {
+        /// The repeated kind.
+        kind: EvidenceKind,
+    },
+    /// The uncertainty model identifier is empty or whitespace-only.
+    #[error("uncertainty model id must not be blank")]
+    BlankModelId,
+    /// The uncertainty model version is empty or whitespace-only.
+    #[error("uncertainty model version must not be blank")]
+    BlankModelVersion,
+    /// No evidence prior was supplied.
+    #[error("uncertainty prior must contain at least one evidence kind")]
+    EmptyPrior,
+    /// More than one prior was supplied for a kind.
+    #[error("duplicate uncertainty prior for {kind:?}")]
+    DuplicatePrior {
+        /// The repeated kind.
+        kind: EvidenceKind,
+    },
+    /// A declared evidence kind has no prior.
+    #[error("missing uncertainty prior for declared kind {kind:?}")]
+    MissingPrior {
+        /// The kind lacking a prior.
+        kind: EvidenceKind,
+    },
+    /// A prior describes evidence the provider does not declare.
+    #[error("uncertainty prior for undeclared kind {kind:?}")]
+    UndeclaredPrior {
+        /// The undeclared kind.
+        kind: EvidenceKind,
+    },
+}
+
+/// Provider identity, emitted evidence and uncertainty declaration.
+///
+/// Every manifest declares either an estimated uncertainty model or a
+/// conservative prior matching its evidence kinds. Per-observation
+/// uncertainty remains required by [`GeometryEvidence`].
+///
+/// **Stub:** input requirements and the cost class remain
+/// absent. [`Demand`] currently describes source and cadence requirements.
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ProviderManifest {
     /// Human-readable provider name (a value, never dispatched on).
     pub name: String,
     /// Licence identifier of the underlying model/implementation, if any.
     pub licence: Option<String>,
+    evidence: Vec<EvidenceKind>,
+    uncertainty: UncertaintyDeclaration,
 }
 
+// Preserve the manifest's Eq contract: all nested floating-point values
+// are validated finite by PositiveFinite or Probability, so equality is
+// reflexive (no NaN can enter the declaration).
+impl Eq for ProviderManifest {}
+
 impl ProviderManifest {
-    /// Creates a manifest. **Stub** — see the type docs.
-    #[must_use]
-    pub fn new(name: impl Into<String>, licence: Option<String>) -> Self {
-        Self {
+    /// Validates the evidence set and required uncertainty declaration.
+    ///
+    /// Evidence is non-empty, unique and stored sorted. Model identifiers
+    /// must not be blank. Conservative priors must match the evidence set.
+    pub fn new(
+        name: impl Into<String>,
+        licence: Option<String>,
+        mut evidence: Vec<EvidenceKind>,
+        uncertainty: UncertaintyDeclaration,
+    ) -> Result<Self, ManifestError> {
+        if evidence.is_empty() {
+            return Err(ManifestError::NoEvidenceKinds);
+        }
+        evidence.sort_unstable();
+        for pair in evidence.windows(2) {
+            if let [a, b] = pair
+                && a == b
+            {
+                return Err(ManifestError::DuplicateEvidenceKind { kind: *a });
+            }
+        }
+        match &uncertainty {
+            UncertaintyDeclaration::EstimatedModel { model_id, version } => {
+                if model_id.trim().is_empty() {
+                    return Err(ManifestError::BlankModelId);
+                }
+                if version.trim().is_empty() {
+                    return Err(ManifestError::BlankModelVersion);
+                }
+            }
+            UncertaintyDeclaration::ConservativePrior(prior) => {
+                for kind in &evidence {
+                    if prior
+                        .kinds
+                        .binary_search_by_key(kind, KindPrior::kind)
+                        .is_err()
+                    {
+                        return Err(ManifestError::MissingPrior { kind: *kind });
+                    }
+                }
+                for prior in &prior.kinds {
+                    let kind = prior.kind();
+                    if evidence.binary_search(&kind).is_err() {
+                        return Err(ManifestError::UndeclaredPrior { kind });
+                    }
+                }
+            }
+        }
+        Ok(Self {
             name: name.into(),
             licence,
-        }
+            evidence,
+            uncertainty,
+        })
+    }
+
+    /// Emitted evidence kinds in ascending order, without duplicates.
+    #[must_use]
+    pub fn evidence(&self) -> &[EvidenceKind] {
+        &self.evidence
+    }
+
+    /// The provider's required uncertainty declaration.
+    #[must_use]
+    pub const fn uncertainty(&self) -> &UncertaintyDeclaration {
+        &self.uncertainty
     }
 }
 

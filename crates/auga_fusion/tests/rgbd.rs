@@ -774,3 +774,108 @@ fn cpu_fusion_of_rgbd_plane_produces_expected_dem_heights() {
     assert!(observed > 0, "plane fusion yields observed DEM columns");
     assert!(patch.get(DemColumn::new(0, 0)).is_some());
 }
+
+#[test]
+fn calibration_accessors_return_the_supplied_identity() {
+    let calibration = calibration(0.2, 0.5);
+    assert_eq!(calibration.reference(), "calibration-7");
+    assert_eq!(calibration.provenance(), "measured fixture values");
+    let provider = RgbdProvider::new(ProviderId::new(2), SourceId::new(5), calibration);
+    assert_eq!(provider.calibration().reference(), "calibration-7");
+    assert_eq!(
+        provider.calibration().provenance(),
+        "measured fixture values"
+    );
+}
+
+/// Runs one 1 × 1 depth pixel at `z` through a provider with unit focal
+/// length and the given stereo constants: `σ = z² · noise / (1 · baseline)`.
+fn unit_focal_sigma(z: f32, baseline: f64, noise: f64) -> Result<f32, ProviderError> {
+    let source = SourceId::new(5);
+    let stamp = Timestamp::ORIGIN;
+    let calibration = RgbdCalibration::new(
+        "range-edge".to_owned(),
+        PositiveFinite::new(baseline).expect("positive baseline"),
+        PositiveFinite::new(noise).expect("positive disparity noise"),
+        "independent arithmetic fixture".to_owned(),
+    )
+    .expect("calibration");
+    let one = PositiveFinite::new(1.0).expect("unit focal length");
+    let intr = Intrinsics::new(1, 1, one, one, 0.5, 0.5).expect("intrinsics");
+    let mut provider = RgbdProvider::new(ProviderId::new(2), source, calibration);
+    let result = provider.produce(ProviderBatch::new(
+        vec![observation(
+            source,
+            stamp,
+            Payload::Depth(depth(1, 1, vec![z], &[true])),
+        )],
+        vec![view(source, stamp, Some(intr))],
+    ))?;
+    let GeometryEvidence::DepthMap { uncertainty, .. } = &result[0].evidence else {
+        return Err(ProviderError::Failed(
+            "test fixture: provider emitted no DepthMap".to_owned(),
+        ));
+    };
+    Ok(uncertainty.range_std_dev.as_slice()[0].get())
+}
+
+/// The f32 range check is inclusive at both ends and refuses with its own
+/// message outside them. With z = baseline = fx = 1, σ equals the
+/// disparity noise exactly, so the edges are set by hand: the smallest
+/// positive f32 is 2⁻¹⁴⁹, the largest is `f32::MAX`; 2⁻¹⁵¹ and 2¹²⁸ lie
+/// just outside (2⁻¹⁵¹ would round to f32 zero, 2¹²⁸ to infinity).
+#[test]
+fn sigma_range_check_is_inclusive_and_names_its_refusal() {
+    let smallest = f32::from_bits(1);
+    assert_eq!(
+        unit_focal_sigma(1.0, 1.0, 2.0_f64.powi(-149)).expect("σ = 2⁻¹⁴⁹ is representable"),
+        smallest
+    );
+    assert_eq!(
+        unit_focal_sigma(1.0, 1.0, f64::from(f32::MAX)).expect("σ = f32::MAX is representable"),
+        f32::MAX
+    );
+    let refusal =
+        ProviderError::Failed("computed depth uncertainty is outside f32 range".to_owned());
+    assert_eq!(
+        unit_focal_sigma(1.0, 1.0, 2.0_f64.powi(-151)).expect_err("below f32 range"),
+        refusal
+    );
+    assert_eq!(
+        unit_focal_sigma(1.0, 1.0, 2.0_f64.powi(128)).expect_err("above f32 range"),
+        refusal
+    );
+}
+
+/// A subnormal `f64` baseline is still split exactly: by hand
+/// σ = z² · noise / (fx · baseline) = 1 · 2⁻¹⁰⁰⁰ / (1 · 2⁻¹⁰⁷⁴) = 2⁷⁴,
+/// although the direct `z / baseline = 2¹⁰⁷⁴` overflows `f64`. A
+/// three-ulp subnormal baseline (3 · 2⁻¹⁰⁷⁴) gives 2⁷⁴ / 3.
+#[test]
+fn sigma_is_exact_for_a_subnormal_baseline() {
+    let tiny = f64::from_bits(1);
+    assert_eq!(tiny, 2.0_f64.powi(-1000) * 2.0_f64.powi(-74));
+    let sigma = unit_focal_sigma(1.0, tiny, 2.0_f64.powi(-1000)).expect("σ inside f32 range");
+    assert_eq!(sigma, 2.0_f32.powi(74));
+    let sigma =
+        unit_focal_sigma(1.0, f64::from_bits(3), 2.0_f64.powi(-1000)).expect("σ inside f32 range");
+    #[allow(clippy::cast_possible_truncation)] // the f32 rounding under test
+    let expected = (2.0_f64.powi(74) / 3.0) as f32;
+    assert_eq!(sigma, expected);
+}
+
+#[test]
+fn provider_manifest_declares_stereo_model() {
+    let provider = RgbdProvider::new(ProviderId::new(2), SourceId::new(5), calibration(0.2, 0.5));
+    let manifest = provider.manifest();
+    assert_eq!(manifest.name, "rgbd");
+    assert_eq!(manifest.licence, None);
+    assert_eq!(manifest.evidence(), &[auga_core::EvidenceKind::DepthMap]);
+    assert_eq!(
+        manifest.uncertainty(),
+        &auga_core::UncertaintyDeclaration::EstimatedModel {
+            model_id: "auga_fusion.rgbd.stereo_depth".into(),
+            version: "1".into(),
+        }
+    );
+}
