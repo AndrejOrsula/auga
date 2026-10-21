@@ -46,6 +46,8 @@ fn view(source: SourceId, stamp: Timestamp, intr: Option<Intrinsics>) -> Resolve
         view: auga_core::Pose::<Sensor, World>::identity(source, ()),
         uncertainty: uncertainty(),
         intrinsics: intr,
+        // This in-memory RGB-D fixture models a global-shutter camera.
+        shutter: auga_core::Shutter::Global,
     }
 }
 
@@ -495,6 +497,8 @@ fn copies_the_resolved_sensor_pose() {
         view: moved,
         uncertainty: uncertainty(),
         intrinsics: Some(intrinsics(1, 1)),
+        // This synthetic RGB-D view has a global shutter.
+        shutter: auga_core::Shutter::Global,
     };
     let mut provider = RgbdProvider::new(ProviderId::new(2), source, calibration(0.2, 0.5));
     let result = provider
@@ -585,6 +589,8 @@ fn assert_tilted_plane_round_trip(rotation: Rotation, translation: [f64; 3]) {
                 view: pose,
                 uncertainty: uncertainty(),
                 intrinsics: Some(intr),
+                // The synthetic RGB-D fixture has a global shutter.
+                shutter: auga_core::Shutter::Global,
             }],
         ))
         .expect("plane frame converts");
@@ -729,6 +735,8 @@ fn cpu_fusion_of_rgbd_plane_produces_expected_dem_heights() {
                 view: pose,
                 uncertainty: uncertainty(),
                 intrinsics: Some(intr),
+                // The synthetic RGB-D fixture has a global shutter.
+                shutter: auga_core::Shutter::Global,
             }],
         ))
         .expect("plane depth frame converts");

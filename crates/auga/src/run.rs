@@ -10,9 +10,9 @@ use std::time::Duration as StdDuration;
 use auga_core::config::ConfigHash;
 use auga_core::{
     CalibrationRef, Capability, CapabilitySet, DeviceProvenance, Duration, Payload, PositiveFinite,
-    Recorder, SessionEvent, SourceDescriptor, SourceId,
+    Recorder, SessionEvent, SourceDescriptor, SourceId, Timestamp,
 };
-use auga_io::mocap::health::{HealthPolicy, MocapHealthMonitor};
+use auga_io::mocap::health::{HealthPolicy, MocapHealthMonitor, SourceMocapHealth};
 use auga_io::mocap::transport::DecodedNatNetFrame;
 use auga_io::{
     DeliveryMode, NatNetSession, NatNetTransportConfig, SessionFinishError, SessionHeader,
@@ -77,9 +77,14 @@ pub struct RunProgress {
     /// The effective frame limit of this run (`--max-frames` or
     /// `limits.max_frames`).
     pub max_frames: usize,
+    /// Source health at query time; absent on connection or unrepresentable time.
+    pub health: Option<SourceMocapHealth>,
+    /// Query timestamp, present exactly when `health` is present.
+    pub health_queried_at: Option<Timestamp>,
 }
 
-/// Summary returned after writing a complete `AUGASES` image.
+/// Summary returned after writing a complete `AUGASES` image, including the
+/// source-health report evaluated when receiving stopped.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunSummary {
     /// Frames whose pose observation the recorder accepted; earlier refusals
@@ -106,6 +111,11 @@ pub struct RunSummary {
     /// The resolved body's `World` position (metres, Z-up) in the last
     /// recorded frame; `None` when it was not tracked in that frame.
     pub latest_position: Option<[f64; 3]>,
+    /// Query-time source health evaluated when receiving stopped. Absent when
+    /// the session timeline cannot be represented.
+    pub health: Option<SourceMocapHealth>,
+    /// Query timestamp, present exactly when `health` is present.
+    pub health_queried_at: Option<Timestamp>,
     /// Encoded session bytes.
     pub bytes: usize,
     /// Config hash in the session header.
@@ -133,11 +143,12 @@ pub fn run_session(
     run_session_with_progress(config_path, output_path, frame_limit, |_| {})
 }
 
-/// Executes [`run_session`] and reports connection and periodic count updates
-/// through `progress`. The first call is always the connection report: the
-/// resolved body name and NatNet id, with all counts zero. Later calls are
-/// periodic count updates, about once per second of nominal stream time
-/// (counted in received frames). The callback runs on the receive thread and
+/// Executes [`run_session`] and reports connection and periodic count and
+/// health updates through `progress`. The first call is always the connection
+/// report: the resolved body name and NatNet id, with all counts zero and no
+/// health monitor yet. Later calls are periodic count updates, about once per
+/// second of nominal stream time (counted in received frames), with health
+/// queried at session time. The callback runs on the receive thread and
 /// should stay quick.
 pub fn run_session_with_progress<F>(
     config_path: &Path,
@@ -236,6 +247,8 @@ where
         lost_frames: 0,
         latest_position: None,
         max_frames,
+        health: None,
+        health_queried_at: None,
     });
     // Consume one frame before writing the header. This lets the recorded
     // facade config carry the actual fallback/uncertainty report instead of
@@ -280,12 +293,18 @@ where
         ]),
         nominal_rate_hz: Some(nominal_rate),
         calibration: Some(CalibrationRef::new(config.calibration.reference.clone())),
+        shutter: None,
     };
+    let down_after_ms = duration_millis("health.down_after_ms", config.health.down_after_ms)?;
+    let max_frame_interval_ms = duration_millis(
+        "health.max_frame_interval_ms",
+        config.health.max_frame_interval_ms,
+    )?;
     let policy = HealthPolicy::new(
         config.health.residual_spike_m,
         config.health.degraded_gap_frames,
-        Duration::from_millis(config.health.down_after_ms as i64),
-        Duration::from_millis(config.health.max_frame_interval_ms as i64),
+        Duration::from_millis(down_after_ms),
+        Duration::from_millis(max_frame_interval_ms),
     )
     .map_err(|e| RunError::Health(e.to_string()))?;
     let mut health = MocapHealthMonitor::new(&descriptor, policy)
@@ -301,8 +320,13 @@ where
     }
     let mut next_progress_seconds = 1.0_f64;
     let nominal_rate_hz = config.source.nominal_rate_hz;
-    if (received as f64) / nominal_rate_hz >= next_progress_seconds {
-        progress(&counts.progress(&body_name, body_id, max_frames));
+    if progress_due(received, nominal_rate_hz, next_progress_seconds) {
+        progress(&counts.progress(
+            &body_name,
+            body_id,
+            max_frames,
+            query_health(&session, &health),
+        ));
         next_progress_seconds += 1.0;
     }
     while received < max_frames && stop.is_none() {
@@ -319,11 +343,18 @@ where
         {
             stop = Some(error.to_string());
         }
-        if (received as f64) / nominal_rate_hz >= next_progress_seconds {
-            progress(&counts.progress(&body_name, body_id, max_frames));
+        if progress_due(received, nominal_rate_hz, next_progress_seconds) {
+            progress(&counts.progress(
+                &body_name,
+                body_id,
+                max_frames,
+                query_health(&session, &health),
+            ));
             next_progress_seconds += 1.0;
         }
     }
+    // Evaluate once after receiving stops and before creating the session file.
+    let (final_health, health_queried_at) = query_health(&session, &health);
     let output = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -347,6 +378,8 @@ where
         dropped_body_ids,
         last_server_info_change: session.last_server_info_change().map(str::to_owned),
         latest_position: counts.latest_position,
+        health: final_health,
+        health_queried_at,
         bytes,
         config_hash,
         stop: stop.map_or(RunStop::FrameLimit, RunStop::Early),
@@ -365,7 +398,9 @@ pub fn read_bounded_config(mut input: impl Read) -> Result<String, RunError> {
         .take(MAX_CONFIG_BYTES + 1)
         .read_to_string(&mut contents)
         .map_err(|e| RunError::Config(e.to_string()))?;
-    if contents.len() as u64 > MAX_CONFIG_BYTES {
+    let byte_len = u64::try_from(contents.len())
+        .map_err(|_| RunError::Config("config length exceeds u64".to_owned()))?;
+    if byte_len > MAX_CONFIG_BYTES {
         return Err(RunError::Config(format!(
             "config exceeds the {MAX_CONFIG_BYTES}-byte limit"
         )));
@@ -518,7 +553,13 @@ struct RunCounts {
 }
 
 impl RunCounts {
-    fn progress(&self, body_name: &str, body_id: u32, max_frames: usize) -> RunProgress {
+    fn progress(
+        &self,
+        body_name: &str,
+        body_id: u32,
+        max_frames: usize,
+        health: (Option<SourceMocapHealth>, Option<Timestamp>),
+    ) -> RunProgress {
         RunProgress {
             body_name: body_name.to_owned(),
             body_id,
@@ -528,8 +569,37 @@ impl RunCounts {
             lost_frames: self.lost_frames,
             latest_position: self.latest_position,
             max_frames,
+            health: health.0,
+            health_queried_at: health.1,
         }
     }
+}
+
+fn query_health(
+    session: &NatNetSession,
+    monitor: &MocapHealthMonitor,
+) -> (Option<SourceMocapHealth>, Option<Timestamp>) {
+    match session.session_time() {
+        Ok(now) => (Some(health_at(monitor, now)), Some(now)),
+        Err(_) => (None, None),
+    }
+}
+
+fn health_at(monitor: &MocapHealthMonitor, now: auga_core::Timestamp) -> SourceMocapHealth {
+    monitor.report_at(now)
+}
+
+fn duration_millis(key: &str, millis: u64) -> Result<i64, RunError> {
+    i64::try_from(millis)
+        .map_err(|_| RunError::Config(format!("{key} exceeds the supported duration")))
+}
+
+fn progress_due(received: usize, nominal_rate_hz: f64, next_seconds: f64) -> bool {
+    // The validated limits.max_frames bound is 10,000,000, so this conversion
+    // is exact for every reachable run. Keep the fallback total without a cast.
+    u32::try_from(received).map_or(true, |frames| {
+        f64::from(frames) / nominal_rate_hz >= next_seconds
+    })
 }
 
 /// Records one decoded frame, advancing `counts` only for events the recorder
@@ -593,11 +663,17 @@ mod tests {
 
     use auga_core::config::ConfigHash;
     use auga_core::{
-        ClockModel, Duration, Probability, Recorder, SessionEvent, SourceId, Timestamp,
+        Capability, CapabilitySet, ClockModel, DeviceProvenance, Duration, HealthState,
+        Observation, Payload, Probability, Recorder, SessionEvent, SourceDescriptor, SourceId,
+        Timestamp,
     };
+    use auga_io::mocap::health::{HealthPolicy, MocapHealthMonitor};
     use auga_io::{SessionHeader, SessionRecorder};
 
-    use super::{MAX_CONFIG_BYTES, RunError, open_file_id, read_bounded_config, write_session};
+    use super::{
+        MAX_CONFIG_BYTES, RunCounts, RunError, duration_millis, health_at, open_file_id,
+        progress_due, read_bounded_config, write_session,
+    };
 
     /// A recorder holding `events` clock snapshots. Every call with the same
     /// count builds the same recorder, so two calls finish to the same bytes.
@@ -618,6 +694,67 @@ mod tests {
                 .expect("clock event");
         }
         recorder
+    }
+
+    #[test]
+    fn health_durations_reject_values_outside_timestamp_range() {
+        assert_eq!(
+            duration_millis("health.down_after_ms", i64::MAX as u64).expect("representable"),
+            i64::MAX
+        );
+        let error = duration_millis("health.down_after_ms", u64::MAX)
+            .expect_err("u64 duration must not wrap into a negative policy");
+        assert!(
+            matches!(error, RunError::Config(message) if message.contains("health.down_after_ms"))
+        );
+        let error = duration_millis("health.max_frame_interval_ms", u64::MAX)
+            .expect_err("frame interval must not wrap into a negative policy");
+        assert!(
+            matches!(error, RunError::Config(message) if message.contains("health.max_frame_interval_ms"))
+        );
+        assert!(!progress_due(1, 100.0, 1.0));
+        assert!(progress_due(100, 100.0, 1.0));
+    }
+
+    #[test]
+    fn frame_progress_health_matches_query_time_and_silence_reaches_down() {
+        let source = SourceId::new(1);
+        let descriptor = SourceDescriptor {
+            source,
+            provenance: DeviceProvenance::default(),
+            capabilities: CapabilitySet::from_slice(&[Capability::Markers]),
+            nominal_rate_hz: None,
+            calibration: None,
+            shutter: None,
+        };
+        let policy = HealthPolicy::new(
+            0.1,
+            1,
+            Duration::from_millis(1000),
+            Duration::from_millis(100),
+        )
+        .expect("policy");
+        let mut monitor = MocapHealthMonitor::new(&descriptor, policy).expect("monitor");
+        monitor
+            .observe(&Observation {
+                source,
+                seq: 1,
+                stamp: Timestamp::ORIGIN,
+                payload: Payload::Markers(Vec::new()),
+            })
+            .expect("frame observation");
+        let now = Timestamp::from_nanos(1_000_000_000);
+        let health = health_at(&monitor, now);
+        assert_eq!(health, monitor.report_at(now));
+        let queried_at = Some(now);
+        let progress =
+            RunCounts::default().progress("body", 1, 10, (Some(health.clone()), queried_at));
+        assert_eq!(progress.health, Some(monitor.report_at(now)));
+        assert_eq!(progress.health_queried_at, queried_at);
+        assert_eq!(
+            health.state.map(|state| state.state),
+            Some(HealthState::Down)
+        );
     }
 
     /// Passes the first `budget` bytes to `inner`, then fails every write.

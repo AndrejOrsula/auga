@@ -5,7 +5,7 @@
 
 use auga_core::hull::PlacedHull;
 use auga_core::{
-    Aabb, BodyId, DynamicsMask, ExclusionVolume, PoseError, Timestamp, hull::HullError,
+    Aabb, BodyId, DynamicsMask, ExclusionVolume, GapReason, PoseError, Timestamp, hull::HullError,
 };
 
 use crate::response::{RESP_ONE, apply_factor_q16};
@@ -13,16 +13,12 @@ use crate::response::{RESP_ONE, apply_factor_q16};
 /// One sub-step's exclusion: the frozen [`ExclusionVolume`] currency plus
 /// the provenance a consumer needs to read it honestly.
 ///
-/// There is no other kind — a sub-step the
-/// buffer refuses produces an [`UncoveredWindow`], never a volume — so this
-/// type carries no provenance discriminant to read.
-///
-/// **A tracked exclusion is not the same as a sound one.** The volume
-/// bounds the hull over its `[from, until]` only where the buffer's
-/// declared motion envelope holds across that whole interval, and the pose
-/// seam does not check the declaration on the exact-sample hits these two
-/// boundary queries usually are. See the module docs, "The residual this
-/// bound leaves, sized".
+/// Both boundary placements succeed and the pose buffer answers
+/// `IntervalAssessment::Assessed` for this sub-step. The volume is
+/// their union dilated by the declared-envelope sweep. `Assessed` means
+/// sampled consistency, not proof of continuous motion: the bound remains
+/// conditional on that envelope holding between samples. Every refused
+/// sub-step produces an [`UncoveredWindow`] instead of a volume.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct HullExclusion {
@@ -53,6 +49,9 @@ pub enum UncoveredReason {
     /// wider than `max_extrapolation`, or samples whose own motion
     /// falsifies the declared envelope).
     PoseGap,
+    /// The interval assessment refused this sub-step. This reason takes
+    /// precedence over any boundary-placement failure on the same sub-step.
+    Interval(GapReason),
     /// [`PoseError::Extrapolation`] — beyond `max_extrapolation` of the
     /// nearest sample.
     PoseExtrapolation,
@@ -156,41 +155,12 @@ impl HullRender {
     /// render and dilates by this value covers only the half sub-step
     /// nearest that render's `stamp`, under the same condition.
     ///
-    /// **[`HullMask::uncovered`] being empty does not establish that
-    /// condition, and this policy cannot.** A refused boundary produces no
-    /// render at all, so the claim above is silent wherever `uncovered`
-    /// speaks — but not conversely: the pose seam checks the declaration
-    /// only on a bracket a query *interpolates within* (or extrapolates
-    /// from), never on an exact-sample hit, and sub-step boundaries
-    /// normally land on sample instants. **A sub-step whose two boundaries
-    /// are answered exact samples with a falsified bracket between them
-    /// therefore yields a render union that is not a cover, and nothing
-    /// reports it.** Measured in `tests/dynamics.rs`
-    /// (`a_falsified_bracket_inside_a_substep_emits_an_unreported_volume`):
-    /// three samples 10 ms apart with a 5 m excursion at the middle one,
-    /// one 20 ms sub-step — 2 renders, `uncovered` empty, and the declared
-    /// hull at the buffer's own answered middle sample **3.9498 m** outside
-    /// that union (`total_dilation_m()` = 0.149201 m on both renders).
-    ///
-    /// The emitted [`HullExclusion`] misses that same instant too, but by
-    /// a figure that depends on **which hull** is asked about — the two
-    /// are not one hull measured twice. From the *declared* hull above,
-    /// the emitted volume is missed by **3.9503 m**. The figure usually
-    /// quoted, **3.8793 m**, is the *policy* hull (margin 0.02 m, hull
-    /// error 0.05 m, k = 3) the exclusion is built from; because that hull
-    /// over-approximates the entity, quoting it as *the* miss understates
-    /// the physical geometry by **71 mm**. The module docs size that
-    /// residual and say what closing it would take.
-    ///
-    /// Measured for the refusal half, in the same file: an unknown body
-    /// over `[0, 20] ms` yields **0 renders and 2 uncovered windows** — an
-    /// empty union over a non-empty [`HullMask::window`] — and the first
-    /// two sub-steps of a dropout, `[40, 60] ms`, yield **1 render, 0
-    /// exclusions and 2 uncovered windows**, where that single render is
-    /// not a cover of anything but its own instant's neighbourhood. Read
-    /// [`HullMask::uncovered`] before treating a union of renders as a
-    /// cover of a window — and read the module docs before treating an
-    /// empty `uncovered` as a guarantee.
+    /// Renders remain available for answered boundaries even when the
+    /// interval gate refuses a bound. Over a reported [`HullMask::uncovered`]
+    /// window their union claims no coverage. For example, the 0/10/20 ms
+    /// 5 m excursion fixture has two renders but now reports falsification
+    /// instead of emitting an unreported bound. An empty report establishes
+    /// sampled consistency and successful placement, not continuous motion.
     #[must_use]
     pub fn total_dilation_m(&self) -> f64 {
         self.hull.max_inflation() + self.extra_dilation_m
@@ -284,16 +254,14 @@ impl HullMask {
     /// **reported** coverage loss, in `(hull declaration order, sub-step
     /// order)`. Over these windows this mask attenuates nothing anywhere.
     ///
-    /// **Not every loss is reported here, and an empty result is not a
-    /// guarantee.** Every window a boundary *placement* failed over is;
-    /// what is not is a sub-step whose two boundaries the seam answered
-    /// while the declared motion envelope is falsified strictly between
-    /// them — the volume emitted there is not a bound on the hull, and this
-    /// list stays empty. The module docs size that residual — on an
-    /// ordinary configuration, **3.8793 m** for the *policy* hull the
-    /// volume is built from and **3.9503 m** for the *declared* hull, two
-    /// hulls and not one measured twice — and say what closing it would
-    /// take.
+    /// Every interval-assessment refusal and every boundary-placement or
+    /// bounds failure is reported. The assessment's reason takes precedence
+    /// when placement also fails. An empty report means all sub-steps were
+    /// assessed and placed; sampled consistency is not proof of continuous
+    /// motion. The CPU masked integrator suppresses whole observations stamped
+    /// in these windows; the frozen seam projection and GPU integrator do not.
+    /// This over-excludes all evidence at that instant because a window has no
+    /// spatial region.
     #[must_use]
     pub fn uncovered(&self) -> &[UncoveredWindow] {
         &self.uncovered

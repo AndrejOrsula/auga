@@ -7,8 +7,87 @@
 //! share one mocap path, while an unrelated scene imager takes the generic
 //! image path, without either appearing in a type name.
 
+use crate::Duration;
 use crate::id::SourceId;
 use crate::support::PositiveFinite;
+
+/// Whether a source exposes a global or rolling shutter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Shutter {
+    /// All rows have the same exposure time.
+    Global,
+    /// Rows are exposed sequentially over the declared readout span.
+    Rolling(RollingShutter),
+}
+
+/// A rolling-shutter readout declaration.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct RollingShutter {
+    readout: Duration,
+    direction: RowOrder,
+}
+
+impl RollingShutter {
+    /// Creates a rolling shutter with a strictly positive readout duration.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShutterError::InvalidReadout`] when `readout` is zero or
+    /// negative.
+    pub fn new(readout: Duration, direction: RowOrder) -> Result<Self, ShutterError> {
+        if readout <= Duration::ZERO {
+            return Err(ShutterError::InvalidReadout);
+        }
+        Ok(Self { readout, direction })
+    }
+
+    /// The span from the first row's exposure start to the last row's end.
+    #[must_use]
+    pub const fn readout(self) -> Duration {
+        self.readout
+    }
+
+    /// The order in which image rows are read.
+    #[must_use]
+    pub const fn direction(self) -> RowOrder {
+        self.direction
+    }
+}
+
+/// The direction in which image rows are read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum RowOrder {
+    /// Image row `v = 0` at the top is read first.
+    TopFirst,
+    /// Image row `v = 0` at the top is read last.
+    BottomFirst,
+}
+
+/// An invalid shutter declaration or row-time request.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum ShutterError {
+    /// A rolling shutter must have a positive readout duration.
+    #[error("rolling shutter readout must be positive")]
+    InvalidReadout,
+    /// A view cannot be constructed without a declared shutter.
+    #[error("source shutter is undeclared")]
+    Undeclared,
+    /// Row-time calculation requires a nonzero image height.
+    #[error("image height must be positive")]
+    ZeroHeight,
+    /// The requested row is outside the image.
+    #[error("row {row} is outside image height {height}")]
+    RowOutOfBounds {
+        /// The requested image row.
+        row: u32,
+        /// The image height.
+        height: u32,
+    },
+    /// A row time is outside the timestamp range.
+    #[error("row exposure time is outside the timestamp range")]
+    OutOfRange,
+}
 
 /// A role that a source provides, such as tracking, imagery, or depth.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -269,6 +348,9 @@ pub struct SourceDescriptor {
     /// Reference to the calibration artifact this source was qualified
     /// with, if any.
     pub calibration: Option<CalibrationRef>,
+    /// Shutter declaration, if known; absence means "not declared", never a
+    /// default.
+    pub shutter: Option<Shutter>,
 }
 
 impl SourceDescriptor {

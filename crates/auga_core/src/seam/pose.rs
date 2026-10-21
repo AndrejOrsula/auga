@@ -209,9 +209,13 @@ pub enum PoseError {
 #[non_exhaustive]
 pub enum IntervalAssessment {
     /// The queried interval lies within the retained samples' coverage, and
-    /// every sample interval meeting it, exact-sample endpoints included,
-    /// spans no more than `max_extrapolation` and passes the
-    /// declared-envelope checks.
+    /// every sample interval overlapping it beyond a sampled endpoint spans
+    /// no more than `max_extrapolation` and passes the declared-envelope
+    /// checks. Outside neighbours touching only a sampled endpoint contribute
+    /// falsification checks only; their dropout or unassessable checks do not
+    /// remove coverage. An exact-sample point query checks both neighbours
+    /// for falsification only. This is sampled consistency, not proof of
+    /// continuous motion.
     Assessed,
     /// The interval cannot be vouched for; the reason says why.
     Gap(GapReason),
@@ -224,18 +228,23 @@ pub enum IntervalAssessment {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GapReason {
-    /// A sample interval meeting the query spans more than
-    /// `max_extrapolation`: a tracking dropout the buffer does not bridge.
+    /// A sample interval overlapping the query beyond a sampled endpoint
+    /// spans more than `max_extrapolation`: a tracking dropout the buffer
+    /// does not bridge. An outside neighbour touching only a sampled
+    /// endpoint cannot cause this reason.
     Dropout,
     /// A sample interval meeting the query, or a sample triple around one,
     /// contradicts the declared [motion
     /// envelope](PoseBuffer::with_motion_envelope): the declaration is false
-    /// for this stretch of history.
+    /// for this stretch of history. This includes an outside neighbour
+    /// touching only a sampled endpoint: its falsification impeaches that
+    /// shared sample, even if its span exceeds `max_extrapolation`.
     Falsified,
     /// Part of the query lies outside the retained samples' coverage (before
     /// the first or after the newest sample), no sample interval meets it at
     /// all, or its assessment would need a sample evicted under the
-    /// retention bound — so nothing assesses it.
+    /// retention bound — so nothing assesses it. Unassessable checks of an
+    /// outside neighbour touching only a sampled endpoint are ignored.
     Unassessable,
 }
 
@@ -807,27 +816,27 @@ impl PoseBuffer {
     /// Whether the declared [motion envelope](Self::with_motion_envelope)
     /// holds for `body` over the closed interval `[from, until]`.
     ///
-    /// Checks **every** sample interval that meets `[from, until]`,
-    /// exact-sample endpoints included: an endpoint that coincides with a
-    /// sample also checks the interval on each side of that sample that meets
-    /// the query. ([`at`](Self::at) answers an exact hit with the raw sample
-    /// and checks no interval at all; that is the bypass this query closes.)
-    /// Each such interval must be bracketed by retained samples no more than
-    /// `max_extrapolation` apart, and must pass the checks `at` applies
-    /// before interpolating inside it: chord and folded angle against the
-    /// declared rates, and the second divided differences of the sample
-    /// triples around it.
+    /// Sample intervals with positive-length overlap are checked as before:
+    /// retained samples no more than `max_extrapolation` apart, chord and
+    /// folded angle within declared rates, and the second divided differences
+    /// of adjacent triples. A point query strictly inside a sample interval
+    /// requires those same checks.
     ///
-    /// [`IntervalAssessment::Assessed`] means exactly that and no more: the
-    /// samples are consistent with the declaration. Finitely many consistent
-    /// samples are never proof of continuous motion between them. Every other
-    /// outcome is an [`IntervalAssessment::Gap`] with its [`GapReason`] — a
-    /// dropout, a falsified interval, or coverage that cannot be assessed:
-    /// any part of `[from, until]` before the first or after the newest
-    /// retained sample (even where `at` would extrapolate), a query no sample
-    /// interval meets (a body with one sample), or, on a body whose history
-    /// was evicted, a query reaching the oldest retained interval, whose
-    /// checks would need the evicted sample before it.
+    /// An outside interval touching the query only at a sampled `from` or
+    /// `until` contributes only falsification: if that interval or an adjacent
+    /// triple contradicts the envelope, the shared sample is impeached and
+    /// the query is [`Gap(Falsified)`](IntervalAssessment::Gap). Its dropout
+    /// or unassessable checks do not remove coverage within the query. A point
+    /// query at an exact sample checks both neighbours for falsification only.
+    /// [`at`](Self::at) still answers an exact hit with the raw sample.
+    ///
+    /// [`IntervalAssessment::Assessed`] means sampled consistency, never
+    /// proof of continuous motion between samples. Other outcomes report a
+    /// [`GapReason`]: dropout, falsification, or unassessable coverage. The
+    /// latter includes queries before the first or after the newest retained
+    /// sample (even where `at` extrapolates), a body with only one sample,
+    /// and positive-length overlap with the oldest retained interval of an
+    /// evicted history, whose earlier triple needs the evicted sample.
     ///
     /// Reads only: [`at`](Self::at)'s answers do not depend on it.
     ///
@@ -860,12 +869,7 @@ impl PoseBuffer {
         let end = series
             .partition_point(|s| s.stamp <= until)
             .min(series.len().saturating_sub(1));
-        // On an evicted history the oldest retained interval's checks would
-        // need the evicted sample before it (its earlier triple, or the
-        // interval ending at `from`), so a query reaching it cannot be
-        // vouched for.
-        let mut unassessable =
-            from < first.stamp || until > last.stamp || (history.evicted && start == 0);
+        let mut unassessable = from < first.stamp || until > last.stamp;
         let mut dropout = false;
         let mut falsified = false;
         let mut met = false;
@@ -875,6 +879,18 @@ impl PoseBuffer {
                 continue;
             };
             met = true;
+            // A neighbour outside the query can impeach the shared sample,
+            // but its missing coverage says nothing about the query itself.
+            if s1.stamp == from || s0.stamp == until {
+                if !self.envelope_holds(series, i) {
+                    falsified = true;
+                    break;
+                }
+                continue;
+            }
+            if history.evicted && i == 0 {
+                unassessable = true;
+            }
             if nanos_between(s1.stamp, s0.stamp) > i128::from(self.max_extrapolation.as_nanos()) {
                 // Not one continuous motion, so not evidence about the
                 // declaration either: a dropout, never a falsification.

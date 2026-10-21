@@ -10,8 +10,8 @@ use auga_bench::analytic::{
 };
 use auga_core::{
     BodyId, GeometryEvidence, GeometryObs, GeometryProvider, Intrinsics, Pose, PositiveFinite,
-    ProviderBatch, ProviderError, ProviderId, ResolvedView, Rotation, Sensor, SourceId, Timestamp,
-    World, seed_for,
+    ProviderBatch, ProviderError, ProviderId, ResolvedView, Rotation, Sensor, Shutter, SourceId,
+    Timestamp, World, seed_for,
 };
 
 /// The run-identity hash every test seed derives from.
@@ -523,6 +523,8 @@ fn resolved_view(source: SourceId, stamp_ns: i64, with_intrinsics: bool) -> Reso
         source,
         stamp: Timestamp::from_nanos(stamp_ns),
         view: oblique_view(source),
+        // The analytic bench models a global-shutter camera.
+        shutter: Shutter::Global,
         uncertainty: sigma.frame_uncertainty().unwrap(),
         intrinsics: with_intrinsics.then(intrinsics),
     }

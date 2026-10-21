@@ -1440,6 +1440,41 @@ fn interval_endpoints_are_included() {
     );
 }
 
+/// Only positive-length overlap inherits a dropout. A stationary outside
+/// neighbour 10–50 ms meets [0,10] and the point [10,10] only at 10 ms;
+/// its 40 ms span cannot impeach that sample. Moving its far endpoint 5 m
+/// instead implies 125 m/s against 5 m/s and does impeach the sample.
+#[test]
+fn outside_endpoint_neighbours_contribute_only_falsification() {
+    let stationary = translating(5.0, &[(0, 0.0), (10 * MS, 0.0), (50 * MS, 0.0)]);
+    for (from, until) in [(0, 10 * MS), (10 * MS, 10 * MS)] {
+        assert_eq!(
+            stationary.assess_interval(body(), ns(from), ns(until)),
+            Ok(IntervalAssessment::Assessed),
+            "[{from}, {until}] ns"
+        );
+    }
+    assert_eq!(
+        stationary.assess_interval(body(), ns(10 * MS), ns(11 * MS)),
+        Ok(IntervalAssessment::Gap(GapReason::Dropout))
+    );
+    // The same endpoint rule applies to a dropout before the query.
+    let earlier = translating(5.0, &[(0, 0.0), (40 * MS, 0.0), (50 * MS, 0.0)]);
+    for (from, until) in [(40 * MS, 50 * MS), (40 * MS, 40 * MS)] {
+        assert_eq!(
+            earlier.assess_interval(body(), ns(from), ns(until)),
+            Ok(IntervalAssessment::Assessed)
+        );
+    }
+    let falsified = translating(5.0, &[(0, 0.0), (10 * MS, 0.0), (50 * MS, 5.0)]);
+    for (from, until) in [(0, 10 * MS), (10 * MS, 10 * MS)] {
+        assert_eq!(
+            falsified.assess_interval(body(), ns(from), ns(until)),
+            Ok(IntervalAssessment::Gap(GapReason::Falsified))
+        );
+    }
+}
+
 #[test]
 fn a_dropout_is_a_gap_never_a_falsification() {
     // Default bridging bound 20 ms; 10 → 50 ms is a 40 ms dropout.
@@ -1451,7 +1486,12 @@ fn a_dropout_is_a_gap_never_a_falsification() {
         buf.assess_interval(body(), ns(0), ns(9 * MS)),
         Ok(IntervalAssessment::Assessed)
     );
-    for (from, until) in [(0, 10 * MS), (20 * MS, 40 * MS), (0, 60 * MS)] {
+    // [0,10] touches 10–50 only at 10; no motion falsifies the sample.
+    assert_eq!(
+        buf.assess_interval(body(), ns(0), ns(10 * MS)),
+        Ok(IntervalAssessment::Assessed)
+    );
+    for (from, until) in [(20 * MS, 40 * MS), (0, 60 * MS)] {
         assert_eq!(
             buf.assess_interval(body(), ns(from), ns(until)),
             Ok(IntervalAssessment::Gap(GapReason::Dropout)),
@@ -1529,14 +1569,20 @@ fn interval_assessment_of_evicted_history_is_refused_or_unassessable() {
         Err(PoseError::EvictedHistory)
     );
     // Reaching the oldest retained interval (10 → 20 ms) needs the evicted
-    // sample for its checks: up to and including a query starting at 20 ms.
-    for from in [10, 15, 20] {
+    // sample for its checks while the query overlaps it with positive length.
+    for from in [10, 15] {
         assert_eq!(
             buf.assess_interval(body(), ns(from * MS), ns(40 * MS)),
             Ok(IntervalAssessment::Gap(GapReason::Unassessable)),
             "from {from} ms"
         );
     }
+    // Starting at 20 ms only touches the oldest interval at its endpoint;
+    // missing earlier history outside the query cannot remove its coverage.
+    assert_eq!(
+        buf.assess_interval(body(), ns(20 * MS), ns(40 * MS)),
+        Ok(IntervalAssessment::Assessed)
+    );
     assert_eq!(
         buf.assess_interval(body(), ns(25 * MS), ns(40 * MS)),
         Ok(IntervalAssessment::Assessed)

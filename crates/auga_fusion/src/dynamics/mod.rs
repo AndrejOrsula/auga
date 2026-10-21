@@ -97,8 +97,8 @@
 //! window `[from, until]` as a [`SubStepPlan`] of at most
 //! [`HullPolicyParams::max_substep`]-long sub-steps, places the hull at
 //! **every sub-step boundary** through [`Hull::place_at`](auga_core::hull::Hull::place_at), and emits one exclusion per hull per sub-step
-//! whose boundary placements are available and whose bounds are
-//! representable.
+//! whose interval is assessed, whose boundary placements are available and
+//! whose bounds are representable.
 //!
 //! A sub-step's volume must contain the hull at every instant *inside* the
 //! sub-step, not only at its two boundaries. Let `e` be the nearer
@@ -117,82 +117,26 @@
 //! the sub-step volume a superset of the hull at every instant it covers,
 //! **wherever the declared envelope holds across the whole sub-step**.
 //!
-//! That condition is the only one the bound rests on, and this policy
-//! cannot decide it. It is the same declaration [`PoseBuffer`](auga_core::PoseBuffer)'s σ
-//! guarantee rests on, but the seam checks the declaration only on a
-//! bracket a query **interpolates within**, and on the interval an
-//! extrapolation is continued from. An **exact-sample hit is answered
-//! from the stored sample with no check at all** (`auga_core::seam::pose`,
-//! [`PoseBuffer::at`]: the `Ok(idx) => raw_sample(…)` arm; `envelope_holds`
-//! is reached from `interpolate` and `extrapolate` only). Sub-step
-//! boundaries normally land on sample instants, so when both boundaries of
-//! a sub-step are exact hits **nothing has examined the declaration
-//! anywhere inside that sub-step**: a bracket lying strictly inside it can
-//! falsify the declaration, the two boundary queries still succeed, and the
-//! policy emits a volume that is not a bound — with
-//! [`HullMask::uncovered`] empty. Sized under "The residual this bound
-//! leaves" below; it is measured, not hypothetical.
+//! The policy asks [`PoseBuffer::assess_interval`](auga_core::PoseBuffer::assess_interval)
+//! about every sub-step.
+//! Only [`IntervalAssessment::Assessed`](auga_core::IntervalAssessment::Assessed)
+//! with both boundary placements and representable bounds produces a volume.
+//! All other answers produce an [`UncoveredWindow`]. An assessment refusal
+//! takes precedence over a placement refusal; future assessment variants
+//! refuse the bound too. `Assessed` means sampled consistency, never proof
+//! of continuous motion.
 //!
-//! What pins the `h/2` factor. Containment alone does not: on the fast
-//! fixture in `tests/dynamics.rs` the endpoint union misses by 0.3919 mm
-//! against a 77.70 mm bridge, so a bridge two orders of magnitude too
-//! small would still contain that hull. The magnitude is therefore
-//! asserted **directly against its closed form**, re-derived in the test
-//! from [`PoseBuffer::max_speed`](auga_core::PoseBuffer::max_speed), [`PoseBuffer::max_angular_rate`](auga_core::PoseBuffer::max_angular_rate) and
-//! the hull's own largest part reach, and separated there from the two
-//! nearest wrong rules (a full-step `h` instead of `h/2`, and a
-//! translation-only `v_max` that drops the rotational term).
+//! `at()` still answers exact samples without checking adjacent motion.
+//! The interval gate closes that bypass: the 0/10/20 ms, 5 m excursion
+//! fixture in `tests/dynamics.rs` now emits no exclusion and reports
+//! `Interval(Falsified)`. Its stationary and 2 m/s twins retain their bound.
+//! `no_fixed_probe_of_the_pose_seam_sees_the_falsified_bracket` keeps the
+//! instrument: fixed point probes answer identically in both worlds while
+//! the interval query and `plan` distinguish them. Inspecting only brackets
+//! adjacent to the sub-step boundaries also misses an interior falsification.
 //!
-//! ## The residual this bound leaves, sized
-//!
-//! **A sub-step spanning a falsified bracket between two answered
-//! boundaries emits a volume that is unsound and unreported.** Measured on
-//! an ordinary configuration in `tests/dynamics.rs`
-//! (`a_falsified_bracket_inside_a_substep_emits_an_unreported_volume`):
-//! samples at 0, 10 and 20 ms, a 5 m excursion at the middle one (500 m/s
-//! against a declared 5 m/s), one 20 ms sub-step, `DropCoverage`,
-//! `SUPPRESS`. Every instant the seam has to interpolate for is refused —
-//! 2.5, 5, 7.5, 12.5, 15 and 17.5 ms all give [`PoseError::Gap`](auga_core::PoseError::Gap) — while
-//! all three sample instants are answered. The sub-step's two boundaries
-//! *are* two of those sample instants, so the policy emits **1 exclusion,
-//! 2 renders, 0 uncovered**, and the **policy** hull (margin 0.02 m, hull
-//! error 0.05 m, k = 3) placed at the buffer's own answered 10 ms sample
-//! lies **3.8793 m** outside the emitted volume (`5.0000 m` of excursion
-//! less `1.0430 m` of that hull and `0.0777 m` of bridge).
-//!
-//! **Those two figures are two different hulls against two different
-//! boxes, not one hull measured twice**, and neither answers the
-//! like-for-like question *how far outside the emitted volume is the
-//! entity itself*: the **declared** hull against the **emitted volume**
-//! measures **3.9503 m**. Because the policy hull over-approximates the
-//! entity, quoting 3.8793 m as *the* miss understates the physical
-//! geometry by **71 mm**. All three are measured in `tests/exclusion.rs`
-//! (`the_gate_admits_the_entity_across_a_falsified_bracket`), which
-//! rebuilds this fixture and prints the three side by side.
-//!
-//! Nothing masks the entity where it is: 0 of 1 witnesses attenuated. The
-//! same policy on a conformant 2 m/s straight line contains its interior
-//! instant with 77.7 mm to spare and masks 1 of 1.
-//!
-//! **This module does not close that residual and does not claim to.**
-//! Closing it needs the seam: a way to ask *"does the declaration hold
-//! over `[a, b]`?"*. Two repairs that look sufficient are not, and both
-//! are measured in
-//! `no_fixed_probe_of_the_pose_seam_sees_the_falsified_bracket`:
-//!
-//! - **Probing more instants.** For each of four fixed interior-probe sets
-//!   (k = 1, 3, 7, 15) there is a pair of buffers with identical sample
-//!   instants that answer every probe *and* both boundaries with identical
-//!   poses, one of which carries the 5 m excursion between two of them.
-//!   The two emitted volumes are bit-identical, so no rule that is a
-//!   function of those answers separates them. `PoseBuffer`'s public
-//!   surface cannot enumerate samples or brackets, so this policy has no
-//!   other move.
-//! - **Checking the bracket that encloses an exact-sample hit.** With
-//!   samples every 2 ms and the excursion at 10 ms, the brackets enclosing
-//!   both boundaries are conformant (1 ms and 19 ms answer, 9 ms and 11 ms
-//!   refuse), so both boundaries are still answered and the same 3.8793 m
-//!   miss is emitted with `uncovered` empty.
+//! The bridge magnitude remains `(v_max + ω_max·max_reach)·h/2`, checked
+//! independently against its closed form in `tests/dynamics.rs`.
 //!
 //! # Tracking gaps
 //!
@@ -202,11 +146,6 @@
 //! across a gap.
 //!
 //! ## The residual, stated plainly
-//!
-//! This is the second of the **two** residuals this module leaves open.
-//! The other belongs to the sub-step bound itself and is above; it differs
-//! in the way that matters most to a consumer — that one is **not**
-//! reported through [`HullMask::uncovered`], and this one is.
 //!
 //! During a tracking gap, the mask applies no attenuation. Observations
 //! whose geometry requires the missing pose are not fused, but other sensors

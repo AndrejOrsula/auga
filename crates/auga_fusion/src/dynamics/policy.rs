@@ -1,8 +1,9 @@
 //! [`MocapHull`] — the default [`DynamicsPolicy`] implementation for tracked bodies.
 
-use auga_core::hull::{Hull, HullError, PlacedHull};
+use auga_core::hull::{Hull, HullError};
 use auga_core::{
-    Aabb, Duration, DynCtx, DynamicsMask, DynamicsPolicy, ExclusionVolume, PoseBuffer, Timestamp,
+    Aabb, Duration, DynCtx, DynamicsMask, DynamicsPolicy, ExclusionVolume, IntervalAssessment,
+    PoseBuffer, Timestamp,
 };
 
 use crate::response::RESP_ONE;
@@ -14,8 +15,11 @@ use super::{DynamicsError, narrow_down, narrow_up};
 /// What the policy does for a sub-step whose pose the buffer will not
 /// answer.
 ///
-/// There is no `Default` here
-/// and none on [`HullPolicyParams`]; see that type's docs.
+/// [`DropCoverage`](Self::DropCoverage) reports the loss and emits no
+/// volume. The CPU masked integrator suppresses observations stamped inside
+/// a reported window; the frozen seam and GPU integrator do not. This can
+/// over-exclude unrelated evidence because the report has no spatial region.
+/// The stance is an explicit argument of [`HullPolicyParams::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GapPolicy {
@@ -24,11 +28,11 @@ pub enum GapPolicy {
     /// [`HullMask::uncovered`](super::HullMask::uncovered) with the
     /// refusal's own reason. No pose is reused, interpolated or invented.
     ///
-    /// This limits the damage — geometry
-    /// *requiring* that body's pose is not fused at all — but does not
-    /// remove it for a sensor whose geometry does not require that pose.
-    /// The module docs name under-exclusion as the unrecoverable direction, and the
-    /// residual is **open**; nothing here closes it.
+    /// The entity remains physically present. The CPU masked integrator now
+    /// suppresses all observations stamped in a reported window; because
+    /// windows have no spatial region, this can discard unrelated evidence.
+    /// The frozen seam and GPU integrator do not apply this suppression.
+    /// Reporting coverage loss alone does not close that residual.
     DropCoverage,
 }
 
@@ -302,9 +306,9 @@ mod tests {
 /// let hulls = [hull];
 /// // `GapPolicy::DropCoverage` is the only available arm and it is
 /// // *under*-exclusive: across a `PoseError::Gap` this policy masks
-/// // nothing at all, while the entity is still physically there. The
-/// // conservative arm and cell-state validation are not provided. It is written out
-/// // here rather than defaulted.
+/// // nothing at all, while the entity is still physically there. That
+/// // CPU integration suppresses observations stamped in reported windows.
+/// // It is written out here rather than defaulted.
 /// let params = HullPolicyParams::new(
 ///     Duration::from_millis(2),
 ///     64,
@@ -381,6 +385,13 @@ impl<'a> MocapHull<'a> {
     /// Total — every refusal is reported, none is an error and none is a
     /// guess.
     ///
+    /// Each sub-step requires `assess_interval` to answer `Assessed`, both
+    /// boundary placements to succeed, and representable bounds. Otherwise
+    /// it emits no volume and reports an uncovered window. Assessment reasons
+    /// take precedence over placement reasons. Future assessment variants
+    /// refuse the bound. `Assessed` is sampled consistency, not proof of
+    /// continuous motion. Boundary renders remain available independently.
+    ///
     /// **This method does not advance
     /// [`last_evaluated`](Self::last_evaluated)** — it evaluates exactly
     /// the window it is given and moves no cursor. Only
@@ -421,15 +432,33 @@ impl<'a> MocapHull<'a> {
             // Bound on the speed of any point of this hull, m/s.
             let point_speed = v_max + w_max * max_reach;
 
-            // One placement per boundary — one `PoseBuffer::at` query each.
-            let placements: Vec<Result<PlacedHull, HullError>> = (0..=n)
-                .map(|k| hull.place_at(poses, plan.boundary(k)))
-                .collect();
-
+            // Keep only the preceding boundary placement, queried at its own
+            // instant. Assess each sub-step before querying its new boundaries;
+            // render geometry remains available even when the bound is refused.
+            let mut previous = None;
             for k in 0..n {
                 let (a, b) = plan.substep(k);
-                let pair = (&placements[k as usize], &placements[(k + 1) as usize]);
-                if let (Ok(pa), Ok(pb)) = pair {
+                let interval_reason = match poses.assess_interval(body, a, b) {
+                    Ok(IntervalAssessment::Assessed) => None,
+                    Ok(IntervalAssessment::Gap(reason)) => Some(UncoveredReason::Interval(reason)),
+                    // SubStepPlan orders its own boundaries, so ReversedInterval
+                    // cannot arise here. It and future errors map to PoseOther.
+                    Err(err) => Some(UncoveredReason::of(&HullError::Pose(err))),
+                    // A future assessment must refuse the bound and be reported.
+                    Ok(_) => Some(UncoveredReason::PoseOther),
+                };
+                let pa = previous.take().unwrap_or_else(|| hull.place_at(poses, a));
+                let pb = hull.place_at(poses, b);
+                let pair = (&pa, &pb);
+                // Assessment takes precedence when a placement also refuses.
+                if let Some(reason) = interval_reason {
+                    uncovered.push(UncoveredWindow {
+                        body,
+                        from: a,
+                        until: b,
+                        reason,
+                    });
+                } else if let (Ok(pa), Ok(pb)) = pair {
                     let bridge = substep_bridge(point_speed, a, b);
                     let (min_a, max_a) = pa.bounds_f64();
                     let (min_b, max_b) = pb.bounds_f64();
@@ -464,7 +493,8 @@ impl<'a> MocapHull<'a> {
                     };
                     match self.params.gap {
                         // Coverage is removed and the window is
-                        // *reported*.
+                        // *reported*. No last known pose is substituted.
+                        // The CPU masked integrator suppresses observations over this window.
                         GapPolicy::DropCoverage => uncovered.push(UncoveredWindow {
                             body,
                             from: a,
@@ -473,24 +503,23 @@ impl<'a> MocapHull<'a> {
                         }),
                     }
                 }
-            }
-
-            // Render geometry for every instant that *was* placed.
-            for (k, placement) in placements.into_iter().enumerate() {
-                if let Ok(hull_at) = placement {
-                    #[allow(clippy::cast_possible_truncation)]
-                    let k = k as u32;
-                    // The dilation a consumer must add on top of this
-                    // placement to cover the sub-steps it bounds: the
-                    // longest adjacent sub-step's bridge.
-                    let extra = boundary_bridge(&plan, k, point_speed);
+                if let Ok(hull_at) = pa {
                     renders.push(HullRender {
                         body,
-                        stamp: plan.boundary(k),
+                        stamp: a,
                         hull: hull_at,
-                        extra_dilation_m: extra,
+                        extra_dilation_m: boundary_bridge(&plan, k, point_speed),
                     });
                 }
+                previous = Some(pb);
+            }
+            if let Some(Ok(hull_at)) = previous {
+                renders.push(HullRender {
+                    body,
+                    stamp: plan.boundary(n),
+                    hull: hull_at,
+                    extra_dilation_m: boundary_bridge(&plan, n, point_speed),
+                });
             }
         }
 
@@ -543,26 +572,11 @@ impl DynamicsPolicy for MocapHull<'_> {
 /// instant of each sub-step whose two boundaries were both placed **and
 /// over the whole of which the declared envelope holds**.
 ///
-/// An empty [`HullMask::uncovered`] does **not** establish that second
-/// condition. A boundary the pose seam refuses yields no render at all, so
-/// over a window this mask reports with a pose reason the union has nothing
-/// to contribute and no coverage is claimed — but the seam checks the
-/// declaration only on a bracket a query interpolates within, never on an
-/// exact-sample hit, and sub-step boundaries normally land on sample
-/// instants. A sub-step spanning a falsified bracket between two answered
-/// boundaries therefore emits a volume that is **unsound and unreported**,
-/// and this union misses the same instant with it; the module docs size
-/// both and say what closing it would take.
-///
-/// **Those two sizes are two different hulls, not one hull measured
-/// twice.** **3.9498 m** is the *declared* hull (no margin, no hull
-/// error, k = 1) against the render union; **3.8793 m** is the *policy*
-/// hull (margin 0.02 m, hull error 0.05 m, k = 3) against the emitted
-/// volume — a different subject as well as a different box. The
-/// combination neither figure covers, the declared hull against the
-/// emitted volume, measures **3.9503 m**, so quoting 3.8793 m as *the*
-/// miss understates the physical geometry by **71 mm**. All three are
-/// measured on an ordinary configuration in `tests/exclusion.rs`.
+/// The policy queries `assess_interval` for the whole sub-step before
+/// claiming its exclusion bound. A refused interval yields an uncovered
+/// window even if both boundaries render; this union claims no coverage
+/// there. An empty report means sampled consistency and successful
+/// placement, not proof that the continuous motion obeyed the envelope.
 ///
 /// One render dilated by its own value covers only the half sub-step
 /// nearest it, not a whole sub-step.

@@ -12,10 +12,12 @@
 //! result.
 
 use std::fmt::Write as _;
+use std::io::Read;
 
+use auga_core::Timestamp;
 use auga_core::ground_truth::{GroundTruthFile, SessionIdentity};
-use auga_core::map::MapSourceProvenance;
-use auga_fusion::dem::DemView;
+use auga_core::map::{AttenuationFactor, Map, MapParams, MapSourceProvenance, PersistError};
+use auga_fusion::dem::{DemError, DemView, DemViewParams};
 use thiserror::Error;
 
 use crate::accuracy::{AccuracyError, GtPointAccuracy, evaluate_gt_points};
@@ -68,44 +70,49 @@ impl SessionRoleEntry {
     }
 }
 
-/// The pairing is the caller's claim. What is checked is the lineage itself (non-empty, unique) and,
-/// in [`evaluate_holdout`], its agreement with the manifest.
+/// A DEM view rebuilt from a persisted map stream and bound to that stream's
+/// verified assembly lineage.
 ///
-/// `DemView::new` remains unbound and cannot be passed to
-/// [`evaluate_holdout`].
+/// [`BoundDemView::load`] verifies the persisted source against the expected
+/// source, loads the map, and rebuilds the view from that map. Future assembly paths
+/// that feed ground-truth geometry must record those point IDs in lineage
+/// before their views can be used for holdout evaluation.
 #[derive(Debug, Clone)]
 pub struct BoundDemView {
     view: DemView,
     sessions: Vec<SessionIdentity>,
-    fed_ground_truth_point_ids: Vec<String>,
 }
 
 impl BoundDemView {
-    /// Pairs `view` with the sessions of `provenance` and the
-    /// ground-truth point IDs the caller states were fed as geometry.
-    ///
-    /// The caller asserts that `view` was built from exactly these sessions
-    /// and fed points; see [`BoundDemView`].
+    /// Loads a persisted map and builds the bound evaluation view from it.
     ///
     /// # Errors
-    /// [`BoundViewError::MissingSessions`] when `provenance` records no
-    /// session; [`BoundViewError::DuplicateGroundTruthPointId`] when a fed
-    /// point ID repeats; [`BoundViewError::DuplicateSession`] (defensive, see
-    /// the variant); [`BoundViewError::Allocation`] when the lineage cannot
-    /// be copied.
-    pub fn from_provenance(
-        view: DemView,
-        provenance: &MapSourceProvenance,
-        mut fed_ground_truth_point_ids: Vec<String>,
+    /// [`BoundViewError::Persistence`] when the map stream cannot be loaded,
+    /// including when its persisted source differs from `expected_source`;
+    /// [`BoundViewError::Dem`] when `dem` or the DEM reconstruction is
+    /// invalid; [`BoundViewError::MissingSessions`] when the verified map
+    /// source records no sessions; [`BoundViewError::DuplicateSession`]
+    /// (defensive) when a repeated source session is encountered; and
+    /// [`BoundViewError::Allocation`] when lineage cannot be copied.
+    pub fn load(
+        r: impl Read,
+        expected: &MapParams,
+        expected_source: &MapSourceProvenance,
+        attenuation: AttenuationFactor,
+        dem: DemViewParams,
+        now: Timestamp,
     ) -> Result<Self, BoundViewError> {
-        if provenance.spans().is_empty() {
+        let (map, provenance) = Map::load(r, expected, expected_source, attenuation)?;
+        if provenance.source.spans().is_empty() {
             return Err(BoundViewError::MissingSessions);
         }
+        let mut view = DemView::new(dem, now)?;
+        let _ = view.rebuild(&map);
         let mut sessions = Vec::new();
         sessions
-            .try_reserve_exact(provenance.spans().len())
+            .try_reserve_exact(provenance.source.spans().len())
             .map_err(|_| BoundViewError::Allocation)?;
-        for span in provenance.spans() {
+        for span in provenance.source.spans() {
             sessions.push(copy_session(&span.session)?);
         }
         sessions.sort_unstable_by(session_cmp);
@@ -118,21 +125,7 @@ impl BoundDemView {
                 });
             }
         }
-        fed_ground_truth_point_ids.sort_unstable();
-        for pair in fed_ground_truth_point_ids.windows(2) {
-            if let [left, right] = pair
-                && left == right
-            {
-                return Err(BoundViewError::DuplicateGroundTruthPointId {
-                    point_id: copy_view_string(right)?,
-                });
-            }
-        }
-        Ok(Self {
-            view,
-            sessions,
-            fed_ground_truth_point_ids,
-        })
+        Ok(Self { view, sessions })
     }
 
     /// The DEM view supplied to this bound evaluation.
@@ -141,17 +134,20 @@ impl BoundDemView {
         &self.view
     }
 
-    /// The source sessions copied from the provenance, sorted by stream
-    /// hash, then config and calibration hash.
+    /// The source sessions copied from the map's verified provenance, sorted
+    /// by stream hash, then config and calibration hash.
     #[must_use]
     pub fn sessions(&self) -> &[SessionIdentity] {
         &self.sessions
     }
 
-    /// Ground-truth point IDs fed as geometry, in stable order.
+    /// Ground-truth point IDs recorded as geometry-fed, in stable order.
+    ///
+    /// Future assembly paths must add that lineage before their view can be
+    /// evaluated.
     #[must_use]
     pub fn fed_ground_truth_point_ids(&self) -> &[String] {
-        &self.fed_ground_truth_point_ids
+        &[]
     }
 }
 
@@ -172,8 +168,14 @@ fn copy_view_string(value: &str) -> Result<String, BoundViewError> {
 }
 
 /// Refusal while binding an evaluated view to assembly provenance.
-#[derive(Debug, Error, PartialEq, Eq)]
+#[derive(Debug, Error)]
 pub enum BoundViewError {
+    /// Loading the persisted map failed.
+    #[error("evaluation map persistence failed: {0}")]
+    Persistence(#[from] PersistError),
+    /// Construction of the evaluated DEM view failed.
+    #[error("evaluation DEM view failed: {0}")]
+    Dem(#[from] DemError),
     /// No session was recorded as a source of the evaluated map.
     #[error("evaluation view provenance has no sessions")]
     MissingSessions,
@@ -187,12 +189,6 @@ pub enum BoundViewError {
     DuplicateSession {
         /// Stream hash of the repeated session.
         stream_hash: String,
-    },
-    /// A geometry-fed ground-truth point ID appears more than once.
-    #[error("ground-truth point {point_id} appears more than once in view lineage")]
-    DuplicateGroundTruthPointId {
-        /// Repeated geometry-fed point ID.
-        point_id: String,
     },
     /// A required input-sized allocation could not be reserved.
     #[error("could not reserve memory for evaluation view lineage")]
@@ -330,22 +326,22 @@ pub enum ManifestError {
     Accuracy(#[from] AccuracyError),
 }
 
-/// Checks held-out roles and the bound view's contribution lineage before scoring.
+/// Checks held-out roles and the persisted map lineage before scoring.
 ///
 /// In order: the ground-truth file's session must be declared (full
 /// [`SessionIdentity`] match) as [`SessionRole::EvaluationHoldout`]; no
-/// held-out stream may appear in the view's lineage, matched by stream hash
-/// whatever the view session's other identity fields; the view's sessions
-/// must equal the manifest's [`SessionRole::ReconstructionInput`] sessions as
-/// full identities, both ways, so one stream under another header is a
-/// mismatch; and no evaluated point may be among the view's fed ground-truth
-/// point IDs.
+/// held-out stream may appear in the view's verified map lineage, matched by
+/// stream hash whatever the view session's other identity fields; and the
+/// view's sessions must equal the manifest's
+/// [`SessionRole::ReconstructionInput`] sessions as full identities, both
+/// ways, so one stream under another header is a mismatch. The view is loaded
+/// and rebuilt from the persisted map by [`BoundDemView::load`].
 ///
 /// # Errors
 /// Returns a manifest error for an undeclared/non-holdout session, a held-out
 /// stream in the view's lineage, any other mismatch between manifest map
-/// roles and view provenance, every evaluated point also fed as geometry, or
-/// a failure from the unchanged accuracy evaluator.
+/// roles and verified map provenance, or a failure from the unchanged
+/// accuracy evaluator.
 pub fn evaluate_holdout<'a>(
     manifest: &'a EvaluationManifest,
     file: &GroundTruthFile,
@@ -414,11 +410,14 @@ pub fn evaluate_holdout<'a>(
             });
         }
     }
+    // Keep the check for any future recorded lineage;
+    // such IDs cannot be supplied by this crate's callers.
+
     let mut leaked = Vec::new();
     for (index, point) in file.points.iter().enumerate() {
         let source_id = point_source_id(&gt_session.stream_hash, index)?;
         if view
-            .fed_ground_truth_point_ids
+            .fed_ground_truth_point_ids()
             .binary_search(&source_id)
             .is_ok()
         {

@@ -433,7 +433,7 @@ fn validate_exclusion_family(
                 ));
             }
             previous_uncovered = Some(key);
-            if !matches!(record[21], 1..=5 | 255) {
+            if !matches!(record[21], 1..=9 | 255) {
                 return Err(pipeline_error("uncovered exclusion has an unknown reason"));
             }
         }
@@ -1613,6 +1613,7 @@ pub(crate) fn replay_health_monitor(
         calibration: Some(auga_core::CalibrationRef::new(
             config.calibration.reference.clone(),
         )),
+        shutter: None,
     };
     let down_after_ms = i64::try_from(config.health.down_after_ms)
         .map_err(|_| pipeline_error("health.down_after_ms exceeds signed millisecond range"))?;
@@ -2136,7 +2137,7 @@ fn replay_fold(
     };
     let mut policy = MocapHull::new(&hulls, &poses, params);
     let mask = policy.plan(from, until);
-    if mask.exclusions().is_empty() {
+    if !has_exclusion_records(&mask) {
         return Err(ExportError::Evidence(
             "replay produced no time-indexed exclusion record",
         ));
@@ -2334,6 +2335,14 @@ fn encode_pose_records(
     out
 }
 
+/// Whether a plan produced any record of the exclusions family. Volumes and
+/// reported uncovered windows are both time-indexed records: a window whose
+/// motion falsified its declaration exports as reported coverage loss, not
+/// as a refusal, while a plan with neither kind of record refuses the export.
+fn has_exclusion_records(mask: &HullMask) -> bool {
+    !mask.exclusions().is_empty() || !mask.uncovered().is_empty()
+}
+
 fn encode_exclusion_records(mask: &HullMask) -> Vec<u8> {
     let mut out = Vec::new();
     for exclusion in mask.exclusions() {
@@ -2361,6 +2370,12 @@ fn encode_exclusion_records(mask: &HullMask) -> Vec<u8> {
             auga_fusion::dynamics::UncoveredReason::UnknownBody => 3,
             auga_fusion::dynamics::UncoveredReason::PoseOther => 4,
             auga_fusion::dynamics::UncoveredReason::Bounds => 5,
+            auga_fusion::dynamics::UncoveredReason::EvictedHistory => 6,
+            auga_fusion::dynamics::UncoveredReason::Interval(auga_core::GapReason::Dropout) => 7,
+            auga_fusion::dynamics::UncoveredReason::Interval(auga_core::GapReason::Falsified) => 8,
+            auga_fusion::dynamics::UncoveredReason::Interval(
+                auga_core::GapReason::Unassessable,
+            ) => 9,
             _ => 255,
         });
     }
@@ -3129,6 +3144,7 @@ mod tests {
             calibration: Some(auga_core::CalibrationRef::new(
                 config.calibration.reference.clone(),
             )),
+            shutter: None,
         };
         let policy = auga_io::HealthPolicy::new(
             config.health.residual_spike_m,
@@ -3768,6 +3784,238 @@ mod tests {
             rebuilt_fixture_export(&products, families).is_err(),
             "valid frame count cannot exceed the pose-frame denominator"
         );
+    }
+
+    #[test]
+    fn a_plan_with_only_reported_windows_still_has_exclusion_records() {
+        use auga_core::{GapReason, Pose, RigidBodySample, Rotation};
+        use auga_fusion::dynamics::UncoveredReason;
+        let body = BodyId::new(7);
+        let hulls = [Hull::new(
+            body,
+            "test",
+            vec![
+                HullPart::new(
+                    "box",
+                    Primitive::Box(BoxShape::new([0.1; 3]).expect("box")),
+                    [0.0; 3],
+                    Rotation::identity(),
+                    GeometryProvenance::Assumed,
+                )
+                .expect("part"),
+            ],
+            InflationPolicy::new(0.0, 0.0, 1.0).expect("inflation"),
+        )
+        .expect("hull")];
+        let mut poses = PoseBuffer::new();
+        // 5 m in 10 ms is 500 m/s, far beyond the declared envelope: the
+        // interval is falsified, so the plan emits no volume.
+        for (ms, x) in [(0_i64, 0.0), (10, 5.0)] {
+            poses
+                .ingest(RigidBodySample {
+                    body,
+                    stamp: Timestamp::from_nanos(ms * 1_000_000),
+                    pose: Pose::<Body, World>::from_parts(
+                        body,
+                        (),
+                        [x, 0.0, 0.0],
+                        Rotation::identity(),
+                    ),
+                    mean_marker_error: 0.001,
+                })
+                .expect("sample");
+        }
+        let params = HullPolicyParams::new(
+            Duration::from_millis(50),
+            1,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::SUPPRESS,
+        )
+        .expect("params");
+        let (from, until) = (Timestamp::from_nanos(0), Timestamp::from_nanos(10_000_000));
+        let falsified = MocapHull::new(&hulls, &poses, params).plan(from, until);
+        assert!(falsified.exclusions().is_empty());
+        assert_eq!(
+            falsified
+                .uncovered()
+                .iter()
+                .map(|window| window.reason)
+                .collect::<Vec<_>>(),
+            vec![UncoveredReason::Interval(GapReason::Falsified)]
+        );
+        assert!(has_exclusion_records(&falsified));
+        let none = MocapHull::new(&[], &poses, params).plan(from, until);
+        assert!(none.exclusions().is_empty() && none.uncovered().is_empty());
+        assert!(!has_exclusion_records(&none));
+    }
+
+    #[test]
+    #[cfg(feature = "ros")]
+    fn a_session_falsifying_its_envelope_exports_its_reported_windows() {
+        // The duplicate-residual fixture moves 2.0 m to 0.01 m in 10 ms
+        // (199 m/s) against a declared 20 m/s, so no sub-step is assessed.
+        let products =
+            replay_session(&fixture_with_duplicate_residuals()).expect("exports, not refused");
+        let records = &products.exclusions.records;
+        assert!(products.exclusions.count > 0);
+        let mut cursor = 0;
+        while cursor < records.len() {
+            assert_eq!(records[cursor], 2, "no volume record at {cursor}");
+            assert_eq!(records[cursor + 21], 8, "Interval(Falsified) at {cursor}");
+            cursor += 22;
+        }
+        assert_eq!(cursor, records.len());
+        assert_eq!(
+            u64::try_from(cursor / 22).expect("count"),
+            products.exclusions.count
+        );
+    }
+
+    #[test]
+    fn exclusion_encoding_distinguishes_retention_and_interval_refusals() {
+        use auga_core::{GapReason, Pose, RigidBodySample, Rotation};
+        use auga_fusion::dynamics::UncoveredReason;
+        let body = BodyId::new(7);
+        let hulls = [Hull::new(
+            body,
+            "test",
+            vec![
+                HullPart::new(
+                    "box",
+                    Primitive::Box(BoxShape::new([0.1; 3]).expect("box")),
+                    [0.0; 3],
+                    Rotation::identity(),
+                    GeometryProvenance::Assumed,
+                )
+                .expect("part"),
+            ],
+            InflationPolicy::new(0.0, 0.0, 1.0).expect("inflation"),
+        )
+        .expect("hull")];
+        for (code, reason, second_ms, second_x, from_ms, until_ms) in [
+            (
+                6_u8,
+                UncoveredReason::EvictedHistory,
+                10_i64,
+                0.0,
+                0_i64,
+                10_i64,
+            ),
+            (
+                7,
+                UncoveredReason::Interval(GapReason::Dropout),
+                50,
+                0.0,
+                0,
+                50,
+            ),
+            (
+                8,
+                UncoveredReason::Interval(GapReason::Falsified),
+                10,
+                5.0,
+                0,
+                10,
+            ),
+            (
+                9,
+                UncoveredReason::Interval(GapReason::Unassessable),
+                10,
+                0.0,
+                10,
+                20,
+            ),
+        ] {
+            let mut poses = PoseBuffer::new();
+            if code == 6 {
+                poses = poses.with_retention(
+                    Duration::from_secs(3600),
+                    core::num::NonZeroUsize::new(2).expect("count"),
+                );
+            }
+            for (ms, x) in [(0_i64, 0.0), (second_ms, second_x)] {
+                poses
+                    .ingest(RigidBodySample {
+                        body,
+                        stamp: Timestamp::from_nanos(ms * 1_000_000),
+                        pose: Pose::<Body, World>::from_parts(
+                            body,
+                            (),
+                            [x, 0.0, 0.0],
+                            Rotation::identity(),
+                        ),
+                        mean_marker_error: 0.001,
+                    })
+                    .expect("sample");
+            }
+            if code == 6 {
+                poses
+                    .ingest(RigidBodySample {
+                        body,
+                        stamp: Timestamp::from_nanos(20_000_000),
+                        pose: Pose::<Body, World>::from_parts(
+                            body,
+                            (),
+                            [0.0; 3],
+                            Rotation::identity(),
+                        ),
+                        mean_marker_error: 0.001,
+                    })
+                    .expect("evicts zero");
+            }
+            let from = Timestamp::from_nanos(from_ms * 1_000_000);
+            let until = Timestamp::from_nanos(until_ms * 1_000_000);
+            let params = HullPolicyParams::new(
+                Duration::from_millis(50),
+                1,
+                GapPolicy::DropCoverage,
+                HullPolicyParams::SUPPRESS,
+            )
+            .expect("params");
+            let mask = MocapHull::new(&hulls, &poses, params).plan(from, until);
+            assert!(mask.exclusions().is_empty());
+            let [window] = mask.uncovered() else {
+                panic!("one refusal for {code}");
+            };
+            assert_eq!(window.reason, reason);
+            let mut expected = vec![2];
+            expected.extend_from_slice(&7_u32.to_le_bytes());
+            expected.extend_from_slice(&from.as_nanos().to_le_bytes());
+            expected.extend_from_slice(&until.as_nanos().to_le_bytes());
+            expected.push(code);
+            assert_eq!(
+                encode_exclusion_records(&mask),
+                expected,
+                "reason {reason:?}"
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "ros")]
+    fn exclusion_exports_accept_reason_codes_six_through_nine_and_reject_unknown_codes() {
+        let products = replay_session(&fixture(true)).expect("fixture");
+        for reason in [6_u8, 7, 8, 9, 0, 10, 254] {
+            let mut families = products.export.families.clone();
+            // Hand-derived pipeline layout: one 61-byte volume, then four
+            // 22-byte uncovered records. Each uncovered reason is byte 21.
+            assert_eq!(families[1].records[61], 2);
+            families[1].records[82] = reason;
+            families[1].hash = family_hash(2, &families[1].records);
+            let result = rebuilt_fixture_export(&products, families);
+            if (6..=9).contains(&reason) {
+                let export = result.unwrap_or_else(|err| panic!("reason {reason}: {err}"));
+                assert!(export.bytes.starts_with(b"AUGAEXP/1"));
+            } else {
+                let error = result.expect_err("unknown reason must be refused");
+                assert!(
+                    error
+                        .to_string()
+                        .contains("uncovered exclusion has an unknown reason"),
+                    "reason {reason}: {error}"
+                );
+            }
+        }
     }
 
     #[test]

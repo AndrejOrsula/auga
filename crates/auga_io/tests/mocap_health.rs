@@ -134,6 +134,7 @@ fn descriptor() -> SourceDescriptor {
         ]),
         nominal_rate_hz: None,
         calibration: None,
+        shutter: None,
     }
 }
 

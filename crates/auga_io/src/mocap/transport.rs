@@ -417,6 +417,20 @@ impl NatNetSession {
         self.recv_with(None)
     }
 
+    /// Returns monotonic elapsed time since this session's origin. The default
+    /// [`Self::recv`] path uses the same elapsed-time timeline for receive
+    /// stamps, and each corrected observation stamp is capped at its receive
+    /// stamp. Stamps supplied to [`Self::recv_at`] come from the caller and
+    /// need not be comparable to this value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`TransportError::Clock`] if elapsed nanoseconds exceed the
+    /// representable `Timestamp` range.
+    pub fn session_time(&self) -> Result<Timestamp, TransportError> {
+        timestamp_from_elapsed(self.session_origin.elapsed())
+    }
+
     /// Receives one frame using an explicit session-local delivery stamp.
     ///
     /// This is the injection seam for a platform clock owned by an outer
@@ -601,6 +615,7 @@ impl NatNetSession {
             // remains strict for genuine source inputs.
             local_receive
         };
+        let corrected = cap_to_receive_stamp(corrected, local_receive);
         let decoded_poses = self
             .decoder
             .decode_parsed_frame_with_stats(&frame, corrected)
@@ -636,6 +651,10 @@ impl NatNetSession {
     pub const fn timeout(&self) -> StdDuration {
         self.timeout
     }
+}
+
+fn cap_to_receive_stamp(mapped: Timestamp, receive: Timestamp) -> Timestamp {
+    mapped.min(receive)
 }
 
 fn timestamp_from_elapsed(elapsed: StdDuration) -> Result<Timestamp, TransportError> {
@@ -827,6 +846,16 @@ mod tests {
 
     use super::*;
     use natnet::{DataSet, ModelDef, RigidBodyDef, SyntheticServer, Version};
+
+    #[test]
+    fn mapped_observation_stamp_is_capped_at_receive_stamp() {
+        let receive = Timestamp::from_nanos(i64::MAX - 1);
+        let rounded_mapping = Timestamp::from_nanos(i64::MAX);
+        assert_eq!(cap_to_receive_stamp(rounded_mapping, receive), receive);
+
+        let earlier = Timestamp::from_nanos(i64::MAX - 2);
+        assert_eq!(cap_to_receive_stamp(earlier, receive), earlier);
+    }
 
     fn model(ids: &[(i32, &str)]) -> ModelDef {
         ModelDef {
@@ -1409,6 +1438,11 @@ mod tests {
         assert_eq!(first.observation.stamp, first_stamp);
         assert_eq!(second.observation.stamp, second_stamp);
         assert_eq!(first.clock_report.tier, ClockTier::ArrivalOnly);
+        let first_query = session.session_time().expect("first session time");
+        assert!(first_query >= first_stamp);
+        let second_query = session.session_time().expect("second session time");
+        assert!(second_query >= second_stamp);
+        assert!(second_query >= first_query);
     }
 
     #[test]

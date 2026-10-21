@@ -1,6 +1,7 @@
 //! The geometry seam: [`GeometryProvider`] → [`GeometryObs`], the one
 //! currency between perception and fusion.
 
+use crate::descriptor::{RowOrder, Shutter, ShutterError, SourceDescriptor};
 use crate::error::Error;
 use crate::frame::{FrameInstance, Sensor, World};
 use crate::id::{ProviderId, SourceId};
@@ -627,6 +628,8 @@ pub struct ResolvedView {
     pub source: SourceId,
     /// The acquisition instant the pose was resolved at.
     pub stamp: Timestamp,
+    /// The declared shutter used to derive per-row exposure times.
+    pub shutter: Shutter,
     /// The sensor's pose in the world at `stamp`, resolved through the
     /// pose seam (mount ∘ `PoseBuffer::at`) — never a cached pose.
     pub view: Pose<Sensor, World>,
@@ -634,6 +637,76 @@ pub struct ResolvedView {
     pub uncertainty: FrameTransformUncertainty,
     /// Calibrated intrinsics, when the source is a camera.
     pub intrinsics: Option<Intrinsics>,
+}
+
+impl ResolvedView {
+    /// Builds a resolved view from a source descriptor and its measured pose.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShutterError::Undeclared`] if the descriptor does not declare
+    /// a shutter.
+    pub fn from_descriptor(
+        descriptor: &SourceDescriptor,
+        stamp: Timestamp,
+        view: Pose<Sensor, World>,
+        uncertainty: FrameTransformUncertainty,
+        intrinsics: Option<Intrinsics>,
+    ) -> Result<Self, ShutterError> {
+        let shutter = descriptor.shutter.ok_or(ShutterError::Undeclared)?;
+        Ok(Self {
+            source: descriptor.source,
+            stamp,
+            shutter,
+            view,
+            uncertainty,
+            intrinsics,
+        })
+    }
+
+    /// Returns the exposure-centre timestamp for image row `row` (`0` is top).
+    ///
+    /// Rolling-shutter offsets use integer nanoseconds, rounded to nearest
+    /// with ties away from zero. Opposite rows are exactly symmetric about
+    /// `stamp`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ShutterError::ZeroHeight`] for zero height,
+    /// [`ShutterError::RowOutOfBounds`] when `row >= height`, or
+    /// [`ShutterError::OutOfRange`] if the resulting timestamp cannot be
+    /// represented.
+    pub fn row_time(&self, row: u32, height: u32) -> Result<Timestamp, ShutterError> {
+        if height == 0 {
+            return Err(ShutterError::ZeroHeight);
+        }
+        if row >= height {
+            return Err(ShutterError::RowOutOfBounds { row, height });
+        }
+        let Shutter::Rolling(rolling) = self.shutter else {
+            return Ok(self.stamp);
+        };
+
+        let h = i128::from(height);
+        let row = i128::from(row);
+        let k = match rolling.direction() {
+            RowOrder::TopFirst => row,
+            RowOrder::BottomFirst => h - 1 - row,
+        };
+        let numerator = i128::from(rolling.readout().as_nanos()) * (2 * k + 1 - h);
+        let denominator = 2 * h;
+        let quotient = numerator / denominator;
+        let remainder = numerator % denominator;
+        let rounded = if 2 * remainder.abs() >= denominator {
+            quotient + numerator.signum()
+        } else {
+            quotient
+        };
+        let offset = i64::try_from(rounded).map_err(|_| ShutterError::OutOfRange)?;
+        self.stamp
+            .checked_add(crate::Duration::from_nanos(offset))
+            .ok_or(ShutterError::OutOfRange)
+    }
 }
 
 /// The inputs handed to [`GeometryProvider::produce`]: the

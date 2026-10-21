@@ -77,7 +77,7 @@ mod time;
 pub use config::{ConfigError, ConfigHash, ConfigSchema, ParamSpec, Schema};
 pub use descriptor::{
     CalibrationRef, Capability, CapabilitySet, DescriptorError, DeviceProvenance, IngestPath,
-    SourceDescriptor,
+    RollingShutter, RowOrder, Shutter, ShutterError, SourceDescriptor,
 };
 pub use error::{Error, Result};
 pub use frame::{Body, Frame, FrameInstance, Map, Sensor, World};

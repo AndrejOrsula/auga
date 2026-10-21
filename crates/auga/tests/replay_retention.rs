@@ -215,6 +215,10 @@ fn encode(mask: &HullMask) -> Vec<u8> {
             UncoveredReason::UnknownBody => 3,
             UncoveredReason::PoseOther => 4,
             UncoveredReason::Bounds => 5,
+            UncoveredReason::EvictedHistory => 6,
+            UncoveredReason::Interval(auga_core::GapReason::Dropout) => 7,
+            UncoveredReason::Interval(auga_core::GapReason::Falsified) => 8,
+            UncoveredReason::Interval(auga_core::GapReason::Unassessable) => 9,
             _ => 255,
         });
     }

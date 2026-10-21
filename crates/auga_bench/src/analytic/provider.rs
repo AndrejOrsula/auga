@@ -22,6 +22,7 @@ use super::sigma::SigmaModel;
 /// Declares uncertainty model `auga_bench.analytic.sigma_model`, version `1`:
 /// the configured [`SigmaModel`] fills each depth pixel's range uncertainty;
 /// acquisition-time frame uncertainty comes from the resolved input view.
+/// This provider assumes each resolved camera view has a global shutter.
 #[derive(Debug, Clone)]
 pub struct AnalyticDepthProvider<S> {
     id: ProviderId,
@@ -130,7 +131,7 @@ mod tests {
     use crate::analytic::{InclinedPlane, SigmaModel};
     use auga_core::{
         GeometryProvider, Intrinsics, Pose, PositiveFinite, ProviderBatch, ProviderError,
-        ProviderId, ResolvedView, Sensor, SourceId, Timestamp, World,
+        ProviderId, ResolvedView, Sensor, Shutter, SourceId, Timestamp, World,
     };
 
     #[test]
@@ -151,6 +152,8 @@ mod tests {
             source,
             stamp: Timestamp::ORIGIN,
             view: Pose::<Sensor, World>::identity(pose_sensor, ()),
+            // The analytic provider fixture is a global-shutter camera.
+            shutter: Shutter::Global,
             uncertainty: sigma.frame_uncertainty().expect("truth uncertainty"),
             intrinsics: Some(intrinsics),
         };

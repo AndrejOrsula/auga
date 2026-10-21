@@ -24,8 +24,10 @@ use auga::{
     RunProgress, RunStop, RunSummary, inspect_session, replay_session, run_session_with_progress,
 };
 use auga_core::BodyId;
+use auga_core::HealthState;
 use auga_core::config::ConfigSchema;
 use auga_core::config::demo::DemoConfig;
+use auga_io::mocap::health::SourceMocapHealth;
 use clap::{Parser, Subcommand};
 
 /// Top-level argument parser.
@@ -287,16 +289,7 @@ fn run(cli: &Cli) -> Result<(), String> {
                 );
             }
             let mut stdout = std::io::stdout().lock();
-            writeln!(
-                stdout,
-                "recorded frames={} valid_poses={} bytes={} config_hash={} stop={}",
-                summary.frames,
-                summary.valid_poses,
-                summary.bytes,
-                summary.config_hash.to_hex(),
-                stop_name
-            )
-            .map_err(|e| e.to_string())?;
+            writeln!(stdout, "{}", summary_line(&summary, stop_name)).map_err(|e| e.to_string())?;
             match summary.stop {
                 RunStop::FrameLimit if summary.valid_poses > 0 => Ok(()),
                 RunStop::FrameLimit => Err(format!(
@@ -409,11 +402,7 @@ impl RunReporter {
                 let _ = stderr.write_all(panel.update(progress).as_bytes());
             }
             None => {
-                let _ = writeln!(
-                    stderr,
-                    "progress frames={} valid_poses={} events={}",
-                    progress.frames, progress.valid_poses, progress.events
-                );
+                let _ = writeln!(stderr, "{}", progress_line(progress));
             }
         }
         let _ = stderr.flush();
@@ -450,6 +439,8 @@ fn final_progress(last: &RunProgress, summary: &RunSummary) -> RunProgress {
         events: summary.events,
         lost_frames: summary.lost_frames,
         latest_position: summary.latest_position,
+        health: summary.health.clone(),
+        health_queried_at: summary.health_queried_at,
         ..last.clone()
     }
 }
@@ -692,15 +683,54 @@ fn connection_line(body_name: &str, body_id: u32) -> String {
     )
 }
 
+fn health_label(health: Option<&SourceMocapHealth>) -> &'static str {
+    health_label_state(health.and_then(|health| health.state.map(|state| state.state)))
+}
+
+fn health_label_state(state: Option<HealthState>) -> &'static str {
+    match state {
+        Some(HealthState::Ok) => "healthy",
+        Some(HealthState::Degraded) => "degraded",
+        Some(HealthState::Down) => "down",
+        None => "unknown",
+    }
+}
+
+fn progress_line(progress: &RunProgress) -> String {
+    format!(
+        "progress frames={} valid_poses={} events={} health={}",
+        progress.frames,
+        progress.valid_poses,
+        progress.events,
+        health_label(progress.health.as_ref())
+    )
+}
+
+fn summary_line(summary: &RunSummary, stop_name: &str) -> String {
+    format!(
+        "recorded frames={} valid_poses={} bytes={} config_hash={} stop={} health={}",
+        summary.frames,
+        summary.valid_poses,
+        summary.bytes,
+        summary.config_hash.to_hex(),
+        stop_name,
+        health_label(summary.health.as_ref())
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::{
         NewFileError, RunProgress, RunStop, RunSummary, connection_line, fill_and_sync,
-        final_progress, open_file_id, panel_wanted, read_panel_config, sanitize_error,
-        write_new_output,
+        final_progress, health_label_state, open_file_id, panel_wanted, progress_line,
+        read_panel_config, sanitize_error, summary_line, write_new_output,
     };
     use auga::config::DeploymentConfig;
-    use auga_core::ConfigHash;
+    use auga_core::{
+        Capability, CapabilitySet, ConfigHash, DeviceProvenance, Duration, HealthState,
+        SourceDescriptor, SourceHealth, SourceId, Timestamp,
+    };
+    use auga_io::mocap::health::{HealthPolicy, MocapHealthMonitor};
     use std::cell::Cell;
     use std::io;
     use std::io::Cursor;
@@ -721,6 +751,80 @@ mod tests {
         let mut input = Cursor::new(vec![b'x'; 2 * 1024 * 1024]);
         assert!(read_panel_config(&mut input).is_none());
         assert_eq!(input.position(), 1024 * 1024 + 1);
+    }
+
+    #[test]
+    fn progress_and_summary_lines_append_explicit_health_labels() {
+        let descriptor = SourceDescriptor {
+            source: SourceId::new(1),
+            provenance: DeviceProvenance::default(),
+            capabilities: CapabilitySet::from_slice(&[
+                Capability::OpticalTracking,
+                Capability::Pose,
+                Capability::Markers,
+            ]),
+            nominal_rate_hz: None,
+            calibration: None,
+            shutter: None,
+        };
+        let policy = HealthPolicy::new(
+            0.1,
+            1,
+            Duration::from_millis(1000),
+            Duration::from_millis(100),
+        )
+        .expect("policy");
+        let monitor = MocapHealthMonitor::new(&descriptor, policy).expect("monitor");
+        let mut report = monitor.report_at(Timestamp::ORIGIN);
+        let progress = RunProgress {
+            body_name: "body".to_owned(),
+            body_id: 1,
+            frames: 2,
+            valid_poses: 1,
+            events: 6,
+            lost_frames: 1,
+            latest_position: None,
+            max_frames: 10,
+            health: None,
+            health_queried_at: None,
+        };
+        let mut summary = RunSummary {
+            frames: 2,
+            valid_poses: 1,
+            lost_frames: 1,
+            events: 6,
+            skipped_server_info: 0,
+            skipped_message_strings: 0,
+            skipped_wrong_peers: 0,
+            dropped_body_ids: 0,
+            last_server_info_change: None,
+            latest_position: None,
+            health: None,
+            health_queried_at: None,
+            bytes: 12,
+            config_hash: ConfigHash::of(&DeploymentConfig::example()).expect("config hash"),
+            stop: RunStop::FrameLimit,
+        };
+        for (state, label) in [
+            (HealthState::Ok, "healthy"),
+            (HealthState::Degraded, "degraded"),
+            (HealthState::Down, "down"),
+        ] {
+            report.state = Some(SourceHealth {
+                state,
+                since: Timestamp::ORIGIN,
+            });
+            let mut live_progress = progress.clone();
+            live_progress.health = Some(report.clone());
+            summary.health = Some(report.clone());
+            assert!(progress_line(&live_progress).ends_with(&format!("health={label}")));
+            assert!(summary_line(&summary, "frame_limit").ends_with(&format!("health={label}")));
+            assert_eq!(health_label_state(Some(state)), label);
+        }
+        assert!(progress_line(&progress).ends_with("health=unknown"));
+        summary.health = None;
+        assert!(summary_line(&summary, "frame_limit").ends_with("health=unknown"));
+        assert_eq!(health_label_state(None), "unknown");
     }
 
     #[test]
@@ -956,6 +1060,8 @@ mod tests {
             lost_frames: 50,
             latest_position: None,
             max_frames: 250,
+            health: None,
+            health_queried_at: None,
         };
         let summary = RunSummary {
             frames: 250,
@@ -968,6 +1074,8 @@ mod tests {
             dropped_body_ids: 0,
             last_server_info_change: None,
             latest_position: Some([1.0, 2.0, 0.3]),
+            health: None,
+            health_queried_at: None,
             bytes: 1,
             config_hash: ConfigHash::of(&DeploymentConfig::example()).expect("example hash"),
             stop: RunStop::FrameLimit,

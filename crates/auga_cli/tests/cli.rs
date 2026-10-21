@@ -161,7 +161,7 @@ fn write_pipeline_session_with(name: &str, adjust: impl FnOnce(&mut DeploymentCo
 }
 
 /// Decode the deterministic exclusion fixture's semantic gap records. The
-/// live loopback test below checks receive timing only; PoseGap meaning is
+/// live loopback test below checks receive timing only; interval-dropout meaning is
 /// pinned here on a recorded session with a fixed interval schedule.
 fn pose_gap_windows(records: &[u8]) -> Vec<(i64, i64, u8)> {
     let mut cursor = 0_usize;
@@ -189,6 +189,45 @@ fn pose_gap_windows(records: &[u8]) -> Vec<(i64, i64, u8)> {
         }
     }
     gaps
+}
+
+/// Independent pipeline oracle: box half extents [0.25,0.15,0.10], identity
+/// rotation, reach sqrt(0.095), sigma_t=0.001 m, sigma_r=1e-6 rad.
+/// Inflation=.02+.01+3*(.001+1e-6*sqrt(.095)); bridge=
+/// (20+20*sqrt(.095))*.01/2. The endpoint x coordinates are 0 and .01 m.
+/// These six face bits are the resulting bounds rounded outward to f32.
+/// One [0,10] ms volume survives. The outside 10–50 ms dropout cannot
+/// impeach its 10 ms endpoint. Four interior windows report code 7.
+fn expected_pipeline_exclusions(reason: u8) -> Vec<u8> {
+    let mut records = vec![1];
+    records.extend_from_slice(&7_u32.to_le_bytes());
+    records.extend_from_slice(&0_i64.to_le_bytes());
+    records.extend_from_slice(&10_000_000_i64.to_le_bytes());
+    for bits in [
+        0xbed3_e09c_u32,
+        0xbea0_ad69,
+        0xbe87_13cf,
+        0x3ed8_ff54,
+        0x3ea0_ad69,
+        0x3e87_13cf,
+    ] {
+        records.extend_from_slice(&bits.to_le_bytes());
+    }
+    records.extend_from_slice(&0.130_822_070_014_844_9_f64.to_le_bytes());
+    records.extend_from_slice(&0.033_000_924_662_100_445_f64.to_le_bytes());
+    for (from, until) in [
+        (10_000_000_i64, 20_000_000_i64),
+        (20_000_000, 30_000_000),
+        (30_000_000, 40_000_000),
+        (40_000_000, 50_000_000),
+    ] {
+        records.push(2);
+        records.extend_from_slice(&7_u32.to_le_bytes());
+        records.extend_from_slice(&from.to_le_bytes());
+        records.extend_from_slice(&until.to_le_bytes());
+        records.push(reason);
+    }
+    records
 }
 
 #[test]
@@ -220,15 +259,27 @@ fn compiled_replay_and_export_are_repeatable_and_nonempty() {
     let products = auga::replay_session(&std::fs::read(&session).unwrap()).unwrap();
     assert_eq!(products.poses.count, 3);
     assert_eq!(products.exclusions.count, 5);
+    let expected = expected_pipeline_exclusions(7);
+    assert_eq!(products.exclusions.records, expected);
+    assert_eq!(
+        digest_hex(&family_hash(2, &expected)),
+        "12a26842ec9e088e3bcb004160c60406bfdd5ec777ededc12e1f0758413394a1"
+    );
+    // The identical hand-derived list with the former reason bytes also
+    // reproduces the old pin, isolating the change to those four bytes.
+    assert_eq!(
+        digest_hex(&family_hash(2, &expected_pipeline_exclusions(1))),
+        "14aa038715fd3a08ab4f46930bb114da9efea9f952866335ba50ec7d3ac39919"
+    );
     assert_eq!(products.health.count, 1);
     assert_eq!(products.ros.count, 3);
     assert_eq!(
         pose_gap_windows(&products.exclusions.records),
         vec![
-            (10_000_000, 20_000_000, 1),
-            (20_000_000, 30_000_000, 1),
-            (30_000_000, 40_000_000, 1),
-            (40_000_000, 50_000_000, 1),
+            (10_000_000, 20_000_000, 7),
+            (20_000_000, 30_000_000, 7),
+            (30_000_000, 40_000_000, 7),
+            (40_000_000, 50_000_000, 7),
         ]
     );
     assert_eq!(
@@ -270,7 +321,7 @@ fn compiled_replay_and_export_are_repeatable_and_nonempty() {
             .contains("pose_hash=bedce4118b0f5cb308d1b5dd3c70fe35aa6ae00ad1632c4e3449dd0eb22678c8")
     );
     assert!(stdout.contains(
-        "exclusion_hash=14aa038715fd3a08ab4f46930bb114da9efea9f952866335ba50ec7d3ac39919"
+        "exclusion_hash=12a26842ec9e088e3bcb004160c60406bfdd5ec777ededc12e1f0758413394a1"
     ));
     assert!(
         stdout.contains(
@@ -749,6 +800,25 @@ fn run_loopback_take_with_bodies(
     sent_frames: &[(i32, f64, Vec<natnet::PlannedBody>)],
     extra_args: &[&str],
 ) -> (std::process::Output, PathBuf) {
+    run_loopback_take_with_bodies_configured(
+        name,
+        max_frames,
+        max_events,
+        sent_frames,
+        extra_args,
+        |_| {},
+    )
+}
+
+/// [`run_loopback_take_with_bodies`] with a caller adjustment to the config.
+fn run_loopback_take_with_bodies_configured(
+    name: &str,
+    max_frames: usize,
+    max_events: usize,
+    sent_frames: &[(i32, f64, Vec<natnet::PlannedBody>)],
+    extra_args: &[&str],
+    adjust: impl FnOnce(&mut DeploymentConfig),
+) -> (std::process::Output, PathBuf) {
     let command_server =
         UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
     let command_addr = match command_server.local_addr().unwrap() {
@@ -812,6 +882,7 @@ fn run_loopback_take_with_bodies(
     config.limits.max_frames = max_frames;
     config.limits.max_events = max_events;
     config.limits.timeout_ms = 120;
+    adjust(&mut config);
     let stem = fresh_stem(name);
     let config_path = stem.with_extension("toml");
     let session_path = stem.with_extension("augases");
@@ -828,6 +899,32 @@ fn run_loopback_take_with_bodies(
     let run = auga(&args);
     command_thread.join().unwrap();
     (run, session_path)
+}
+
+/// Stop-time summary observes silence past the configured down threshold.
+#[test]
+fn run_stop_summary_reports_known_health_after_down_threshold() {
+    let (run, session_path) = run_loopback_take_with_bodies_configured(
+        "run_stop_health_down",
+        6,
+        4096,
+        &[(
+            0,
+            0.0,
+            vec![natnet::PlannedBody::tracked(
+                7,
+                [0.0, 0.0, 0.0],
+                [0.0, 0.0, 0.0, 1.0],
+            )],
+        )],
+        &[],
+        |config| config.health.down_after_ms = 20,
+    );
+    assert!(!run.status.success(), "{run:?}");
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    assert!(stdout.contains("stop=early"), "{stdout}");
+    assert!(stdout.trim_end().ends_with("health=down"), "{stdout}");
+    remove_file_if_present(&session_path);
 }
 
 #[test]

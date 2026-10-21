@@ -1,14 +1,16 @@
 //! When stderr is a terminal, `auga run` redraws this panel in place on every
 //! progress report instead of printing `progress …` lines. Rendering is a pure
 //! function of the panel state and the latest [`RunProgress`], so it is tested
-//! without a terminal. Elapsed time is stream time — recorded frames over the
-//! nominal rate — never a wall-clock reading.
+//! without a terminal. Run duration is stream time — recorded frames over the
+//! nominal rate — and health entry times use the session timeline; neither is
+//! a wall-clock reading.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
 
 use auga::RunProgress;
 use auga::config::DeploymentConfig;
+use auga_core::HealthState;
 
 #[cfg(test)]
 use crate::unicode::COMBINING_MARKS;
@@ -311,6 +313,23 @@ impl LivePanel {
             " tracking  {state} valid {} ({valid_pct})   lost {} frames",
             progress.valid_poses, progress.lost_frames
         );
+        let state = progress.health.as_ref().and_then(|report| report.state);
+        let health = match state.map(|state| state.state) {
+            Some(HealthState::Ok) => "healthy",
+            Some(HealthState::Degraded) => "degraded",
+            Some(HealthState::Down) => "down",
+            None => "unknown",
+        };
+        if let (Some(state), Some(queried_at)) = (state, progress.health_queried_at) {
+            let elapsed_nanos = queried_at
+                .as_nanos()
+                .saturating_sub(state.since.as_nanos())
+                .max(0);
+            let elapsed = timestamp_seconds(elapsed_nanos);
+            let _ = writeln!(out, " health    {health} for {elapsed} s");
+        } else {
+            let _ = writeln!(out, " health    {health}");
+        }
         let position = match (progress.latest_position, self.last_seen) {
             (Some([x, y, z]), _) => format!("x {x:>7.3}  y {y:>7.3}  z {z:>7.3} m"),
             (None, Some([x, y, z])) => format!(
@@ -396,6 +415,15 @@ fn seconds(frames: usize, rate: f64) -> String {
     }
 }
 
+fn timestamp_seconds(nanos: i64) -> i64 {
+    let seconds = nanos.div_euclid(1_000_000_000);
+    if nanos.rem_euclid(1_000_000_000) >= 500_000_000 {
+        seconds.saturating_add(1)
+    } else {
+        seconds
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -410,6 +438,8 @@ mod tests {
             lost_frames: 5,
             latest_position: position,
             max_frames: 18_000,
+            health: None,
+            health_queried_at: None,
         }
     }
 
@@ -448,6 +478,64 @@ mod tests {
             "{text}"
         );
         assert!(text.contains('+') && text.contains('●'), "{text}");
+    }
+
+    #[test]
+    fn health_row_shows_state_and_elapsed_session_entry_time() {
+        use auga_core::{
+            Capability, CapabilitySet, DeviceProvenance, Duration, HealthState, SourceDescriptor,
+            SourceHealth, SourceId, Timestamp,
+        };
+        use auga_io::mocap::health::{HealthPolicy, MocapHealthMonitor};
+
+        let descriptor = SourceDescriptor {
+            source: SourceId::new(1),
+            provenance: DeviceProvenance::default(),
+            capabilities: CapabilitySet::from_slice(&[
+                Capability::OpticalTracking,
+                Capability::Pose,
+                Capability::Markers,
+            ]),
+            nominal_rate_hz: None,
+            calibration: None,
+            shutter: None,
+        };
+        let policy = HealthPolicy::new(
+            0.1,
+            1,
+            Duration::from_millis(1000),
+            Duration::from_millis(100),
+        )
+        .expect("policy");
+        let monitor = MocapHealthMonitor::new(&descriptor, policy).expect("monitor");
+        let mut report = monitor.report_at(Timestamp::ORIGIN);
+        report.state = Some(SourceHealth {
+            state: HealthState::Down,
+            since: Timestamp::from_nanos(2_500_000_000),
+        });
+        let mut progress = progress(1, None);
+        progress.health = Some(report);
+        progress.health_queried_at = Some(Timestamp::from_nanos(10_000_000_000));
+        let panel = LivePanel::new("take.augases".to_owned(), 100.0, None, false);
+        assert!(
+            panel
+                .render(&progress, None)
+                .contains(" health    down for 8 s")
+        );
+        progress.health_queried_at = Some(Timestamp::from_nanos(1_000_000_000));
+        assert!(
+            panel
+                .render(&progress, None)
+                .contains(" health    down for 0 s")
+        );
+        progress.health_queried_at = None;
+        assert!(panel.render(&progress, None).contains(" health    down\n"));
+        progress.health = None;
+        assert!(
+            panel
+                .render(&progress, None)
+                .contains(" health    unknown\n")
+        );
     }
 
     #[test]

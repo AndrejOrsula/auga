@@ -27,6 +27,7 @@ fn mocap_descriptor(id: u32, model: &str) -> SourceDescriptor {
             Capability::Sync,
         ]),
         nominal_rate_hz: Some(PositiveFinite::new(120.0).expect("finite positive literal")),
+        shutter: None,
         calibration: None,
     }
 }
@@ -59,6 +60,7 @@ fn descriptor_partition_is_capability_based_not_model_based() {
         },
         capabilities: CapabilitySet::from_slice(&[Capability::SceneRgb]),
         nominal_rate_hz: None,
+        shutter: None,
         calibration: None,
     };
     assert_eq!(

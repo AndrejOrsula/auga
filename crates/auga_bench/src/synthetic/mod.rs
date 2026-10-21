@@ -480,6 +480,7 @@ impl StreamSource for SyntheticSource {
                 Capability::MetricDepth,
             ]),
             nominal_rate_hz: PositiveFinite::new(10.0).ok(),
+            shutter: None,
             calibration: None,
         }
     }

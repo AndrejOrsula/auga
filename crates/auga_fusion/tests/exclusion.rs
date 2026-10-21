@@ -21,13 +21,14 @@
 //! It shows the exclusion mechanism works on a fixture **where the
 //! policy's bound holds**.
 //!
-//! - [`the_gate_admits_the_entity_over_a_reported_gap_window`] — the
-//!   `GapPolicy::DropCoverage` residual. Reported through
-//!   [`HullMask::uncovered`], and still under-exclusion.
-//! - [`the_gate_admits_the_entity_across_a_falsified_bracket`] — the
-//!   falsified-bracket residual, which is **not** reported at all. The
-//!   inherited 3.9498 m / 3.8793 m figures are re-derived there rather
-//!   than repeated.
+//! - [`an_observation_inside_a_reported_gap_window_is_suppressed`] — the
+//!   `GapPolicy::DropCoverage` residual, now suppressed over its report.
+//! - [`a_falsified_bracket_is_reported_and_its_observation_suppressed`] — the
+//!   interval gate reports the falsification and emits no bound; the
+//!   boundary-render union still misses the entity.
+//!
+//! These tests also make clear that the CPU consumer suppresses the whole
+//! observation, not just the entity's spatial returns.
 
 #![allow(
     clippy::unwrap_used,
@@ -43,7 +44,7 @@ use auga_core::hull::{
 };
 use auga_core::map::{BlockId, Map, MapParams};
 use auga_core::{
-    Aabb, Body, BodyId, Buf, DemCell, DemColumn, DerivedView, DirtySet, Duration, FrameInstance,
+    Body, BodyId, Buf, DemCell, DemColumn, DerivedView, DirtySet, Duration, FrameInstance,
     FrameRef, GeometryEvidence, GeometryObs, Pose, PoseBuffer, PoseError, PoseSample, PoseSource,
     PositiveFinite, ProviderId, RigidBodySample, Rotation, Timestamp, UnobservedReason,
     ValidityMask, World,
@@ -1671,7 +1672,7 @@ fn the_masked_pipeline_is_deterministic_and_pinned() {
     );
 }
 
-// What the passing comparison does NOT establish — the two inherited residuals
+// What the passing comparison does NOT establish — reported coverage losses
 
 fn rover_parts() -> Vec<HullPart> {
     vec![
@@ -1774,12 +1775,8 @@ fn entity_surface_obs(placed: &PlacedHull, stamp: Timestamp) -> GeometryObs {
     points_obs(5, stamp, xyz, normals)
 }
 
-/// An uncovered interval receives no attenuation. At the entity's answered
-/// 10 ms pose, the factor is `RESP_ONE`, so surface returns are admitted and
-/// fuse; the DEM can report the entity as terrain. This shows that exclusion
-/// depends on pose coverage and the declared motion bound.
 #[test]
-fn the_gate_admits_the_entity_across_a_falsified_bracket() {
+fn a_falsified_bracket_is_reported_and_its_observation_suppressed() {
     let mut poses = envelope_buffer();
     for ms in [0.0, 20.0] {
         ingest_rover(&mut poses, ms, 0.0);
@@ -1812,68 +1809,42 @@ fn the_gate_admits_the_entity_across_a_falsified_bracket() {
     let mut policy = MocapHull::new(&hulls, &poses, params);
     let mask = policy.plan(ts(0.0), ts(20.0));
 
-    assert_eq!(mask.exclusions().len(), 1, "one sub-step, one volume");
-    assert_eq!(mask.renders().len(), 2, "two answered boundaries");
     assert!(
-        mask.uncovered().is_empty(),
-        "the loss is NOT reported — that is the residual"
+        mask.exclusions().is_empty(),
+        "no bound over a falsified interval"
+    );
+    assert_eq!(mask.renders().len(), 2, "two answered boundaries");
+    let [window] = mask.uncovered() else {
+        panic!("one reported window");
+    };
+    assert_eq!(window.body, ROVER);
+    assert_eq!((window.from, window.until), (ts(0.0), ts(20.0)));
+    assert_eq!(
+        window.reason,
+        auga_fusion::dynamics::UncoveredReason::Interval(auga_core::GapReason::Falsified)
     );
 
-    // Re-derive the inherited figures rather than repeat them. The third combination (declared hull vs emitted volume) has no
-    // inherited value and is printed as a new measurement.
-
-    let policy_at_10 = rover_hull().place_at(&poses, ts(10.0)).unwrap();
     let truth_at_10 = rover_truth_hull().place_at(&poses, ts(10.0)).unwrap();
-    let (policy_lo, _) = policy_at_10.bounds_f64();
     let (truth_lo, _) = truth_at_10.bounds_f64();
-    let volume: &Aabb = &mask.exclusions()[0].volume.volume;
-    let policy_gap = policy_lo[0] - f64::from(volume.max()[0]);
-    let declared_vs_volume = truth_lo[0] - f64::from(volume.max()[0]);
     let (_, union_hi) = render_union(&mask, &poses);
     let union_gap = truth_lo[0] - union_hi[0];
     let dilation = mask.renders()[0].total_dilation_m();
+    // Renders still describe the answered boundaries. They make no claim
+    // over the reported window. Retain their independently measured pins.
+    assert!((union_gap - 3.9498).abs() < 1e-3, "{union_gap}");
+    assert!((dilation - 0.149_201).abs() < 1e-5, "{dilation}");
 
-    assert!(
-        (policy_gap - 3.8793).abs() < 1e-3,
-        "the inherited policy-hull miss must re-derive to 3.8793 m, got {policy_gap:.4} m"
-    );
-    assert!(
-        (union_gap - 3.9498).abs() < 1e-3,
-        "the inherited render-union miss must re-derive to 3.9498 m, got {union_gap:.4} m"
-    );
-    assert!(
-        (dilation - 0.149_201).abs() < 1e-5,
-        "the inherited total_dilation_m must re-derive to 0.149201 m, got {dilation:.6} m"
-    );
-
-    // An under-exclusive gate admits the entity.
+    // The CPU suppresses the full observation over the reported window.
     let obs = entity_surface_obs(&truth_at_10, ts(10.0));
-    let n = element_count(&obs);
     let mut map = new_map();
+    let before = map.state_hash();
     let mut integrator = new_integrator();
     let stats = integrator
         .integrate_masked(&mut map, &obs, &mask)
         .expect("integrates");
-    assert_eq!(
-        stats.excluded_elements, 0,
-        "the mask's factor at the entity's own answered pose is RESP_ONE, so \
-         the gate has nothing to act on"
-    );
-    assert!(
-        stats.fused_updates > 0,
-        "and the entity fuses into the static map"
-    );
-
-    let (_, patch) = dem_of(&map, ts(10.0));
-    let observed = patch
-        .cells()
-        .iter()
-        .filter(|(_, c)| matches!(c, DemCell::Observed { .. }))
-        .count();
-    assert!(
-        observed > 0,
-        "…and is reported as terrain by the DEM: {observed} Observed columns"
-    );
+    assert_eq!(map.state_hash(), before, "suppression leaves map unchanged");
+    assert_eq!(stats.suppressed_observations, 1);
+    assert_eq!(stats.suppression_reason, Some(window.reason));
 
     // The conformant control: the identical hull, policy and gate on a
     // 2 m/s straight line refuses everything.
@@ -1897,35 +1868,14 @@ fn the_gate_admits_the_entity_across_a_falsified_bracket() {
         "on a conformant trajectory the same gate refuses every element"
     );
     assert_eq!(control_stats.fused_updates, 0);
-
-    println!(
-        "inherited falsified-bracket residual, re-measured: 1 exclusion, 2 renders, \
-         {} uncovered; at the buffer's own answered 10 ms sample the POLICY hull is \
-         {policy_gap:.4} m outside the emitted volume (inherited 3.8793 m), the DECLARED \
-         hull is {union_gap:.4} m outside the render union (inherited 3.9498 m, \
-         total_dilation_m {dilation:.6} m) and {declared_vs_volume:.4} m outside the \
-         emitted volume (new). Through the exclusion gate: \
-         {} of {n} entity elements refused, {} updates fused, {observed} Observed \
-         columns of entity-as-terrain. Conformant 2 m/s control: {} of {} refused, \
-         {} fused.",
-        mask.uncovered().len(),
-        stats.excluded_elements,
-        stats.fused_updates,
-        control_stats.excluded_elements,
-        element_count(&control_obs),
-        control_stats.fused_updates,
-    );
 }
 
-/// The
-/// entity is still physically present, so this gate — which has nothing to
-/// act on — admits its returns and they fuse as terrain.
-///
-/// Honest under-exclusion, not safe under-exclusion. The difference from
-/// the falsified-bracket residual is exactly that `uncovered()` is
-/// non-empty here: a consumer can see the hole.
+/// **The gap residual, re-measured through the CPU masked integrator.** Over
+/// a window the pose buffer will not answer, `GapPolicy::DropCoverage` emits
+/// no volume and reports the loss through [`HullMask::uncovered`]. The
+/// whole observation is suppressed over that reported interval.
 #[test]
-fn the_gate_admits_the_entity_over_a_reported_gap_window() {
+fn an_observation_inside_a_reported_gap_window_is_suppressed() {
     // A tracking **dropout**: two clusters 60 ms apart, wider than the
     // 20 ms `max_extrapolation`. That is documented cause 1 of
     // `PoseError::Gap` — not `Extrapolation`, which is a different refusal
@@ -1968,10 +1918,14 @@ fn the_gate_admits_the_entity_over_a_reported_gap_window() {
         mask.exclusions().is_empty(),
         "no volume may be emitted over a refused window"
     );
-    assert!(
-        !mask.uncovered().is_empty(),
-        "…and the loss must be reported, which is what distinguishes this \
-         residual from the falsified-bracket one"
+    assert!(!mask.uncovered().is_empty(), "the loss must be reported");
+    assert_eq!(
+        mask.uncovered()
+            .iter()
+            .map(|window| (window.from, window.until))
+            .collect::<Vec<_>>(),
+        [(ts(50.0), ts(60.0)), (ts(60.0), ts(70.0))],
+        "10 ms substeps over the 40–100 ms tracking dropout emit these two windows"
     );
 
     // The entity is still where it was; the gate admits its returns.
@@ -1990,28 +1944,151 @@ fn the_gate_admits_the_entity_over_a_reported_gap_window() {
         .unwrap();
     let obs = entity_surface_obs(&placed, ts(60.0));
     let mut map = new_map();
+    let before = map.state_hash();
     let mut integrator = new_integrator();
     let stats = integrator
         .integrate_masked(&mut map, &obs, &mask)
         .expect("integrates");
 
+    assert_eq!(map.state_hash(), before, "suppression leaves map unchanged");
+    assert_eq!(stats.suppressed_observations, 1);
     assert_eq!(
-        stats.excluded_elements, 0,
-        "an empty mask over the gap window attenuates nothing anywhere"
+        stats.suppression_reason,
+        Some(auga_fusion::dynamics::UncoveredReason::Interval(
+            auga_core::GapReason::Dropout
+        ))
     );
-    assert!(stats.fused_updates > 0, "so the entity fuses as terrain");
+
+    // Whole-observation suppression applies before evidence dispatch, for
+    // every supported evidence kind, including free-space carving.
+    let ctx = truth_ctx(6, ts(60.0));
+    let region = SampleRegion::new(ENTITY_X.0, ENTITY_X.1, ENTITY_Y.0, ENTITY_Y.1)
+        .expect("valid sample region");
+    let rays =
+        free_space_rays(&entity_top(), &ctx, [0.5, 0.4, 2.0], &region, 32, 0x5115).expect("rays");
+    let intrinsics = auga_core::Intrinsics::new(
+        32,
+        32,
+        PositiveFinite::new(20.0).unwrap(),
+        PositiveFinite::new(20.0).unwrap(),
+        16.0,
+        16.0,
+    )
+    .expect("valid intrinsics");
+    let view = Pose::<auga_core::Sensor, World>::from_parts(
+        auga_core::SourceId::new(6),
+        (),
+        [0.5, 0.4, 2.0],
+        Rotation::from_axis_angle([1.0, 0.0, 0.0], core::f64::consts::PI).expect("unit axis"),
+    );
+    let depth = depth_map(&entity_top(), &ctx, &intrinsics, &view, 10.0).expect("depth map");
+    let evidence_templates = [obs.clone(), rays, depth];
+    for evidence_obs in evidence_templates.iter().cloned() {
+        let mut evidence_obs = evidence_obs;
+        evidence_obs.stamp = ts(60.0);
+        let mut unchanged = new_map();
+        let hash = unchanged.state_hash();
+        let evidence_stats = new_integrator()
+            .integrate_masked(&mut unchanged, &evidence_obs, &mask)
+            .expect("reported-window evidence suppressed");
+        assert_eq!(unchanged.state_hash(), hash);
+        assert_eq!(evidence_stats.suppressed_observations, 1);
+        assert_eq!(
+            evidence_stats.suppression_reason,
+            Some(auga_fusion::dynamics::UncoveredReason::Interval(
+                auga_core::GapReason::Dropout
+            ))
+        );
+    }
+
+    // The reported window is closed at both ends. Check every emitted
+    // dropout interval's endpoints against a byte-identical empty map.
+    for evidence_obs in &evidence_templates {
+        for window in mask.uncovered() {
+            for stamp in [window.from, window.until] {
+                let mut endpoint_obs = evidence_obs.clone();
+                endpoint_obs.stamp = stamp;
+                let mut endpoint_map = new_map();
+                let endpoint_before = endpoint_map.state_hash();
+                let endpoint_stats = new_integrator()
+                    .integrate_masked(&mut endpoint_map, &endpoint_obs, &mask)
+                    .expect("endpoint observation suppressed");
+                assert_eq!(endpoint_map.state_hash(), endpoint_before);
+                assert_eq!(endpoint_stats.suppressed_observations, 1);
+                assert_eq!(endpoint_stats.suppression_reason, Some(window.reason));
+            }
+        }
+    }
+
+    // Empty-mask calls preserve each evidence kind's exact map state and
+    // statistics because `integrate` is the empty-mask entry point.
+    for evidence_obs in &evidence_templates {
+        let mut masked_empty_map = new_map();
+        let mut integrate_map = new_map();
+        let empty_stats = new_integrator()
+            .integrate_masked(&mut masked_empty_map, evidence_obs, &HullMask::empty())
+            .expect("empty-mask observation integrates");
+        let integrate_stats = new_integrator()
+            .integrate(&mut integrate_map, evidence_obs)
+            .expect("integrate observation");
+        assert_eq!(empty_stats, integrate_stats);
+        assert_eq!(masked_empty_map.state_hash(), integrate_map.state_hash());
+    }
+
+    let outside_obs = entity_surface_obs(&placed, ts(80.0));
+    let mut masked_outside = new_map();
+    let mut open_reference = new_map();
+    let outside_stats = new_integrator()
+        .integrate_masked(&mut masked_outside, &outside_obs, &mask)
+        .expect("outside observation integrates");
+    new_integrator()
+        .integrate(&mut open_reference, &outside_obs)
+        .expect("open reference integrates");
+    assert_eq!(outside_stats.suppressed_observations, 0);
+    assert_eq!(outside_stats.suppression_reason, None);
+    assert_eq!(masked_outside.state_hash(), open_reference.state_hash());
+
+    // Two hulls produce two differently reasoned windows at the same time.
+    // Policy order is hull declaration order; the CPU reports the first.
+    let unknown_body = BodyId::new(8);
+    let second_hull = Hull::new(
+        unknown_body,
+        "unknown-body",
+        rover_parts(),
+        InflationPolicy::new(0.02, 0.05, 3.0).unwrap(),
+    )
+    .unwrap();
+    let ordered_hulls = [rover_hull(), second_hull];
+    let mut ordered_policy = MocapHull::new(&ordered_hulls, &poses, params);
+    let ordered_mask = ordered_policy.plan(ts(50.0), ts(60.0));
+    assert_eq!(ordered_mask.uncovered().len(), 2);
+    assert_eq!(
+        ordered_mask.uncovered()[0].reason,
+        auga_fusion::dynamics::UncoveredReason::Interval(auga_core::GapReason::Dropout)
+    );
+    assert_eq!(
+        ordered_mask.uncovered()[1].reason,
+        auga_fusion::dynamics::UncoveredReason::UnknownBody
+    );
+    let mut ordered_obs = obs.clone();
+    ordered_obs.stamp = ts(55.0);
+    let mut ordered_map = new_map();
+    let ordered_stats = new_integrator()
+        .integrate_masked(&mut ordered_map, &ordered_obs, &ordered_mask)
+        .expect("ordered-window observation suppressed");
+    assert_eq!(
+        ordered_stats.suppression_reason,
+        Some(ordered_mask.uncovered()[0].reason)
+    );
 
     println!(
-        "inherited gap residual, re-measured: 0 exclusions, {} uncovered windows over \
-         [50, 70] ms (reasons {:?}); through the exclusion gate {} of {} entity elements \
-         refused and {} updates fused — reported under-exclusion, not closed",
+        "reported gap suppression: {} uncovered windows over [50, 70] ms \
+         (reasons {:?}); observation suppressed with {:?}",
         mask.uncovered().len(),
         mask.uncovered()
             .iter()
             .map(|w| w.reason)
             .collect::<Vec<_>>(),
-        stats.excluded_elements,
-        element_count(&obs),
-        stats.fused_updates,
+        stats.suppression_reason,
     );
 }

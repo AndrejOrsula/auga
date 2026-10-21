@@ -50,6 +50,15 @@
 //! pass, exactly as `valid_depth` is, so the two passes' acceptance can
 //! never diverge.
 //!
+//! 3. **Reported uncovered windows.** After pure evidence validation and
+//!    before any map mutation, `integrate_masked` suppresses an observation whose
+//!    stamp lies inclusively in any `mask.uncovered()` window. It allocates
+//!    no blocks, records no observation and applies no evidence, including
+//!    free-space carving. This deliberately over-excludes every body and
+//!    every evidence element for that instant because an uncovered window
+//!    carries no spatial region. The GPU integrator and frozen
+//!    `DynamicsMask` do not implement this rule.
+//!
 //! **What the mask does to the map, exactly.** Both rules only ever
 //! *remove* input. The factor is `≤ RESP_ONE` by
 //! [`HullPolicyParams::new`](crate::dynamics::HullPolicyParams::new)'s own
@@ -65,10 +74,11 @@
 //! is the stance under which "entities never enter the static map" holds.
 //!
 //! **What this does not fix.** The mask is only as good as the policy that
-//! produced it. In that case, the mask's factor at the entity's
-//! true location is [`RESP_ONE`](crate::response::RESP_ONE), so this gate
-//! admits the entity's own returns and they fuse as terrain. That is
-//! measured, not argued, in `tests/exclusion.rs`.
+//! produced it. Reported `Gap` and falsified interval windows now suppress
+//! whole observations. A falsified bracket wholly inside a sub-step that the
+//! policy neither covers nor reports remains unmasked and can still admit
+//! entity returns as terrain; see [`crate::dynamics`] and
+//! `tests/exclusion.rs`.
 //!
 //! # The fusion update, exactly (fixed-point spec)
 //!
@@ -540,6 +550,24 @@ pub struct IntegrateStats {
     /// would have accepted it. It is a measure of masked volume, not of
     /// prevented writes.
     pub suppressed_voxels: u64,
+    /// Whole observations skipped because their stamp fell inclusively in
+    /// a reported uncovered window. This is `0` or `1` per call and is zero
+    /// whenever no uncovered window contains the observation stamp.
+    pub suppressed_observations: u64,
+    /// Reason of the first matching uncovered window in mask order; `None`
+    /// when the observation was not suppressed. Always `None` when the mask
+    /// has no uncovered window.
+    pub suppression_reason: Option<crate::dynamics::UncoveredReason>,
+}
+
+fn checked_pixel_count(width: usize, height: usize) -> Option<usize> {
+    width.checked_mul(height)
+}
+
+fn checked_image_pixel_count(width: u32, height: u32) -> Option<usize> {
+    let width = usize::try_from(width).ok()?;
+    let height = usize::try_from(height).ok()?;
+    checked_pixel_count(width, height)
 }
 
 /// A failure to integrate an observation.
@@ -759,7 +787,11 @@ impl CpuIntegrator {
     /// [`integrate`](Self::integrate) — which is defined as exactly that
     /// call.
     ///
-    /// This path continues to accept the dynamics hull policy's `HullMask`.
+    /// An uncovered window suppresses the whole observation when its stamp
+    /// is inclusively inside the window. This conservatively over-excludes
+    /// all bodies and evidence at that instant because the report has no
+    /// spatial region. The frozen [`DynamicsMask`](auga_core::DynamicsMask)
+    /// and GPU integrator do not carry or apply this rule.
     ///
     /// # Errors
     ///
@@ -776,6 +808,87 @@ impl CpuIntegrator {
                 provider: obs.provider,
             });
         };
+        let matching_window = mask
+            .uncovered()
+            .iter()
+            .find(|window| window.from <= obs.stamp && obs.stamp <= window.until);
+        if let Some(window) = matching_window {
+            // Preserve the evidence errors that the ordinary path returns
+            // before it can mutate the map. Run this preflight only for a
+            // suppressed observation; ordinary calls keep their one pass.
+            let geometry_active = !matches!(self.weight_curves.geometry, LorentzCurve::Neutral);
+            match &obs.evidence {
+                GeometryEvidence::DepthMap {
+                    depth,
+                    intrinsics,
+                    uncertainty,
+                    ..
+                } => {
+                    let pixels = checked_image_pixel_count(intrinsics.width(), intrinsics.height())
+                        .ok_or(IntegrateError::MalformedEvidence {
+                            what: "depth buffer length != width * height",
+                        })?;
+                    if depth.len() != pixels {
+                        return Err(IntegrateError::MalformedEvidence {
+                            what: "depth buffer length != width * height",
+                        });
+                    }
+                    if obs.validity.len() != depth.len() {
+                        return Err(IntegrateError::MalformedEvidence {
+                            what: "validity length != depth buffer length",
+                        });
+                    }
+                    if geometry_active && uncertainty.range_std_dev.len() != depth.len() {
+                        return Err(IntegrateError::MalformedEvidence {
+                            what: "range uncertainty length != depth buffer length",
+                        });
+                    }
+                }
+                GeometryEvidence::OrientedSurfacePoints {
+                    xyz,
+                    normals,
+                    frame,
+                    uncertainty,
+                } => {
+                    require_world_frame(frame)?;
+                    if xyz.len() != normals.len() {
+                        return Err(IntegrateError::MalformedEvidence {
+                            what: "xyz length != normals length",
+                        });
+                    }
+                    if obs.validity.len() != xyz.len() {
+                        return Err(IntegrateError::MalformedEvidence {
+                            what: "validity length != point count",
+                        });
+                    }
+                    if geometry_active && uncertainty.position_covariance.len() != xyz.len() {
+                        return Err(IntegrateError::MalformedEvidence {
+                            what: "position uncertainty length != point count",
+                        });
+                    }
+                    validate_normals(normals.as_slice(), &obs.validity)?;
+                }
+                GeometryEvidence::FreeSpaceRays { rays, frame, .. } => {
+                    require_world_frame(frame)?;
+                    if obs.validity.len() != rays.len() {
+                        return Err(IntegrateError::MalformedEvidence {
+                            what: "validity length != ray count",
+                        });
+                    }
+                }
+                GeometryEvidence::Normals { .. } => {
+                    return Err(IntegrateError::UnsupportedEvidence {
+                        what: "Normals carry orientation without range; no per-voxel signed \
+                           distance exists for them",
+                    });
+                }
+            }
+            return Ok(IntegrateStats {
+                suppressed_observations: 1,
+                suppression_reason: Some(window.reason),
+                ..IntegrateStats::default()
+            });
+        }
         let mut stats = IntegrateStats::default();
         match &obs.evidence {
             GeometryEvidence::DepthMap {
@@ -882,9 +995,20 @@ impl CpuIntegrator {
         mask: &HullMask,
         stats: &mut IntegrateStats,
     ) -> Result<(), IntegrateError> {
-        let width = intrinsics.width() as usize;
-        let height = intrinsics.height() as usize;
-        if depth.len() != width * height {
+        let width =
+            usize::try_from(intrinsics.width()).map_err(|_| IntegrateError::MalformedEvidence {
+                what: "depth buffer length != width * height",
+            })?;
+        let height = usize::try_from(intrinsics.height()).map_err(|_| {
+            IntegrateError::MalformedEvidence {
+                what: "depth buffer length != width * height",
+            }
+        })?;
+        let pixels =
+            checked_pixel_count(width, height).ok_or(IntegrateError::MalformedEvidence {
+                what: "depth buffer length != width * height",
+            })?;
+        if depth.len() != pixels {
             return Err(IntegrateError::MalformedEvidence {
                 what: "depth buffer length != width * height",
             });
@@ -1610,9 +1734,9 @@ fn normal_projected_sigma(covariance: &Covariance3, normal: [f64; 3]) -> f64 {
 /// **The short-circuit is not "no suppression configured".** A mask can
 /// carry [`HullPolicyParams::SUPPRESS`](crate::dynamics::HullPolicyParams::SUPPRESS)
 /// and *no* volumes — that is exactly what `GapPolicy::DropCoverage` emits
-/// over a refused window — and such a mask must, and does, admit
-/// everything. `tests/exclusion.rs`'s
-/// `the_gate_admits_the_entity_over_a_reported_gap_window` is that case.
+/// over a refused window — and such a mask's spatial gate admits every
+/// element. `integrate_masked` separately suppresses the whole observation
+/// by its reported window. `tests/exclusion.rs` covers both rules.
 fn mask_is_gating(mask: &HullMask) -> bool {
     !mask.exclusions().is_empty()
 }
@@ -1709,6 +1833,11 @@ mod tests {
 
     // Integration-level behaviour is covered in `tests/cpu.rs`; unit
     // tests here pin the small pure helpers.
+
+    #[test]
+    fn pixel_count_rejects_overflow() {
+        assert_eq!(checked_pixel_count(usize::MAX, 2), None);
+    }
 
     #[test]
     fn rounding_is_half_away_from_zero() {

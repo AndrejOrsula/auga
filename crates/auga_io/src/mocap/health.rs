@@ -881,6 +881,7 @@ struct BodyAccum {
 ///     capabilities: CapabilitySet::from_slice(&[Capability::OpticalTracking, Capability::Pose]),
 ///     nominal_rate_hz: None,
 ///     calibration: None,
+///     shutter: None,
 /// };
 /// let policy = HealthPolicy::new(
 ///     5e-3,                              // 5 mm residual spike
@@ -1906,6 +1907,7 @@ mod tests {
             capabilities: CapabilitySet::from_slice(capabilities),
             nominal_rate_hz: None,
             calibration: None,
+            shutter: None,
         }
     }
 
@@ -2514,10 +2516,12 @@ mod tests {
                 firmware: Some("ExampleServer 1.0".to_owned()),
                 deployment: Some("example-deployment".to_owned()),
             },
+            shutter: None,
             ..descriptor(&caps)
         };
         let anonymous = SourceDescriptor {
             provenance: DeviceProvenance::default(),
+            shutter: None,
             ..descriptor(&caps)
         };
         let mut a = MocapHealthMonitor::new(&primex, policy()).expect("tracking");
@@ -2540,6 +2544,7 @@ mod tests {
         for id in ids {
             let d = SourceDescriptor {
                 source: SourceId::new(id),
+                shutter: None,
                 ..descriptor(&caps)
             };
             forward.insert(MocapHealthMonitor::new(&d, policy()).expect("tracking"));
@@ -2547,6 +2552,7 @@ mod tests {
         for id in ids.iter().rev() {
             let d = SourceDescriptor {
                 source: SourceId::new(*id),
+                shutter: None,
                 ..descriptor(&caps)
             };
             reverse.insert(MocapHealthMonitor::new(&d, policy()).expect("tracking"));
@@ -3831,6 +3837,7 @@ mod tests {
         ];
         let d = SourceDescriptor {
             source: SourceId::new(source),
+            shutter: None,
             ..descriptor(&capabilities)
         };
         MocapHealthMonitor::new(&d, policy()).expect("tracking descriptor")

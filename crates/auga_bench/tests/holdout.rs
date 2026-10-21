@@ -1,14 +1,17 @@
 use auga_bench::{
-    BoundDemView, BoundViewError, EvaluationManifest, LeakedPoint, ManifestError, SessionRole,
-    SessionRoleEntry, accuracy::evaluate_gt_points, evaluate_holdout,
+    BoundDemView, BoundViewError, EvaluationManifest, ManifestError, SessionRole, SessionRoleEntry,
+    accuracy::evaluate_gt_points, evaluate_holdout,
 };
 use auga_core::ground_truth::{
     ConfigEcho, DwellStats, GridPlan, GroundTruthFile, GroundTruthHeader, GtPoint,
     PivotArtifactIdentity, PlanEcho, SessionIdentity, SigmaComponents, SigmaEcho,
 };
-use auga_core::map::{MapSourceProvenance, PersistError, SessionSpan};
-use auga_core::{Duration, Timestamp};
-use auga_fusion::dem::{DemSigmaInputs, DemView, DemViewParams};
+use auga_core::map::{
+    AttenuationFactor, BlockId, Map, MapParams, MapSourceProvenance, PersistError, SessionSpan,
+    Voxel, VoxelIndex, sdf_to_fixed,
+};
+use auga_core::{ConfigHash, Duration, Timestamp};
+use auga_fusion::dem::{DemSigmaInputs, DemViewParams};
 
 fn hash(label: &str) -> String {
     let mut out = String::new();
@@ -102,10 +105,6 @@ fn gt_file(label: &str, points: Vec<GtPoint>) -> GroundTruthFile {
     }
 }
 
-fn provenance(sessions: &[&str]) -> MapSourceProvenance {
-    provenance_of(sessions.iter().map(|label| session(label)).collect())
-}
-
 fn span(session: SessionIdentity) -> SessionSpan {
     SessionSpan {
         session,
@@ -131,87 +130,147 @@ fn manifest(roles: &[(&str, SessionRole)]) -> EvaluationManifest {
     .expect("fixture roles are unique")
 }
 
-fn bound(sessions: &[&str], fed_point_ids: &[String]) -> BoundDemView {
-    BoundDemView::from_provenance(view(), &provenance(sessions), fed_point_ids.to_vec())
-        .expect("fixture view lineage is valid")
+fn bound(sessions: &[&str]) -> BoundDemView {
+    bound_to(sessions.iter().map(|label| session(label)).collect())
 }
 
 fn bound_to(sessions: Vec<SessionIdentity>) -> BoundDemView {
-    BoundDemView::from_provenance(view(), &provenance_of(sessions), vec![])
-        .expect("fixture view lineage is valid")
+    let source = provenance_of(sessions);
+    let params = map_params();
+    let map = test_map();
+    let mut bytes = Vec::new();
+    map.save(&mut bytes, ConfigHash::from_bytes([0x42; 32]), &source)
+        .expect("fixture map saves");
+    load_bound(&bytes, &params, &source).expect("fixture map loads and binds")
 }
 
-fn point_id(label: &str, index: usize) -> String {
-    format!("{}#{index}", hash(label))
-}
-
-fn view() -> DemView {
-    DemView::new(
-        DemViewParams {
-            stale_after: Duration::from_secs(1),
-            sigma: DemSigmaInputs::new(0.0, 0.0, 0.0).expect("zero uncertainty is valid"),
-        },
+fn load_bound(
+    bytes: &[u8],
+    params: &MapParams,
+    source: &MapSourceProvenance,
+) -> Result<BoundDemView, auga_bench::BoundViewError> {
+    BoundDemView::load(
+        bytes,
+        params,
+        source,
+        AttenuationFactor::new(1.0).expect("unit attenuation is valid"),
+        view_params(),
         Timestamp::ORIGIN,
     )
-    .expect("fixture DEM parameters are valid")
 }
 
-#[test]
-fn leaked_point_fails_with_its_source_id_and_dwell() {
-    let manifest = manifest(&[
-        ("holdout", SessionRole::EvaluationHoldout),
-        ("reconstruction", SessionRole::ReconstructionInput),
-    ]);
-    let leaked_id = point_id("holdout", 0);
-    let view = bound(&["reconstruction"], std::slice::from_ref(&leaked_id));
-    let error =
-        evaluate_holdout(&manifest, &gt_file("holdout", vec![point()]), &view, 0.1).unwrap_err();
-    let text = error.to_string();
-    for needle in [leaked_id.as_str(), "t_start_ns: 10", "t_end_ns: 20"] {
-        assert!(text.contains(needle), "{text}");
+fn map_params() -> MapParams {
+    MapParams {
+        voxel_size: 0.05,
+        truncation_voxels: 4.0,
+        block_capacity: 4,
+        bounds: None,
     }
-    assert_eq!(
-        error,
-        ManifestError::LeakedContactPoints {
-            points: vec![LeakedPoint {
-                source_id: leaked_id,
-                t_start_ns: 10,
-                t_end_ns: 20,
-            }],
-        }
-    );
+}
+
+fn test_map() -> Map {
+    let mut map = Map::new(map_params()).expect("valid fixture map params");
+    let stamp = Timestamp::from_nanos(1_000);
+    let truncation = map.truncation_distance();
+    for (z, distance) in [(0, -0.075), (1, -0.025), (2, 0.025), (3, 0.075)] {
+        let id = BlockId::new(0, 0, 0);
+        let index = VoxelIndex::new(4, 4, z).expect("test voxel index is in range");
+        let block = map.allocate(id, stamp).expect("fixture map capacity");
+        block.set_voxel(
+            index,
+            Voxel {
+                sdf: sdf_to_fixed(distance, truncation).expect("finite test distance"),
+                weight: 1,
+                sources: 1,
+                ..Voxel::default()
+            },
+        );
+        map.record_observation(id, stamp);
+    }
+    map
+}
+
+fn view_params() -> DemViewParams {
+    DemViewParams {
+        stale_after: Duration::from_secs(1),
+        sigma: DemSigmaInputs::new(0.0, 0.0, 0.0).expect("zero uncertainty is valid"),
+    }
 }
 
 #[test]
-fn every_leaked_point_is_named_in_stable_order() {
+fn bound_view_is_rebuilt_from_the_loaded_map_and_records_no_fed_points() {
+    let source = provenance_of(vec![session("reconstruction")]);
+    let params = map_params();
+    let map = test_map();
+    let mut bytes = Vec::new();
+    map.save(&mut bytes, ConfigHash::from_bytes([0x42; 32]), &source)
+        .expect("fixture map saves");
+    let bound = load_bound(&bytes, &params, &source).expect("saved map loads");
+    let extracted =
+        auga_bench::accuracy::extract_dem(&map, Timestamp::ORIGIN, Duration::from_secs(1))
+            .expect("DEM extracts from source map");
+    assert_eq!(bound.view().snapshot(), extracted.snapshot());
+    assert_eq!(bound.sessions(), &[session("reconstruction")]);
+    assert!(bound.fed_ground_truth_point_ids().is_empty());
+
+    let mut scored_point = point();
+    scored_point.position_m = [0.225, 0.225, 0.1];
+    let file = gt_file("holdout", vec![scored_point]);
     let manifest = manifest(&[
         ("holdout", SessionRole::EvaluationHoldout),
         ("reconstruction", SessionRole::ReconstructionInput),
     ]);
-    let view = bound(
-        &["reconstruction"],
-        &[point_id("holdout", 1), point_id("holdout", 0)],
-    );
-    let error = evaluate_holdout(
-        &manifest,
-        &gt_file("holdout", vec![point(), point()]),
-        &view,
-        0.1,
+    let expected = evaluate_gt_points(&file, &extracted, 0.05).expect("source DEM scores");
+    let outcome = evaluate_holdout(&manifest, &file, &bound, 0.05).expect("holdout scores");
+    assert_eq!(outcome.accuracy, expected);
+    assert_eq!(outcome.accuracy.observed, 1);
+}
+
+#[test]
+fn persistence_source_mismatch_is_surfaced_and_truncated_stream_is_refused() {
+    let recorded = provenance_of(vec![session("recorded")]);
+    let expected = provenance_of(vec![session("expected")]);
+    let params = map_params();
+    let mut bytes = Vec::new();
+    test_map()
+        .save(&mut bytes, ConfigHash::from_bytes([0x42; 32]), &recorded)
+        .expect("fixture map saves");
+    let mismatch = load_bound(&bytes, &params, &expected).unwrap_err();
+    assert!(matches!(
+        mismatch,
+        auga_bench::BoundViewError::Persistence(PersistError::SessionSpanMismatch { .. })
+    ));
+    let truncated = load_bound(&bytes[..bytes.len() - 1], &params, &recorded).unwrap_err();
+    assert!(matches!(
+        truncated,
+        auga_bench::BoundViewError::Persistence(PersistError::TruncatedInput { .. })
+    ));
+}
+
+#[test]
+fn invalid_dem_parameters_are_wrapped_by_bound_view_error() {
+    let source = provenance_of(vec![session("reconstruction")]);
+    let mut bytes = Vec::new();
+    test_map()
+        .save(&mut bytes, ConfigHash::from_bytes([0x42; 32]), &source)
+        .expect("fixture map saves");
+    let invalid = DemViewParams {
+        stale_after: Duration::from_secs(-1),
+        sigma: DemSigmaInputs::new(0.0, 0.0, 0.0).expect("zero uncertainty is valid"),
+    };
+    let error = BoundDemView::load(
+        &bytes[..],
+        &map_params(),
+        &source,
+        AttenuationFactor::new(1.0).expect("unit attenuation is valid"),
+        invalid,
+        Timestamp::ORIGIN,
     )
     .unwrap_err();
-    let text = error.to_string();
-    let first = text
-        .find(&point_id("holdout", 0))
-        .expect("first point named");
-    let second = text
-        .find(&point_id("holdout", 1))
-        .expect("second point named");
-    assert!(first < second, "{text}");
-    assert!(
-        matches!(error, ManifestError::LeakedContactPoints { points }
-        if points.iter().map(|point| point.source_id.clone()).collect::<Vec<_>>()
-            == vec![point_id("holdout", 0), point_id("holdout", 1)])
-    );
+    assert!(matches!(
+        error,
+        BoundViewError::Dem(auga_fusion::dem::DemError::InvalidParams { .. })
+    ));
 }
 
 #[test]
@@ -221,7 +280,7 @@ fn non_holdout_and_undeclared_sessions_fail_closed() {
         (SessionRole::Calibration, "calibration"),
     ] {
         let manifest = manifest(&[("holdout", role)]);
-        let view = bound(&["reconstruction"], &[]);
+        let view = bound(&["reconstruction"]);
         let error = evaluate_holdout(&manifest, &gt_file("holdout", vec![point()]), &view, 0.1)
             .unwrap_err();
         let text = error.to_string();
@@ -236,7 +295,7 @@ fn non_holdout_and_undeclared_sessions_fail_closed() {
         );
     }
     let manifest = manifest(&[("holdout", SessionRole::EvaluationHoldout)]);
-    let view = bound(&["reconstruction"], &[]);
+    let view = bound(&["reconstruction"]);
     let error =
         evaluate_holdout(&manifest, &gt_file("missing", vec![point()]), &view, 0.1).unwrap_err();
     let text = error.to_string();
@@ -251,7 +310,7 @@ fn non_holdout_and_undeclared_sessions_fail_closed() {
 }
 
 #[test]
-fn duplicate_roles_and_duplicate_fed_ids_are_rejected() {
+fn duplicate_manifest_roles_are_rejected() {
     let duplicate_roles = EvaluationManifest::new(vec![
         SessionRoleEntry::new(session("holdout"), SessionRole::EvaluationHoldout),
         SessionRoleEntry::new(session("holdout"), SessionRole::Calibration),
@@ -267,30 +326,18 @@ fn duplicate_roles_and_duplicate_fed_ids_are_rejected() {
             stream_hash: hash("holdout"),
         }
     );
-
-    let duplicate_ids = BoundDemView::from_provenance(
-        view(),
-        &provenance(&["reconstruction"]),
-        vec![point_id("holdout", 0), point_id("holdout", 0)],
-    )
-    .unwrap_err();
-    assert!(
-        duplicate_ids.to_string().contains(&point_id("holdout", 0)),
-        "{duplicate_ids}"
-    );
-    assert_eq!(
-        duplicate_ids,
-        BoundViewError::DuplicateGroundTruthPointId {
-            point_id: point_id("holdout", 0),
-        }
-    );
 }
 
 #[test]
 fn missing_empty_and_fused_holdout_lineage_are_rejected() {
     let empty = MapSourceProvenance::new(vec![]).unwrap();
+    let mut bytes = Vec::new();
+    Map::new(map_params())
+        .unwrap()
+        .save(&mut bytes, ConfigHash::from_bytes([0x42; 32]), &empty)
+        .unwrap();
     assert!(matches!(
-        BoundDemView::from_provenance(view(), &empty, vec![]),
+        load_bound(&bytes, &map_params(), &empty),
         Err(BoundViewError::MissingSessions)
     ));
 
@@ -298,7 +345,7 @@ fn missing_empty_and_fused_holdout_lineage_are_rejected() {
         ("holdout", SessionRole::EvaluationHoldout),
         ("reconstruction", SessionRole::ReconstructionInput),
     ]);
-    let view = bound(&["holdout"], &[]);
+    let view = bound(&["holdout"]);
     let error =
         evaluate_holdout(&manifest, &gt_file("holdout", vec![point()]), &view, 0.1).unwrap_err();
     let text = error.to_string();
@@ -319,7 +366,7 @@ fn calibration_role_cannot_contribute_to_map_lineage() {
         ("z-last", SessionRole::Calibration),
         ("a-first", SessionRole::ReconstructionInput),
     ]);
-    let view = bound(&["z-last", "a-first"], &[]);
+    let view = bound(&["z-last", "a-first"]);
     assert_eq!(
         evaluate_holdout(&manifest, &gt_file("holdout", vec![point()]), &view, 0.1),
         Err(ManifestError::UnexpectedViewSession {
@@ -335,7 +382,7 @@ fn multi_entry_lineage_still_rejects_holdout_contributions() {
         ("z-last", SessionRole::ReconstructionInput),
         ("a-first", SessionRole::ReconstructionInput),
     ]);
-    let with_holdout = bound(&["z-last", "holdout", "a-first"], &[]);
+    let with_holdout = bound(&["z-last", "holdout", "a-first"]);
     assert_eq!(
         evaluate_holdout(
             &manifest,
@@ -346,27 +393,6 @@ fn multi_entry_lineage_still_rejects_holdout_contributions() {
         Err(ManifestError::HoldoutInViewLineage {
             stream_hash: hash("holdout"),
         })
-    );
-
-    let map_only = bound(
-        &["z-last", "a-first"],
-        &[
-            point_id("holdout", 1),
-            point_id("other", 0),
-            point_id("holdout", 0),
-        ],
-    );
-    let error = evaluate_holdout(
-        &manifest,
-        &gt_file("holdout", vec![point(), point()]),
-        &map_only,
-        0.1,
-    )
-    .unwrap_err();
-    assert!(
-        matches!(error, ManifestError::LeakedContactPoints { points }
-        if points.iter().map(|point| point.source_id.clone()).collect::<Vec<_>>()
-            == vec![point_id("holdout", 0), point_id("holdout", 1)])
     );
 }
 
@@ -402,8 +428,8 @@ fn clean_holdout_returns_the_unchanged_accuracy_and_manifest_identity() {
         ("reconstruction", SessionRole::ReconstructionInput),
     ]);
     let file = gt_file("holdout", vec![point()]);
-    let expected = evaluate_gt_points(&file, &view(), 0.1).unwrap();
-    let evaluated_view = bound(&["reconstruction"], &[]);
+    let evaluated_view = bound(&["reconstruction"]);
+    let expected = evaluate_gt_points(&file, evaluated_view.view(), 0.1).unwrap();
     let outcome = evaluate_holdout(&manifest, &file, &evaluated_view, 0.1).unwrap();
     assert_eq!(outcome.accuracy, expected);
     assert_eq!(outcome.manifest_identity.manifest(), &manifest);
@@ -417,8 +443,8 @@ fn bound_multi_session_view_matches_all_map_roles() {
         ("reconstruction-2", SessionRole::ReconstructionInput),
     ]);
     let file = gt_file("holdout", vec![point()]);
-    let expected = evaluate_gt_points(&file, &view(), 0.1).unwrap();
-    let evaluated_view = bound(&["reconstruction", "reconstruction-2"], &[]);
+    let evaluated_view = bound(&["reconstruction", "reconstruction-2"]);
+    let expected = evaluate_gt_points(&file, evaluated_view.view(), 0.1).unwrap();
     let outcome = evaluate_holdout(&manifest, &file, &evaluated_view, 0.1).unwrap();
     assert_eq!(outcome.accuracy, expected);
 }
@@ -429,7 +455,7 @@ fn view_missing_manifest_map_session_is_rejected_before_scoring() {
         ("holdout", SessionRole::EvaluationHoldout),
         ("reconstruction", SessionRole::ReconstructionInput),
     ]);
-    let evaluated_view = bound(&["other"], &[]);
+    let evaluated_view = bound(&["other"]);
     assert_eq!(
         evaluate_holdout(
             &manifest,
@@ -449,7 +475,7 @@ fn view_extra_session_is_rejected_before_scoring() {
         ("holdout", SessionRole::EvaluationHoldout),
         ("reconstruction", SessionRole::ReconstructionInput),
     ]);
-    let evaluated_view = bound(&["reconstruction", "extra"], &[]);
+    let evaluated_view = bound(&["reconstruction", "extra"]);
     assert_eq!(
         evaluate_holdout(
             &manifest,
@@ -459,30 +485,6 @@ fn view_extra_session_is_rejected_before_scoring() {
         ),
         Err(ManifestError::UnexpectedViewSession {
             stream_hash: hash("extra"),
-        })
-    );
-}
-
-#[test]
-fn fed_ground_truth_point_that_is_evaluated_is_rejected() {
-    let manifest = manifest(&[
-        ("holdout", SessionRole::EvaluationHoldout),
-        ("reconstruction", SessionRole::ReconstructionInput),
-    ]);
-    let evaluated_view = bound(&["reconstruction"], &[point_id("holdout", 0)]);
-    assert_eq!(
-        evaluate_holdout(
-            &manifest,
-            &gt_file("holdout", vec![point()]),
-            &evaluated_view,
-            0.1
-        ),
-        Err(ManifestError::LeakedContactPoints {
-            points: vec![LeakedPoint {
-                source_id: point_id("holdout", 0),
-                t_start_ns: 10,
-                t_end_ns: 20,
-            }],
         })
     );
 }
@@ -566,7 +568,7 @@ fn ground_truth_session_lookup_uses_full_identity() {
     file.header.session.config_hash = hash("config-2");
     file.header.pivot_artifact.session_config_hash = hash("config-2");
     assert_eq!(
-        evaluate_holdout(&manifest, &file, &bound(&["reconstruction"], &[]), 0.1),
+        evaluate_holdout(&manifest, &file, &bound(&["reconstruction"]), 0.1),
         Err(ManifestError::UndeclaredSession {
             stream_hash: hash("holdout"),
         })
