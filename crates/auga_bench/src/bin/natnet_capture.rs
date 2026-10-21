@@ -54,12 +54,6 @@ fn write_with_sha(
     Ok(digest)
 }
 
-/// `capture` replaces an existing output: its container and sidecar cannot
-/// alias each other, and it has no input to protect.
-fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
-    std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
-}
-
 fn sidecar_path(path: &Path) -> std::path::PathBuf {
     let mut os = path.as_os_str().to_owned();
     os.push(".sha256");
@@ -80,7 +74,7 @@ fn run(cmd: Command) -> Result<(), String> {
             ));
             let capture = run_capture(&config).map_err(|e| e.to_string())?;
             let image = encode_container(&capture.records).map_err(|e| e.to_string())?;
-            let digest = write_with_sha(replace, &path, &image)?;
+            let digest = write_with_sha(OutputGuard::write, &path, &image)?;
             say(format!("stopped by: {}", capture.stop));
             say(format!(
                 "packets: {}  payload bytes: {}",
@@ -122,10 +116,9 @@ fn run(cmd: Command) -> Result<(), String> {
             // Four outputs that path checks alone cannot always tell apart
             // (case-insensitive names, hard links): none may replace the
             // input or another output.
-            let mut guard = OutputGuard::protecting(&[&full]);
-            let digest = write_with_sha(|p, b| guard.write(p, b), &subset, &s.subset_container)?;
+            let digest = write_with_sha(OutputGuard::write, &subset, &s.subset_container)?;
             let manifest_digest = write_with_sha(
-                |p, b| guard.write(p, b),
+                OutputGuard::write,
                 &manifest,
                 s.manifest.render().as_bytes(),
             )?;

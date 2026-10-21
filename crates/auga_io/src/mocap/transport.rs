@@ -173,6 +173,8 @@ pub struct DecodedNatNetFrame {
     pub frame: FrameOfData,
     /// Clock-corrected pose observation.
     pub observation: Observation,
+    /// Negative rigid-body streaming IDs dropped from the pose observation.
+    pub dropped_body_ids: usize,
     /// Clock-corrected marker observation.
     pub markers: Observation,
     /// Clock snapshot at a deterministic model epoch boundary, if due.
@@ -599,10 +601,12 @@ impl NatNetSession {
             // remains strict for genuine source inputs.
             local_receive
         };
-        let observation = self
+        let decoded_poses = self
             .decoder
-            .decode_parsed_frame(&frame, corrected)
+            .decode_parsed_frame_with_stats(&frame, corrected)
             .map_err(|e| TransportError::Decode(e.to_string()))?;
+        let observation = decoded_poses.observation;
+        let dropped_body_ids = decoded_poses.dropped_body_ids;
         let markers = self
             .decoder
             .decode_markers_parsed_frame(&frame, corrected)
@@ -619,6 +623,7 @@ impl NatNetSession {
         Ok(DecodedNatNetFrame {
             frame,
             observation,
+            dropped_body_ids,
             markers,
             clock_event: epoch.then(|| report.session_event()),
             clock_report: report,
@@ -709,6 +714,13 @@ fn resolve_identity(modeldef: &ModelDef, body_name: &str) -> Result<u32, Transpo
         .map_err(|_| TransportError::Identity("body id overflows u32".to_owned()))
 }
 
+/// Refuses a frame whose number is negative or in which two rigid bodies share
+/// one non-negative streaming ID.
+///
+/// A negative streaming ID does not refuse the frame: the decoder drops
+/// that body, counts it in [`DecodedNatNetFrame::dropped_body_ids`] and keeps
+/// the frame's other bodies. Two bodies sharing one negative ID are both
+/// dropped there, so they cannot merge and need no refusal here.
 fn validate_frame_identity(frame: &FrameOfData) -> Result<(), TransportError> {
     if frame.frame_number < 0 {
         return Err(TransportError::Decode(
@@ -718,10 +730,7 @@ fn validate_frame_identity(frame: &FrameOfData) -> Result<(), TransportError> {
     let mut ids = BTreeSet::new();
     for body in &frame.rigid_bodies {
         if body.id < 0 {
-            return Err(TransportError::Identity(format!(
-                "frame rigid body has negative streaming id {}",
-                body.id
-            )));
+            continue;
         }
         if !ids.insert(body.id) {
             return Err(TransportError::Identity(format!(
@@ -1018,12 +1027,49 @@ mod tests {
         );
         frame.rigid_bodies.truncate(1);
         frame.rigid_bodies[0].id = -1;
+        validate_frame_identity(&frame).expect("a negative body id does not refuse the frame");
+        // Two bodies sharing one negative ID are both dropped by the decoder,
+        // so they cannot merge and are not a duplicate to refuse.
+        frame.rigid_bodies.push(frame.rigid_bodies[0]);
+        validate_frame_identity(&frame).expect("a shared negative body id does not refuse");
+        // A non-negative duplicate beside them still refuses.
+        let mut valid = frame.rigid_bodies[0];
+        valid.id = 7;
+        frame.rigid_bodies.extend([valid, valid]);
         assert!(
             validate_frame_identity(&frame)
-                .expect_err("negative body id")
+                .expect_err("duplicate non-negative body id")
                 .to_string()
-                .contains("negative")
+                .contains("duplicate")
         );
+    }
+
+    #[test]
+    fn a_negative_body_id_is_dropped_and_counted_while_the_frame_is_received() {
+        let (mut session, sender, receiver_addr, _probe) = test_session();
+        let bytes = SyntheticServer::new(Version::V4_1, 0)
+            .datagram(
+                1,
+                0.01,
+                &[
+                    natnet::PlannedBody::tracked(-3, [9.0, 9.0, 9.0], [0.0, 0.0, 0.0, 1.0]),
+                    natnet::PlannedBody::tracked(7, [1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0]),
+                ],
+            )
+            .expect("synthetic frame");
+        sender.send_to(&bytes, receiver_addr).expect("send frame");
+        let decoded = session
+            .recv()
+            .expect("a negative body id must not refuse the frame");
+        assert_eq!(decoded.dropped_body_ids, 1);
+        let auga_core::Payload::Poses(poses) = &decoded.observation.payload else {
+            panic!("expected a poses payload");
+        };
+        assert_eq!(poses.len(), 1, "only the valid body survives");
+        assert_eq!(poses[0].body, auga_core::BodyId::new(7));
+        // Motive (1, 2, 3) is World (1, -3, 2) under (x, y, z) -> (x, -z, y).
+        assert_eq!(poses[0].pose.translation(), [1.0, -3.0, 2.0]);
+        assert_eq!(session.received_frames, 1);
     }
 
     #[test]

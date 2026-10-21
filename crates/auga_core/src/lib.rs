@@ -84,12 +84,15 @@ pub use frame::{Body, Frame, FrameInstance, Map, Sensor, World};
 pub use id::{BodyId, ProviderId, SourceId};
 // `map::Map` is deliberately not re-exported here: `Map` at the crate root
 // is the frame marker. Use `auga_core::map::Map` for the struct.
+pub use map::SlabPoolError;
 pub use map::{
     Aabb, BlockHandle, BlockHash, BlockId, BlockMeta, BlockState, MapError, MapParams,
     MapStateHash, SlabPool, Voxel, VoxelBlock, VoxelIndex,
 };
 #[cfg(feature = "persist")]
 pub use map::{AttenuationFactor, MapProvenance, PersistError};
+#[cfg(feature = "persist")]
+pub use map::{MapSourceProvenance, SessionSpan};
 pub use pose::{Pose, Rotation};
 pub use seam::change::{ChangeDetector, ChangeMask};
 pub use seam::dem::{

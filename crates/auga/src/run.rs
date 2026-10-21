@@ -247,8 +247,11 @@ where
         .config_hash()
         .map_err(|e| RunError::Config(e.to_string()))?;
     let header = SessionHeader::new(config_hash, canonical).with_calibration(Vec::new());
+    let calibration_hash = header
+        .calibration_hash()
+        .map_err(|e| RunError::Record(e.to_string()))?;
     config
-        .validate_recorded_calibration(&header.calibration_hash())
+        .validate_recorded_calibration(&calibration_hash)
         .map_err(|e| RunError::Config(e.to_string()))?;
     let mut recorder =
         SessionRecorder::with_limits(header, max_events, config.limits.max_export_bytes)

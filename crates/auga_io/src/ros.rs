@@ -56,6 +56,9 @@ pub enum RosEncodeError {
     /// and guessing one would be fabrication.
     #[error("empty frame_id: a compatibility topic must name its TF frame")]
     EmptyFrameId,
+    /// `frame_id` contains a NUL byte, which cannot be represented in CDR.
+    #[error("frame_id contains a NUL byte and cannot be encoded as CDR")]
+    NulFrameId,
     /// The session instant does not fit `builtin_interfaces/msg/Time`
     /// (whole seconds must fit `i32`).
     #[error("session timestamp {nanos} ns does not fit builtin_interfaces/msg/Time")]
@@ -99,6 +102,7 @@ pub enum RosEncodeError {
 /// # Errors
 ///
 /// [`RosEncodeError::EmptyFrameId`] when `frame_id` is empty;
+/// [`RosEncodeError::NulFrameId`] when `frame_id` contains a NUL byte;
 /// [`RosEncodeError::TimestampOutOfRange`] when the whole-second part does
 /// not fit `i32`.
 ///
@@ -116,6 +120,9 @@ pub enum RosEncodeError {
 pub fn header(stamp: Timestamp, frame_id: &str) -> Result<msg::Header, RosEncodeError> {
     if frame_id.is_empty() {
         return Err(RosEncodeError::EmptyFrameId);
+    }
+    if frame_id.contains('\0') {
+        return Err(RosEncodeError::NulFrameId);
     }
     let nanos = stamp.as_nanos();
     let sec_i64 = nanos.div_euclid(1_000_000_000);
@@ -142,5 +149,13 @@ mod tests {
                 "whole seconds {seconds} must not wrap when converted to i32"
             );
         }
+    }
+
+    #[test]
+    fn header_refuses_nul_in_frame_id_before_cdr_encoding() {
+        assert_eq!(
+            header(Timestamp::ORIGIN, "map\0frame"),
+            Err(RosEncodeError::NulFrameId)
+        );
     }
 }

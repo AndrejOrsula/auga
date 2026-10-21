@@ -184,6 +184,10 @@ fn invalid_rotations_are_rejected_not_fabricated() {
     // Non-unit but valid input is normalised, not rejected.
     let r = Rotation::from_quaternion(2.0, 0.0, 0.0, 0.0).expect("normalisable");
     assert!((r.angle()).abs() < EPS);
+    let scaled = Rotation::from_quaternion(2.0, 2.0, 0.0, 0.0).expect("normalisable");
+    let [w, x, y, z] = scaled.quaternion();
+    assert!((w * w + x * x + y * y + z * z - 1.0).abs() < EPS);
+    assert!((scaled.angle() - core::f64::consts::FRAC_PI_2).abs() < EPS);
 }
 
 #[test]
@@ -223,12 +227,11 @@ fn overflowing_squared_norms_are_rejected_not_normalised_to_zero() {
 
 #[test]
 fn rotation_quaternion_accessor_round_trips() {
-    let r = Rotation::from_axis_angle([1.0, 0.0, 0.0], 0.3).expect("unit X axis is valid");
+    let r = Rotation::from_axis_angle([1.0, 2.0, 3.0], 0.3).expect("finite axis is valid");
     let [w, x, y, z] = r.quaternion();
     let r2 = Rotation::from_quaternion(w, x, y, z).expect("unit quaternion");
-    assert!((r.angle() - r2.angle()).abs() < EPS);
-    assert_close(
-        r2.rotate_vector([0.0, 1.0, 0.0]),
-        r.rotate_vector([0.0, 1.0, 0.0]),
+    assert!(
+        r.inverse().then(&r2).angle() < EPS,
+        "quaternion reconstruction preserves the rotation"
     );
 }

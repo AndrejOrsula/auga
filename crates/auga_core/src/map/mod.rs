@@ -7,9 +7,21 @@
 //! *frame* marker. The two are related (the lattice this module
 //! indexes is anchored at that frame's origin) but distinct.
 //!
+//! Frame: the map frame and [`World`](crate::World) share origin
+//! and orientation by construction. [`MapParams`] is transform-free and no
+//! Map-to-World offset is configurable, so [`Map::locate`] takes World
+//! points as they are: block `(0, 0, 0)` starts at the World origin and the
+//! lattice axes are the World axes. Supporting a non-identity offset is a
+//! later end-to-end change (configuration hash, fusion transforms,
+//! persisted provenance, export frames, goldens), not a parameter.
+//!
 //! Determinism: every traversal API here is sorted by [`BlockId`];
 //! no hash-order iteration is exposed. Nothing reads a clock —
 //! [`BlockMeta::last_update`] is always caller-supplied session time.
+//!
+//! Format 2 adds the required
+//! [`MapSourceProvenance`]: the sessions, calibrations and session-time
+//! spans the map was built from, checked on load.
 
 mod block;
 mod bounds;
@@ -29,8 +41,10 @@ pub use index::{
     BlockId, VOXELS_PER_BLOCK, VOXELS_PER_SIDE, VoxelIndex, locate_point, voxel_center,
 };
 #[cfg(feature = "persist")]
-pub use persist::{AttenuationFactor, MapProvenance, PersistError};
-pub use pool::{BlockHandle, SlabPool};
+pub use persist::{
+    AttenuationFactor, MapProvenance, MapSourceProvenance, PersistError, SessionSpan,
+};
+pub use pool::{BlockHandle, SlabPool, SlabPoolError};
 pub use state_hash::MapStateHash;
 
 use crate::time::Timestamp;
@@ -69,9 +83,19 @@ pub enum MapError {
         /// The configured block capacity.
         capacity: usize,
     },
+    /// [`Map::new`] could not build the block slab pool: `block_capacity`
+    /// exceeds the `u32` handle space, or reserving its storage failed.
+    /// Distinct from [`MapError::PoolExhausted`], which is a full pool at
+    /// run time; this is a pool that was never built.
+    #[error("block storage unavailable: {0}")]
+    SlabPool(#[from] SlabPoolError),
 }
 
 /// Validated construction parameters for a [`Map`].
+///
+/// Transform-free by design: no field places the lattice relative
+/// to [`World`](crate::World). Map and World share origin and orientation
+/// by construction, and no offset is configurable.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct MapParams {
     /// Voxel edge length in metres. Must be finite and positive.
@@ -137,9 +161,11 @@ impl Map {
     /// # Errors
     ///
     /// [`MapError::InvalidParams`] when `voxel_size` or
-    /// `truncation_voxels` is not finite and positive, when their derived
-    /// metre distance is not finite and positive, or when `block_capacity`
-    /// exceeds the handle space (`u32`).
+    /// `truncation_voxels` is not finite and positive, or when their
+    /// derived metre distance is not finite and positive;
+    /// [`MapError::SlabPool`] when `block_capacity` exceeds the handle
+    /// space (`u32`) or its block storage cannot be reserved
+    /// ([`SlabPoolError`]).
     pub fn new(params: MapParams) -> Result<Self, MapError> {
         if !(params.voxel_size.is_finite() && params.voxel_size > 0.0) {
             return Err(MapError::InvalidParams {
@@ -157,9 +183,7 @@ impl Map {
                 what: "voxel_size * truncation_voxels must be finite and positive",
             });
         }
-        let pool = SlabPool::new(params.block_capacity).ok_or(MapError::InvalidParams {
-            what: "block_capacity must fit u32",
-        })?;
+        let pool = SlabPool::new(params.block_capacity)?;
         Ok(Self {
             blocks: BlockHash::with_capacity(params.block_capacity),
             pool,
@@ -206,7 +230,8 @@ impl Map {
     }
 
     /// Maps a world point to its block id and in-block voxel index,
-    /// enforcing bounds.
+    /// enforcing bounds. The point is used as given: the map frame is World
+    /// by construction, so no transform is applied.
     ///
     /// # Errors
     ///
@@ -480,5 +505,27 @@ mod tests {
             map.allocate(BlockId::new(2, 0, 0), Timestamp::ORIGIN),
             Err(MapError::OutOfBounds { .. })
         ));
+    }
+
+    /// A pool that cannot be built is its own error, not an invalid
+    /// parameter and not a full pool.
+    #[test]
+    fn slab_pool_failure_is_its_own_map_error() {
+        if let Ok(capacity) = usize::try_from(u64::from(u32::MAX) + 1) {
+            let result = Map::new(MapParams {
+                voxel_size: 0.1,
+                truncation_voxels: 4.0,
+                block_capacity: capacity,
+                bounds: None,
+            });
+            assert_eq!(
+                result.err(),
+                Some(MapError::SlabPool(
+                    SlabPoolError::CapacityExceedsHandleSpace { capacity }
+                ))
+            );
+        }
+        let failed = SlabPoolError::AllocationFailed { capacity: 3 };
+        assert_eq!(MapError::from(failed), MapError::SlabPool(failed));
     }
 }

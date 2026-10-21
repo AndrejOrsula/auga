@@ -319,7 +319,10 @@ pub struct FrameContinuity {
     /// already named**.
     ///
     /// One frame is one observation of a body, so the repeat does not count
-    /// as a second pose frame — see [`BodyHealth::pose_frames`].
+    /// as a second pose frame — see [`BodyHealth::pose_frames`]. It is
+    /// counted here rather than discarded silently, because it is evidence
+    /// about the stream: repeated samples naming the same valid body in one
+    /// frame collapse to one per-body frame tally and land here.
     pub duplicate_bodies: u64,
 }
 
@@ -528,16 +531,20 @@ impl BodyHealth {
 
 // The report
 
-/// Why a source is not `Ok`, as of the **latest frame**.
+/// Why a source is not `Ok`, using frame-scoped facts and query-time staleness.
 ///
-/// Each flag describes **now**, not the session history: the counters in
-/// [`FrameContinuity`] and [`BodyHealth`] are cumulative, these are not. A
-/// source that dropped frames an hour ago and has been clean since is `Ok`
-/// with a non-zero [`FrameContinuity::dropped`], which is the honest reading
-/// of both facts.
+/// Frame flags describe the latest frame, while `pose_evidence_stale` and
+/// `marker_evidence_stale` are evaluated at the report's evaluation instant:
+/// the instant the latest observation was judged at for
+/// [`MocapHealthMonitor::report`], the clamped query instant for
+/// [`MocapHealthMonitor::report_at`]. Neither
+/// describes session history: the counters in [`FrameContinuity`] and
+/// [`BodyHealth`] are cumulative. A source that dropped frames an hour ago and
+/// has been clean since is `Ok` with a non-zero [`FrameContinuity::dropped`],
+/// which is the honest reading of both facts.
 ///
-/// "Now" is the latest **frame**, not the latest payload, and the distinction
-/// is load-bearing rather than cosmetic. A flag raised by any payload of a frame
+/// Frame flags describe the latest **frame**, not the latest payload, and the
+/// distinction is load-bearing rather than cosmetic. A flag raised by any payload of a frame
 /// therefore stays raised for the rest of that frame and is cleared only when
 /// the frame number advances — including
 /// [`foreign_payload`](Self::foreign_payload): a payload that is not tracking
@@ -631,12 +638,23 @@ pub struct SourceMocapHealth {
     /// A body never seen has **no row**.
     pub bodies: Vec<BodyHealth>,
     /// The frozen core health currency, with the instant the state was
-    /// entered. `None` before the first observation: there is no session
+    /// entered. In the observation-driven [`MocapHealthMonitor::report`],
+    /// this is `None` before the first observation: there is no session
     /// instant to name, and inventing one would be a wall-clock read.
+    /// [`MocapHealthMonitor::report_at`] always evaluates a state, at its
+    /// caller-supplied instant raised to no earlier than the latest
+    /// observation stamp. A state it finds unchanged keeps the
+    /// observation-driven `since`; a state that silence changed is stamped
+    /// with the instant the staleness threshold was crossed, derived from the
+    /// last observations and not from the query instant, so every query
+    /// within one continuous silence names the same `since`. A monitor with
+    /// no observations reports `Down` there because it has no evidence, and
+    /// its `since` is the query instant: with nothing observed there is no
+    /// earlier instant to name.
     ///
     /// **A roll-up, not a substitute for the products above.** It answers one
-    /// question — did anything the declared [`HealthPolicy`] names a threshold
-    /// for happen in the latest frame — so a fault the policy declares no
+    /// question — does any latest-frame reason or query-time staleness meet a
+    /// declared [`HealthPolicy`] threshold — so a fault the policy declares no
     /// threshold for leaves it `Ok`. A source that claims
     /// [`Capability::Markers`](auga_core::Capability::Markers) and reports an
     /// *empty* marker frame forever is the standing example: the emptiness is
@@ -648,8 +666,8 @@ pub struct SourceMocapHealth {
     /// read the marker count, and `HealthPolicy` is where such a threshold would be
     /// declared if a deployment wanted it.
     pub state: Option<SourceHealth>,
-    /// Why the state is what it is, as of the latest frame — see
-    /// [`HealthReasons`] for why the scope is the frame and not the payload.
+    /// Why the state is what it is at the report's evaluation instant — see
+    /// [`HealthReasons`] for the frame-scoped and query-time fields it combines.
     pub reasons: HealthReasons,
 }
 
@@ -1121,7 +1139,15 @@ impl MocapHealthMonitor {
         }
 
         if !stale_pose_replay {
-            self.reevaluate(judged_at);
+            // A transition is stamped with the frame's own instant. The
+            // fallback to `judged_at` is unreachable: `enter_frame` ran above
+            // for this payload, whatever its kind, and every arm of it leaves
+            // `frame_stamp` set. It stays a total fallback rather than an
+            // `expect`, because a panic on a library path is a defect whatever
+            // its reachability argument; a mutation
+            // replacing it with `expect` therefore survives by design.
+            let transition_stamp = self.frame_stamp.unwrap_or(judged_at);
+            self.reevaluate(judged_at, transition_stamp);
         }
         Ok(())
     }
@@ -1148,6 +1174,14 @@ impl MocapHealthMonitor {
     /// The current report — all four products.
     #[must_use]
     pub fn report(&self) -> SourceMocapHealth {
+        self.report_with_health(self.state, self.reasons)
+    }
+
+    fn report_with_health(
+        &self,
+        state: Option<SourceHealth>,
+        reasons: HealthReasons,
+    ) -> SourceMocapHealth {
         SourceMocapHealth {
             source: self.source,
             capabilities: self.capabilities,
@@ -1171,9 +1205,83 @@ impl MocapHealthMonitor {
                     last_valid: a.last_valid,
                 })
                 .collect(),
-            state: self.state,
-            reasons: self.reasons,
+            state,
+            reasons,
         }
+    }
+
+    /// The report re-evaluated at caller-supplied session time.
+    ///
+    /// This observes silence without adding a pose or changing the monitor:
+    /// stale evidence may change the returned health state, and nothing else
+    /// does. The observation-driven [`report`](Self::report) and
+    /// [`digest`](Self::digest) remain unchanged.
+    ///
+    /// - **Evaluation instant.** `now` is raised to the latest observation
+    ///   stamp when it is earlier, so a query can never un-stale evidence the
+    ///   monitor has already judged stale.
+    /// - **`since`.** A state equal to the observation-driven one keeps that
+    ///   state's `since`. A state silence changed is stamped with the instant
+    ///   the threshold was crossed, computed from the last observations and
+    ///   independent of `now`: each claimed evidence kind that is stale at the
+    ///   evaluation instant and has a last stamp `L` (the last valid pose, the
+    ///   last marker frame) crossed at `L + down_after`. `Down` is entered at
+    ///   the latest such crossing (when the last claimed kind went stale),
+    ///   `Degraded` at the earliest; neither is ever earlier than the latest
+    ///   observation stamp, which is also the stamp of a change no such
+    ///   crossing explains. Every query within one continuous silence
+    ///   therefore names the same `since`.
+    /// - **No observations.** The returned state is `Down`, because the
+    ///   monitor has no evidence, and its `since` is `now`: with nothing
+    ///   observed there is no earlier instant to name.
+    #[must_use]
+    pub fn report_at(&self, now: Timestamp) -> SourceMocapHealth {
+        let now = self.latest_stamp.map_or(now, |latest| now.max(latest));
+        let (verdict, reasons) = self.verdict_at(now);
+        let entered = self.silence_entry(verdict, now);
+        let state = latched(self.state, verdict, entered);
+        self.report_with_health(Some(state), reasons)
+    }
+
+    /// The instant [`report_at`](Self::report_at) stamps a state change with:
+    /// when the staleness threshold behind `verdict` was crossed, from the
+    /// last observations alone. See `report_at` for the rule.
+    fn silence_entry(&self, verdict: HealthState, now: Timestamp) -> Timestamp {
+        let Some(latest) = self.latest_stamp else {
+            // A fresh monitor: nothing observed, so no earlier instant exists.
+            return now;
+        };
+        let mut earliest: Option<Timestamp> = None;
+        let mut last: Option<Timestamp> = None;
+        for (claimed, evidence) in [
+            (self.claims_pose(), self.last_valid_pose),
+            (self.claims_markers(), self.markers.latest_stamp),
+        ] {
+            let Some(evidence) = evidence.filter(|_| claimed) else {
+                continue;
+            };
+            if !self.stale_at(Some(evidence), now) {
+                continue;
+            }
+            // Exact for every stale kind: staleness means `now - L` reached
+            // `down_after`, so `L + down_after <= now` whenever `now - L` did
+            // not saturate, and a saturated `now - L` needs a negative `L`,
+            // to which a positive `down_after` adds without overflow.
+            // Saturating anyway keeps the arithmetic total.
+            let crossing = Timestamp::from_nanos(
+                evidence
+                    .as_nanos()
+                    .saturating_add(self.policy.down_after.as_nanos()),
+            );
+            earliest = Some(earliest.map_or(crossing, |t| t.min(crossing)));
+            last = Some(last.map_or(crossing, |t| t.max(crossing)));
+        }
+        let crossing = match verdict {
+            HealthState::Down => last,
+            HealthState::Degraded => earliest,
+            HealthState::Ok => None,
+        };
+        crossing.map_or(latest, |t| t.max(latest))
     }
 
     /// A 64-bit FNV-1a digest over the whole report — the determinism pin. Every product, every body row, the state and every reason
@@ -1362,10 +1470,13 @@ impl MocapHealthMonitor {
         // proved they fit, so nothing here can fail part-way.
         for s in samples {
             let key = s.body.get();
-            // One frame is one observation of a body. The repeat is counted in `continuity.duplicate_bodies`
+            // One frame is one observation of a body, so a single frame can
+            // name the same body twice — and counting that as two pose frames
+            // would inflate `pose_frames`, the
+            // denominator of `valid_fraction`, overstating tracking quality.
+            // The repeat is counted in `continuity.duplicate_bodies`
             // and contributes its residual evidence like any other reading;
             // only the per-frame tally is taken once.
-
             let repeat = !seen.insert(key);
             if repeat {
                 self.continuity.duplicate_bodies =
@@ -1509,7 +1620,40 @@ impl MocapHealthMonitor {
     /// new frame had already perturbed. `a_foreign_payload_arriving_first_
     /// cannot_stamp_a_transition_with_the_previous_frame` pins that case with a
     /// reason no foreign payload can raise.
-    fn reevaluate(&mut self, now: Timestamp) {
+    fn reevaluate(&mut self, now: Timestamp, transition_stamp: Timestamp) {
+        let (verdict, reasons) = self.verdict_at(now);
+        self.reasons = reasons;
+        self.state = Some(latched(self.committed_state, verdict, transition_stamp));
+    }
+
+    /// Whether the source claims a pose role, so pose silence is judged.
+    fn claims_pose(&self) -> bool {
+        self.capabilities.contains(auga_core::Capability::Pose)
+            || self
+                .capabilities
+                .contains(auga_core::Capability::OpticalTracking)
+    }
+
+    /// Whether the source claims a marker role, so marker silence is judged.
+    fn claims_markers(&self) -> bool {
+        self.capabilities.contains(auga_core::Capability::Markers)
+    }
+
+    /// Whether evidence last seen at `last` is stale at `now`: never seen, or
+    /// at least `down_after` old.
+    fn stale_at(&self, last: Option<Timestamp>, now: Timestamp) -> bool {
+        match last {
+            None => true,
+            Some(t) => {
+                now.as_nanos().saturating_sub(t.as_nanos()) >= self.policy.down_after.as_nanos()
+            }
+        }
+    }
+
+    /// The verdict and its reasons at `now`, before any latching: a pure
+    /// function of the current frame's facts, the body table, the claimed
+    /// capabilities and each claimed kind's last evidence.
+    fn verdict_at(&self, now: Timestamp) -> (HealthState, HealthReasons) {
         let facts = self.frame_facts;
         let mut reasons = HealthReasons {
             no_evidence: !self.continuity.observed(),
@@ -1528,28 +1672,18 @@ impl MocapHealthMonitor {
 
         // Staleness is judged only against the evidence kinds the source
         // *claims*; a markers-only source is not "down" for having no poses.
-        let stale = |last: Option<Timestamp>| match last {
-            None => true,
-            Some(t) => {
-                now.as_nanos().saturating_sub(t.as_nanos()) >= self.policy.down_after.as_nanos()
-            }
-        };
         let mut expected = 0_u32;
         let mut stale_count = 0_u32;
-        if self.capabilities.contains(auga_core::Capability::Pose)
-            || self
-                .capabilities
-                .contains(auga_core::Capability::OpticalTracking)
-        {
+        if self.claims_pose() {
             expected += 1;
-            if stale(self.last_valid_pose) {
+            if self.stale_at(self.last_valid_pose, now) {
                 reasons.pose_evidence_stale = true;
                 stale_count += 1;
             }
         }
-        if self.capabilities.contains(auga_core::Capability::Markers) {
+        if self.claims_markers() {
             expected += 1;
-            if stale(self.markers.latest_stamp) {
+            if self.stale_at(self.markers.latest_stamp, now) {
                 reasons.marker_evidence_stale = true;
                 stale_count += 1;
             }
@@ -1562,34 +1696,31 @@ impl MocapHealthMonitor {
         } else {
             HealthState::Ok
         };
+        (state, reasons)
+    }
+}
 
-        self.reasons = reasons;
-        // The instant a transition is stamped with: the frame's own.
-        //
-        // The fallback is **unreachable**, and the comment that used to claim
-        // otherwise described a shape this module no longer has: `observe`
-        // calls `enter_frame` before any fold and before this, and every arm of
-        // `enter_frame` leaves `frame_stamp` set — including for a payload that
-        // is not tracking evidence, which opens the frame named by its own
-        // `seq` rather than being evaluated against whichever frame was
-        // open. So there is no longer a "before any frame" case to fall back
-        // for. It stays a total fallback rather than an `expect`, because a
-        // panic on a library path is a defect whatever its reachability
-        // argument; a mutation replacing it with `expect`
-        // therefore survives by design, and that is recorded rather than
-        // papered over.
-        let entered = self.frame_stamp.unwrap_or(now);
-        self.state = Some(match self.committed_state {
-            // The state's `since` is the instant the *current state* was
-            // entered, so an unchanged state keeps its original instant. The
-            // comparison is against the previous **frame's** verdict, never
-            // against a value latched earlier in this frame.
-            Some(previous) if previous.state == state => previous,
-            _ => SourceHealth {
-                state,
-                since: entered,
-            },
-        });
+/// Latches `verdict` against `previous`: an unchanged state keeps the instant
+/// it was originally entered, and a changed one is entered at `entered`.
+///
+/// The caller decides that instant. `observe` passes the frame's own instant
+/// (see [`MocapHealthMonitor::reevaluate`]) and compares against the previous
+/// **frame's** verdict, never against a value latched earlier in this frame;
+/// `report_at` passes the instant silence crossed the staleness threshold and
+/// compares against the observation-driven state.
+fn latched(
+    previous: Option<SourceHealth>,
+    verdict: HealthState,
+    entered: Timestamp,
+) -> SourceHealth {
+    match previous {
+        // `since` is the instant the *current state* was entered, so an
+        // unchanged state keeps its original instant.
+        Some(previous) if previous.state == verdict => previous,
+        _ => SourceHealth {
+            state: verdict,
+            since: entered,
+        },
     }
 }
 
@@ -2581,13 +2712,9 @@ mod tests {
         assert_eq!(poses_first.digest(), markers_first.digest());
     }
 
-    /// A single frame naming the same body twice is one pose frame for that
-    /// body, not two.
-    ///
-    /// Counting the repeat as a second pose frame would inflate
-    /// `pose_frames` — the denominator of `valid_fraction` — in the
-    /// *optimistic* direction, which is the direction a health product is
-    /// never allowed to err in.
+    /// A duplicate sample for one body is one pose frame for that body, not
+    /// two. Distinct invalid NatNet IDs are filtered by the adapter before
+    /// reaching this health fold.
     #[test]
     fn a_body_named_twice_in_one_frame_is_one_pose_frame_not_two() {
         let mut m = tracking();
@@ -2619,6 +2746,212 @@ mod tests {
         assert_eq!(rover.max_residual, Residual::Reported(9e-3));
         assert_eq!(rover.residual_spikes, 1);
         assert!(r.reasons.residual_spike || rover.residual_spikes > 0);
+    }
+
+    #[test]
+    fn report_at_evaluates_silence_without_mutating_observation_health() {
+        let mut m = tracking();
+        m.observe(&poses(1, 0, vec![sample(ROVER, 0, 1e-3)]))
+            .expect("pose folds");
+        m.observe(&markers(1, 0, Vec::new())).expect("markers fold");
+        let observed = m.report();
+        let digest = m.digest();
+
+        assert_eq!(
+            m.report_at(Timestamp::from_nanos(0)),
+            observed,
+            "evaluation at the latest frame instant reproduces the observation report"
+        );
+
+        let before_down = m.report_at(Timestamp::from_nanos(499_999_999));
+        assert_eq!(before_down.state.expect("observed").state, HealthState::Ok);
+        assert_eq!(before_down, observed);
+
+        let after_down = m.report_at(Timestamp::from_nanos(500_000_001));
+        let down = after_down.state.expect("observed");
+        assert_eq!(down.state, HealthState::Down);
+        // Both claimed kinds were last seen at 0 (the pose and the marker
+        // frame of frame 1), so each crossed the 500 ms threshold at
+        // 0 + 500_000_000 ns; `Down` is entered when the last of them did,
+        // 500_000_000, not at the 500_000_001 query instant.
+        assert_eq!(down.since, Timestamp::from_nanos(500_000_000));
+        assert!(after_down.reasons.pose_evidence_stale);
+        assert!(after_down.reasons.marker_evidence_stale);
+        assert_eq!(after_down.bodies.len(), 1);
+        assert_eq!(
+            after_down.body(BodyId::new(ROVER)).unwrap().validity,
+            TrackingValidity::Valid {
+                stamp: Timestamp::from_nanos(0),
+                seq: 1,
+            },
+            "silence evaluation adds no pose and does not invent a gap"
+        );
+        assert_eq!(m.report(), observed, "query does not mutate the monitor");
+        assert_eq!(m.digest(), digest, "observation-driven digest is stable");
+    }
+
+    /// With nothing observed there is no last stamp to compute a threshold
+    /// crossing from and no earlier session instant to name, so the `Down`
+    /// that `report_at` evaluates is entered at the query instant itself —
+    /// the one case where `since` follows `now`.
+    #[test]
+    fn a_fresh_monitor_has_no_observation_state_but_report_at_evaluates_down() {
+        let m = tracking();
+        let now = Timestamp::from_nanos(123);
+
+        let observed = m.report();
+        assert!(observed.state.is_none());
+
+        let evaluated = m.report_at(now);
+        let down = evaluated.state.expect("report_at evaluates a state");
+        assert_eq!(down.state, HealthState::Down);
+        assert_eq!(down.since, now);
+        assert!(evaluated.reasons.no_evidence);
+        assert!(evaluated.reasons.pose_evidence_stale);
+        assert!(evaluated.reasons.marker_evidence_stale);
+        assert!(evaluated.bodies.is_empty());
+        assert_eq!(m.report(), observed, "query does not mutate the monitor");
+    }
+
+    /// `since` is the instant the state was entered (`SourceHealth::since`),
+    /// so polling one continuous silence must name one instant, whatever the
+    /// query instants are.
+    ///
+    /// Hand derivation, policy `down_after` = 500_000_000 ns, max frame
+    /// interval 25 ms, gap threshold 2. Frame 1 at 0 carries ROVER and a
+    /// marker frame; frame 2 at 20_000_000 carries no pose (ROVER's gap is one
+    /// frame, under the threshold; the 20 ms interval is not late) and a marker
+    /// frame, so the observation-driven state is `Ok` since 0 with the last
+    /// valid pose at 0 and the last marker frame at 20_000_000. Pose evidence
+    /// therefore goes stale at 0 + 500_000_000 = 500_000_000 and marker
+    /// evidence at 20_000_000 + 500_000_000 = 520_000_000: `Degraded` (one of
+    /// two claimed kinds stale) from 500_000_000, `Down` (both) from
+    /// 520_000_000.
+    #[test]
+    fn report_at_names_one_since_across_a_continuous_silence() {
+        let mut m = tracking();
+        m.observe(&poses(1, 0, vec![sample(ROVER, 0, 1e-3)]))
+            .expect("pose folds");
+        m.observe(&markers(1, 0, Vec::new())).expect("markers fold");
+        m.observe(&poses(2, 20_000_000, Vec::new()))
+            .expect("pose folds");
+        m.observe(&markers(2, 20_000_000, Vec::new()))
+            .expect("markers fold");
+        let observed = m.report();
+        assert_eq!(
+            observed.state,
+            Some(SourceHealth {
+                state: HealthState::Ok,
+                since: Timestamp::from_nanos(0),
+            })
+        );
+
+        assert_eq!(m.report_at(Timestamp::from_nanos(499_999_999)), observed);
+
+        let degraded_early = m.report_at(Timestamp::from_nanos(500_000_000));
+        let degraded_late = m.report_at(Timestamp::from_nanos(519_999_999));
+        assert_eq!(
+            degraded_early.state,
+            Some(SourceHealth {
+                state: HealthState::Degraded,
+                since: Timestamp::from_nanos(500_000_000),
+            })
+        );
+        assert!(degraded_early.reasons.pose_evidence_stale);
+        assert!(!degraded_early.reasons.marker_evidence_stale);
+        assert_eq!(
+            degraded_late, degraded_early,
+            "two queries within one silence report one state entered at one instant"
+        );
+
+        let down_early = m.report_at(Timestamp::from_nanos(520_000_000));
+        // An hour into the same silence.
+        let down_late = m.report_at(Timestamp::from_nanos(3_600_000_000_000));
+        assert_eq!(
+            down_early.state,
+            Some(SourceHealth {
+                state: HealthState::Down,
+                since: Timestamp::from_nanos(520_000_000),
+            })
+        );
+        assert!(down_early.reasons.pose_evidence_stale);
+        assert!(down_early.reasons.marker_evidence_stale);
+        assert_eq!(
+            down_late, down_early,
+            "two queries within one silence report one state entered at one instant"
+        );
+        assert_eq!(m.report(), observed, "queries do not mutate the monitor");
+    }
+
+    /// A query instant earlier than the latest observation is judged at the
+    /// latest observation instead, so it cannot un-stale evidence the monitor
+    /// already judged stale.
+    ///
+    /// Hand derivation, pose-only source, `down_after` 500 ms, max frame
+    /// interval 25 ms: frame 1 at 0 carries ROVER (`Ok` since 0); frame 2 at
+    /// 600_000_000 carries no pose, so the last valid pose (0) is
+    /// 600_000_000 ns old — at least 500_000_000, stale — and the only claimed
+    /// kind being stale makes the source `Down` from frame 2's instant,
+    /// 600_000_000. A query at 100_000_000 is raised to 600_000_000 and
+    /// therefore reproduces that report exactly.
+    #[test]
+    fn report_at_before_the_latest_observation_does_not_unstale_evidence() {
+        let mut m = monitor(&[Capability::OpticalTracking, Capability::Pose]);
+        m.observe(&poses(1, 0, vec![sample(ROVER, 0, 0.0)]))
+            .expect("folds");
+        m.observe(&poses(2, 600_000_000, Vec::new()))
+            .expect("folds");
+        let observed = m.report();
+        assert_eq!(
+            observed.state,
+            Some(SourceHealth {
+                state: HealthState::Down,
+                since: Timestamp::from_nanos(600_000_000),
+            })
+        );
+        assert!(observed.reasons.pose_evidence_stale);
+
+        let early = m.report_at(Timestamp::from_nanos(100_000_000));
+        assert_eq!(early, observed, "an earlier query is judged at 600 ms");
+        assert_eq!(m.report_at(Timestamp::from_nanos(600_000_000)), observed);
+    }
+
+    /// The staleness predicate is `>=`: silence of exactly `down_after` is
+    /// stale, one nanosecond less is not.
+    ///
+    /// Hand derivation: both claimed kinds were last seen at 0 and
+    /// `down_after` is 500_000_000 ns. At 500_000_000 each is exactly
+    /// 500_000_000 ns old — stale — so the source is `Down`, entered at
+    /// 0 + 500_000_000. At 499_999_999 neither is, and the state is the
+    /// observation-driven `Ok` since 0.
+    #[test]
+    fn silence_of_exactly_down_after_is_stale_and_one_nanosecond_less_is_not() {
+        let mut m = tracking();
+        m.observe(&poses(1, 0, vec![sample(ROVER, 0, 1e-3)]))
+            .expect("pose folds");
+        m.observe(&markers(1, 0, Vec::new())).expect("markers fold");
+
+        let at_threshold = m.report_at(Timestamp::from_nanos(500_000_000));
+        assert!(at_threshold.reasons.pose_evidence_stale);
+        assert!(at_threshold.reasons.marker_evidence_stale);
+        assert_eq!(
+            at_threshold.state,
+            Some(SourceHealth {
+                state: HealthState::Down,
+                since: Timestamp::from_nanos(500_000_000),
+            })
+        );
+
+        let below = m.report_at(Timestamp::from_nanos(499_999_999));
+        assert!(!below.reasons.pose_evidence_stale);
+        assert!(!below.reasons.marker_evidence_stale);
+        assert_eq!(
+            below.state,
+            Some(SourceHealth {
+                state: HealthState::Ok,
+                since: Timestamp::from_nanos(0),
+            })
+        );
     }
 
     /// A refused observation leaves the monitor exactly as it was — no

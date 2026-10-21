@@ -37,7 +37,7 @@
 //! publisher took the message or refused it. So
 //!
 //! ```text
-//! emitted + dropped + transport_failures == due attempts
+//! emitted + dropped + encoding_failures + transport_failures == due attempts
 //! offered == due attempts + skipped_by_rate + skipped_non_monotonic
 //! ```
 //!
@@ -230,6 +230,9 @@ pub enum PublishError {
     /// waiting. The sink treats this report as a dropped due update.
     #[error("publisher would block: the peer is not draining")]
     WouldBlock,
+    /// The message could not be encoded for the transport's wire format.
+    #[error("message encoding failed: {0}")]
+    Encode(String),
     /// The transport failed outright.
     #[error("publish failed: {0}")]
     Failed(String),
@@ -251,6 +254,7 @@ pub trait RosPublisher {
     /// # Errors
     ///
     /// [`PublishError::WouldBlock`] when the peer is not draining;
+    /// [`PublishError::Encode`] on an output encoding refusal and
     /// [`PublishError::Failed`] on a hard transport failure.
     fn try_publish(&mut self, message: &RosMessage) -> Result<(), PublishError>;
 }
@@ -395,17 +399,21 @@ pub struct SinkStats {
     /// [`BoundedQueuePublisher`] does report the refusal, and there this
     /// count is exact until its saturating counter reaches `u64::MAX`.
     pub dropped: u64,
+    /// Due updates refused because the message could not be encoded for the
+    /// output wire format.
+    pub encoding_failures: u64,
     /// Due updates lost to a hard transport failure.
     pub transport_failures: u64,
 }
 
 impl SinkStats {
     /// Updates this sink was due to publish (`emitted + dropped +
-    /// transport_failures`).
+    /// encoding_failures + transport_failures`).
     #[must_use]
     pub const fn due(&self) -> u64 {
         self.emitted
             .saturating_add(self.dropped)
+            .saturating_add(self.encoding_failures)
             .saturating_add(self.transport_failures)
     }
 
@@ -434,7 +442,7 @@ impl SinkStats {
 }
 
 /// What one [`RosSink::offer`] did.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum EmitOutcome {
     /// The publisher returned `Ok(())`; delivery to a peer is not confirmed.
     Emitted,
@@ -450,20 +458,25 @@ pub enum EmitOutcome {
     Dropped,
     /// Due, offered once, hard transport failure.
     TransportFailed,
+    /// Due, offered once, but refused while encoding for the transport.
+    EncodeFailed(String),
 }
 
 impl EmitOutcome {
     /// Whether the message reached the publisher.
     #[must_use]
-    pub const fn is_emitted(self) -> bool {
+    pub fn is_emitted(&self) -> bool {
         matches!(self, Self::Emitted)
     }
 
     /// Whether a **due** update was lost (backpressure or transport
-    /// failure) — as opposed to never having been due.
+    /// failure or encoding refusal) — as opposed to never having been due.
     #[must_use]
-    pub const fn is_lost(self) -> bool {
-        matches!(self, Self::Dropped | Self::TransportFailed)
+    pub fn is_lost(&self) -> bool {
+        matches!(
+            self,
+            Self::Dropped | Self::TransportFailed | Self::EncodeFailed(_)
+        )
     }
 }
 
@@ -555,9 +568,7 @@ impl<P: RosPublisher> RosSink<P> {
     }
 
     /// Returns a skipped outcome when the rate gate rejects this instant.
-    /// Skipped offers are counted here. A due offer is counted after its
-    /// message has been encoded, so an encoding refusal remains disjoint from
-    /// the publisher's offer accounting.
+    /// Skipped offers are counted here.
     fn prepare_offer(&mut self, t: Timestamp) -> Option<EmitOutcome> {
         match self.gate.decide(t) {
             GateDecision::NonMonotonic => {
@@ -590,6 +601,10 @@ impl<P: RosPublisher> RosSink<P> {
                 self.stats.dropped = self.stats.dropped.saturating_add(1);
                 EmitOutcome::Dropped
             }
+            Err(PublishError::Encode(error)) => {
+                self.stats.encoding_failures = self.stats.encoding_failures.saturating_add(1);
+                EmitOutcome::EncodeFailed(error)
+            }
             Err(PublishError::Failed(_)) => {
                 self.stats.transport_failures = self.stats.transport_failures.saturating_add(1);
                 EmitOutcome::TransportFailed
@@ -603,8 +618,11 @@ impl<P: RosPublisher> RosSink<P> {
     /// # Errors
     ///
     /// [`SinkError::Dropped`] carrying the running drop count when a due
-    /// update was shed under backpressure; [`SinkError::Transport`] on a
-    /// hard failure or when the message kind does not match this sink. Rate
+    /// update was shed under backpressure; [`SinkError::Encode`] when the
+    /// publisher refuses to encode the message for its output format (for
+    /// example, CDR encoding), counted in
+    /// [`SinkStats::encoding_failures`]; [`SinkError::Transport`] on a hard
+    /// failure or when the message kind does not match this sink. Rate
     /// decimation is **not** an error. A kind mismatch is rejected before
     /// rate accounting and publication; `Transport` is used because the
     /// frozen [`SinkError`] seam has no invalid-message variant, and its
@@ -627,6 +645,7 @@ impl<P: RosPublisher> RosSink<P> {
                 "{}: {} transport failure(s)",
                 self.name, self.stats.transport_failures
             ))),
+            EmitOutcome::EncodeFailed(error) => Err(SinkError::Encode(error)),
         }
     }
 }
@@ -754,25 +773,21 @@ impl RosPublisher for BoundedQueuePublisher {
 /// 3. **Encodes** a due DEM, through [`super::header`] and
 ///    [`grid_map`](super::grid_map()). Either can refuse (a session instant
 ///    outside `builtin_interfaces/msg/Time`; a *measured* cell carrying a
-///    non-finite height or variance). A refusal increments
-///    [`refused`](Self::refused), never reaches the publisher, leaves the
-///    rate gate unrecorded and the [`SinkStats`] untouched, and is reported
-///    — see *Reporting an encode refusal* below.
-/// 4. **Offers** the encoded message: it is counted as offered, gets at
+///    non-finite height or variance). 4. **Offers** the encoded message: it is counted as offered, gets at
 ///    most one hand-off with no retry or wait of its own, the gate records
 ///    the due instant, and the outcome is counted, exactly as
-///    [`RosSink::offer`] does.
+///    [`RosSink::offer`] does. Output-format encoding happens in the
+///    publisher on this path; a refusal there is counted in
+///    [`SinkStats::encoding_failures`], not [`refused`](Self::refused).
 ///
 /// # The rate gate runs before the encode
 ///
 /// A decimated offer costs one gate decision and a counter, not an encode.
 /// [`SinkStats`] accounts for every offer that reaches the wrapped
 /// `RosSink`: skipped offers are counted at the gate and due offers once
-/// encoded, so [`SinkStats::accounts_for_every_offer`] keeps holding. A due
-/// product refused during encoding never reaches it and is counted only by
-/// [`refused`](Self::refused). The encode itself is **bounded** — the
-/// window is fixed at construction, so it is `size_x · size_y` writes and
-/// no wait — which is what the contract requires of `emit`. It is not *cheap*: every due offer
+/// encoded, so [`SinkStats::accounts_for_every_offer`] keeps holding. A later output-format encoding
+/// refusal occurs inside the publisher, reaches it, and is counted by
+/// [`SinkStats::encoding_failures`]. The encode is bounded but not *cheap*: every due offer
 /// **allocates**, on
 /// `emit`'s own thread, five fresh `size_x · size_y` buffers — the placement
 /// vector inside `DemWindow::place` and the four layer buffers built by
@@ -782,25 +797,12 @@ impl RosPublisher for BoundedQueuePublisher {
 ///
 /// # Reporting an encode refusal
 ///
-/// [`SinkError`] has two variants — [`SinkError::Dropped`] ("the sink
-/// could not keep up") and [`SinkError::Transport`] ("the output transport
-/// failed"). **Neither means "this sink could not encode the product"**,
-/// and adding a third is a change to a frozen seam. `Transport` is used,
-/// with a message that names the encoder and states that nothing was
-/// published, because the alternatives are worse: `Dropped` would claim a
-/// keep-up failure that did not happen, and `Ok(())` would hide a lost
-/// update, which is precisely what the contract forbids. **The gap is
-/// reported, not papered over** — the failure being reported is real (this
-/// sink produced no output for this product); only the variant name is
-/// approximate, and the string says exactly what occurred.
+/// The publisher-side refusal reaches the
+/// publisher and increments [`SinkStats::encoding_failures`] instead.
+/// [`SinkError::Dropped`] reports backpressure, and
+/// [`SinkError::Transport`] reports output failures.
 ///
 /// # Two counters, and why they do not overlap
-///
-/// [`refused`](Self::refused) counts products this sink **accepted and
-/// could not encode**. [`stats`](Self::stats) counts what happened to the
-/// messages that were produced. A refusal never touches `RosSink`, so
-/// [`SinkStats::accounts_for_every_offer`] keeps holding and the two
-/// numbers can be read side by side without double-counting.
 ///
 /// The two together are **not** an account of every offer this sink
 /// receives: a product of a kind it does not accept (step 1 above) is
@@ -828,12 +830,10 @@ impl<P: RosPublisher> DemRosSink<P> {
     ///
     /// # Errors
     ///
-    /// [`RosEncodeError::EmptyFrameId`] when `frame_id` is empty — a
+    /// [`RosEncodeError::EmptyFrameId`] when `frame_id` is empty;
+    /// [`RosEncodeError::NulFrameId`] when `frame_id` contains a NUL byte —
     /// frame-less compatibility topic is not usable and guessing a frame
-    /// would be fabrication. The window's own validity was established
-    /// when it was built ([`DemWindow::new`]), so every remaining encode
-    /// refusal at `emit` is about the *product* or the *instant*, not the
-    /// configuration.
+    /// would be fabrication.
     pub fn new(
         name: impl Into<String>,
         rate: Rate,
@@ -844,6 +844,9 @@ impl<P: RosPublisher> DemRosSink<P> {
         let frame_id: String = frame_id.into();
         if frame_id.is_empty() {
             return Err(RosEncodeError::EmptyFrameId);
+        }
+        if frame_id.contains('\0') {
+            return Err(RosEncodeError::NulFrameId);
         }
         Ok(Self {
             inner: RosSink::new(name, ProductKind::Dem, rate, publisher),
@@ -871,9 +874,8 @@ impl<P: RosPublisher> DemRosSink<P> {
         &self.frame_id
     }
 
-    /// Products this sink accepted and could not encode. Disjoint from
-    /// [`stats`](Self::stats): a refused product never reached the
-    /// publisher and was never offered. A product of an unaccepted kind
+    /// Disjoint from [`stats`](Self::stats): a refused product never reached
+    /// the publisher and was never offered. A product of an unaccepted kind
     /// is refused *without* being counted here — see *Two counters* on
     /// [`DemRosSink`].
     #[must_use]
@@ -947,13 +949,14 @@ impl<P: RosPublisher + Send> Sink for DemRosSink<P> {
                     "{}: {} transport failure(s)",
                     self.inner.name, self.inner.stats.transport_failures
                 ))),
+                EmitOutcome::EncodeFailed(error) => Err(SinkError::Encode(error)),
             };
         }
         let message = match self.encode(dem, t) {
             Ok(message) => message,
             Err(why) => {
                 self.refused = self.refused.saturating_add(1);
-                return Err(SinkError::Transport(format!(
+                return Err(SinkError::Encode(format!(
                     "{}: the encoder refused the product ({why}); nothing was published",
                     self.inner.name(),
                 )));
@@ -975,6 +978,7 @@ impl<P: RosPublisher + Send> Sink for DemRosSink<P> {
                 "{}: {} transport failure(s)",
                 self.inner.name, self.inner.stats.transport_failures
             ))),
+            EmitOutcome::EncodeFailed(error) => Err(SinkError::Encode(error)),
         }
     }
 }

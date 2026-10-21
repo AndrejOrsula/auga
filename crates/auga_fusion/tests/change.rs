@@ -429,6 +429,144 @@ fn measure(fx: &Fixture, spec: &FrameSpec, config: ChangeConfig) -> Measurement 
     }
 }
 
+/// Independent f64 ray/plane oracle for the camera lift. It uses the manifest
+/// quaternion directly and applies the quaternion vector formula, rather than
+/// calling the production camera or rounding helpers.
+fn oracle_lift(fx: &Fixture, region: ImageBox) -> ([f64; 3], [f64; 3]) {
+    let reference = fx.by_name("reference");
+    let mut q = [
+        reference.num("qw"),
+        reference.num("qx"),
+        reference.num("qy"),
+        reference.num("qz"),
+    ];
+    let norm = q.iter().map(|v| v * v).sum::<f64>().sqrt();
+    for v in &mut q {
+        *v /= norm;
+    }
+    let rotate = |v: [f64; 3]| {
+        let u = [q[1], q[2], q[3]];
+        let cross = |a: [f64; 3], b: [f64; 3]| {
+            [
+                a[1] * b[2] - a[2] * b[1],
+                a[2] * b[0] - a[0] * b[2],
+                a[0] * b[1] - a[1] * b[0],
+            ]
+        };
+        let uv = cross(u, v);
+        let uuv = cross(u, uv);
+        [
+            v[0] + 2.0 * (q[0] * uv[0] + uuv[0]),
+            v[1] + 2.0 * (q[0] * uv[1] + uuv[1]),
+            v[2] + 2.0 * (q[0] * uv[2] + uuv[2]),
+        ]
+    };
+    let origin = [
+        reference.num("tx"),
+        reference.num("ty"),
+        reference.num("tz"),
+    ];
+    let (mut lo, mut hi) = ([f64::INFINITY; 3], [f64::NEG_INFINITY; 3]);
+    for plane in [GROUND_MIN_Z, GROUND_MAX_Z] {
+        for (u, v) in [
+            (f64::from(region.min_u), f64::from(region.min_v)),
+            (f64::from(region.max_u) + 1.0, f64::from(region.min_v)),
+            (f64::from(region.min_u), f64::from(region.max_v) + 1.0),
+            (f64::from(region.max_u) + 1.0, f64::from(region.max_v) + 1.0),
+        ] {
+            let sensor = [
+                (u - reference.num("cx")) / reference.num("fx"),
+                (v - reference.num("cy")) / reference.num("fy"),
+                1.0,
+            ];
+            let direction = rotate(sensor);
+            let t = (plane - origin[2]) / direction[2];
+            assert!(t > 0.0 && t.is_finite());
+            for axis in 0..3 {
+                let point = origin[axis] + t * direction[axis];
+                lo[axis] = lo[axis].min(point);
+                hi[axis] = hi[axis].max(point);
+            }
+        }
+    }
+    lo[2] = GROUND_MIN_Z;
+    hi[2] = GROUND_MAX_Z;
+    (lo, hi)
+}
+
+fn oracle_lower(value: f64) -> f32 {
+    let rounded = value as f32;
+    if f64::from(rounded) > value {
+        if rounded == 0.0 {
+            f32::from_bits(0x8000_0001)
+        } else if rounded.is_sign_positive() {
+            f32::from_bits(rounded.to_bits() - 1)
+        } else {
+            f32::from_bits(rounded.to_bits() + 1)
+        }
+    } else {
+        rounded
+    }
+}
+
+fn oracle_upper(value: f64) -> f32 {
+    let rounded = value as f32;
+    if f64::from(rounded) < value {
+        if rounded == 0.0 {
+            f32::from_bits(1)
+        } else if rounded.is_sign_positive() {
+            f32::from_bits(rounded.to_bits() + 1)
+        } else {
+            f32::from_bits(rounded.to_bits() - 1)
+        }
+    } else {
+        rounded
+    }
+}
+
+#[test]
+fn lifted_boxes_match_independent_f64_oracle_and_contain_its_bounds() {
+    for fx in [load_fixture(), load_rover_fixture()] {
+        let config = ChangeConfig::spike_defaults();
+        for spec in &fx.frames {
+            let measurement = measure(&fx, spec, config);
+            assert_eq!(
+                measurement.regions.len(),
+                measurement.image_regions.len(),
+                "{}",
+                spec.name
+            );
+            for (aabb, image_box) in measurement.regions.iter().zip(&measurement.image_regions) {
+                let (lo, hi) = oracle_lift(&fx, *image_box);
+                for axis in 0..3 {
+                    assert_eq!(
+                        aabb.min()[axis].to_bits(),
+                        oracle_lower(lo[axis]).to_bits(),
+                        "{} lower axis {axis}",
+                        spec.name
+                    );
+                    assert_eq!(
+                        aabb.max()[axis].to_bits(),
+                        oracle_upper(hi[axis]).to_bits(),
+                        "{} upper axis {axis}",
+                        spec.name
+                    );
+                    assert!(
+                        f64::from(aabb.min()[axis]) <= lo[axis],
+                        "{} lower axis {axis}",
+                        spec.name
+                    );
+                    assert!(
+                        f64::from(aabb.max()[axis]) >= hi[axis],
+                        "{} upper axis {axis}",
+                        spec.name
+                    );
+                }
+            }
+        }
+    }
+}
+
 /// The union of the reported world boxes, or `None` when there are none.
 fn world_union(regions: &[Aabb]) -> Option<([f64; 3], [f64; 3])> {
     let mut lo = [f64::INFINITY; 3];
@@ -1207,7 +1345,7 @@ fn detector_output_is_bit_stable() {
     println!("\nsynthetic change-detection digest (group bed): {a}");
     assert_eq!(a, b, "two runs of the same inputs must agree");
     assert_eq!(
-        a, "b559ce9809784d24cff2b9738d3836b404628b761f517fc5bcde7fb13e55a22e",
+        a, "ef3eaaab0dcdf2550c9af4c2ae509808483d591d753f4235b587442486e0d2b3",
         "the pinned synthetic fixture detector digest changed — re-measure before repinning"
     );
 }
@@ -1235,7 +1373,7 @@ fn rover_group_output_is_bit_stable() {
     );
     println!("\nsynthetic change-detection digest (group rover): {a}");
     assert_eq!(
-        a, "00982c3c86b34ac5644e9712478c42fa41f7ec160407f55e1c78e4a572b83c10",
+        a, "d27cb2a73199e16759b0fa0a3baba54fc8b59e882dcef61849283746cbcb29a9",
         "the pinned synthetic specular-group digest changed — re-measure before repinning"
     );
 }

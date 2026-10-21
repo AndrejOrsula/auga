@@ -31,7 +31,7 @@
 //! |---|---|
 //! | sink, no reported loss | `OK` |
 //! | sink, `dropped > 0` | `WARN` |
-//! | sink, `transport_failures > 0` | `ERROR` |
+//! | sink, `encoding_failures > 0` or `transport_failures > 0` | `ERROR` |
 //! | DEM, at least one current measurement | `OK` |
 //! | DEM, measurements exist but every one is stale | `STALE` |
 //! | DEM, no measurement at all | `OK` |
@@ -73,7 +73,7 @@ pub const STATE_LEGEND: &str = "-1=not_extracted, 0=unobserved, 1=observed, 2=st
 /// Each published status includes the sink's drop count.
 #[must_use]
 pub fn sink_status(name: &str, stats: SinkStats, rate: Rate) -> DiagnosticStatus {
-    let level = if stats.transport_failures > 0 {
+    let level = if stats.encoding_failures > 0 || stats.transport_failures > 0 {
         DIAGNOSTIC_ERROR
     } else if stats.dropped > 0 {
         DIAGNOSTIC_WARN
@@ -81,9 +81,13 @@ pub fn sink_status(name: &str, stats: SinkStats, rate: Rate) -> DiagnosticStatus
         DIAGNOSTIC_OK
     };
     let message = format!(
-        "{} emitted, {} dropped under backpressure, {} transport failure(s), \
-         {} decimated by rate",
-        stats.emitted, stats.dropped, stats.transport_failures, stats.skipped_by_rate
+        "{} emitted, {} dropped under backpressure, {} encoding failure(s), \
+         {} transport failure(s), {} decimated by rate",
+        stats.emitted,
+        stats.dropped,
+        stats.encoding_failures,
+        stats.transport_failures,
+        stats.skipped_by_rate
     );
     DiagnosticStatus {
         level,
@@ -95,6 +99,7 @@ pub fn sink_status(name: &str, stats: SinkStats, rate: Rate) -> DiagnosticStatus
             KeyValue::new("offered", stats.offered.to_string()),
             KeyValue::new("emitted", stats.emitted.to_string()),
             KeyValue::new("dropped", stats.dropped.to_string()),
+            KeyValue::new("encoding_failures", stats.encoding_failures.to_string()),
             KeyValue::new("transport_failures", stats.transport_failures.to_string()),
             KeyValue::new("skipped_by_rate", stats.skipped_by_rate.to_string()),
             KeyValue::new(
@@ -196,6 +201,20 @@ mod tests {
             ..SinkStats::default()
         };
         assert_eq!(sink_status("dem", clean, rate()).level, DIAGNOSTIC_OK);
+        let encoding = SinkStats {
+            offered: 4,
+            emitted: 3,
+            encoding_failures: 1,
+            ..SinkStats::default()
+        };
+        let encoded = sink_status("dem", encoding, rate());
+        assert_eq!(encoded.level, DIAGNOSTIC_ERROR);
+        assert!(
+            encoded
+                .values
+                .iter()
+                .any(|kv| { kv.key == "encoding_failures" && kv.value == "1" })
+        );
         let failing = SinkStats {
             offered: 4,
             emitted: 3,

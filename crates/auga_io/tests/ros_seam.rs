@@ -21,7 +21,7 @@ use auga_fusion::dem::{DemSigmaInputs, DemView, DemViewParams};
 use auga_io::ros::grid_map::CellState;
 use auga_io::ros::{
     BoundedQueuePublisher, DemRosSink, DemWindow, LAYER_ELEVATION, LAYER_STATE, LAYER_VARIANCE,
-    RosMessage,
+    PublishError, RosMessage, RosPublisher,
 };
 
 /// The map's voxel size. `MapParams` takes `f32`; the ROS window takes
@@ -158,6 +158,10 @@ fn a_measured_sigma_whose_variance_overflows_is_refused_by_the_ros_encoder() {
     assert!(
         err.to_string().contains("variance"),
         "the refusal names the layer: {err}"
+    );
+    assert!(
+        matches!(&err, SinkError::Encode(message) if message.contains("nothing was published")),
+        "an encoder refusal is neither a drop nor a transport failure: {err:?}"
     );
     assert_eq!(s.refused(), 1);
     assert_eq!(
@@ -406,7 +410,7 @@ fn a_session_instant_outside_ros_time_is_refused_rather_than_truncated() {
     // Whole seconds must fit i32; this instant's do not.
     let far = Timestamp::from_nanos(i64::MAX);
     let err = Sink::emit(&mut s, &product, far).expect_err("an unrepresentable stamp is refused");
-    assert!(matches!(err, SinkError::Transport(_)));
+    assert!(matches!(err, SinkError::Encode(_)));
     assert_eq!(s.refused(), 1);
     assert_eq!(s.publisher().attempts(), 0);
 
@@ -414,6 +418,71 @@ fn a_session_instant_outside_ros_time_is_refused_rather_than_truncated() {
     Sink::emit(&mut s, &product, Timestamp::ORIGIN).expect("a representable stamp publishes");
     assert_eq!(s.refused(), 1);
     assert_eq!(s.stats().emitted, 1);
+}
+
+#[test]
+fn a_publisher_failure_remains_a_transport_error() {
+    struct FailedPublisher;
+
+    impl RosPublisher for FailedPublisher {
+        fn try_publish(&mut self, _message: &RosMessage) -> Result<(), PublishError> {
+            Err(PublishError::Failed("test transport failure".to_owned()))
+        }
+    }
+
+    let cells = fused_dem_cells();
+    let mut s = DemRosSink::new(
+        "dem-compat",
+        Rate::from_hz(1.0).expect("positive rate"),
+        window(&cells),
+        "map",
+        FailedPublisher,
+    )
+    .expect("valid sink");
+    let product = product_of(cells);
+
+    let err = Sink::emit(&mut s, &product, Timestamp::ORIGIN)
+        .expect_err("publisher failure must reach the caller");
+
+    assert!(matches!(err, SinkError::Transport(_)));
+    assert_eq!(s.refused(), 0, "encoding succeeded");
+    assert_eq!(s.stats().transport_failures, 1);
+}
+
+#[test]
+fn a_publisher_encoding_refusal_remains_an_encode_error() {
+    struct EncodingRefusal;
+
+    impl RosPublisher for EncodingRefusal {
+        fn try_publish(&mut self, _message: &RosMessage) -> Result<(), PublishError> {
+            Err(PublishError::Encode(
+                "CDR string contains an interior NUL".to_owned(),
+            ))
+        }
+    }
+
+    let cells = fused_dem_cells();
+    let mut s = DemRosSink::new(
+        "dem-compat",
+        Rate::from_hz(1.0).expect("positive rate"),
+        window(&cells),
+        "map",
+        EncodingRefusal,
+    )
+    .expect("valid sink");
+    let product = product_of(cells);
+
+    let err = Sink::emit(&mut s, &product, Timestamp::ORIGIN)
+        .expect_err("publisher encoding refusal must reach the caller");
+
+    assert_eq!(
+        err,
+        SinkError::Encode("CDR string contains an interior NUL".to_owned())
+    );
+    assert_eq!(s.refused(), 0, "publisher refusal is not DEM encoding");
+    assert_eq!(s.stats().encoding_failures, 1);
+    assert_eq!(s.stats().transport_failures, 0);
+    assert!(s.stats().accounts_for_every_offer());
 }
 
 #[test]
@@ -430,6 +499,21 @@ fn a_sink_without_a_tf_frame_is_refused_at_construction() {
         .is_err(),
         "guessing a TF frame would be fabrication"
     );
+}
+
+#[test]
+fn a_sink_with_nul_in_its_tf_frame_is_refused_with_a_typed_error() {
+    let cells = fused_dem_cells();
+    let err = DemRosSink::new(
+        "dem-compat",
+        Rate::from_hz(1.0).expect("positive"),
+        window(&cells),
+        "map\0frame",
+        BoundedQueuePublisher::new(1),
+    )
+    .expect_err("CDR strings cannot contain NUL bytes");
+
+    assert_eq!(err, auga_io::ros::RosEncodeError::NulFrameId);
 }
 
 #[test]

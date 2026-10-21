@@ -2,7 +2,7 @@
 //! kept in the library so the refusal behaviour is unit-testable.
 
 use std::ffi::OsString;
-use std::fs::{File, OpenOptions};
+use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Component, Path, PathBuf};
@@ -18,7 +18,7 @@ pub enum Command {
     Capture {
         /// The fully explicit capture configuration.
         config: CaptureConfig,
-        /// Output container path (`<out>` and `<out>.sha256` are written).
+        /// New output container path (`<out>` and `<out>.sha256` are created exclusively).
         out: PathBuf,
     },
     /// `sanitize`: extract the committed subset + manifest from a full
@@ -68,7 +68,9 @@ USAGE:
 
 Every argument is required; there are no defaults. The tool refuses to
 infer the interface, mode or endpoint. The only
-datagram it can ever transmit is the unicast NAT_CONNECT hello.";
+datagram it can ever transmit is the unicast NAT_CONNECT hello. Capture and
+sanitize outputs are created exclusively; existing paths, including FIFOs,
+are refused without opening them.";
 
 fn refuse(msg: impl Into<String>) -> CliError {
     CliError(format!("{}\n\n{USAGE}", msg.into()))
@@ -192,58 +194,36 @@ fn file_identity(path: &Path) -> Option<(u64, u64)> {
         .map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
-/// No file identity off Unix: canonical paths are the only comparison, so
-/// [`refuse_unverifiable_output`] refuses every existing output instead.
+/// No file identity off Unix: canonical paths are the only comparison.
 #[cfg(not(unix))]
 fn file_identity(_path: &Path) -> Option<(u64, u64)> {
     None
 }
 
-/// On Unix [`file_identity`] catches a hard link to the input, so an existing
-/// output that is a distinct file passes, and the binary replaces it as it
-/// did before this check.
-#[cfg(unix)]
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "the non-Unix variant refuses; both share one signature"
-)]
-fn refuse_unverifiable_output(
-    _identity: &Path,
-    _path: &Path,
-    _output_flag: Option<&str>,
-) -> Result<(), CliError> {
-    Ok(())
-}
-
-/// Off Unix stable Rust exposes no file index, so a hard link to the input
-/// cannot be told from a distinct file. Every existing output is refused
-/// rather than risk overwriting the input through an alias. A `:` in an
-/// output's file name is refused too: on Windows `full:name` is a stream of
-/// the file `full`, so writing it would change the input.
-#[cfg(not(unix))]
-fn refuse_unverifiable_output(
-    identity: &Path,
-    path: &Path,
-    output_flag: Option<&str>,
-) -> Result<(), CliError> {
-    match output_flag {
-        Some(flag)
-            if path
-                .file_name()
-                .is_some_and(|name| name.to_string_lossy().contains(':')) =>
-        {
-            Err(refuse(format!(
-                "{flag} output file name contains ':', which names a stream of \
-                 another file on this platform: {}",
-                path.display()
-            )))
-        }
-        Some(flag) if std::fs::symlink_metadata(identity).is_ok() => Err(refuse(format!(
-            "{flag} output path already exists: {} (this platform cannot tell a hard link \
-             to an input from a distinct file)",
+/// Refuse every existing output without opening it. `symlink_metadata`
+/// catches dangling symlinks and FIFOs as well as regular files.
+fn refuse_existing_output(path: &Path, output_flag: &str) -> Result<(), CliError> {
+    if !cfg!(unix)
+        && path
+            .file_name()
+            .is_some_and(|name| name.to_string_lossy().contains(':'))
+    {
+        return Err(refuse(format!(
+            "{output_flag} output file name contains ':', which names a stream of \
+             another file on this platform: {}",
+            path.display()
+        )));
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(_) => Err(refuse(format!(
+            "{output_flag} output path already exists: {}",
             path.display()
         ))),
-        _ => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(refuse(format!(
+            "cannot check {output_flag} output path {}: {error}",
+            path.display()
+        ))),
     }
 }
 
@@ -253,10 +233,8 @@ fn refuse_unverifiable_output(
 /// Paths are compared by [`path_identity`], not by spelling: `same`,
 /// `./same` and `dir/../same` name one file and collide. Existing files are
 /// also compared by [`file_identity`], so a hard link to the input collides.
-/// Where that identity is unavailable, [`refuse_unverifiable_output`] refuses
-/// existing outputs. This is the early refusal; names a file system folds
-/// together (case, Windows trailing dots or short names) can still differ
-/// here, and [`OutputGuard`] refuses them when the second one is written.
+/// Every existing output is then refused without opening it. Exclusive file
+/// creation in [`OutputGuard`] closes the race between this check and write.
 fn validate_sanitize_paths(full: &Path, subset: &Path, manifest: &Path) -> Result<(), CliError> {
     let subset_sidecar = sidecar_path(subset);
     let manifest_sidecar = sidecar_path(manifest);
@@ -287,7 +265,9 @@ fn validate_sanitize_paths(full: &Path, subset: &Path, manifest: &Path) -> Resul
                 identity.display()
             )));
         }
-        refuse_unverifiable_output(&identity, path, output_flag)?;
+        if let Some(flag) = output_flag {
+            refuse_existing_output(path, flag)?;
+        }
         seen.push(SeenPath {
             name,
             path,
@@ -298,121 +278,37 @@ fn validate_sanitize_paths(full: &Path, subset: &Path, manifest: &Path) -> Resul
     Ok(())
 }
 
-/// Writes `natnet_capture sanitize` outputs so one invocation never replaces
-/// its input or a file it already wrote, whichever name the file system
-/// resolves to it:
-/// a second spelling that differs only in case, a Windows trailing dot or
-/// short name, a symlink or a hard link.
-///
-/// Every output is created exclusively. A path that already names a file is
-/// opened without creating, and on Unix that file is replaced only if its
-/// `(device, inode)`, read from the opened handle, is neither a protected
-/// input nor a file this guard wrote: a distinct output left by an earlier
-/// run is replaced, as the tool always did. Off Unix stable Rust exposes no
-/// such identity, so an existing file is refused.
+/// Creates every `natnet_capture` output exclusively. Existing paths,
+/// including FIFOs, are refused by `create_new` without opening them; a
+/// partial file is retained if a write fails.
 #[derive(Debug, Default)]
-pub struct OutputGuard {
-    /// `(device, inode)` of the inputs and of every file written so far.
-    #[cfg_attr(
-        not(unix),
-        expect(dead_code, reason = "off Unix there is no identity to compare")
-    )]
-    protected: Vec<(u64, u64)>,
-}
+pub struct OutputGuard;
 
 impl OutputGuard {
-    /// A guard that also refuses to replace `inputs`. An input that cannot
-    /// be read is not recorded; the caller's own read of it fails instead.
-    pub fn protecting(inputs: &[&Path]) -> Self {
-        Self {
-            protected: inputs
-                .iter()
-                .filter_map(|path| file_identity(path))
-                .collect(),
-        }
-    }
-
-    /// Write `bytes` to `path` under the rules above.
+    /// Write `bytes` to `path` without opening or replacing an existing path.
     ///
     /// # Errors
     ///
     /// The refusal or I/O failure as text naming `path`. A refusal leaves the
     /// existing file untouched; outputs written earlier in the run remain.
-    pub fn write(&mut self, path: &Path, bytes: &[u8]) -> Result<(), String> {
-        let fail = |e: std::io::Error| format!("write {}: {e}", path.display());
-        let mut file = match OpenOptions::new().write(true).create_new(true).open(path) {
-            Ok(file) => file,
-            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => self.open_existing(path)?,
-            Err(e) => return Err(fail(e)),
-        };
-        self.remember(&file, path)?;
-        file.write_all(bytes).map_err(fail)
-    }
-
-    /// Record a file this run writes, so a later alias of it is refused.
-    #[cfg(unix)]
-    fn remember(&mut self, file: &File, path: &Path) -> Result<(), String> {
-        let identity = handle_identity(file)
-            .ok_or_else(|| format!("write {}: cannot read its file identity", path.display()))?;
-        self.protected.push(identity);
-        Ok(())
-    }
-
-    /// Nothing to record off Unix: every later existing file is refused.
-    #[cfg(not(unix))]
-    #[expect(
-        clippy::unnecessary_wraps,
-        clippy::unused_self,
-        reason = "the Unix variant records and can fail; both share one signature"
-    )]
-    fn remember(&mut self, _file: &File, _path: &Path) -> Result<(), String> {
-        Ok(())
-    }
-
-    /// Open an existing `path` for replacement, truncated, if it is neither
-    /// an input nor an earlier output of this run.
-    #[cfg(unix)]
-    fn open_existing(&self, path: &Path) -> Result<File, String> {
-        let file = OpenOptions::new()
+    pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        let mut file = OpenOptions::new()
             .write(true)
+            .create_new(true)
             .open(path)
-            .map_err(|e| format!("write {}: {e}", path.display()))?;
-        match handle_identity(&file) {
-            Some(identity) if !self.protected.contains(&identity) => {
-                file.set_len(0)
-                    .map_err(|e| format!("truncate {}: {e}", path.display()))?;
-                Ok(file)
-            }
-            _ => Err(format!(
-                "refusing to write {}: it is the input or a file this run already wrote",
-                path.display()
-            )),
-        }
+            .map_err(|error| {
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    format!(
+                        "refusing to write {}: output already exists",
+                        path.display()
+                    )
+                } else {
+                    format!("write {}: {error}", path.display())
+                }
+            })?;
+        file.write_all(bytes)
+            .map_err(|error| format!("write {}: {error}", path.display()))
     }
-
-    /// Off Unix an existing file cannot be told from an alias of the input
-    /// or of an earlier output, so it is refused.
-    #[cfg(not(unix))]
-    #[expect(
-        clippy::unused_self,
-        reason = "the Unix variant reads the protected set; both share one signature"
-    )]
-    fn open_existing(&self, path: &Path) -> Result<File, String> {
-        Err(format!(
-            "refusing to write {}: it already exists, and this platform cannot tell \
-             it from an alias of the input or of an earlier output",
-            path.display()
-        ))
-    }
-}
-
-/// The `(device, inode)` of an open file.
-#[cfg(unix)]
-fn handle_identity(file: &File) -> Option<(u64, u64)> {
-    use std::os::unix::fs::MetadataExt;
-    file.metadata()
-        .ok()
-        .map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
 /// One sanitize path already checked by [`validate_sanitize_paths`].
@@ -471,6 +367,9 @@ fn parse_capture(args: &[String]) -> Result<Command, CliError> {
     let max_packets = parse_num::<usize>(take(args, "--max-packets")?, "--max-packets")?;
     let max_bytes = parse_num::<usize>(take(args, "--max-bytes")?, "--max-bytes")?;
     let out = PathBuf::from(take(args, "--out")?);
+    for path in [&out, &sidecar_path(&out)] {
+        refuse_existing_output(path, "--out")?;
+    }
     Ok(Command::Capture {
         config: CaptureConfig {
             iface,
@@ -783,7 +682,7 @@ mod tests {
     }
 
     #[test]
-    fn an_existing_distinct_output_passes_validation_only_where_aliases_are_detectable() {
+    fn sanitize_refuses_an_existing_distinct_output_and_preserves_it() {
         let root = std::env::temp_dir().join(format!(
             "auga-bench-cli-existing-output-{}-{:?}",
             std::process::id(),
@@ -803,15 +702,13 @@ mod tests {
             "--first-frames".to_owned(),
             "1".to_owned(),
         ]);
+        let preserved = std::fs::read(&manifest).expect("prior output remains readable");
         std::fs::remove_dir_all(&root).expect("remove scratch dir");
         assert!(!root.exists(), "scratch dir removed");
 
-        if cfg!(unix) {
-            assert!(matches!(result, Ok(Command::Sanitize { .. })), "{result:?}");
-        } else {
-            let e = result.expect_err("an existing output is unverifiable off Unix");
-            assert!(e.0.contains("--manifest output path already exists"), "{e}");
-        }
+        let e = result.expect_err("existing output must be refused on every platform");
+        assert!(e.0.contains("--manifest output path already exists"), "{e}");
+        assert_eq!(preserved, b"prior manifest");
     }
 
     /// A fresh scratch directory for one guard test.
@@ -834,9 +731,8 @@ mod tests {
     fn the_output_guard_never_rewrites_a_file_it_wrote() {
         let root = guard_scratch("rewrite");
         let out = root.join("out");
-        let mut guard = OutputGuard::default();
-        let first = guard.write(&out, b"subset");
-        let second = guard.write(&out, b"manifest");
+        let first = OutputGuard::write(&out, b"subset");
+        let second = OutputGuard::write(&out, b"manifest");
         let kept = std::fs::read(&out).expect("read output");
         remove_scratch(&root);
 
@@ -847,13 +743,13 @@ mod tests {
     }
 
     #[test]
-    fn the_output_guard_refuses_a_hard_link_to_a_protected_input() {
+    fn the_output_guard_refuses_a_hard_link_without_opening_it() {
         let root = guard_scratch("hard-link");
         let full = root.join("full");
         std::fs::write(&full, b"recording").expect("write input");
         let linked = root.join("linked");
         std::fs::hard_link(&full, &linked).expect("create hard link");
-        let result = OutputGuard::protecting(&[&full]).write(&linked, b"subset");
+        let result = OutputGuard::write(&linked, b"subset");
         let kept = std::fs::read(&full).expect("read input");
         remove_scratch(&root);
 
@@ -863,27 +759,22 @@ mod tests {
     }
 
     #[test]
-    fn the_output_guard_replaces_a_distinct_prior_output_only_where_identity_is_known() {
+    fn the_output_guard_refuses_a_distinct_prior_output_without_changing_it() {
         let root = guard_scratch("prior");
         let out = root.join("out");
         std::fs::write(&out, b"a longer prior output").expect("write prior output");
-        let result = OutputGuard::protecting(&[&root.join("full")]).write(&out, b"new");
+        let result = OutputGuard::write(&out, b"new");
         let kept = std::fs::read(&out).expect("read output");
         remove_scratch(&root);
 
-        if cfg!(unix) {
-            assert_eq!(result, Ok(()));
-            assert_eq!(kept, b"new", "the prior output is truncated, not overlaid");
-        } else {
-            let e = result.expect_err("an existing file is unverifiable off Unix");
-            assert!(e.contains("already exists"), "{e}");
-            assert_eq!(kept, b"a longer prior output");
-        }
+        let e = result.expect_err("an existing output must be refused");
+        assert!(e.contains("output already exists"), "{e}");
+        assert_eq!(kept, b"a longer prior output");
     }
 
     #[cfg(unix)]
     #[test]
-    fn the_output_guard_refuses_a_symlink_to_a_protected_input() {
+    fn the_output_guard_refuses_a_symlink_without_opening_it() {
         use std::os::unix::fs::symlink;
 
         let root = guard_scratch("symlink");
@@ -891,7 +782,7 @@ mod tests {
         std::fs::write(&full, b"recording").expect("write input");
         let link = root.join("link");
         symlink(&full, &link).expect("create symlink");
-        let result = OutputGuard::protecting(&[&full]).write(&link, b"subset");
+        let result = OutputGuard::write(&link, b"subset");
         let kept = std::fs::read(&full).expect("read input");
         remove_scratch(&root);
 

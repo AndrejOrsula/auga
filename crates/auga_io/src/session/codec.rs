@@ -22,9 +22,60 @@ pub(super) const KIND_OBSERVATION: u8 = 1;
 
 /// Fixed per-record prefix: `kind · stamp · source · seq · payload_len`.
 pub(super) const RECORD_PREFIX_LEN: usize = 1 + 8 + 4 + 8 + 4;
+/// Minimum event record: fixed prefix plus one payload tag.
+pub(super) const MIN_RECORD_LEN: usize = RECORD_PREFIX_LEN + 1;
 
 /// One encoded calibration ([`SensorMount`]) record, in bytes.
 pub(super) const CALIBRATION_RECORD_LEN: usize = 4 + 4 + 3 * 8 + 4 * 8 + 36 * 8;
+
+/// One encoded pose sample ([`RigidBodySample`]), in bytes: see
+/// [`encode_pose_sample`].
+pub(super) const POSE_SAMPLE_LEN: usize = 4 + 8 + 3 * 8 + 4 * 8 + 8;
+
+/// One encoded [`MarkerSample`], in bytes: position `3 × f64`, label flag
+/// `u8`, label `u32`.
+pub(super) const MARKER_SAMPLE_LEN: usize = 3 * 8 + 1 + 4;
+
+/// One encoded depth sample, in bytes: an `f32` bit pattern.
+pub(super) const DEPTH_SAMPLE_LEN: usize = 4;
+
+/// Cumulative budget for heap-backed values decoded from a session image.
+///
+/// A refusal reports [`SessionFormatError::BudgetExceeded`] with `actual` =
+/// the cumulative bytes requested so far, the refused request included, and
+/// `limit` = the budget this was created with, both in bytes.
+pub(crate) struct DecodeBudget {
+    remaining: usize,
+    limit: usize,
+}
+
+impl DecodeBudget {
+    pub(crate) fn new(limit: usize) -> Self {
+        Self {
+            remaining: limit,
+            limit,
+        }
+    }
+
+    pub(crate) fn consume(
+        &mut self,
+        bytes: usize,
+        what: &'static str,
+    ) -> Result<(), SessionFormatError> {
+        let Some(remaining) = self.remaining.checked_sub(bytes) else {
+            return Err(SessionFormatError::BudgetExceeded {
+                what,
+                actual: self
+                    .limit
+                    .saturating_sub(self.remaining)
+                    .saturating_add(bytes),
+                limit: self.limit,
+            });
+        };
+        self.remaining = remaining;
+        Ok(())
+    }
+}
 
 // Payload discriminants of `Payload`. Explicit and never reordered: the
 // numbers are part of the on-disk format, not of the enum's declaration
@@ -416,7 +467,8 @@ impl RecordKey {
 /// places the mapping ahead of the observations it explains.
 pub(super) fn encode_event(event: &SessionEvent) -> Result<Vec<u8>, SessionFormatError> {
     let mut out = Vec::new();
-    encode_event_into(&mut out, &mut Vec::new(), event)?;
+    let mut payload = Vec::new();
+    encode_event_into(&mut out, &mut payload, event)?;
     Ok(out)
 }
 
@@ -430,6 +482,19 @@ pub(super) fn encode_event_into(
 ) -> Result<(), SessionFormatError> {
     out.clear();
     payload.clear();
+    let payload_capacity = match event {
+        SessionEvent::Clock { .. } => 24,
+        SessionEvent::Observation(obs) => encoded_payload_len(&obs.payload)?,
+        other => {
+            let _ = other;
+            return Err(SessionFormatError::UnsupportedEvent);
+        }
+    };
+    payload.try_reserve_exact(payload_capacity).map_err(|_| {
+        SessionFormatError::AllocationFailed {
+            what: "event payload encoding",
+        }
+    })?;
     let (kind, stamp, source, seq) = match event {
         SessionEvent::Clock { source, model } => {
             encode_clock_model(payload, model);
@@ -447,7 +512,16 @@ pub(super) fn encode_event_into(
         }
     };
 
-    out.reserve(RECORD_PREFIX_LEN + payload.len());
+    let record_len =
+        RECORD_PREFIX_LEN
+            .checked_add(payload.len())
+            .ok_or(SessionFormatError::CountOverflow {
+                what: "event record",
+            })?;
+    out.try_reserve(record_len)
+        .map_err(|_| SessionFormatError::AllocationFailed {
+            what: "event encoding",
+        })?;
     put_u8(out, kind);
     put_i64(out, stamp.as_nanos());
     put_u32(out, source.get());
@@ -457,8 +531,46 @@ pub(super) fn encode_event_into(
     Ok(())
 }
 
+fn encoded_payload_len(payload: &Payload) -> Result<usize, SessionFormatError> {
+    let (base, count, width): (usize, usize, usize) = match payload {
+        Payload::Image(image) => (1 + 4 + 4 + 1 + 4, image.data().len(), 1),
+        Payload::Depth(depth) => {
+            let validity = depth.validity().len().div_ceil(8);
+            let n = depth
+                .depth()
+                .len()
+                .checked_mul(DEPTH_SAMPLE_LEN)
+                .and_then(|n| n.checked_add(validity))
+                .ok_or(SessionFormatError::CountOverflow {
+                    what: "depth payload",
+                })?;
+            (1 + 4 + 4 + 4 + 4, n, 1)
+        }
+        Payload::Poses(samples) => (1 + 4, samples.len(), POSE_SAMPLE_LEN),
+        Payload::Markers(markers) => (1 + 4, markers.len(), MARKER_SAMPLE_LEN),
+        Payload::Illumination(_) => return Ok(1),
+        other => {
+            let _ = other;
+            return Err(SessionFormatError::UnsupportedPayload);
+        }
+    };
+    base.checked_add(
+        count
+            .checked_mul(width)
+            .ok_or(SessionFormatError::CountOverflow {
+                what: "event payload",
+            })?,
+    )
+    .ok_or(SessionFormatError::CountOverflow {
+        what: "event payload",
+    })
+}
+
 /// Decodes one record produced by [`encode_event`].
-pub(super) fn decode_event(record: &[u8]) -> Result<SessionEvent, SessionFormatError> {
+pub(super) fn decode_event(
+    record: &[u8],
+    decoded_budget: &mut DecodeBudget,
+) -> Result<SessionEvent, SessionFormatError> {
     let mut cur = Cursor::new(record);
     let kind = cur.u8("record prefix")?;
     let stamp = Timestamp::from_nanos(cur.i64("record prefix")?);
@@ -482,7 +594,7 @@ pub(super) fn decode_event(record: &[u8]) -> Result<SessionEvent, SessionFormatE
             source,
             seq,
             stamp,
-            payload: decode_payload(&mut payload)?,
+            payload: decode_payload(&mut payload, decoded_budget)?,
         }),
         found => return Err(SessionFormatError::UnknownRecordKind { found }),
     };
@@ -584,7 +696,10 @@ fn encode_payload(out: &mut Vec<u8>, payload: &Payload) -> Result<(), SessionFor
     Ok(())
 }
 
-fn decode_payload(cur: &mut Cursor<'_>) -> Result<Payload, SessionFormatError> {
+fn decode_payload(
+    cur: &mut Cursor<'_>,
+    decoded_budget: &mut DecodeBudget,
+) -> Result<Payload, SessionFormatError> {
     const WHAT: &str = "observation payload";
     match cur.u8(WHAT)? {
         PAYLOAD_IMAGE => {
@@ -592,7 +707,12 @@ fn decode_payload(cur: &mut Cursor<'_>) -> Result<Payload, SessionFormatError> {
             let height = cur.u32("image header")?;
             let format = pixel_format_of(cur.u8("image header")?)?;
             let len = cur.count("image data")?;
-            let data = cur.take("image data", len)?.to_vec();
+            let source = cur.take("image data", len)?;
+            decoded_budget.consume(len, "image data")?;
+            let mut data = Vec::new();
+            data.try_reserve_exact(len)
+                .map_err(|_| SessionFormatError::AllocationFailed { what: "image data" })?;
+            data.extend_from_slice(source);
             let image = ImageBuf::new(width, height, format, Buf::from_vec(data))
                 .map_err(|_| SessionFormatError::InvalidBuffer { what: "image" })?;
             Ok(Payload::Image(image))
@@ -601,18 +721,22 @@ fn decode_payload(cur: &mut Cursor<'_>) -> Result<Payload, SessionFormatError> {
             let width = cur.u32("depth header")?;
             let height = cur.u32("depth header")?;
             let n = cur.count("depth samples")?;
-            let mut depth = Vec::with_capacity(n.min(1 << 20));
+            ensure_minimum_items(cur, n, DEPTH_SAMPLE_LEN, "depth samples")?;
+            let mut depth = Vec::new();
+            reserve_items(&mut depth, n, "depth samples", decoded_budget)?;
             for _ in 0..n {
                 depth.push(cur.f32("depth samples")?);
             }
-            let validity = decode_validity(cur)?;
+            let validity = decode_validity(cur, decoded_budget)?;
             let buf = DepthBuf::new(width, height, Buf::from_vec(depth), validity)
                 .map_err(|_| SessionFormatError::InvalidBuffer { what: "depth" })?;
             Ok(Payload::Depth(buf))
         }
         PAYLOAD_POSES => {
             let n = cur.count("pose samples")?;
-            let mut samples = Vec::with_capacity(n.min(1 << 16));
+            ensure_minimum_items(cur, n, POSE_SAMPLE_LEN, "pose samples")?;
+            let mut samples = Vec::new();
+            reserve_items(&mut samples, n, "pose samples", decoded_budget)?;
             for _ in 0..n {
                 samples.push(decode_pose_sample(cur)?);
             }
@@ -620,7 +744,9 @@ fn decode_payload(cur: &mut Cursor<'_>) -> Result<Payload, SessionFormatError> {
         }
         PAYLOAD_MARKERS => {
             let n = cur.count("marker samples")?;
-            let mut markers = Vec::with_capacity(n.min(1 << 16));
+            ensure_minimum_items(cur, n, MARKER_SAMPLE_LEN, "marker samples")?;
+            let mut markers = Vec::new();
+            reserve_items(&mut markers, n, "marker samples", decoded_budget)?;
             for _ in 0..n {
                 let position = cur.f64_array::<3>("marker samples")?;
                 let present = cur.u8("marker samples")?;
@@ -645,7 +771,8 @@ fn decode_payload(cur: &mut Cursor<'_>) -> Result<Payload, SessionFormatError> {
 }
 
 /// One pose sample: `body · stamp · translation · rotation ·
-/// mean_marker_error` (76 bytes). Infallible, as [`encode_mount`].
+/// mean_marker_error` ([`POSE_SAMPLE_LEN`] = 76 bytes). Infallible, as
+/// [`encode_mount`].
 fn encode_pose_sample(out: &mut Vec<u8>, sample: &RigidBodySample) {
     put_u32(out, sample.body.get());
     put_i64(out, sample.stamp.as_nanos());
@@ -697,19 +824,54 @@ fn encode_validity(out: &mut Vec<u8>, mask: &ValidityMask) -> Result<(), Session
     Ok(())
 }
 
-fn decode_validity(cur: &mut Cursor<'_>) -> Result<ValidityMask, SessionFormatError> {
+fn decode_validity(
+    cur: &mut Cursor<'_>,
+    decoded_budget: &mut DecodeBudget,
+) -> Result<ValidityMask, SessionFormatError> {
     const WHAT: &str = "validity mask";
     let n = cur.count(WHAT)?;
     let bytes = cur.take(WHAT, n.div_ceil(8))?;
-    let mut flags = Vec::with_capacity(n.min(1 << 20));
-    for i in 0..n {
-        let byte = bytes
+    let decoded_bytes = n
+        .div_ceil(64)
+        .checked_mul(core::mem::size_of::<u64>())
+        .ok_or(SessionFormatError::CountOverflow { what: WHAT })?;
+    decoded_budget.consume(decoded_bytes, WHAT)?;
+    ValidityMask::try_from_fn(n, |i| {
+        bytes
             .get(i / 8)
             .copied()
-            .ok_or(SessionFormatError::Truncated { what: WHAT })?;
-        flags.push(byte & (1 << (i % 8)) != 0);
+            .is_some_and(|byte| byte & (1 << (i % 8)) != 0)
+    })
+    .map_err(|_| SessionFormatError::AllocationFailed { what: WHAT })
+}
+
+fn ensure_minimum_items(
+    cur: &Cursor<'_>,
+    count: usize,
+    min_encoded_bytes: usize,
+    what: &'static str,
+) -> Result<(), SessionFormatError> {
+    let minimum = count
+        .checked_mul(min_encoded_bytes)
+        .ok_or(SessionFormatError::CountOverflow { what })?;
+    if minimum > cur.remaining() {
+        return Err(SessionFormatError::Truncated { what });
     }
-    Ok(ValidityMask::from_bools(&flags))
+    Ok(())
+}
+
+fn reserve_items<T>(
+    out: &mut Vec<T>,
+    count: usize,
+    what: &'static str,
+    decoded_budget: &mut DecodeBudget,
+) -> Result<(), SessionFormatError> {
+    let bytes = count
+        .checked_mul(core::mem::size_of::<T>())
+        .ok_or(SessionFormatError::CountOverflow { what })?;
+    decoded_budget.consume(bytes, what)?;
+    out.try_reserve_exact(count)
+        .map_err(|_| SessionFormatError::AllocationFailed { what })
 }
 
 fn pixel_format_tag(format: PixelFormat) -> Result<u8, SessionFormatError> {
@@ -922,7 +1084,8 @@ mod tests {
                 "len {len}: count plus packed bits, nothing more"
             );
             let mut cur = Cursor::new(&bytes);
-            let back = decode_validity(&mut cur).expect("decodes");
+            let mut budget = DecodeBudget::new(usize::MAX);
+            let back = decode_validity(&mut cur, &mut budget).expect("decodes");
             assert_eq!(back, mask, "len {len}");
             assert_eq!(cur.remaining(), 0, "len {len}: no slack");
         }
@@ -937,8 +1100,9 @@ mod tests {
         let mut bytes = Vec::new();
         put_u8(&mut bytes, 200);
         let mut cur = Cursor::new(&bytes);
+        let mut budget = DecodeBudget::new(usize::MAX);
         assert!(matches!(
-            decode_payload(&mut cur),
+            decode_payload(&mut cur, &mut budget),
             Err(SessionFormatError::UnknownPayloadKind { found: 200 })
         ));
 
@@ -950,7 +1114,7 @@ mod tests {
         put_u64(&mut record, 0);
         put_u32(&mut record, 0);
         assert!(matches!(
-            decode_event(&record),
+            decode_event(&record, &mut budget),
             Err(SessionFormatError::UnknownRecordKind { found: 42 })
         ));
     }
@@ -979,6 +1143,76 @@ mod tests {
         assert_eq!(record.len(), RECORD_PREFIX_LEN + 1);
     }
 
+    /// The per-element encoded lengths that the reader's count checks and
+    /// the decode-budget derivation rely on are the lengths the encoder
+    /// actually writes. Expected values are counted field by field, by hand.
+    #[test]
+    fn element_length_constants_match_the_encoder() {
+        // body u32 + stamp i64 + translation 3 × f64 + rotation 4 × f64 +
+        // mean marker error f64 = 4 + 8 + 24 + 32 + 8.
+        assert_eq!(POSE_SAMPLE_LEN, 76);
+        // position 3 × f64 + label flag u8 + label u32 = 24 + 1 + 4.
+        assert_eq!(MARKER_SAMPLE_LEN, 29);
+        // sensor u32 + body u32 + translation 3 × f64 + rotation 4 × f64 +
+        // covariance 36 × f64 = 4 + 4 + 24 + 32 + 288.
+        assert_eq!(CALIBRATION_RECORD_LEN, 352);
+        // record prefix (1 + 8 + 4 + 8 + 4) + payload tag 1.
+        assert_eq!(MIN_RECORD_LEN, 26);
+
+        let sample = RigidBodySample {
+            body: BodyId::new(3),
+            stamp: Timestamp::from_nanos(5),
+            pose: Pose::<Body, World>::from_parts(
+                BodyId::new(3),
+                (),
+                [0.5, -0.25, 2.0],
+                Rotation::from_axis_angle([0.0, 0.0, 1.0], 0.5).expect("finite axis"),
+            ),
+            mean_marker_error: 0.001,
+        };
+        let mut out = Vec::new();
+        encode_pose_sample(&mut out, &sample);
+        assert_eq!(out.len(), POSE_SAMPLE_LEN);
+
+        let mut out = Vec::new();
+        let markers = Payload::Markers(vec![MarkerSample {
+            position: [1.0, 2.0, 3.0],
+            label: Some(4),
+        }]);
+        encode_payload(&mut out, &markers).expect("encodes");
+        // payload tag + marker count u32 + one marker.
+        assert_eq!(out.len(), 1 + 4 + MARKER_SAMPLE_LEN);
+
+        let depth = DepthBuf::new(
+            1,
+            1,
+            Buf::from_vec(vec![1.5_f32]),
+            ValidityMask::from_bools(&[true]),
+        )
+        .expect("consistent 1 × 1 depth");
+        let mut out = Vec::new();
+        encode_payload(&mut out, &Payload::Depth(depth)).expect("encodes");
+        // tag 1 + width 4 + height 4 + sample count 4 + one sample + mask
+        // count 4 + one packed mask byte = 22.
+        assert_eq!(out.len(), 1 + 4 + 4 + 4 + DEPTH_SAMPLE_LEN + 4 + 1);
+        assert_eq!(out.len(), 22);
+
+        let mount = SensorMount {
+            sensor: SourceId::new(1),
+            body: BodyId::new(2),
+            body_from_sensor: Pose::<Sensor, Body>::from_parts(
+                SourceId::new(1),
+                BodyId::new(2),
+                [0.0; 3],
+                Rotation::identity(),
+            ),
+            covariance: Covariance6::from_row_major([0.0; 36]).expect("valid covariance"),
+        };
+        let mut out = Vec::new();
+        encode_mount(&mut out, &mount);
+        assert_eq!(out.len(), CALIBRATION_RECORD_LEN);
+    }
+
     /// A trailing byte inside an event record is corruption, not slack.
     #[test]
     fn trailing_bytes_in_a_record_are_refused() {
@@ -992,10 +1226,11 @@ mod tests {
             },
         };
         let mut record = encode_event(&event).expect("encodes");
-        assert!(decode_event(&record).is_ok());
+        let mut budget = DecodeBudget::new(usize::MAX);
+        assert!(decode_event(&record, &mut budget).is_ok());
         record.push(0);
         assert!(matches!(
-            decode_event(&record),
+            decode_event(&record, &mut budget),
             Err(SessionFormatError::TrailingBytes {
                 what: "event record"
             })

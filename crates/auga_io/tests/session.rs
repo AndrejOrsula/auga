@@ -17,8 +17,8 @@ use auga_io::clock::{
     ClockDeclaration, ClockEstimator, natnet_delay_sample, natnet_stamp_evidence,
 };
 use auga_io::session::{
-    FORMAT_VERSION, MAGIC, SessionFormatError, SessionHeader, SessionRecorder, SessionReplayer,
-    stream_hash,
+    DEFAULT_MAX_EVENTS, FORMAT_VERSION, HEADER_LEN, MAGIC, SessionFinishError, SessionFormatError,
+    SessionHeader, SessionRecorder, SessionReplayer, stream_hash,
 };
 use auga_io::synthetic::SyntheticNatNetSource;
 use natnet::{Decoder, Message, Version};
@@ -529,7 +529,9 @@ fn container_is_version_stamped_with_config_and_calibration_hashes() {
     assert_eq!(replayer.config_hash(), fixture_header().config_hash);
     assert_eq!(
         replayer.calibration_hash(),
-        fixture_header().calibration_hash()
+        fixture_header()
+            .calibration_hash()
+            .expect("hashes calibration")
     );
 
     // The full config is recorded, not just its hash — and the two agree.
@@ -1387,11 +1389,13 @@ fn calibration_hash_does_not_depend_on_the_callers_vec() {
         SessionHeader::new(ConfigHash::from_bytes([7; 32]), "[map]\n".to_owned())
             .with_calibration(mounts)
             .calibration_bytes()
+            .expect("encodes calibration")
     };
     let hash = |mounts: Vec<SensorMount>| {
         SessionHeader::new(ConfigHash::from_bytes([7; 32]), "[map]\n".to_owned())
             .with_calibration(mounts)
             .calibration_hash()
+            .expect("hashes calibration")
     };
 
     // Non-vacuity: the three mounts really are different records that really
@@ -1531,5 +1535,182 @@ fn mean_marker_error_is_recorded_not_defaulted() {
         synthetic_zero,
         "the source is expected to emit a non-zero mean \
          marker error; if that changed, this test's rationale changed too"
+    );
+}
+
+#[test]
+fn finish_to_matches_in_memory_container_bytes() {
+    let events = fixture_events();
+    let mut in_memory = SessionRecorder::new(fixture_header()).expect("header");
+    let mut streaming = SessionRecorder::new(fixture_header()).expect("header");
+    for event in &events {
+        in_memory.record(event).expect("record");
+        streaming.record(event).expect("record");
+    }
+    let expected = in_memory.finish().expect("finish");
+    let mut actual = Vec::new();
+    streaming.finish_to(&mut actual).expect("streaming finish");
+    assert!(
+        actual == expected,
+        "streaming output differs byte-for-byte from finish"
+    );
+}
+
+#[test]
+fn finish_to_matches_empty_session_bytes() {
+    let expected = SessionRecorder::new(fixture_header())
+        .expect("header")
+        .finish()
+        .expect("finish");
+    let mut actual = Vec::new();
+    SessionRecorder::new(fixture_header())
+        .expect("header")
+        .finish_to(&mut actual)
+        .expect("streaming finish");
+    assert_eq!(actual, expected);
+}
+
+#[test]
+fn finish_to_preserves_mid_write_io_failure() {
+    struct FailsAfter(usize);
+    impl std::io::Write for FailsAfter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            if self.0 == 0 {
+                return Err(std::io::Error::other("injected write failure"));
+            }
+            let written = bytes.len().min(self.0);
+            self.0 -= written;
+            Ok(written)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut recorder = SessionRecorder::new(fixture_header()).expect("header");
+    recorder.record(&fixture_events()[0]).expect("record");
+    assert!(matches!(
+        recorder.finish_to(FailsAfter(HEADER_LEN + 4)),
+        Err(SessionFinishError::Io(_))
+    ));
+}
+
+/// A header declaring a huge event count over an empty event section is
+/// refused by the input-derived bound (an empty section holds no 26-byte
+/// record), before the event list is reserved. `open` has no fixed event
+/// cap, so the limit reported is the input's, 0.
+#[test]
+fn reader_rejects_huge_declared_event_count_by_input_derived_bound() {
+    let mut bytes = record(&[]);
+    let count = u64::try_from(DEFAULT_MAX_EVENTS + 1).expect("test count fits u64");
+    bytes[88..96].copy_from_slice(&count.to_le_bytes());
+    let checksum_at = bytes.len() - 32;
+    let checksum = *blake3::hash(&bytes[..checksum_at]).as_bytes();
+    bytes[checksum_at..].copy_from_slice(&checksum);
+    assert!(matches!(
+        SessionReplayer::open(&bytes),
+        Err(SessionFormatError::BudgetExceeded {
+            what: "event count",
+            actual,
+            limit: 0,
+        }) if actual == DEFAULT_MAX_EVENTS + 1
+    ));
+}
+
+/// A session written at the recorder's byte limit
+/// opens with `open`, although it decodes to more bytes than it encodes.
+///
+/// Expected values are counted by hand. One one-sample pose record is a
+/// 25-byte prefix, a payload tag, a `u32` sample count and one 76-byte pose
+/// sample: 25 + 1 + 4 + 76 = 106 bytes. A 65,536-byte limit admits
+/// 65,536 / 106 = 618 of them (65,508 bytes); the 619th would make 65,614.
+#[test]
+fn session_at_the_recorders_byte_limit_opens_although_it_decodes_larger() {
+    const BYTE_LIMIT: usize = 65_536;
+    const RECORD_LEN: usize = 25 + 1 + 4 + 76;
+    const ADMITTED: usize = 618;
+    assert_eq!(BYTE_LIMIT / RECORD_LEN, ADMITTED);
+
+    let header = SessionHeader::new(ConfigHash::from_bytes([5; 32]), String::new());
+    let mut recorder =
+        SessionRecorder::with_limits(header, DEFAULT_MAX_EVENTS, BYTE_LIMIT).expect("header");
+    let mut recorded = Vec::new();
+    let refusal = loop {
+        let seq = u64::try_from(recorded.len()).expect("small count");
+        let stamp = Timestamp::from_nanos(i64::try_from(seq).expect("small count") * 1_000);
+        let event = SessionEvent::Observation(Observation {
+            source: SourceId::new(MOCAP_SOURCE),
+            seq,
+            stamp,
+            payload: Payload::Poses(vec![RigidBodySample {
+                body: BodyId::new(ROVER),
+                stamp,
+                pose: rover_pose(1.0),
+                mean_marker_error: 0.0,
+            }]),
+        });
+        match recorder.record(&event) {
+            Ok(()) => recorded.push(event),
+            Err(refusal) => break refusal,
+        }
+    };
+    assert_eq!(recorded.len(), ADMITTED);
+    assert!(
+        refusal.to_string().contains("event bytes"),
+        "the byte limit, not the event limit, stopped the recorder: {refusal}"
+    );
+
+    // Non-vacuity: the decoded events and samples outweigh the encoded
+    // event section, so a decoded cap equal to the encoded one would refuse.
+    let decoded =
+        ADMITTED * (core::mem::size_of::<SessionEvent>() + core::mem::size_of::<RigidBodySample>());
+    assert!(
+        decoded > BYTE_LIMIT,
+        "{decoded} decoded bytes must exceed the {BYTE_LIMIT}-byte limit"
+    );
+
+    let bytes = recorder.finish().expect("finishes");
+    let replayer = SessionReplayer::open(&bytes).expect("a recorder-written session opens");
+    assert_eq!(replayer.events().len(), ADMITTED);
+    assert_eq!(
+        stream_hash(replayer.events()).expect("hashes"),
+        stream_hash(&recorded).expect("hashes"),
+        "the replayed stream is the recorded stream"
+    );
+}
+
+#[test]
+fn reader_rejects_event_count_not_justified_by_remaining_wire_bytes() {
+    let mut bytes = record(&[]);
+    bytes[88..96].copy_from_slice(&1_u64.to_le_bytes());
+    let checksum_at = bytes.len() - 32;
+    let checksum = *blake3::hash(&bytes[..checksum_at]).as_bytes();
+    bytes[checksum_at..].copy_from_slice(&checksum);
+    assert!(matches!(
+        SessionReplayer::open(&bytes),
+        Err(SessionFormatError::BudgetExceeded {
+            what: "event count",
+            actual: 1,
+            limit: 0,
+        })
+    ));
+}
+
+#[test]
+fn reader_accepts_event_count_at_minimum_wire_boundary() {
+    let event = SessionEvent::Observation(Observation {
+        source: SourceId::new(0),
+        seq: 0,
+        stamp: Timestamp::ORIGIN,
+        payload: Payload::Illumination(auga_core::IlluminationSample::new()),
+    });
+    let bytes = record(&[event]);
+    assert_eq!(bytes.len() - record(&[]).len(), 26);
+    assert_eq!(
+        SessionReplayer::open(&bytes)
+            .expect("opens boundary")
+            .events()
+            .len(),
+        1
     );
 }

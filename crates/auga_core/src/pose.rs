@@ -43,7 +43,11 @@ impl Rotation {
     }
 
     /// Builds a rotation from quaternion components in `(w, x, y, z)` order,
-    /// normalising them.
+    /// normalising them. Reconstructing a rotation from
+    /// [`quaternion`](Self::quaternion) preserves the represented rotation,
+    /// but is not bit-exact: normalisation may change the component values by
+    /// a few floating-point bits. Compare rotations geometrically when
+    /// equality up to tolerance is intended.
     ///
     /// # Errors
     ///

@@ -70,7 +70,8 @@ pub fn motive_orientation_from_world(rotation: &Rotation) -> [f32; 4] {
 }
 
 /// The [`BodyId`] → NatNet streaming-id mapping, the inverse of
-/// [`body_id_for`](crate::mocap::body_id_for) (the identity on the raw id).
+/// [`body_id_for`](crate::mocap::body_id_for) for non-negative IDs; negative
+/// streaming IDs do not identify a [`BodyId`].
 ///
 /// NatNet streaming ids are signed `i32`; body ids above `i32::MAX` cannot be
 /// represented and return [`natnet::Error::LengthOverflow`].

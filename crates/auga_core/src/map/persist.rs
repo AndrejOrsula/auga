@@ -17,24 +17,30 @@
 //!
 //! - **Provenance mismatch rejects.** A stored voxel size, truncation or
 //!   bounds that disagrees with the caller's current [`MapParams`] is an
-//!   error — the map is never silently resampled or reinterpreted.
-//! - **Weights are attenuated.** Every loaded fusion weight is scaled by an
+//!   error — the map is never silently resampled or reinterpreted. - **Weights are attenuated.** Every loaded fusion weight is scaled by an
 //!   *explicit* [`AttenuationFactor`] — there is no default and no implicit
 //!   1.0, so loading a prior at full weight is a visible caller decision,
 //!   never an accident.
 //!
-//! # Format v1 (versioned, all multi-byte fields little-endian)
+//! # Format v2 (versioned, all multi-byte fields little-endian)
 //!
-//! A stream is `header · block records · checksum`. Sizes are fixed, so
-//! every read is length-checked and truncated input fails with
-//! [`PersistError::TruncatedInput`] — never a partial map.
+//! A stream is `header · session-span records · block records · checksum`.
+//! Sizes are fixed, so every read is length-checked and truncated input
+//! fails with [`PersistError::TruncatedInput`] — never a partial map.
 //!
-//! ## Header (117 bytes)
+//! Version 2 added the session-span count and records. Apart from
+//! the version field, the first 117 header bytes and the block records are
+//! byte-for-byte those version 1 wrote. A version-1 stream carries no
+//! source provenance, which is required, so it is refused with
+//! [`PersistError::MissingSourceProvenance`] as soon as its version field
+//! is read.
+//!
+//! ## Header (125 bytes)
 //!
 //! | Offset | Bytes | Content |
 //! |---|---|---|
 //! | 0 | 8 | magic `b"AUGAMAP\0"` |
-//! | 8 | 4 | format version as `u32` (this module writes [`FORMAT_VERSION`] = 1) |
+//! | 8 | 4 | format version as `u32` (this module writes [`FORMAT_VERSION`] = 2) |
 //! | 12 | 4 | `voxel_size` as `f32` bit pattern |
 //! | 16 | 4 | `truncation_voxels` as `f32` bit pattern |
 //! | 20 | 1 | bounds flag: `0` unbounded, `1` bounded; other values reject |
@@ -43,12 +49,28 @@
 //! | 45 | 32 | [`ConfigHash`] of the map config |
 //! | 77 | 32 | [`MapStateHash`] of the saved map, before attenuation |
 //! | 109 | 8 | block count as `u64` |
+//! | 117 | 8 | session-span count as `u64` |
+//!
+//! ## Session-span record (144 bytes each, ascending stream-hash order)
+//!
+//! One record per [`SessionSpan`] of the [`MapSourceProvenance`], in its
+//! canonical order (strictly ascending session stream hash, compared as
+//! bytes — the same order as comparing the lowercase hex). Each
+//! [`SessionIdentity`] hash is stored as the 32 bytes its 64 lowercase hex
+//! characters encode, so a record has exactly one encoding.
+//!
+//! | Offset | Bytes | Content |
+//! |---|---|---|
+//! | 0 | 32 | session stream hash ([`SessionIdentity::stream_hash`]) |
+//! | 32 | 32 | session config hash ([`SessionIdentity::config_hash`]) |
+//! | 64 | 32 | session calibration hash ([`SessionIdentity::calibration_hash`]) |
+//! | 96 | 32 | [`SessionSpan::calibration_hash`] |
+//! | 128 | 8 | [`SessionSpan::start`] as `i64` session-time nanoseconds |
+//! | 136 | 8 | [`SessionSpan::end`] as `i64` session-time nanoseconds |
 //!
 //! ## Block record (5144 bytes each, ascending [`BlockId`] order)
 //!
-//! The first 3596 bytes match the canonical state-hash record in
-//! [`state_hash`](super::state_hash) (`id`, `sdf`, `weight`, `m2`, `sources`);
-//! persisted-only fields follow:
+//! The persisted-only fields follow:
 //!
 //! | Offset | Bytes | Content |
 //! |---|---|---|
@@ -61,21 +83,24 @@
 //! | 5132 | 8 | [`BlockMeta::last_update`](super::BlockMeta::last_update) as `i64` nanoseconds |
 //! | 5140 | 4 | [`BlockMeta::obs_count`](super::BlockMeta::obs_count) as `u32` |
 //!
-//! [`BlockState`](super::BlockState) is *not* serialised: format v1 defines
-//! every persisted block as `Active` (the only state that exists). A new
-//! block state is a format change and requires a version bump.
+//! [`BlockState`](super::BlockState) is *not* serialised: formats v1 and
+//! v2 define every persisted block as `Active` (the only state that
+//! exists). A new block state is a format change and requires a version
+//! bump.
 //!
 //! ## Checksum (32 bytes)
 //!
-//! BLAKE3 over every preceding byte of the stream (header + all records).
-//! The header's state-hash field is
+//! BLAKE3 over every preceding byte of the stream (header, session-span
+//! records and block records). The header's state-hash field is
 //! additionally re-verified against the *reconstructed* map, so a layout
 //! drift between writer and reader cannot pass silently either.
 //! The checksum covers bytes; it does not replace header validation. `load`
 //! validates the magic, version and header fields before reading the records
-//! and checksum trailer, so an invalid header returns its specific error
-//! even when its changed bytes would also make the checksum differ. The
-//! checksum detects accidental corruption; it is not an authenticity check.
+//! and checksum trailer, and compares each session-span record with the
+//! expected one as it is read, so an invalid header or a provenance
+//! mismatch returns its specific error even when its changed bytes would
+//! also make the checksum differ. The checksum detects accidental
+//! corruption; it is not an authenticity check.
 //!
 //! # Loading behavior
 //!
@@ -99,13 +124,23 @@
 //!   that would reinterpret stored bytes). A resumed campaign may
 //!   legitimately run under an updated config; the caller inspects
 //!   [`MapProvenance::config_hash`] and applies its own policy.
+//! - **Source spans are session time.** [`SessionSpan::start`] and
+//!   [`SessionSpan::end`] are instants on that session's own monotonic
+//!   [`Timestamp`] timeline — never wall-clock and never Motive host time. Spans of different sessions are not comparable with each
+//!   other, which is why each span names its session.
+//! - **An empty source provenance is valid.** It states that no recorded
+//!   session contributed (a synthetic or hand-built map); it is still
+//!   saved, checked and returned like any other.
 //!
 //! # Example
 //!
 //! ```
 //! use auga_core::config::ConfigHash;
+//! use auga_core::ground_truth::SessionIdentity;
 //! use auga_core::Timestamp;
-//! use auga_core::map::{AttenuationFactor, BlockId, Map, MapParams};
+//! use auga_core::map::{
+//!     AttenuationFactor, BlockId, Map, MapParams, MapSourceProvenance, SessionSpan,
+//! };
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! let params = MapParams {
@@ -117,16 +152,34 @@
 //! let mut map = Map::new(params)?;
 //! map.allocate(BlockId::new(1, 2, 3), Timestamp::ORIGIN)?;
 //!
+//! // The one session that built the map, the calibration it was fused
+//! // under, and the session-time span it covered.
+//! let source = MapSourceProvenance::new(vec![SessionSpan {
+//!     session: SessionIdentity {
+//!         config_hash: "c0".repeat(32),
+//!         calibration_hash: "ca".repeat(32),
+//!         stream_hash: "5e".repeat(32),
+//!     },
+//!     calibration_hash: [0xca; 32],
+//!     start: Timestamp::ORIGIN,
+//!     end: Timestamp::from_nanos(30_000_000_000),
+//! }])?;
+//!
 //! let config_hash = ConfigHash::from_bytes([7; 32]);
 //! let mut bytes = Vec::new();
-//! map.save(&mut bytes, config_hash)?;
+//! map.save(&mut bytes, config_hash, &source)?;
 //!
 //! // Resuming at full weight is legal, but must be *stated*.
 //! let factor = AttenuationFactor::new(1.0)?;
-//! let (loaded, provenance) = Map::load(bytes.as_slice(), &params, factor)?;
+//! let (loaded, provenance) = Map::load(bytes.as_slice(), &params, &source, factor)?;
 //! assert_eq!(loaded.state_hash(), map.state_hash());
 //! assert_eq!(provenance.state_hash, map.state_hash());
 //! assert_eq!(provenance.config_hash, config_hash);
+//! assert_eq!(provenance.source, source);
+//!
+//! // A map expected from a different source is refused, not reinterpreted.
+//! let other = MapSourceProvenance::new(Vec::new())?;
+//! assert!(Map::load(bytes.as_slice(), &params, &other, factor).is_err());
 //! # Ok(())
 //! # }
 //! ```
@@ -134,6 +187,7 @@
 use std::io;
 
 use crate::config::ConfigHash;
+use crate::ground_truth::SessionIdentity;
 use crate::time::Timestamp;
 
 use super::index::VOXELS_PER_BLOCK;
@@ -143,10 +197,36 @@ use super::{Aabb, BlockId, Map, MapError, MapParams, MapStateHash, Voxel, VoxelI
 pub const MAGIC: [u8; 8] = *b"AUGAMAP\0";
 
 /// The format version this module writes; the only version it reads.
-pub const FORMAT_VERSION: u32 = 1;
+///
+/// Version 2 added the required source provenance; version 1 is
+/// refused with [`PersistError::MissingSourceProvenance`].
+pub const FORMAT_VERSION: u32 = 2;
+
+/// The format version that predates source provenance.
+const VERSION_WITHOUT_PROVENANCE: u32 = 1;
+
+/// Bytes of the magic and version prefix, read and checked before the rest
+/// of the header, so a stream of another version is refused by its version
+/// even when it ends before a version-2 header would.
+const PREFIX_BYTES: usize = 8 + 4;
 
 /// Header size in bytes (see the [module docs](self) for the layout).
-const HEADER_BYTES: usize = 8 + 4 + 4 + 4 + 1 + 12 + 12 + 32 + 32 + 8;
+const HEADER_BYTES: usize = PREFIX_BYTES + 4 + 4 + 1 + 12 + 12 + 32 + 32 + 8 + 8;
+
+/// One session-span record: stream, config and calibration hashes of the
+/// session, the span's calibration hash, then `start` and `end`.
+const SPAN_BYTES: usize = 32 + 32 + 32 + 32 + 8 + 8;
+
+/// The session-span record's fields in stored order, with their sizes —
+/// names the first field that differs on a provenance mismatch.
+const SPAN_FIELDS: [(&str, usize); 6] = [
+    ("session.stream_hash", 32),
+    ("session.config_hash", 32),
+    ("session.calibration_hash", 32),
+    ("calibration_hash", 32),
+    ("start", 8),
+    ("end", 8),
+];
 
 /// Byte length of hashed block state: a 12-byte block ID plus seven bytes per voxel.
 const STATE_RECORD_BYTES: usize = 12 + VOXELS_PER_BLOCK * (2 + 2 + 2 + 1);
@@ -174,6 +254,18 @@ pub enum PersistError {
     /// The stream declares a format version this build cannot read.
     #[error("unsupported map format version {found} (supported: {FORMAT_VERSION})")]
     UnsupportedVersion {
+        /// The version the stream declared.
+        found: u32,
+    },
+    /// The stream is format version 1, which carries no source provenance.
+    /// Provenance is required since version 2, and a version-1
+    /// map's sessions, calibration and spans cannot be recovered from its
+    /// bytes, so it is refused rather than loaded without them.
+    #[error(
+        "map format version {found} lacks the required source provenance \
+         (supported: {FORMAT_VERSION})"
+    )]
+    MissingSourceProvenance {
         /// The version the stream declared.
         found: u32,
     },
@@ -251,6 +343,229 @@ pub enum PersistError {
         /// The rejected value.
         got: f32,
     },
+    /// A [`SessionSpan`]'s session identity hash is not 64 lowercase
+    /// hexadecimal characters, so it has no canonical 32-byte encoding.
+    #[error("session span {index}: {field} must be 64 lowercase hexadecimal characters")]
+    InvalidSessionIdentity {
+        /// Zero-based index of the offending span.
+        index: usize,
+        /// The offending hash, e.g. `session.stream_hash`.
+        field: &'static str,
+    },
+    /// A [`SessionSpan`] starts after it ends.
+    #[error("session span {index} starts at {start:?}, after its end {end:?}")]
+    InvertedSessionSpan {
+        /// Zero-based index of the offending span.
+        index: usize,
+        /// The span's start, session time.
+        start: Timestamp,
+        /// The span's end, session time.
+        end: Timestamp,
+    },
+    /// The session spans are not in ascending session stream-hash order:
+    /// span `index` sorts before the span preceding it.
+    #[error("session span {index} is out of stream-hash order")]
+    UnsortedSessionSpans {
+        /// Zero-based index of the first out-of-order span.
+        index: usize,
+    },
+    /// Span `index` names the same session (stream hash) as the span
+    /// preceding it; a session contributes at most one span.
+    #[error("session span {index} repeats the previous span's session")]
+    DuplicateSessionSpan {
+        /// Zero-based index of the repeated span.
+        index: usize,
+    },
+    /// The stream records a different number of session spans than the
+    /// caller's expected [`MapSourceProvenance`]. Rejected.
+    #[error("source provenance mismatch: stored {stored} session spans, expected {expected}")]
+    SessionSpanCountMismatch {
+        /// Span count recorded in the stream.
+        stored: u64,
+        /// Span count of the caller's expected provenance.
+        expected: usize,
+    },
+    /// A stored session span differs from the caller's expected one.
+    /// Rejected.
+    #[error("source provenance mismatch: session span {index} differs in {field}")]
+    SessionSpanMismatch {
+        /// Zero-based index of the first differing span.
+        index: usize,
+        /// The first differing field, e.g. `session.stream_hash` or `end`.
+        field: &'static str,
+    },
+}
+
+/// One recorded session's contribution to a map: which session,
+/// the calibration its observations were fused under, and the span of that
+/// session's own time it covered.
+///
+/// `start` and `end` are monotonic [`Timestamp`]s on the named session's
+/// timeline — never wall-clock and never Motive host time; spans of two
+/// sessions are not comparable. Validation (hash form, `start <= end`,
+/// order) happens when spans are assembled into a [`MapSourceProvenance`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct SessionSpan {
+    /// The session's identity: its recorded config and calibration hashes
+    /// and its stream hash, each 64 lowercase hex characters.
+    pub session: SessionIdentity,
+    /// The 32-byte hash, in the form a session header records, of the
+    /// calibration this session's observations were fused into the map
+    /// under.
+    pub calibration_hash: [u8; 32],
+    /// First session-time instant that contributed, inclusive.
+    pub start: Timestamp,
+    /// Last session-time instant that contributed, inclusive.
+    pub end: Timestamp,
+}
+
+/// The sessions a map was built from: what [`Map::save`] records,
+/// [`Map::load`] checks against the caller's expectation, and
+/// [`MapProvenance::source`] returns.
+///
+/// Construction validates; an invalid provenance is unrepresentable. The
+/// spans are kept exactly as given, which must already be the canonical
+/// order: strictly ascending session stream hash.
+///
+/// ```
+/// use auga_core::ground_truth::SessionIdentity;
+/// use auga_core::map::{MapSourceProvenance, PersistError, SessionSpan};
+/// use auga_core::Timestamp;
+///
+/// let span = |stream: &str, start, end| SessionSpan {
+///     session: SessionIdentity {
+///         config_hash: "c0".repeat(32),
+///         calibration_hash: "ca".repeat(32),
+///         stream_hash: stream.repeat(32),
+///     },
+///     calibration_hash: [0xca; 32],
+///     start: Timestamp::from_nanos(start),
+///     end: Timestamp::from_nanos(end),
+/// };
+/// let ok = MapSourceProvenance::new(vec![span("01", 0, 5), span("02", 0, 9)])?;
+/// assert_eq!(ok.spans().len(), 2);
+/// assert!(matches!(
+///     MapSourceProvenance::new(vec![span("02", 0, 9), span("01", 0, 5)]),
+///     Err(PersistError::UnsortedSessionSpans { index: 1 })
+/// ));
+/// assert!(matches!(
+///     MapSourceProvenance::new(vec![span("01", 9, 5)]),
+///     Err(PersistError::InvertedSessionSpan { index: 0, .. })
+/// ));
+/// # Ok::<(), PersistError>(())
+/// ```
+#[derive(Debug, Clone, PartialEq)]
+pub struct MapSourceProvenance {
+    spans: Vec<SessionSpan>,
+}
+
+impl MapSourceProvenance {
+    /// A validated source provenance. An empty `spans` is valid: no
+    /// recorded session contributed.
+    ///
+    /// # Errors
+    ///
+    /// For the first span, in order, that fails:
+    /// [`PersistError::InvalidSessionIdentity`] when a session hash is not
+    /// 64 lowercase hex characters; [`PersistError::InvertedSessionSpan`]
+    /// when `start > end`; [`PersistError::DuplicateSessionSpan`] when it
+    /// repeats the previous span's stream hash;
+    /// [`PersistError::UnsortedSessionSpans`] when its stream hash sorts
+    /// before the previous one.
+    pub fn new(spans: Vec<SessionSpan>) -> Result<Self, PersistError> {
+        let mut previous: Option<[u8; 32]> = None;
+        for (index, span) in spans.iter().enumerate() {
+            let record = encode_span(index, span)?;
+            if span.start > span.end {
+                return Err(PersistError::InvertedSessionSpan {
+                    index,
+                    start: span.start,
+                    end: span.end,
+                });
+            }
+            let stream: [u8; 32] = take(&record, &mut 0);
+            if let Some(previous) = previous {
+                match previous.cmp(&stream) {
+                    std::cmp::Ordering::Less => {}
+                    std::cmp::Ordering::Equal => {
+                        return Err(PersistError::DuplicateSessionSpan { index });
+                    }
+                    std::cmp::Ordering::Greater => {
+                        return Err(PersistError::UnsortedSessionSpans { index });
+                    }
+                }
+            }
+            previous = Some(stream);
+        }
+        Ok(Self { spans })
+    }
+
+    /// The spans, in canonical (ascending stream-hash) order.
+    #[must_use]
+    pub fn spans(&self) -> &[SessionSpan] {
+        &self.spans
+    }
+}
+
+/// Decodes 64 lowercase hex characters into 32 bytes; anything else —
+/// another length, an uppercase digit, a non-hex byte — is `None`, so each
+/// accepted text has exactly one encoding.
+fn decode_hex32(text: &str) -> Option<[u8; 32]> {
+    fn nibble(c: u8) -> Option<u8> {
+        match c {
+            b'0'..=b'9' => Some(c - b'0'),
+            b'a'..=b'f' => Some(c - b'a' + 10),
+            _ => None,
+        }
+    }
+    let text = text.as_bytes();
+    if text.len() != 64 {
+        return None;
+    }
+    let mut out = [0_u8; 32];
+    for (byte, pair) in out.iter_mut().zip(text.chunks_exact(2)) {
+        let [high, low] = pair else {
+            return None;
+        };
+        *byte = (nibble(*high)? << 4) | nibble(*low)?;
+    }
+    Some(out)
+}
+
+/// Encodes span `index` into its canonical 144-byte record (layout in the
+/// [module docs](self)).
+fn encode_span(index: usize, span: &SessionSpan) -> Result<[u8; SPAN_BYTES], PersistError> {
+    let hash = |field, text: &str| {
+        decode_hex32(text).ok_or(PersistError::InvalidSessionIdentity { index, field })
+    };
+    let stream = hash("session.stream_hash", &span.session.stream_hash)?;
+    let config = hash("session.config_hash", &span.session.config_hash)?;
+    let calibration = hash("session.calibration_hash", &span.session.calibration_hash)?;
+    let mut record = [0_u8; SPAN_BYTES];
+    let mut at = 0;
+    put(&mut record, &mut at, &stream);
+    put(&mut record, &mut at, &config);
+    put(&mut record, &mut at, &calibration);
+    put(&mut record, &mut at, &span.calibration_hash);
+    put(&mut record, &mut at, &span.start.as_nanos().to_le_bytes());
+    put(&mut record, &mut at, &span.end.as_nanos().to_le_bytes());
+    Ok(record)
+}
+
+/// The first field, in stored order, in which two span records differ.
+fn first_differing_field(
+    stored: &[u8; SPAN_BYTES],
+    expected: &[u8; SPAN_BYTES],
+) -> Option<&'static str> {
+    let mut at = 0;
+    for (field, len) in SPAN_FIELDS {
+        let end = at + len;
+        if stored.get(at..end) != expected.get(at..end) {
+            return Some(field);
+        }
+        at = end;
+    }
+    None
 }
 
 /// The weight-attenuation factor applied to a loaded prior.
@@ -325,10 +640,11 @@ impl AttenuationFactor {
 /// it came from, and how much it was attenuated on this load.
 ///
 /// Returned by [`Map::load`] next to the map itself. The geometric fields
-/// are guaranteed equal to the caller's [`MapParams`] (a mismatch rejects
-/// the load); the hashes and the factor are for the caller's policy and
+/// are guaranteed equal to the caller's [`MapParams`] and the source equal
+/// to the caller's expected [`MapSourceProvenance`] (a mismatch rejects the
+/// load); the hashes and the factor are for the caller's policy and
 /// records.
-#[derive(Debug, Clone, Copy, PartialEq)]
+#[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct MapProvenance {
     /// The stream's format version (currently always [`FORMAT_VERSION`]).
@@ -347,6 +663,9 @@ pub struct MapProvenance {
     pub state_hash: MapStateHash,
     /// The weight-attenuation factor that was applied on this load.
     pub attenuation: AttenuationFactor,
+    /// The sessions, calibrations and session-time spans the map was built
+    /// from, as stored and verified equal to the caller's expectation.
+    pub source: MapSourceProvenance,
 }
 
 /// Copies bytes into a fixed-size buffer at the cursor and advances it.
@@ -418,15 +737,28 @@ fn write_record(
 
 impl Map {
     /// Serialises this map into `w` as one self-contained, versioned,
-    /// little-endian byte stream (format v1 in the [module docs](self)):
+    /// little-endian byte stream (format v2 in the [module docs](self)):
     /// header (with `config_hash` and the current [`Map::state_hash`]),
-    /// every allocated block in ascending [`BlockId`] order, and a trailing
-    /// BLAKE3 checksum of the whole stream.
+    /// one record per span of `source`, every allocated block in ascending
+    /// [`BlockId`] order, and a trailing BLAKE3 checksum of the whole
+    /// stream.
+    ///
+    /// `source` names the
+    /// sessions, calibrations and session-time spans the map was built
+    /// from; [`Map::load`] refuses the stream unless its caller
+    /// expects exactly this source.
     ///
     /// # Errors
     ///
-    /// [`PersistError::Io`] when `w` fails; nothing else can fail on save.
-    pub fn save(&self, mut w: impl io::Write, config_hash: ConfigHash) -> Result<(), PersistError> {
+    /// [`PersistError::Io`] when `w` fails; nothing else can fail on save
+    /// (`source` was validated when it was constructed).
+    pub fn save(
+        &self,
+        mut w: impl io::Write,
+        config_hash: ConfigHash,
+        source: &MapSourceProvenance,
+    ) -> Result<(), PersistError> {
+        let spans = source.spans();
         let mut checksum = blake3::Hasher::new();
         let mut header = [0_u8; HEADER_BYTES];
         let mut at = 0;
@@ -454,8 +786,17 @@ impl Map {
         put(&mut header, &mut at, self.state_hash().as_bytes());
         // Lossless on every supported target (usize is at most 64 bits).
         put(&mut header, &mut at, &(self.len() as u64).to_le_bytes());
+        put(&mut header, &mut at, &(spans.len() as u64).to_le_bytes());
         checksum.update(&header);
         w.write_all(&header)?;
+
+        for (index, span) in spans.iter().enumerate() {
+            // `source` was validated at construction, so this encoding
+            // cannot fail; `?` keeps the path panic-free.
+            let record = encode_span(index, span)?;
+            checksum.update(&record);
+            w.write_all(&record)?;
+        }
 
         let mut record = [0_u8; RECORD_BYTES];
         for (id, meta, block) in self.iter_sorted() {
@@ -470,22 +811,18 @@ impl Map {
     /// Deserialises a map saved by [`Map::save`], returning it together
     /// with its [`MapProvenance`].
     ///
-    /// **A loaded map is a prior, not an assertion**: the stored
-    /// geometry parameters must match the caller's current `expected`
-    /// [`MapParams`] exactly — a mismatched voxel size, truncation or
-    /// bounds **rejects** the load, the map is never resampled — and every
-    /// loaded fusion weight is scaled by the explicit `attenuation` factor
-    /// (rounding and floor rule at [`AttenuationFactor`]), so prior terrain
-    /// is a starting point fresh observations can overturn, not an
-    /// unforgettable assertion. The factor actually applied is recorded in
+    /// The factor actually applied is recorded in
     /// the returned provenance; the provenance's
     /// [`state_hash`](MapProvenance::state_hash) identifies the map **as
-    /// saved**, before attenuation.
+    /// saved**, before attenuation, and its
+    /// [`source`](MapProvenance::source) is the verified source provenance.
     ///
     /// The returned map is built with `expected` (in particular the
     /// caller's `block_capacity` sizes the pool). Exactly the stream's
-    /// `header · records · checksum` bytes are consumed; trailing bytes in
-    /// `r` are left unread.
+    /// `header · span records · block records · checksum` bytes are
+    /// consumed; trailing bytes in `r` are left unread. The stored span
+    /// count is compared with `expected_source` before any span is read,
+    /// so nothing is allocated from it.
     ///
     /// # Errors
     ///
@@ -493,12 +830,17 @@ impl Map {
     ///
     /// - [`PersistError::BadMagic`] / [`PersistError::UnsupportedVersion`] /
     ///   [`PersistError::InvalidHeader`] — not a readable map stream;
+    /// - [`PersistError::MissingSourceProvenance`] — a version-1 stream,
+    ///   refused once its version is read;
     /// - [`PersistError::TruncatedInput`] — the stream ended early
-    ///   (anywhere: header, mid-record, checksum);
+    ///   (anywhere: header, span record, block record, checksum);
     /// - [`PersistError::VoxelSizeMismatch`] /
     ///   [`PersistError::TruncationMismatch`] /
     ///   [`PersistError::BoundsMismatch`] — provenance mismatch with
     ///   `expected` (compared exactly, no tolerance);
+    /// - [`PersistError::SessionSpanCountMismatch`] /
+    ///   [`PersistError::SessionSpanMismatch`] — source provenance mismatch
+    ///   with `expected_source` (compared byte for byte);
     /// - [`PersistError::CapacityExceeded`] /
     ///   [`PersistError::NonCanonicalOrder`] / [`PersistError::Map`] — the
     ///   stream cannot be a map this config accepts;
@@ -510,24 +852,40 @@ impl Map {
     pub fn load(
         mut r: impl io::Read,
         expected: &MapParams,
+        expected_source: &MapSourceProvenance,
         attenuation: AttenuationFactor,
     ) -> Result<(Self, MapProvenance), PersistError> {
+        /// The header after the magic and version.
+        const FIELD_BYTES: usize = HEADER_BYTES - PREFIX_BYTES;
+
         // Validates the caller's params exactly as `Map::new` does.
         let mut map = Self::new(*expected)?;
 
         let mut checksum = blake3::Hasher::new();
-        let mut header = [0_u8; HEADER_BYTES];
+        // Magic and version first, so another version is refused by its
+        // version, never as a truncated version-2 header (a cut version-1
+        // stream included).
+        let mut prefix = [0_u8; PREFIX_BYTES];
+        read_exact(&mut r, &mut prefix, "header")?;
+        checksum.update(&prefix);
+
+        let mut at = 0;
+        if take::<8, PREFIX_BYTES>(&prefix, &mut at) != MAGIC {
+            return Err(PersistError::BadMagic);
+        }
+        let version = u32::from_le_bytes(take(&prefix, &mut at));
+        if version == VERSION_WITHOUT_PROVENANCE {
+            return Err(PersistError::MissingSourceProvenance { found: version });
+        }
+        if version != FORMAT_VERSION {
+            return Err(PersistError::UnsupportedVersion { found: version });
+        }
+
+        let mut header = [0_u8; FIELD_BYTES];
         read_exact(&mut r, &mut header, "header")?;
         checksum.update(&header);
 
         let mut at = 0;
-        if take::<8, HEADER_BYTES>(&header, &mut at) != MAGIC {
-            return Err(PersistError::BadMagic);
-        }
-        let version = u32::from_le_bytes(take(&header, &mut at));
-        if version != FORMAT_VERSION {
-            return Err(PersistError::UnsupportedVersion { found: version });
-        }
         let voxel_size = f32::from_bits(u32::from_le_bytes(take(&header, &mut at)));
         let truncation_voxels = f32::from_bits(u32::from_le_bytes(take(&header, &mut at)));
         if !(voxel_size.is_finite() && voxel_size > 0.0) {
@@ -540,7 +898,7 @@ impl Map {
                 what: "truncation_voxels must be finite and positive",
             });
         }
-        let bounds_flag = take::<1, HEADER_BYTES>(&header, &mut at)[0];
+        let [bounds_flag] = take::<1, FIELD_BYTES>(&header, &mut at);
         let mut corners = [0.0_f32; 6];
         for c in &mut corners {
             *c = f32::from_bits(u32::from_le_bytes(take(&header, &mut at)));
@@ -570,6 +928,7 @@ impl Map {
         let config_hash = ConfigHash::from_bytes(take(&header, &mut at));
         let stored_hash = MapStateHash::from_bytes(take(&header, &mut at));
         let block_count = u64::from_le_bytes(take(&header, &mut at));
+        let span_count = u64::from_le_bytes(take(&header, &mut at));
 
         // Provenance mismatch rejects — exact comparison, no tolerance, no
         // resampling. Bit comparison is value comparison
@@ -598,6 +957,27 @@ impl Map {
                 stored: block_count,
                 capacity,
             });
+        }
+
+        // Source provenance mismatch rejects too: the count before
+        // any span is read, then each stored record against the canonical
+        // encoding of the expected span.
+        let expected_spans = expected_source.spans();
+        if u64::try_from(expected_spans.len()).ok() != Some(span_count) {
+            return Err(PersistError::SessionSpanCountMismatch {
+                stored: span_count,
+                expected: expected_spans.len(),
+            });
+        }
+        let mut span_record = [0_u8; SPAN_BYTES];
+        for (index, span) in expected_spans.iter().enumerate() {
+            read_exact(&mut r, &mut span_record, "session span")?;
+            checksum.update(&span_record);
+            // `expected_source` is validated, so encoding cannot fail.
+            let expected_record = encode_span(index, span)?;
+            if let Some(field) = first_differing_field(&span_record, &expected_record) {
+                return Err(PersistError::SessionSpanMismatch { index, field });
+            }
         }
 
         let mut record = [0_u8; RECORD_BYTES];
@@ -702,6 +1082,7 @@ impl Map {
                 config_hash,
                 state_hash: stored_hash,
                 attenuation,
+                source: expected_source.clone(),
             },
         ))
     }
@@ -777,9 +1158,65 @@ mod tests {
         map
     }
 
+    /// Session identity with each hash spelled out as lowercase hex.
+    fn identity(config_hash: &str, calibration_hash: &str, stream_hash: &str) -> SessionIdentity {
+        SessionIdentity {
+            config_hash: config_hash.to_owned(),
+            calibration_hash: calibration_hash.to_owned(),
+            stream_hash: stream_hash.to_owned(),
+        }
+    }
+
+    /// The two fixture spans, in canonical (ascending stream-hash) order.
+    /// Every hex digit appears in a stream hash, and each field holds a
+    /// distinct byte pattern so a misplaced field cannot pass the layout
+    /// pins.
+    fn fixture_spans() -> Vec<SessionSpan> {
+        vec![
+            SessionSpan {
+                session: identity(
+                    &"a0".repeat(32),
+                    &"b0".repeat(32),
+                    &"0123456789abcdef".repeat(4),
+                ),
+                calibration_hash: [0xc0; 32],
+                start: Timestamp::from_nanos(-5_000),
+                end: Timestamp::from_nanos(2_000_000_000),
+            },
+            SessionSpan {
+                session: identity(
+                    &"a1".repeat(32),
+                    &"b1".repeat(32),
+                    &"fedcba9876543210".repeat(4),
+                ),
+                calibration_hash: [0xc1; 32],
+                start: Timestamp::from_nanos(7),
+                end: Timestamp::from_nanos(7),
+            },
+        ]
+    }
+
+    fn source() -> MapSourceProvenance {
+        MapSourceProvenance::new(fixture_spans()).expect("fixture spans are canonical")
+    }
+
+    fn no_source() -> MapSourceProvenance {
+        MapSourceProvenance::new(Vec::new()).expect("an empty provenance is valid")
+    }
+
+    /// Where block records start in a `saved` stream, derived by hand from
+    /// the documented layout: a 125-byte header (117 bytes of the version-1
+    /// fields + an 8-byte span count) and two 144-byte span records
+    /// (4 × 32 hash bytes + 2 × 8 timestamp bytes).
+    const RECORDS_AT: usize = 125 + 2 * 144;
+
     fn saved(map: &Map) -> Vec<u8> {
+        saved_with(map, &source())
+    }
+
+    fn saved_with(map: &Map, source: &MapSourceProvenance) -> Vec<u8> {
         let mut bytes = Vec::new();
-        map.save(&mut bytes, cfg())
+        map.save(&mut bytes, cfg(), source)
             .expect("Vec write is infallible");
         bytes
     }
@@ -797,7 +1234,8 @@ mod tests {
     fn round_trip_preserves_state_hash_and_everything_else() {
         let map = fixture(params());
         let bytes = saved(&map);
-        let (loaded, prov) = Map::load(bytes.as_slice(), &params(), full()).expect("round trip");
+        let (loaded, prov) =
+            Map::load(bytes.as_slice(), &params(), &source(), full()).expect("round trip");
 
         // The save→load→hash-identity oracle.
         assert_eq!(loaded.state_hash(), map.state_hash());
@@ -816,14 +1254,20 @@ mod tests {
         assert_eq!(prov.bounds, None);
         assert_eq!(prov.config_hash, cfg());
         assert_eq!(prov.attenuation, full());
+        assert_eq!(prov.source, source());
     }
 
     #[test]
     fn empty_map_round_trips() {
         let map = Map::new(params()).expect("valid params");
         let bytes = saved(&map);
-        assert_eq!(bytes.len(), 117 + 32, "header + checksum only");
-        let (loaded, prov) = Map::load(bytes.as_slice(), &params(), full()).expect("round trip");
+        assert_eq!(
+            bytes.len(),
+            125 + 2 * 144 + 32,
+            "header + two span records + checksum, no block record"
+        );
+        let (loaded, prov) =
+            Map::load(bytes.as_slice(), &params(), &source(), full()).expect("round trip");
         assert!(loaded.is_empty());
         assert_eq!(loaded.state_hash(), map.state_hash());
         assert_eq!(prov.state_hash, map.state_hash());
@@ -835,7 +1279,7 @@ mod tests {
         assert!(!map.is_empty(), "fixture must place blocks in bounds");
         let bytes = saved(&map);
         let (loaded, prov) =
-            Map::load(bytes.as_slice(), &bounded_params(), full()).expect("round trip");
+            Map::load(bytes.as_slice(), &bounded_params(), &source(), full()).expect("round trip");
         assert_eq!(loaded.state_hash(), map.state_hash());
         assert_eq!(prov.bounds, bounded_params().bounds);
     }
@@ -844,7 +1288,8 @@ mod tests {
     fn resumed_map_behaves_identically_under_further_updates() {
         let mut original = fixture(params());
         let bytes = saved(&original);
-        let (mut resumed, _) = Map::load(bytes.as_slice(), &params(), full()).expect("round trip");
+        let (mut resumed, _) =
+            Map::load(bytes.as_slice(), &params(), &source(), full()).expect("round trip");
 
         // Identical update script on both: mutate an existing block, record
         // observations, allocate a new block, remove one.
@@ -877,7 +1322,7 @@ mod tests {
         let mut bytes = saved(&map);
         bytes.extend_from_slice(b"SENTINEL");
         let mut cursor = std::io::Cursor::new(bytes.as_slice());
-        let (loaded, _) = Map::load(&mut cursor, &params(), full()).expect("round trip");
+        let (loaded, _) = Map::load(&mut cursor, &params(), &source(), full()).expect("round trip");
         assert_eq!(loaded.state_hash(), map.state_hash());
         let mut rest = Vec::new();
         std::io::Read::read_to_end(&mut cursor, &mut rest).expect("in-memory read");
@@ -894,7 +1339,7 @@ mod tests {
             ..params()
         };
         assert!(matches!(
-            Map::load(bytes.as_slice(), &other, full()),
+            Map::load(bytes.as_slice(), &other, &source(), full()),
             Err(PersistError::VoxelSizeMismatch { stored, expected })
                 if stored == 0.05 && expected == 0.04
         ));
@@ -908,7 +1353,7 @@ mod tests {
             ..params()
         };
         assert!(matches!(
-            Map::load(bytes.as_slice(), &other, full()),
+            Map::load(bytes.as_slice(), &other, &source(), full()),
             Err(PersistError::TruncationMismatch { stored, expected })
                 if stored == 4.0 && expected == 5.0
         ));
@@ -919,7 +1364,7 @@ mod tests {
         // Stored unbounded, expected bounded.
         let bytes = saved(&fixture(params()));
         assert!(matches!(
-            Map::load(bytes.as_slice(), &bounded_params(), full()),
+            Map::load(bytes.as_slice(), &bounded_params(), &source(), full()),
             Err(PersistError::BoundsMismatch {
                 stored: None,
                 expected: Some(_)
@@ -928,7 +1373,7 @@ mod tests {
         // Stored bounded, expected unbounded.
         let bytes = saved(&fixture(bounded_params()));
         assert!(matches!(
-            Map::load(bytes.as_slice(), &params(), full()),
+            Map::load(bytes.as_slice(), &params(), &source(), full()),
             Err(PersistError::BoundsMismatch {
                 stored: Some(_),
                 expected: None
@@ -940,7 +1385,7 @@ mod tests {
             ..params()
         };
         assert!(matches!(
-            Map::load(bytes.as_slice(), &other, full()),
+            Map::load(bytes.as_slice(), &other, &source(), full()),
             Err(PersistError::BoundsMismatch { .. })
         ));
     }
@@ -955,7 +1400,7 @@ mod tests {
                 refresh_checksum(&mut bytes);
                 assert!(
                     matches!(
-                        Map::load(bytes.as_slice(), &params(), full()),
+                        Map::load(bytes.as_slice(), &params(), &source(), full()),
                         Err(PersistError::InvalidHeader { .. })
                     ),
                     "corner at offset {offset} with bits {bits:#010x} must be rejected"
@@ -966,15 +1411,22 @@ mod tests {
 
     // --- Version / magic / structure rejection ----------------------------
 
+    /// Every version other
+    /// than 1 and 2 stays unsupported.
     #[test]
-    fn unknown_version_is_rejected() {
-        let mut bytes = saved(&fixture(params()));
-        bytes[8..12].copy_from_slice(&2_u32.to_le_bytes());
-        refresh_checksum(&mut bytes);
-        assert!(matches!(
-            Map::load(bytes.as_slice(), &params(), full()),
-            Err(PersistError::UnsupportedVersion { found: 2 })
-        ));
+    fn unknown_versions_are_rejected() {
+        for version in [0_u32, 3, u32::MAX] {
+            let mut bytes = saved(&fixture(params()));
+            bytes[8..12].copy_from_slice(&version.to_le_bytes());
+            refresh_checksum(&mut bytes);
+            assert!(
+                matches!(
+                    Map::load(bytes.as_slice(), &params(), &source(), full()),
+                    Err(PersistError::UnsupportedVersion { found }) if found == version
+                ),
+                "version {version}"
+            );
+        }
     }
 
     #[test]
@@ -983,7 +1435,7 @@ mod tests {
         bytes[0] ^= 0xFF;
         refresh_checksum(&mut bytes);
         assert!(matches!(
-            Map::load(bytes.as_slice(), &params(), full()),
+            Map::load(bytes.as_slice(), &params(), &source(), full()),
             Err(PersistError::BadMagic)
         ));
     }
@@ -994,21 +1446,21 @@ mod tests {
         let mut bytes = saved(&fixture(params()));
         bytes[12..16].copy_from_slice(&f32::NAN.to_bits().to_le_bytes());
         assert!(matches!(
-            Map::load(bytes.as_slice(), &params(), full()),
+            Map::load(bytes.as_slice(), &params(), &source(), full()),
             Err(PersistError::InvalidHeader { .. })
         ));
         // Bounds flag out of range.
         let mut bytes = saved(&fixture(params()));
         bytes[20] = 3;
         assert!(matches!(
-            Map::load(bytes.as_slice(), &params(), full()),
+            Map::load(bytes.as_slice(), &params(), &source(), full()),
             Err(PersistError::InvalidHeader { .. })
         ));
         // Bounded stream whose corners are min > max.
         let mut bytes = saved(&fixture(bounded_params()));
         bytes[21..25].copy_from_slice(&9.0_f32.to_bits().to_le_bytes());
         assert!(matches!(
-            Map::load(bytes.as_slice(), &bounded_params(), full()),
+            Map::load(bytes.as_slice(), &bounded_params(), &source(), full()),
             Err(PersistError::InvalidHeader { .. })
         ));
     }
@@ -1022,7 +1474,7 @@ mod tests {
                 bytes[offset..offset + 4].copy_from_slice(&value.to_bits().to_le_bytes());
                 assert!(
                     matches!(
-                        Map::load(bytes.as_slice(), &params(), full()),
+                        Map::load(bytes.as_slice(), &params(), &source(), full()),
                         Err(PersistError::InvalidHeader { .. })
                     ),
                     "{name}={value} must be rejected as an invalid header"
@@ -1040,7 +1492,7 @@ mod tests {
             ..params()
         };
 
-        let (loaded, _) = Map::load(bytes.as_slice(), &exact_capacity, full())
+        let (loaded, _) = Map::load(bytes.as_slice(), &exact_capacity, &source(), full())
             .expect("a map that exactly fills capacity must load");
         assert_eq!(loaded.len(), map.len());
         assert_eq!(loaded.state_hash(), map.state_hash());
@@ -1064,7 +1516,7 @@ mod tests {
             ..params()
         };
         assert!(matches!(
-            Map::load(bytes.as_slice(), &tiny, full()),
+            Map::load(bytes.as_slice(), &tiny, &source(), full()),
             Err(PersistError::CapacityExceeded {
                 stored: 3,
                 capacity: 2
@@ -1077,13 +1529,13 @@ mod tests {
         let map = fixture(params());
         let mut bytes = saved(&map);
         // Swap the first two 5144-byte records (descending order).
-        let (a, b) = (117, 117 + 5144);
+        let (a, b) = (RECORDS_AT, RECORDS_AT + 5144);
         let first = bytes[a..a + 5144].to_vec();
         let second = bytes[b..b + 5144].to_vec();
         bytes[a..a + 5144].copy_from_slice(&second);
         bytes[b..b + 5144].copy_from_slice(&first);
         assert!(matches!(
-            Map::load(bytes.as_slice(), &params(), full()),
+            Map::load(bytes.as_slice(), &params(), &source(), full()),
             Err(PersistError::NonCanonicalOrder { index: 1 })
         ));
         // A duplicated id is the equal case of the same check.
@@ -1091,7 +1543,7 @@ mod tests {
         let first = bytes[a..a + 5144].to_vec();
         bytes[b..b + 5144].copy_from_slice(&first);
         assert!(matches!(
-            Map::load(bytes.as_slice(), &params(), full()),
+            Map::load(bytes.as_slice(), &params(), &source(), full()),
             Err(PersistError::NonCanonicalOrder { index: 1 })
         ));
     }
@@ -1104,13 +1556,15 @@ mod tests {
     fn every_truncation_is_rejected() {
         let map = fixture(params());
         let bytes = saved(&map);
-        assert!(Map::load(bytes.as_slice(), &params(), full()).is_ok());
+        assert!(Map::load(bytes.as_slice(), &params(), &source(), full()).is_ok());
         for len in 0..bytes.len() {
-            let err = Map::load(&bytes[..len], &params(), full())
+            let err = Map::load(&bytes[..len], &params(), &source(), full())
                 .map(|_| ())
                 .expect_err("a strict prefix must never load");
-            let expected_what = if len < 117 {
+            let expected_what = if len < 125 {
                 "header"
+            } else if len < RECORDS_AT {
+                "session span"
             } else if len < bytes.len() - 32 {
                 "block record"
             } else {
@@ -1131,16 +1585,16 @@ mod tests {
         // hash-excluded rgb region, and the hash-excluded meta region — the
         // stream checksum catches all of them.
         for offset in [
-            117 + 12,        // first record, first sdf byte
-            117 + 3596,      // first record, first rgb byte
-            117 + 5132,      // first record, first meta byte
-            117 + 5144 + 40, // second record, mid-sdf
+            RECORDS_AT + 12,        // first record, first sdf byte
+            RECORDS_AT + 3596,      // first record, first rgb byte
+            RECORDS_AT + 5132,      // first record, first meta byte
+            RECORDS_AT + 5144 + 40, // second record, mid-sdf
         ] {
             let mut bytes = baseline.clone();
             bytes[offset] ^= 0x01;
             assert!(
                 matches!(
-                    Map::load(bytes.as_slice(), &params(), full()),
+                    Map::load(bytes.as_slice(), &params(), &source(), full()),
                     Err(PersistError::ChecksumMismatch)
                 ),
                 "flip at {offset} must fail the checksum"
@@ -1157,7 +1611,7 @@ mod tests {
         bytes[77] ^= 0x01;
         refresh_checksum(&mut bytes);
         assert!(matches!(
-            Map::load(bytes.as_slice(), &params(), full()),
+            Map::load(bytes.as_slice(), &params(), &source(), full()),
             Err(PersistError::StateHashMismatch { .. })
         ));
     }
@@ -1186,7 +1640,8 @@ mod tests {
         let saved_hash = map.state_hash();
         let bytes = saved(&map);
         let half = AttenuationFactor::new(0.5).expect("in range");
-        let (loaded, prov) = Map::load(bytes.as_slice(), &params(), half).expect("round trip");
+        let (loaded, prov) =
+            Map::load(bytes.as_slice(), &params(), &source(), half).expect("round trip");
 
         for (l, (w, expected)) in cases.iter().enumerate() {
             let vi = VoxelIndex::from_linear(l).expect("l < 512");
@@ -1226,7 +1681,8 @@ mod tests {
         let map = fixture(params());
         let bytes = saved(&map);
         let zero = AttenuationFactor::new(0.0).expect("in range");
-        let (loaded, prov) = Map::load(bytes.as_slice(), &params(), zero).expect("round trip");
+        let (loaded, prov) =
+            Map::load(bytes.as_slice(), &params(), &source(), zero).expect("round trip");
         assert_eq!(prov.attenuation.get(), 0.0);
         for (id, _meta, _block) in map.iter_sorted() {
             assert!(
@@ -1254,9 +1710,10 @@ mod tests {
     fn header_layout_matches_the_documented_offsets() {
         let map = fixture(bounded_params());
         let bytes = saved(&map);
-        assert_eq!(HEADER_BYTES, 117);
+        assert_eq!(HEADER_BYTES, 125);
+        assert_eq!(SPAN_BYTES, 144);
         assert_eq!(&bytes[0..8], b"AUGAMAP\0");
-        assert_eq!(&bytes[8..12], &1_u32.to_le_bytes());
+        assert_eq!(&bytes[8..12], &2_u32.to_le_bytes());
         assert_eq!(&bytes[12..16], &0.05_f32.to_bits().to_le_bytes());
         assert_eq!(&bytes[16..20], &4.0_f32.to_bits().to_le_bytes());
         assert_eq!(bytes[20], 1);
@@ -1265,6 +1722,7 @@ mod tests {
         assert_eq!(&bytes[45..77], cfg().as_bytes());
         assert_eq!(&bytes[77..109], map.state_hash().as_bytes());
         assert_eq!(&bytes[109..117], &(map.len() as u64).to_le_bytes());
+        assert_eq!(&bytes[117..125], &2_u64.to_le_bytes(), "two session spans");
     }
 
     #[test]
@@ -1275,7 +1733,7 @@ mod tests {
         assert_eq!(STATE_RECORD_BYTES, 3596);
         let mut hasher = blake3::Hasher::new();
         for i in 0..map.len() {
-            let start = HEADER_BYTES + i * RECORD_BYTES;
+            let start = RECORDS_AT + i * RECORD_BYTES;
             hasher.update(&bytes[start..start + STATE_RECORD_BYTES]);
         }
         assert_eq!(
@@ -1306,10 +1764,301 @@ mod tests {
         assert!(map.record_observation(id, Timestamp::from_nanos(987_654_321)));
         assert!(map.record_observation(id, Timestamp::from_nanos(987_654_322)));
         let bytes = saved(&map);
-        let rec = &bytes[HEADER_BYTES..HEADER_BYTES + RECORD_BYTES];
+        let rec = &bytes[RECORDS_AT..RECORDS_AT + RECORD_BYTES];
         let l = vi.linear();
         assert_eq!(&rec[3596 + 3 * l..3596 + 3 * l + 3], &[0xAA, 0xBB, 0xCC]);
         assert_eq!(&rec[5132..5140], &987_654_322_i64.to_le_bytes());
         assert_eq!(&rec[5140..5144], &2_u32.to_le_bytes());
+    }
+
+    // --- Source provenance -----------------------------------------
+
+    #[test]
+    fn source_provenance_round_trips_and_is_returned() {
+        let map = fixture(params());
+        for expected in [source(), no_source()] {
+            let bytes = saved_with(&map, &expected);
+            let (loaded, prov) = Map::load(bytes.as_slice(), &params(), &expected, full())
+                .expect("matching provenance loads");
+            assert_eq!(prov.source, expected);
+            assert_eq!(prov.format_version, 2);
+            assert_eq!(loaded.state_hash(), map.state_hash());
+        }
+    }
+
+    /// Pins the span records byte for byte against values written out by
+    /// hand from the fixture's hex text and the documented layout.
+    #[test]
+    fn span_records_match_the_documented_layout() {
+        let bytes = saved(&fixture(params()));
+        let first = &bytes[125..125 + 144];
+        let second = &bytes[269..269 + 144];
+
+        let ascending = [0x01, 0x23, 0x45, 0x67, 0x89, 0xab, 0xcd, 0xef];
+        let descending = [0xfe, 0xdc, 0xba, 0x98, 0x76, 0x54, 0x32, 0x10];
+        for (record, stream, config, calibration, span_calibration) in [
+            (first, ascending, 0xa0, 0xb0, 0xc0),
+            (second, descending, 0xa1, 0xb1, 0xc1),
+        ] {
+            for chunk in record[0..32].chunks(8) {
+                assert_eq!(chunk, stream, "stream hash at record offset 0");
+            }
+            assert_eq!(&record[32..64], &[config; 32], "session config hash");
+            assert_eq!(&record[64..96], &[calibration; 32], "session calibration");
+            assert_eq!(
+                &record[96..128],
+                &[span_calibration; 32],
+                "span calibration"
+            );
+        }
+        // -5000 = 0xFFFF_FFFF_FFFF_EC78, 2e9 = 0x7735_9400, both little-endian.
+        assert_eq!(
+            &first[128..136],
+            &[0x78, 0xec, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff]
+        );
+        assert_eq!(&first[136..144], &[0x00, 0x94, 0x35, 0x77, 0, 0, 0, 0]);
+        assert_eq!(&second[128..136], &[7, 0, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&second[136..144], &[7, 0, 0, 0, 0, 0, 0, 0]);
+    }
+
+    /// The provenance is added beside the map, never into it: the
+    /// version-1 header fields after the version, every block-record byte
+    /// and the recorded state hash are the same whatever source is saved.
+    #[test]
+    fn source_provenance_moves_no_block_record_byte_or_state_hash() {
+        let map = fixture(params());
+        let with = saved_with(&map, &source());
+        let without = saved_with(&map, &no_source());
+        assert_eq!(
+            &with[12..117],
+            &without[12..117],
+            "fields after the version"
+        );
+        assert_eq!(&with[77..109], map.state_hash().as_bytes());
+        assert_eq!(&without[117..125], &0_u64.to_le_bytes());
+        let records = map.len() * RECORD_BYTES;
+        assert_eq!(
+            &with[RECORDS_AT..RECORDS_AT + records],
+            &without[125..125 + records],
+            "block records are unchanged by the span records before them"
+        );
+    }
+
+    #[test]
+    fn each_source_provenance_mismatch_is_rejected() {
+        let bytes = saved(&fixture(params()));
+        let load = |expected: Vec<SessionSpan>| {
+            let expected = MapSourceProvenance::new(expected).expect("valid expectation");
+            Map::load(bytes.as_slice(), &params(), &expected, full()).map(|_| ())
+        };
+
+        // Span count: fewer, none, and more than stored.
+        let mut one = fixture_spans();
+        one.truncate(1);
+        assert!(matches!(
+            load(one),
+            Err(PersistError::SessionSpanCountMismatch {
+                stored: 2,
+                expected: 1
+            })
+        ));
+        assert!(matches!(
+            load(Vec::new()),
+            Err(PersistError::SessionSpanCountMismatch {
+                stored: 2,
+                expected: 0
+            })
+        ));
+        let mut three = fixture_spans();
+        let mut extra = three[1].clone();
+        extra.session.stream_hash = "ff".repeat(32);
+        three.push(extra);
+        assert!(matches!(
+            load(three),
+            Err(PersistError::SessionSpanCountMismatch {
+                stored: 2,
+                expected: 3
+            })
+        ));
+        let unsaved = saved_with(&fixture(params()), &no_source());
+        assert!(matches!(
+            Map::load(unsaved.as_slice(), &params(), &source(), full()),
+            Err(PersistError::SessionSpanCountMismatch {
+                stored: 0,
+                expected: 2
+            })
+        ));
+
+        // Every field of the second span, one at a time.
+        type Edit = fn(&mut SessionSpan);
+        let edits: [(&str, Edit); 6] = [
+            ("session.stream_hash", |s| {
+                s.session.stream_hash = "ff".repeat(32);
+            }),
+            ("session.config_hash", |s| {
+                s.session.config_hash = "a2".repeat(32);
+            }),
+            ("session.calibration_hash", |s| {
+                s.session.calibration_hash = "b2".repeat(32);
+            }),
+            ("calibration_hash", |s| s.calibration_hash[31] ^= 1),
+            ("start", |s| s.start = Timestamp::from_nanos(6)),
+            ("end", |s| s.end = Timestamp::from_nanos(8)),
+        ];
+        for (field, edit) in edits {
+            let mut spans = fixture_spans();
+            edit(&mut spans[1]);
+            match load(spans) {
+                Err(PersistError::SessionSpanMismatch {
+                    index: 1,
+                    field: got,
+                }) => {
+                    assert_eq!(got, field);
+                }
+                other => panic!("{field}: expected a span mismatch, got {other:?}"),
+            }
+        }
+    }
+
+    /// A tampered span count is refused before any span is read or any
+    /// storage is sized from it.
+    #[test]
+    fn a_huge_stored_span_count_is_refused_before_reading_spans() {
+        let mut bytes = saved(&fixture(params()));
+        bytes[117..125].copy_from_slice(&u64::MAX.to_le_bytes());
+        refresh_checksum(&mut bytes);
+        assert!(matches!(
+            Map::load(bytes.as_slice(), &params(), &source(), full()),
+            Err(PersistError::SessionSpanCountMismatch {
+                stored: u64::MAX,
+                expected: 2
+            })
+        ));
+    }
+
+    /// The checksum covers the span records: a span edited into another
+    /// valid provenance fails the checksum, and loads once it is repaired.
+    #[test]
+    fn span_records_are_covered_by_the_checksum() {
+        let mut bytes = saved(&fixture(params()));
+        let mut edited = fixture_spans();
+        edited[1].end = Timestamp::from_nanos(8);
+        let edited = MapSourceProvenance::new(edited).expect("still canonical");
+        // Second span's `end` lives at 125 + 144 + 136.
+        bytes[405..413].copy_from_slice(&8_i64.to_le_bytes());
+        assert!(matches!(
+            Map::load(bytes.as_slice(), &params(), &edited, full()),
+            Err(PersistError::ChecksumMismatch)
+        ));
+        refresh_checksum(&mut bytes);
+        let (_, prov) = Map::load(bytes.as_slice(), &params(), &edited, full())
+            .expect("only the checksum stood in the way");
+        assert_eq!(prov.source, edited);
+    }
+
+    #[test]
+    fn unsorted_duplicate_and_inverted_spans_are_refused() {
+        let spans = fixture_spans();
+
+        let reversed = vec![spans[1].clone(), spans[0].clone()];
+        assert!(matches!(
+            MapSourceProvenance::new(reversed),
+            Err(PersistError::UnsortedSessionSpans { index: 1 })
+        ));
+
+        // Same session twice, even with different spans.
+        let mut repeat = spans[0].clone();
+        repeat.end = Timestamp::from_nanos(3_000_000_000);
+        assert!(matches!(
+            MapSourceProvenance::new(vec![spans[0].clone(), repeat]),
+            Err(PersistError::DuplicateSessionSpan { index: 1 })
+        ));
+
+        let mut inverted = spans[1].clone();
+        inverted.start = Timestamp::from_nanos(8);
+        assert!(matches!(
+            MapSourceProvenance::new(vec![spans[0].clone(), inverted]),
+            Err(PersistError::InvertedSessionSpan { index: 1, start, end })
+                if start == Timestamp::from_nanos(8) && end == Timestamp::from_nanos(7)
+        ));
+
+        // A one-instant span is valid (the fixture's second span), and the
+        // order key is the stream hash alone: other hashes may descend.
+        let mut a = spans[0].clone();
+        a.session.config_hash = "ff".repeat(32);
+        let mut b = spans[1].clone();
+        b.session.config_hash = "00".repeat(32);
+        let accepted = MapSourceProvenance::new(vec![a.clone(), b.clone()])
+            .expect("ascending stream hashes are canonical");
+        assert_eq!(accepted.spans(), &[a, b]);
+    }
+
+    #[test]
+    fn non_canonical_session_hashes_are_refused() {
+        let bad_texts = [
+            "0123456789ABCDEF".repeat(4), // uppercase
+            "0".repeat(63),
+            "0".repeat(65),
+            format!("{}g", "0".repeat(63)),
+            String::new(),
+        ];
+        type Field = fn(&mut SessionSpan) -> &mut String;
+        let fields: [(&str, Field); 3] = [
+            ("session.stream_hash", |s| &mut s.session.stream_hash),
+            ("session.config_hash", |s| &mut s.session.config_hash),
+            ("session.calibration_hash", |s| {
+                &mut s.session.calibration_hash
+            }),
+        ];
+        for (field, select) in fields {
+            for bad in &bad_texts {
+                let mut spans = fixture_spans();
+                select(&mut spans[1]).clone_from(bad);
+                match MapSourceProvenance::new(spans) {
+                    Err(PersistError::InvalidSessionIdentity {
+                        index: 1,
+                        field: got,
+                    }) => {
+                        assert_eq!(got, field, "{bad:?}");
+                    }
+                    other => panic!("{field} = {bad:?}: got {other:?}"),
+                }
+            }
+        }
+    }
+
+    /// A version-1 stream, written out by hand from the version-1 layout,
+    /// is refused by name — whole, or cut right after its version field.
+    #[test]
+    fn a_version_1_stream_is_refused_as_missing_provenance() {
+        let map = Map::new(params()).expect("valid params");
+        let mut v1 = Vec::new();
+        v1.extend_from_slice(b"AUGAMAP\0");
+        v1.extend_from_slice(&1_u32.to_le_bytes());
+        v1.extend_from_slice(&0.05_f32.to_bits().to_le_bytes());
+        v1.extend_from_slice(&4.0_f32.to_bits().to_le_bytes());
+        v1.push(0);
+        v1.extend_from_slice(&[0; 24]);
+        v1.extend_from_slice(cfg().as_bytes());
+        v1.extend_from_slice(map.state_hash().as_bytes());
+        v1.extend_from_slice(&0_u64.to_le_bytes());
+        assert_eq!(v1.len(), 117, "the version-1 header");
+        // Apart from the version, version 2 keeps these bytes unchanged.
+        let v2 = saved_with(&map, &no_source());
+        assert_eq!(&v2[..8], &v1[..8]);
+        assert_eq!(&v2[12..117], &v1[12..117]);
+        let checksum = *blake3::hash(&v1).as_bytes();
+        v1.extend_from_slice(&checksum);
+
+        for bytes in [&v1[..], &v1[..12]] {
+            assert!(
+                matches!(
+                    Map::load(bytes, &params(), &no_source(), full()),
+                    Err(PersistError::MissingSourceProvenance { found: 1 })
+                ),
+                "{} bytes",
+                bytes.len()
+            );
+        }
     }
 }

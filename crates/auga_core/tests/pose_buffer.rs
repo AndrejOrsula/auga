@@ -98,6 +98,55 @@ fn interpolation_recovers_linear_path_and_constant_rate_slerp() {
 }
 
 #[test]
+fn tiny_angle_slerp_preserves_fractional_rotation_and_unit_norm() {
+    // Interpolation can drift slightly from unit norm, so the norm assertion bounds the
+    // drift rather than asserting its absence, against θ²/8 plus eight
+    // binary64 epsilons: a conservative ceiling, four times a chord
+    // interpolation's midpoint deficit of about θ²/32. The angle assertion
+    // is the tight one.
+
+    let axis = [1.0, 2.0, 3.0];
+    let angle = 1.0e-6;
+    let fractions = [0.125, 0.25, 0.5, 0.75, 0.875];
+    let angle_bound = 8.0 * f64::EPSILON;
+    let norm_bound = angle * angle / 8.0 + 8.0 * f64::EPSILON;
+
+    let mut buf = PoseBuffer::new();
+    buf.ingest(sample(t_ms(0.0), [0.0; 3], Rotation::identity()))
+        .expect("valid pose sample");
+    buf.ingest(sample(
+        t_ms(10.0),
+        [0.0; 3],
+        Rotation::from_axis_angle(axis, angle).unwrap(),
+    ))
+    .expect("valid pose sample");
+
+    for fraction in fractions {
+        let ans = buf
+            .at(body(), t_ms(10.0 * fraction))
+            .expect("interior tiny-angle query answered");
+        assert!(ans.interpolated, "fraction {fraction} is interior");
+
+        let relative = ans.pose.rotation();
+        let [w, x, y, z] = relative.quaternion();
+        let norm = (w * w + x * x + y * y + z * z).sqrt();
+        assert!(
+            (norm - 1.0).abs() <= norm_bound,
+            "angle {angle:e}, fraction {fraction}: quaternion norm {norm:.17e}"
+        );
+
+        // Use atan2 of the vector/scalar parts; `Rotation::angle()` loses
+        // small angles when `acos(w)` rounds `w` to one.
+        let actual_angle = 2.0 * (x * x + y * y + z * z).sqrt().atan2(w.abs());
+        let expected_angle = fraction * angle;
+        assert!(
+            (actual_angle - expected_angle).abs() <= angle_bound,
+            "angle {angle:e}, fraction {fraction}: got {actual_angle:.17e}, expected {expected_angle:.17e}, quaternion {relative:?}"
+        );
+    }
+}
+
+#[test]
 fn exact_sample_instant_is_not_interpolated() {
     let mut buf = PoseBuffer::new();
     for i in 0..4 {

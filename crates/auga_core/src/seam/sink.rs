@@ -110,6 +110,10 @@ pub enum SinkError {
     /// The output transport failed (topic, log, file).
     #[error("sink transport failure: {0}")]
     Transport(String),
+    /// The sink could not encode the product, timestamp, or a required
+    /// representation for its output format.
+    #[error("sink encoding failure: {0}")]
+    Encode(String),
 }
 
 /// The output seam.
@@ -146,7 +150,9 @@ pub trait Sink: Send {
     /// # Errors
     ///
     /// [`SinkError::Dropped`] when the sink sheds its own update under
-    /// load; [`SinkError::Transport`] on output failure. Neither stalls
-    /// the pipeline.
+    /// load; [`SinkError::Encode`] when the product, timestamp, or a required
+    /// representation cannot be encoded by the sink's output format;
+    /// [`SinkError::Transport`] on output failure.
+    /// Neither stalls the pipeline.
     fn emit(&mut self, product: &Product, t: Timestamp) -> Result<(), SinkError>;
 }

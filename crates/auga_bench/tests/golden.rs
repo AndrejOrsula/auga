@@ -29,9 +29,10 @@ use auga_bench::accuracy::{
     integrate_session,
 };
 use auga_bench::analytic::{EvidenceCtx, InclinedPlane, SampleRegion, SigmaModel, generate};
+use auga_bench::capture::sha256;
 use auga_bench::golden::compare_hashes;
 use auga_core::map::MapStateHash;
-use auga_core::{Duration, ProviderId, SourceId, Timestamp, seed_for};
+use auga_core::{DemCell, DemColumn, Duration, ProviderId, SourceId, Timestamp, seed_for};
 
 /// The fixed run-identity hash every golden seed derives from.
 const HASH: [u8; 32] = [0xA8; 32];
@@ -50,11 +51,23 @@ const PINNED_UNOBSERVED: usize = 22;
 const PINNED_RMS_M: f64 = 8.949733403480767e-5;
 const PINNED_BIAS_M: f64 = 2.3415348306958357e-6;
 const PINNED_P99_M: f64 = 3.7290351465343874e-4;
+const PINNED_P50_M: f64 = 2.4340953677898236e-5;
+const PINNED_P90_M: f64 = 1.3873735442759827e-4;
+/// SHA-256 of the versioned Observed-cell dump: header, count, then one
+/// `(x, y, height)` record per cell in `EvalRegion::columns` order, which is
+/// ascending `(x, y)`.
+const PINNED_OBSERVED_DUMP_SHA256: &str =
+    "c0beb2a4649d869d1a347aebcf94554344993ead4c5c6932aeb0cc6a490dcb77";
 const PINNED_MAX_M: f64 = 5.473523400723879e-4;
 
 /// The committed miniature session, exactly (any edit changes the golden
 /// and must re-pin only after documenting the change).
-fn mini_session() -> (auga_core::map::Map, DemAccuracy) {
+fn mini_session() -> (
+    auga_core::map::Map,
+    auga_fusion::dem::DemView,
+    EvalRegion,
+    DemAccuracy,
+) {
     let scene = InclinedPlane::new(0.2, -0.1, 0.25).expect("non-vacuous plane");
     let sigma = SigmaModel::truth().expect("constants valid");
     let frame = sigma.frame_uncertainty().expect("diagonal covariance");
@@ -132,12 +145,12 @@ fn mini_session() -> (auga_core::map::Map, DemAccuracy) {
     .expect("view constructs");
     let eval = EvalRegion::from_metres(-0.17, 0.17, -0.17, 0.17, 0.01).expect("valid region");
     let accuracy = evaluate_dem(&view, &scene, &eval, 0.01).expect("evaluation succeeds");
-    (output.map, accuracy)
+    (output.map, view, eval, accuracy)
 }
 
 #[test]
 fn golden_map_state_hash_is_pinned() {
-    let (map, _) = mini_session();
+    let (map, _, _, _) = mini_session();
     let mut expected_bytes = [0_u8; 32];
     for (i, byte) in expected_bytes.iter_mut().enumerate() {
         *byte = u8::from_str_radix(&PINNED_MAP_HASH[2 * i..2 * i + 2], 16)
@@ -154,7 +167,7 @@ fn golden_map_state_hash_is_pinned() {
 /// module docs).
 #[test]
 fn golden_accuracy_numbers_are_pinned() {
-    let (_, accuracy) = mini_session();
+    let (_, _, _, accuracy) = mini_session();
     assert_eq!(accuracy.observed, PINNED_OBSERVED, "Observed cell count");
     assert_eq!(
         accuracy.stale, 0,
@@ -179,13 +192,72 @@ fn golden_accuracy_numbers_are_pinned() {
     }
 }
 
+/// Independently derives the cell population and errors from the DEM view.
+/// The dump format is versioned text plus sorted little-endian records:
+/// `x:i64, y:i64, reported_height:f32` for each Observed cell in the eval
+/// region. Truth uses the plane's explicit equation, not `dem_height` or
+/// evaluator helpers.
+fn independent_observed_cells(
+    view: &auga_fusion::dem::DemView,
+    region: &EvalRegion,
+) -> (Vec<f64>, [u8; 32]) {
+    let mut abs_errors = Vec::new();
+    let mut dump = b"auga-y15-observed-dem-v1\0".to_vec();
+    let mut records = Vec::new();
+    let voxel_size = f64::from(region.voxel_size());
+    for column in region.columns() {
+        let Some(DemCell::Observed { estimate, .. }) = view.cell(column) else {
+            continue;
+        };
+        let x = (column.x as f64 + 0.5) * voxel_size;
+        let y = (column.y as f64 + 0.5) * voxel_size;
+        let truth = 0.2 * x - 0.1 * y + 0.25;
+        abs_errors.push((f64::from(estimate.height) - truth).abs());
+        records.push((column, estimate.height));
+    }
+    dump.extend_from_slice(
+        &u64::try_from(records.len())
+            .expect("observed cell count fits the canonical dump")
+            .to_le_bytes(),
+    );
+    for (DemColumn { x, y }, height) in records {
+        dump.extend_from_slice(&x.to_le_bytes());
+        dump.extend_from_slice(&y.to_le_bytes());
+        dump.extend_from_slice(&height.to_bits().to_le_bytes());
+    }
+    (abs_errors, sha256::sha256(&dump))
+}
+
+/// Computes nearest rank with integer arithmetic: rank = ceil(q*n), 1-based.
+fn independent_nearest_rank(values: &[f64], numerator: usize, denominator: usize) -> f64 {
+    let mut sorted = values.to_vec();
+    sorted.sort_unstable_by(f64::total_cmp);
+    let rank = (numerator * sorted.len()).div_ceil(denominator);
+    sorted[rank - 1]
+}
+
+#[test]
+fn golden_percentiles_match_independent_observed_cell_oracle() {
+    let (_, view, region, accuracy) = mini_session();
+    let (abs_errors, dump_hash) = independent_observed_cells(&view, &region);
+    let p50 = independent_nearest_rank(&abs_errors, 50, 100);
+    let p90 = independent_nearest_rank(&abs_errors, 90, 100);
+    let measured = accuracy.errors.expect("observed cells exist");
+
+    assert_eq!(measured.p50_m, p50, "p50 differs from independent oracle");
+    assert_eq!(measured.p90_m, p90, "p90 differs from independent oracle");
+    assert_eq!(measured.p50_m, PINNED_P50_M, "p50 pinned literal");
+    assert_eq!(measured.p90_m, PINNED_P90_M, "p90 pinned literal");
+    assert_eq!(sha256::hex(&dump_hash), PINNED_OBSERVED_DUMP_SHA256);
+}
+
 /// Determinism, proven not assumed: two from-scratch runs of the session
 /// are bit-identical in both the map-state hash and every accuracy
 /// number.
 #[test]
 fn golden_session_is_deterministic_across_two_runs() {
-    let (map_a, acc_a) = mini_session();
-    let (map_b, acc_b) = mini_session();
+    let (map_a, _, _, acc_a) = mini_session();
+    let (map_b, _, _, acc_b) = mini_session();
     assert_eq!(
         map_a.state_hash(),
         map_b.state_hash(),

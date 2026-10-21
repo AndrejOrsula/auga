@@ -3,6 +3,30 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
+/// Why [`SlabPool::new`] could not build a pool.
+///
+/// Both cases are reported instead of panicking or aborting: a
+/// capacity is configuration, so a capacity this process cannot hold is a
+/// configuration the caller must change, not a crash.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum SlabPoolError {
+    /// `capacity` does not fit the `u32` slot space a [`BlockHandle`]
+    /// addresses. Nothing was allocated.
+    #[error("slab pool capacity {capacity} exceeds the u32 handle space")]
+    CapacityExceedsHandleSpace {
+        /// The requested slot count.
+        capacity: usize,
+    },
+    /// Reserving storage for `capacity` slots failed: the byte size
+    /// overflows `isize` or the allocator refused it. Nothing is kept.
+    #[error("slab pool could not reserve storage for {capacity} slots")]
+    AllocationFailed {
+        /// The requested slot count.
+        capacity: usize,
+    },
+}
+
 /// Source of [`SlabPool`] identities. Every new pool takes the next value,
 /// so a handle never resolves in a pool that did not issue it or its
 /// ancestor (see the clone note on [`SlabPool`]). Persisted maps and the
@@ -60,7 +84,7 @@ impl BlockHandle {
 ///
 /// ```
 /// use auga_core::map::SlabPool;
-/// let mut pool: SlabPool<u32> = SlabPool::new(2).unwrap();
+/// let mut pool: SlabPool<u32> = SlabPool::new(2)?;
 /// let a = pool.acquire().unwrap();
 /// let b = pool.acquire().unwrap();
 /// assert_eq!(pool.acquire(), None, "exhaustion is a value, not a panic");
@@ -72,6 +96,7 @@ impl BlockHandle {
 /// assert_eq!(pool.get(c), Some(&0), "reset to default on release");
 /// assert_eq!(pool.get(a), None, "the released handle stays stale");
 /// # let _ = b;
+/// # Ok::<(), auga_core::map::SlabPoolError>(())
 /// ```
 #[derive(Debug, Clone)]
 pub struct SlabPool<T> {
@@ -84,17 +109,38 @@ pub struct SlabPool<T> {
 
 impl<T: Default> SlabPool<T> {
     /// A pool of exactly `capacity` slots, each initialised to
-    /// `T::default()`, allocated here and never again.
+    /// `T::default()`, allocated here and never again. A zero capacity is
+    /// valid: the pool is born exhausted.
     ///
-    /// Returns `None` when `capacity` does not fit the `u32` handle space.
-    #[must_use]
-    pub fn new(capacity: usize) -> Option<Self> {
-        u32::try_from(capacity).ok().map(|cap| Self {
-            slots: (0..capacity).map(|_| T::default()).collect(),
-            live: vec![false; capacity],
-            generations: vec![0; capacity],
-            // Reverse order so pops issue slot 0 first.
-            free: (0..cap).rev().collect(),
+    /// Every backing vector is reserved with `try_reserve_exact` before any
+    /// slot is initialised, so a capacity the allocator cannot serve is a
+    /// returned error, never an abort, and no partial pool is kept.
+    ///
+    /// # Errors
+    pub fn new(capacity: usize) -> Result<Self, SlabPoolError> {
+        let cap = u32::try_from(capacity)
+            .map_err(|_| SlabPoolError::CapacityExceedsHandleSpace { capacity })?;
+        let failed = |_| SlabPoolError::AllocationFailed { capacity };
+        let mut slots: Vec<T> = Vec::new();
+        slots.try_reserve_exact(capacity).map_err(failed)?;
+        let mut live: Vec<bool> = Vec::new();
+        live.try_reserve_exact(capacity).map_err(failed)?;
+        let mut generations: Vec<u64> = Vec::new();
+        generations.try_reserve_exact(capacity).map_err(failed)?;
+        let mut free: Vec<u32> = Vec::new();
+        free.try_reserve_exact(capacity).map_err(failed)?;
+        // Each vector now holds exactly `capacity` elements of spare room,
+        // so these fills never reallocate.
+        slots.resize_with(capacity, T::default);
+        live.resize(capacity, false);
+        generations.resize(capacity, 0);
+        // Reverse order so pops issue slot 0 first.
+        free.extend((0..cap).rev());
+        Ok(Self {
+            slots,
+            live,
+            generations,
+            free,
             identity: next_pool_identity(),
         })
     }
@@ -310,5 +356,50 @@ mod tests {
         assert!(pool.release(h));
         let h2 = pool.acquire().expect("slot was released");
         assert_eq!(pool.get(h2), Some(&0));
+    }
+
+    #[test]
+    fn zero_capacity_is_valid_and_born_exhausted() {
+        let mut pool: SlabPool<u32> = SlabPool::new(0).expect("zero capacity is valid");
+        assert_eq!(
+            (pool.capacity(), pool.in_use(), pool.available()),
+            (0, 0, 0)
+        );
+        assert_eq!(pool.acquire(), None);
+    }
+
+    /// The case the constructor used to report as `None`.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_capacity_beyond_the_handle_space_is_a_typed_error() {
+        // 2^32 is one past `u32::MAX`; `usize::MAX` is the far end.
+        for capacity in [1_usize << 32, usize::MAX] {
+            assert_eq!(
+                SlabPool::<u8>::new(capacity).err(),
+                Some(SlabPoolError::CapacityExceedsHandleSpace { capacity })
+            );
+        }
+    }
+
+    /// A 4 GiB slot type makes `u32::MAX` slots `2^64 - 2^32` bytes, beyond
+    /// `isize::MAX`, so the first reservation fails deterministically and
+    /// without calling the allocator — no reliance on overcommit. `u32::MAX`
+    /// also shows the handle-space check admits its own boundary.
+    #[cfg(target_pointer_width = "64")]
+    #[test]
+    fn a_reservation_that_cannot_be_served_is_a_typed_error() {
+        struct Huge {
+            _bytes: [u8; 1 << 32],
+        }
+        impl Default for Huge {
+            fn default() -> Self {
+                panic!("never materialised: the reservation must fail first")
+            }
+        }
+        let capacity = u32::MAX as usize;
+        assert_eq!(
+            SlabPool::<Huge>::new(capacity).err(),
+            Some(SlabPoolError::AllocationFailed { capacity })
+        );
     }
 }

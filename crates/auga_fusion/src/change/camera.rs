@@ -16,6 +16,30 @@ use auga_core::{Intrinsics, Pose, Sensor, SourceId, World};
 use super::ChangeError;
 use super::regions::ImageBox;
 
+/// Converts a lower bound to `f32`, rounding outwards when the cast rounded
+/// above the source value. Non-finite casts remain unchanged for `Aabb::new`
+/// to reject as before.
+fn lower_f32(value: f64) -> f32 {
+    let rounded = value as f32;
+    if !rounded.is_finite() || f64::from(rounded) <= value {
+        rounded
+    } else {
+        rounded.next_down()
+    }
+}
+
+/// Converts an upper bound to `f32`, rounding outwards when the cast rounded
+/// below the source value. Non-finite casts remain unchanged for `Aabb::new`
+/// to reject as before.
+fn upper_f32(value: f64) -> f32 {
+    let rounded = value as f32;
+    if !rounded.is_finite() || f64::from(rounded) >= value {
+        rounded
+    } else {
+        rounded.next_up()
+    }
+}
+
 /// The elevation slab the terrain is known to lie inside, in world metres.
 ///
 /// A conservative operator-supplied bound (e.g. the arena's floor and its
@@ -193,14 +217,14 @@ impl FixedCameraModel {
         // The z extent is the band itself: the corner hits only reproduce the
         // two planes, and stating the band is the honest bound.
         let min = [
-            *lo.first()? as f32,
-            *lo.get(1)? as f32,
-            self.band.min_z() as f32,
+            lower_f32(*lo.first()?),
+            lower_f32(*lo.get(1)?),
+            lower_f32(self.band.min_z()),
         ];
         let max = [
-            *hi.first()? as f32,
-            *hi.get(1)? as f32,
-            self.band.max_z() as f32,
+            upper_f32(*hi.first()?),
+            upper_f32(*hi.get(1)?),
+            upper_f32(self.band.max_z()),
         ];
         Aabb::new(min, max).ok()
     }
@@ -341,5 +365,24 @@ mod tests {
         assert!(GroundBand::new(1.0, 0.0).is_err());
         assert!(GroundBand::new(f64::NAN, 0.0).is_err());
         assert!(GroundBand::new(0.0, f64::INFINITY).is_err());
+    }
+
+    #[test]
+    fn lower_bound_cast_that_rounds_inward_is_stepped_outward() {
+        let exact = 0.3_f64;
+        let direct = exact as f32;
+        assert!(f64::from(direct) > exact);
+        let cam = nadir(GroundBand::new(exact, exact).expect("band"));
+        let aabb = cam
+            .lift(ImageBox {
+                min_u: 50,
+                min_v: 50,
+                max_u: 50,
+                max_v: 50,
+                pixels: 1,
+            })
+            .expect("lift");
+        assert!(f64::from(aabb.min()[2]) <= exact);
+        assert_eq!(aabb.min()[2].to_bits(), direct.to_bits() - 1);
     }
 }

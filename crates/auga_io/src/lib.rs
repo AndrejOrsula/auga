@@ -36,11 +36,12 @@ pub use mocap::transport::{
     TransportError,
 };
 pub use mocap::{
-    NatNetDecoder, body_id_for, world_point_from_motive, world_pose_from_rigid_body,
-    world_rotation_from_motive,
+    DecodedNatNetPoses, NatNetDecoder, body_id_for, world_point_from_motive,
+    world_pose_from_rigid_body, world_rotation_from_motive,
 };
 pub use session::{
-    SessionFormatError, SessionHash, SessionHeader, SessionRecorder, SessionReplayer, stream_hash,
+    SessionFinishError, SessionFormatError, SessionHash, SessionHeader, SessionRecorder,
+    SessionReplayer, stream_hash,
 };
 pub use synthetic::{
     PlannedMarkerSet, PlannedTracking, SyntheticNatNetSource, motive_orientation_from_world,

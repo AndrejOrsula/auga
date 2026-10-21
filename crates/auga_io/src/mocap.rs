@@ -77,11 +77,21 @@ pub fn world_pose_from_rigid_body(
 }
 
 /// The adapter's wire-id → [`BodyId`] mapping. The core's ids need not equal
-/// wire ids (id.rs); the adapter owns this. Here it is the identity on the
-/// non-negative NatNet streaming id.
+/// wire ids (id.rs); the adapter owns this. Negative NatNet streaming IDs do
+/// not identify usable bodies and return `None`.
 #[must_use]
-pub fn body_id_for(streaming_id: i32) -> BodyId {
-    BodyId::new(streaming_id.max(0) as u32)
+pub fn body_id_for(streaming_id: i32) -> Option<BodyId> {
+    u32::try_from(streaming_id).ok().map(BodyId::new)
+}
+
+/// A decoded pose observation and the number of negative streaming IDs
+/// dropped while decoding its frame.
+#[derive(Debug, Clone)]
+pub struct DecodedNatNetPoses {
+    /// The decoded frame's pose observation. Invalid negative IDs are absent.
+    pub observation: Observation,
+    /// Negative rigid-body IDs omitted from this frame.
+    pub dropped_body_ids: usize,
 }
 
 /// A sans-io NatNet → [`Observation`] decoder for one tracking source.
@@ -141,13 +151,31 @@ impl NatNetDecoder {
         frame: &FrameOfData,
         stamp: Timestamp,
     ) -> Result<Observation, SourceError> {
+        self.decode_parsed_frame_with_stats(frame, stamp)
+            .map(|decoded| decoded.observation)
+    }
+
+    /// Decodes a parsed frame and reports bodies omitted for negative IDs.
+    ///
+    /// Unlike malformed tracked-body data, a negative streaming ID is local
+    /// to that body: it is counted and dropped while the other bodies remain
+    /// available in the returned observation.
+    pub fn decode_parsed_frame_with_stats(
+        &self,
+        frame: &FrameOfData,
+        stamp: Timestamp,
+    ) -> Result<DecodedNatNetPoses, SourceError> {
         Self::validate_frame_number(frame)?;
         let mut poses = Vec::new();
+        let mut dropped_body_ids = 0;
         for rb in &frame.rigid_bodies {
+            let Some(body) = body_id_for(rb.id) else {
+                dropped_body_ids += 1;
+                continue;
+            };
             if !rb.tracking_valid() {
                 continue;
             }
-            let body = body_id_for(rb.id);
             let translation = world_point_from_motive(rb.position);
             if translation.iter().any(|value| !value.is_finite()) {
                 return Err(SourceError::Decode(
@@ -168,11 +196,14 @@ impl NatNetDecoder {
                 mean_marker_error: f64::from(rb.mean_marker_error),
             });
         }
-        Ok(Observation {
-            source: self.source,
-            seq: frame.frame_number as u64,
-            stamp,
-            payload: Payload::Poses(poses),
+        Ok(DecodedNatNetPoses {
+            observation: Observation {
+                source: self.source,
+                seq: frame.frame_number as u64,
+                stamp,
+                payload: Payload::Poses(poses),
+            },
+            dropped_body_ids,
         })
     }
 
@@ -211,13 +242,33 @@ impl NatNetDecoder {
     ///
     /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
     /// at this protocol version, its timestamp is non-finite or cannot be
-    /// represented in nanoseconds, its frame number is negative, or a body's
-    /// orientation is degenerate, or a tracked body's position or reported
-    /// residual is non-finite (or its residual is negative).
+    /// represented in nanoseconds, its frame number is negative, or a tracked
+    /// body with a non-negative streaming ID has a non-finite position, a
+    /// non-finite or negative reported residual, or a degenerate orientation.
+    /// A body whose streaming ID is negative is dropped before any of
+    /// those per-body checks, so its data never fails the frame; the drop is
+    /// counted by [`decode_frame_with_stats`](Self::decode_frame_with_stats).
     pub fn decode_frame(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
         let frame = self.parse_frame(datagram)?;
         let stamp = Self::stamp(&frame)?;
         self.decode_parsed_frame(&frame, stamp)
+    }
+
+    /// Decodes one datagram and reports negative streaming IDs omitted from
+    /// its pose observation.
+    ///
+    /// # Errors
+    ///
+    /// As [`decode_frame`](Self::decode_frame). A negative-ID body never
+    /// fails decoding: it is counted in
+    /// [`DecodedNatNetPoses::dropped_body_ids`] instead.
+    pub fn decode_frame_with_stats(
+        &self,
+        datagram: &[u8],
+    ) -> Result<DecodedNatNetPoses, SourceError> {
+        let frame = self.parse_frame(datagram)?;
+        let stamp = Self::stamp(&frame)?;
+        self.decode_parsed_frame_with_stats(&frame, stamp)
     }
 
     /// Decodes a FrameOfData datagram into a **markers** [`Observation`]
@@ -241,6 +292,97 @@ impl NatNetDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn parsed_frame(rigid_bodies: Vec<RigidBody>) -> FrameOfData {
+        FrameOfData {
+            frame_number: 1,
+            marker_sets: Vec::new(),
+            other_markers: Vec::new(),
+            rigid_bodies,
+            skeletons: natnet::RawSection {
+                count: 0,
+                payload: Vec::new(),
+            },
+            assets: natnet::RawSection {
+                count: 0,
+                payload: Vec::new(),
+            },
+            labeled_markers: Vec::new(),
+            force_plates: natnet::RawSection {
+                count: 0,
+                payload: Vec::new(),
+            },
+            devices: natnet::RawSection {
+                count: 0,
+                payload: Vec::new(),
+            },
+            timing: natnet::FrameTiming {
+                timecode: 0,
+                timecode_subframe: 0,
+                timestamp: 0.0,
+                camera_mid_exposure: 0,
+                camera_data_received: 0,
+                transmit: 0,
+                precision_timestamp_secs: 0,
+                precision_timestamp_fractional_secs: 0,
+            },
+            params: 0,
+        }
+    }
+
+    fn tracked(id: i32) -> RigidBody {
+        RigidBody {
+            id,
+            position: [1.0, 2.0, 3.0],
+            orientation: [0.0, 0.0, 0.0, 1.0],
+            mean_marker_error: 0.001,
+            params: 1,
+        }
+    }
+
+    #[test]
+    fn negative_streaming_ids_are_counted_and_dropped_without_merging() {
+        let decoder = NatNetDecoder::new(SourceId::new(1), Version::new(4, 1, 0, 0));
+        assert_eq!(body_id_for(-1), None);
+        assert_eq!(body_id_for(-2), None);
+        assert_eq!(body_id_for(0), Some(BodyId::new(0)));
+        assert_eq!(body_id_for(12), Some(BodyId::new(12)));
+
+        let mixed = decoder
+            .decode_parsed_frame_with_stats(
+                &parsed_frame(vec![tracked(-1), tracked(7), tracked(-2), tracked(9)]),
+                Timestamp::from_nanos(0),
+            )
+            .expect("valid bodies survive negative IDs");
+        assert_eq!(mixed.dropped_body_ids, 2);
+        let Payload::Poses(poses) = mixed.observation.payload else {
+            panic!("expected poses")
+        };
+        assert_eq!(
+            poses.iter().map(|pose| pose.body).collect::<Vec<_>>(),
+            [BodyId::new(7), BodyId::new(9)]
+        );
+
+        let all_negative = decoder
+            .decode_parsed_frame_with_stats(
+                &parsed_frame(vec![
+                    tracked(-1),
+                    tracked(-2),
+                    tracked(-3),
+                    RigidBody {
+                        params: 0,
+                        ..tracked(-4)
+                    },
+                ]),
+                Timestamp::from_nanos(0),
+            )
+            .expect("negative IDs are a per-body omission");
+        assert_eq!(all_negative.dropped_body_ids, 4);
+        let Payload::Poses(poses) = all_negative.observation.payload else {
+            panic!("expected poses")
+        };
+        assert!(poses.is_empty());
+    }
 
     #[test]
     fn non_finite_reported_residual_is_rejected_without_fabricating_one() {

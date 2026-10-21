@@ -76,11 +76,12 @@
 pub(crate) mod codec;
 
 use core::fmt;
+use std::io::{self, Write};
 
 use auga_core::config::ConfigHash;
 use auga_core::{Recorder, Replayer, SensorMount, SessionError, SessionEvent};
 
-use codec::{CALIBRATION_RECORD_LEN, Cursor, RecordKey};
+use codec::{CALIBRATION_RECORD_LEN, Cursor, DecodeBudget, RecordKey};
 
 /// The session-stream magic: `b"AUGASES\0"`.
 pub const MAGIC: [u8; 8] = *b"AUGASES\0";
@@ -208,27 +209,62 @@ impl SessionHeader {
     /// *any* order therefore produce the same bytes and the same hash — the
     /// same argument, and the same mechanism, as the event section's
     /// canonical order (see [`SessionRecorder`]).
-    #[must_use]
-    pub fn calibration_bytes(&self) -> Vec<u8> {
-        let mut encoded: Vec<(u32, u32, Vec<u8>)> = Vec::with_capacity(self.calibration.len());
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SessionFormatError::AllocationFailed`] if one of the
+    /// temporary encoding buffers cannot be reserved, or
+    /// [`SessionFormatError::CountOverflow`] if the record count or byte
+    /// length overflows the supported format or host size.
+    pub fn calibration_bytes(&self) -> Result<Vec<u8>, SessionFormatError> {
+        u32::try_from(self.calibration.len()).map_err(|_| SessionFormatError::CountOverflow {
+            what: "calibration record",
+        })?;
+        let output_len = self
+            .calibration
+            .len()
+            .checked_mul(CALIBRATION_RECORD_LEN)
+            .ok_or(SessionFormatError::CountOverflow {
+                what: "calibration bytes",
+            })?;
+        let mut encoded: Vec<(u32, u32, Vec<u8>)> = Vec::new();
+        encoded
+            .try_reserve_exact(self.calibration.len())
+            .map_err(|_| SessionFormatError::AllocationFailed {
+                what: "calibration records",
+            })?;
         for mount in &self.calibration {
-            let mut record = Vec::with_capacity(CALIBRATION_RECORD_LEN);
+            let mut record = Vec::new();
+            record
+                .try_reserve_exact(CALIBRATION_RECORD_LEN)
+                .map_err(|_| SessionFormatError::AllocationFailed {
+                    what: "calibration record encoding",
+                })?;
             codec::encode_mount(&mut record, mount);
             encoded.push((mount.sensor.get(), mount.body.get(), record));
         }
         encoded.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| a.2.cmp(&b.2)));
-        let mut out = Vec::with_capacity(encoded.len() * CALIBRATION_RECORD_LEN);
+        let mut out = Vec::new();
+        out.try_reserve_exact(output_len)
+            .map_err(|_| SessionFormatError::AllocationFailed {
+                what: "calibration bytes",
+            })?;
         for (_, _, record) in &encoded {
             out.extend_from_slice(record);
         }
-        out
+        Ok(out)
     }
 
     /// An empty calibration hashes the empty byte string; that is a real,
     /// distinguishable value, not a missing one.
-    #[must_use]
-    pub fn calibration_hash(&self) -> SessionHash {
-        SessionHash(*blake3::hash(&self.calibration_bytes()).as_bytes())
+    ///
+    /// # Errors
+    ///
+    /// Returns the error from [`calibration_bytes`](Self::calibration_bytes).
+    pub fn calibration_hash(&self) -> Result<SessionHash, SessionFormatError> {
+        Ok(SessionHash(
+            *blake3::hash(&self.calibration_bytes()?).as_bytes(),
+        ))
     }
 }
 
@@ -239,6 +275,42 @@ impl SessionHeader {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SessionFormatError {
+    /// A declared count, or the decoded size, exceeds what the reader admits
+    /// for this input (see the module's "Limits" section).
+    ///
+    /// `actual` and `limit` are in the unit `what` names. A "fixed cap"
+    /// below exists only on the crate-internal capped reader;
+    /// [`SessionReplayer::open`] applies none. Every `what` this variant can
+    /// carry:
+    ///
+    /// - `"event count"` — events. `actual` is the header's declared event
+    ///   count; `limit` is the most events the reader admits: the event
+    ///   section's length in bytes divided by the 26-byte minimum event
+    ///   record, or a lower fixed cap.
+    /// - `"encoded event bytes"` — bytes. `actual` is the event section's
+    ///   length; `limit` is a fixed cap on it, so
+    ///   [`SessionReplayer::open`] never returns this.
+    /// - `"config text"`, `"calibration records"`, `"decoded event bytes"`,
+    ///   `"image data"`, `"depth samples"`, `"validity mask"`,
+    ///   `"pose samples"`, `"marker samples"` — decoded heap bytes. `actual`
+    ///   is the cumulative decoded bytes requested so far, the refused
+    ///   request included; `limit` is the session's decoded-byte budget:
+    ///   eight times the input length, or a lower fixed cap.
+    #[error("session {what} budget exceeded: {actual} (limit {limit})")]
+    BudgetExceeded {
+        /// The bounded resource; one of the values listed on the variant.
+        what: &'static str,
+        /// The amount requested, in the unit of `what` (see the variant).
+        actual: usize,
+        /// The amount admitted, in the unit of `what` (see the variant).
+        limit: usize,
+    },
+    /// A bounded allocation failed.
+    #[error("unable to reserve memory for session {what}")]
+    AllocationFailed {
+        /// The allocation's purpose.
+        what: &'static str,
+    },
     /// The stream ended before the named part was complete. Nothing partial
     /// is returned.
     #[error("truncated session stream while reading {what}")]
@@ -372,6 +444,21 @@ pub enum SessionFormatError {
     },
 }
 
+/// Error from [`SessionRecorder::finish_to`], preserving format and writer
+/// failures as distinct cases.
+///
+/// `#[non_exhaustive]`, as [`SessionFormatError`].
+#[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
+pub enum SessionFinishError {
+    /// The recorder could not produce a valid container.
+    #[error(transparent)]
+    Format(#[from] SessionFormatError),
+    /// The destination failed; it may contain a partial session image.
+    #[error("writing session stream failed: {0}")]
+    Io(#[from] io::Error),
+}
+
 impl From<SessionFormatError> for SessionError {
     /// Maps a container failure onto the **frozen**
     /// [`SessionError`].
@@ -476,7 +563,9 @@ impl SessionRecorder {
     /// # Errors
     ///
     /// [`SessionFormatError::CountOverflow`] when the config text is longer,
-    /// or the calibration larger, than the format's `u32` counts admit.
+    /// or the calibration larger, than the format's `u32` counts admit;
+    /// [`SessionFormatError::AllocationFailed`] when the calibration encoding
+    /// or the header buffer cannot be reserved.
     pub fn new(header: SessionHeader) -> Result<Self, SessionFormatError> {
         Self::with_limits(header, DEFAULT_MAX_EVENTS, DEFAULT_MAX_BYTES)
     }
@@ -492,11 +581,21 @@ impl SessionRecorder {
         max_events: usize,
         max_bytes: usize,
     ) -> Result<Self, SessionFormatError> {
-        let calibration = header.calibration_bytes();
+        let calibration = header.calibration_bytes()?;
         let calibration_hash = SessionHash(*blake3::hash(&calibration).as_bytes());
         let config = header.config_toml.as_bytes();
 
-        let mut out = Vec::with_capacity(HEADER_LEN + config.len() + calibration.len());
+        let header_len = HEADER_LEN
+            .checked_add(config.len())
+            .and_then(|n| n.checked_add(calibration.len()))
+            .ok_or(SessionFormatError::CountOverflow {
+                what: "session header",
+            })?;
+        let mut out = Vec::new();
+        out.try_reserve_exact(header_len)
+            .map_err(|_| SessionFormatError::AllocationFailed {
+                what: "session header",
+            })?;
         out.extend_from_slice(&MAGIC);
         codec::put_u32(&mut out, FORMAT_VERSION);
         codec::put_u32(&mut out, 0); // reserved
@@ -548,13 +647,24 @@ impl SessionRecorder {
     ///
     /// # Errors
     ///
-    /// [`SessionFormatError::CountOverflow`] if the event count does not fit
-    /// the format's `u64` — unreachable on any real platform, checked rather
-    /// than assumed.
+    /// - [`SessionFormatError::AllocationFailed`] (`"event sort"`,
+    ///   `"session output"`) if the sorting index or the output image cannot
+    ///   be reserved;
+    /// - [`SessionFormatError::CountOverflow`] (`"event record"`) if the event
+    ///   count does not fit the format's `u64`, or (`"session bytes"`) if the
+    ///   image length overflows `usize` — both unreachable on any real
+    ///   platform, checked rather than assumed;
+    /// - [`SessionFormatError::Truncated`] (`"record prefix"`,
+    ///   `"session header"`) if a buffered record or the header buffer is
+    ///   shorter than its fixed prefix — unreachable for buffers this
+    ///   recorder built, checked rather than indexed.
     pub fn finish(mut self) -> Result<Vec<u8>, SessionFormatError> {
         // Canonical order: a total order on the recorded values, so the
         // result does not depend on the order `record` saw them in.
-        let mut keyed: Vec<(RecordKey, Vec<u8>)> = Vec::with_capacity(self.records.len());
+        let mut keyed: Vec<(RecordKey, Vec<u8>)> = Vec::new();
+        keyed
+            .try_reserve_exact(self.records.len())
+            .map_err(|_| SessionFormatError::AllocationFailed { what: "event sort" })?;
         for record in self.records.drain(..) {
             keyed.push((RecordKey::of(&record)?, record));
         }
@@ -564,14 +674,75 @@ impl SessionRecorder {
             what: "event record",
         })?;
         let mut out = self.header_bytes;
-        out[EVENT_COUNT_OFFSET..HEADER_LEN].copy_from_slice(&count.to_le_bytes());
-        out.reserve(self.record_bytes.saturating_add(CHECKSUM_LEN));
+        patch_event_count(&mut out, count)?;
+        let additional = self.record_bytes.checked_add(CHECKSUM_LEN).ok_or(
+            SessionFormatError::CountOverflow {
+                what: "session bytes",
+            },
+        )?;
+        out.try_reserve_exact(additional)
+            .map_err(|_| SessionFormatError::AllocationFailed {
+                what: "session output",
+            })?;
         for (_, record) in &keyed {
             out.extend_from_slice(record);
         }
         let checksum = *blake3::hash(&out).as_bytes();
         out.extend_from_slice(&checksum);
         Ok(out)
+    }
+
+    /// Finishes the session directly into `writer`, keeping only the
+    /// recorder's bounded event buffer and a bounded sorting index in memory.
+    /// Bytes match [`finish`](Self::finish). A writer failure can leave a
+    /// partial image in the destination.
+    ///
+    /// # Memory
+    ///
+    /// Extra peak memory beyond the recorder's own event buffer is the
+    /// sorting index, `len() × size_of::<(RecordKey, Vec<u8>)>()` bytes
+    /// (`len()` is [`len`](Self::len); `RecordKey` is the private four-field
+    /// ordering key), plus the sort's in-place stack, O(log `len()`). The
+    /// existing encoded event buffers are moved into the index; neither
+    /// payloads nor the complete session image are copied.
+    ///
+    /// # Errors
+    ///
+    /// - [`SessionFinishError::Format`] carrying
+    ///   [`SessionFormatError::AllocationFailed`] (`"event sort"`) if the
+    ///   sorting index cannot be reserved,
+    ///   [`SessionFormatError::CountOverflow`] (`"event record"`) if the event
+    ///   count does not fit the format's `u64`, or
+    ///   [`SessionFormatError::Truncated`] (`"record prefix"`,
+    ///   `"session header"`) if a buffered record or the header buffer is
+    ///   shorter than its fixed prefix — the last two unreachable, checked
+    ///   rather than assumed. No `"session output"` or `"session bytes"`
+    ///   error: this method builds no output image;
+    /// - [`SessionFinishError::Io`] for a destination failure, after which
+    ///   the destination may hold a partial image.
+    pub fn finish_to<W: Write>(mut self, mut writer: W) -> Result<(), SessionFinishError> {
+        let mut keyed: Vec<(RecordKey, Vec<u8>)> = Vec::new();
+        keyed
+            .try_reserve_exact(self.records.len())
+            .map_err(|_| SessionFormatError::AllocationFailed { what: "event sort" })?;
+        for record in self.records.drain(..) {
+            keyed.push((RecordKey::of(&record)?, record));
+        }
+        keyed.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        let count = u64::try_from(keyed.len()).map_err(|_| SessionFormatError::CountOverflow {
+            what: "event record",
+        })?;
+        patch_event_count(&mut self.header_bytes, count)?;
+
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(&self.header_bytes);
+        writer.write_all(&self.header_bytes)?;
+        for (_, record) in &keyed {
+            hasher.update(record);
+            writer.write_all(record)?;
+        }
+        writer.write_all(hasher.finalize().as_bytes())?;
+        Ok(())
     }
 }
 
@@ -584,6 +755,19 @@ impl Recorder for SessionRecorder {
     /// # Errors
     ///
     /// The underlying storage cause is carried in the error message.
+    ///
+    /// Returns an error when:
+    ///
+    /// - the recorder's event-count or event-byte bound is exhausted
+    ///   (`"session recorder full: …"`);
+    /// - the running event-byte count overflows `usize`
+    ///   (`"session recorder byte count overflow"`);
+    /// - the record list cannot grow
+    ///   (`"unable to reserve session event storage"`);
+    /// - the event cannot be encoded faithfully, or one of its encoding
+    ///   buffers cannot be reserved — the [`SessionFormatError`] message is
+    ///   carried through (`UnsupportedEvent`, `UnsupportedPayload`,
+    ///   `CountOverflow`, `AllocationFailed`).
     fn record(&mut self, event: &SessionEvent) -> Result<(), SessionError> {
         if self.records.len() >= self.max_events {
             return Err(SessionError::Storage(format!(
@@ -593,13 +777,18 @@ impl Recorder for SessionRecorder {
             )));
         }
         let record = codec::encode_event(event)?;
-        let total = self.record_bytes.saturating_add(record.len());
+        let total = self.record_bytes.checked_add(record.len()).ok_or_else(|| {
+            SessionError::Storage("session recorder byte count overflow".to_owned())
+        })?;
         if total > self.max_bytes {
             return Err(SessionError::Storage(format!(
                 "session recorder full: {total} event bytes (limit {})",
                 self.max_bytes
             )));
         }
+        self.records.try_reserve(1).map_err(|_| {
+            SessionError::Storage("unable to reserve session event storage".to_owned())
+        })?;
         self.record_bytes = total;
         self.records.push(record);
         Ok(())
@@ -628,18 +817,61 @@ pub struct SessionReplayer {
 }
 
 impl SessionReplayer {
+    /// The fixed caps [`open`](Self::open) applies on top of the
+    /// input-derived bounds: none, so that it opens every session a
+    /// [`SessionRecorder`] writes within any limits it was given.
+    const OPEN_CAPS: ReaderCaps = ReaderCaps::NONE;
+
     /// Parses and fully validates a container image.
+    ///
+    /// Applies **no fixed cap** on events, encoded bytes or decoded bytes:
+    /// every bound derives from `bytes` itself — the declared event count
+    /// and every in-payload count against the bytes that can hold them, and
+    /// every decoded heap allocation against a budget of eight decoded bytes
+    /// per input byte — so any session a [`SessionRecorder`] writes opens,
+    /// memory permitting, whatever limits the recorder was given. See the
+    /// module's "Limits" section for the derivation. The checksum of a
+    /// valid-magic stream is verified before any other header field is
+    /// trusted. Nothing partial is returned.
     ///
     /// # Errors
     ///
-    /// [`SessionFormatError`] for a stream shorter than its 8-byte magic
-    /// (`Truncated`), a stream with at least 8 bytes of foreign magic
-    /// (`BadMagic`), or a valid-magic stream that is truncated, has a bad
-    /// checksum, uses an unsupported version, is corrupt (calibration hash),
-    /// is out of canonical order, or carries a record this format version
-    /// does not define. The checksum of a valid-magic stream is verified
-    /// before any other header field is trusted. Nothing partial is returned.
+    /// [`SessionFormatError`]:
+    ///
+    /// - `Truncated` for a stream shorter than its 8-byte magic, or a
+    ///   valid-magic stream cut short anywhere; `BadMagic` for a stream of
+    ///   at least 8 bytes with foreign magic; `ChecksumMismatch` for a
+    ///   corrupt valid-magic stream;
+    /// - `UnsupportedVersion` and `ReservedNotZero` for a header this build
+    ///   cannot read; `CountOverflow` for a count, or its byte length, that
+    ///   does not fit this platform's `usize`;
+    /// - `BudgetExceeded` (`"event count"`, or a decoded-heap `what`; never
+    ///   `"encoded event bytes"`) for a declared count or decoded total the
+    ///   input cannot hold; `AllocationFailed` when a fallible reservation
+    ///   fails;
+    /// - `ConfigNotUtf8` and `CalibrationHashMismatch` for a corrupt config
+    ///   or calibration section;
+    /// - `NonCanonicalCalibrationOrder`, `NonCanonicalOrder` and
+    ///   `NonCanonicalRecord` for records out of canonical order or encoded
+    ///   differently from what this writer produces;
+    /// - `UnknownRecordKind`, `UnknownPayloadKind`, `UnknownPixelFormat` and
+    ///   `UnknownFlag` for a tag this format version does not define;
+    /// - `DegenerateRotation`, `InvalidProbability`, `InvalidCovariance` and
+    ///   `InvalidBuffer` for a record whose values fail their invariant;
+    /// - `TrailingBytes` for bytes left after a record, a payload or the
+    ///   event section.
     pub fn open(bytes: &[u8]) -> Result<Self, SessionFormatError> {
+        Self::open_with_limits(bytes, Self::OPEN_CAPS)
+    }
+
+    /// [`open`](Self::open) with fixed `caps` applied **in addition to** the
+    /// input-derived bounds, so a test can reach each refusal at a small
+    /// size.
+    ///
+    /// # Errors
+    ///
+    /// As [`open`](Self::open), plus `BudgetExceeded` against any cap.
+    fn open_with_limits(bytes: &[u8], caps: ReaderCaps) -> Result<Self, SessionFormatError> {
         if bytes.len() < MAGIC.len() {
             return Err(SessionFormatError::Truncated {
                 what: "session magic",
@@ -681,10 +913,20 @@ impl SessionReplayer {
                 what: "event record",
             }
         })?;
-
-        let config_toml = core::str::from_utf8(cur.take("config text", config_len)?)
-            .map_err(|_| SessionFormatError::ConfigNotUtf8)?
-            .to_owned();
+        // Every decoded heap allocation is charged here first; see the
+        // module's "Limits" section for why eight bytes per input byte admits
+        // every valid session (the worst element ratio is about 3.4).
+        let mut decoded_budget = DecodeBudget::new(caps.decoded_limit(bytes.len()));
+        decoded_budget.consume(config_len, "config text")?;
+        let config_text = core::str::from_utf8(cur.take("config text", config_len)?)
+            .map_err(|_| SessionFormatError::ConfigNotUtf8)?;
+        let mut config_toml = String::new();
+        config_toml
+            .try_reserve_exact(config_text.len())
+            .map_err(|_| SessionFormatError::AllocationFailed {
+                what: "config text",
+            })?;
+        config_toml.push_str(config_text);
 
         let calibration_section = cur.take(
             "calibration record",
@@ -702,8 +944,24 @@ impl SessionReplayer {
             });
         }
         let mut calibration_cursor = Cursor::new(calibration_section);
-        let mut calibration = Vec::with_capacity(calibration_count.min(1 << 12));
-        let mut canonical = Vec::with_capacity(CALIBRATION_RECORD_LEN);
+        let calibration_bytes = calibration_count
+            .checked_mul(core::mem::size_of::<SensorMount>())
+            .ok_or(SessionFormatError::CountOverflow {
+                what: "decoded calibration bytes",
+            })?;
+        decoded_budget.consume(calibration_bytes, "calibration records")?;
+        let mut calibration = Vec::new();
+        calibration
+            .try_reserve_exact(calibration_count)
+            .map_err(|_| SessionFormatError::AllocationFailed {
+                what: "calibration records",
+            })?;
+        let mut canonical = Vec::new();
+        canonical
+            .try_reserve_exact(CALIBRATION_RECORD_LEN)
+            .map_err(|_| SessionFormatError::AllocationFailed {
+                what: "calibration encoding",
+            })?;
         let mut previous_calibration: Option<((u32, u32), &[u8])> = None;
         for index in 0..calibration_count {
             let start = calibration_cursor.position();
@@ -731,7 +989,36 @@ impl SessionReplayer {
             calibration.push(mount);
         }
 
-        let mut events = Vec::with_capacity(event_count.min(1 << 16));
+        let event_bytes = cur.remaining();
+        if event_bytes > caps.max_encoded_event_bytes {
+            return Err(SessionFormatError::BudgetExceeded {
+                what: "encoded event bytes",
+                actual: event_bytes,
+                limit: caps.max_encoded_event_bytes,
+            });
+        }
+        // Checked before the event list is reserved: a huge declared count
+        // over a short event section is refused without allocating for it.
+        let event_limit = caps.event_count_limit(event_bytes);
+        if event_count > event_limit {
+            return Err(SessionFormatError::BudgetExceeded {
+                what: "event count",
+                actual: event_count,
+                limit: event_limit,
+            });
+        }
+        let event_struct_bytes = event_count
+            .checked_mul(core::mem::size_of::<SessionEvent>())
+            .ok_or(SessionFormatError::CountOverflow {
+                what: "decoded event bytes",
+            })?;
+        decoded_budget.consume(event_struct_bytes, "decoded event bytes")?;
+        let mut events = Vec::new();
+        events.try_reserve_exact(event_count).map_err(|_| {
+            SessionFormatError::AllocationFailed {
+                what: "decoded events",
+            }
+        })?;
         let mut previous: Option<(RecordKey, &[u8])> = None;
         let (mut reencoded, mut scratch) = (Vec::new(), Vec::new());
         for index in 0..event_count {
@@ -761,7 +1048,7 @@ impl SessionReplayer {
             {
                 return Err(SessionFormatError::NonCanonicalOrder { index });
             }
-            let event = codec::decode_event(record)?;
+            let event = codec::decode_event(record, &mut decoded_budget)?;
             codec::encode_event_into(&mut reencoded, &mut scratch, &event)?;
             if reencoded != record {
                 return Err(SessionFormatError::NonCanonicalRecord {
@@ -896,6 +1183,62 @@ where
     Ok(SessionHash(*hasher.finalize().as_bytes()))
 }
 
+/// Decoded heap bytes the reader admits per input byte. A bound with more
+/// than twice the headroom of the worst decoded/encoded element ratio (about
+/// 3.4, a `SessionEvent` per 26-byte minimum record); derived in the module's
+/// "Limits" section and checked by
+/// `decode_budget_factor_bounds_every_decoded_to_encoded_ratio`.
+const DECODED_BYTES_PER_INPUT_BYTE: usize = 8;
+
+/// Fixed caps a reader applies **in addition to** the input-derived bounds
+/// every open applies. [`SessionReplayer::open`] applies [`Self::NONE`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ReaderCaps {
+    /// Cap on the declared event count.
+    max_events: usize,
+    /// Cap on the event section's encoded length, in bytes.
+    max_encoded_event_bytes: usize,
+    /// Cap on the decoded heap total, in bytes.
+    max_decoded_bytes: usize,
+}
+
+impl ReaderCaps {
+    /// No fixed cap: only the input-derived bounds apply.
+    const NONE: Self = Self {
+        max_events: usize::MAX,
+        max_encoded_event_bytes: usize::MAX,
+        max_decoded_bytes: usize::MAX,
+    };
+
+    /// The most events an event section of `event_bytes` bytes is admitted
+    /// with: one per [`codec::MIN_RECORD_LEN`] bytes, or the event cap if
+    /// lower.
+    fn event_count_limit(self, event_bytes: usize) -> usize {
+        (event_bytes / codec::MIN_RECORD_LEN).min(self.max_events)
+    }
+
+    /// The decoded heap budget of an `input_len`-byte session:
+    /// [`DECODED_BYTES_PER_INPUT_BYTE`] per input byte, or the decoded cap if
+    /// lower.
+    fn decoded_limit(self, input_len: usize) -> usize {
+        input_len
+            .saturating_mul(DECODED_BYTES_PER_INPUT_BYTE)
+            .min(self.max_decoded_bytes)
+    }
+}
+
+/// Writes `count` into the event-count field of a header buffer.
+fn patch_event_count(header: &mut [u8], count: u64) -> Result<(), SessionFormatError> {
+    let field: &mut [u8; 8] = header
+        .get_mut(EVENT_COUNT_OFFSET..HEADER_LEN)
+        .and_then(|field| field.try_into().ok())
+        .ok_or(SessionFormatError::Truncated {
+            what: "session header",
+        })?;
+    *field = count.to_le_bytes();
+    Ok(())
+}
+
 fn read_digest(cur: &mut Cursor<'_>, what: &'static str) -> Result<[u8; 32], SessionFormatError> {
     cur.take(what, 32)?
         .try_into()
@@ -922,6 +1265,241 @@ mod tests {
                 Rotation::identity(),
             ),
             covariance: Covariance6::from_row_major([0.0; 36]).expect("valid covariance"),
+        }
+    }
+
+    fn one_image_container() -> Vec<u8> {
+        one_image_container_with_config(String::new())
+    }
+
+    fn one_image_container_with_config(config_toml: String) -> Vec<u8> {
+        let image = auga_core::ImageBuf::new(
+            1,
+            1,
+            auga_core::PixelFormat::Rgb8,
+            auga_core::Buf::from_vec(vec![1, 2, 3]),
+        )
+        .expect("valid image");
+        let event = SessionEvent::Observation(auga_core::Observation {
+            source: SourceId::new(1),
+            seq: 0,
+            stamp: auga_core::Timestamp::ORIGIN,
+            payload: auga_core::Payload::Image(image),
+        });
+        let mut recorder = SessionRecorder::new(SessionHeader::new(
+            ConfigHash::from_bytes([7; 32]),
+            config_toml,
+        ))
+        .expect("header");
+        recorder.record(&event).expect("record");
+        recorder.finish().expect("container")
+    }
+
+    fn image_event_bytes(container: &[u8]) -> usize {
+        container.len() - HEADER_LEN - CHECKSUM_LEN
+    }
+
+    /// A short header returns a typed error instead of panicking on a slice
+    /// index.
+    #[test]
+    fn patch_event_count_refuses_a_short_header_instead_of_panicking() {
+        let mut short = vec![0_u8; HEADER_LEN - 1];
+        assert_eq!(
+            patch_event_count(&mut short, 7),
+            Err(SessionFormatError::Truncated {
+                what: "session header"
+            })
+        );
+        let mut header = vec![0_u8; HEADER_LEN];
+        assert_eq!(patch_event_count(&mut header, 7), Ok(()));
+        // The count lands in the last 8 header bytes (offset 88), little-endian.
+        assert_eq!(header[88..96], [7, 0, 0, 0, 0, 0, 0, 0]);
+        assert!(header[..88].iter().all(|&byte| byte == 0));
+    }
+
+    fn caps(
+        max_events: usize,
+        max_encoded_event_bytes: usize,
+        max_decoded_bytes: usize,
+    ) -> ReaderCaps {
+        ReaderCaps {
+            max_events,
+            max_encoded_event_bytes,
+            max_decoded_bytes,
+        }
+    }
+
+    /// Rewrites the header's event count and reseals the checksum.
+    fn with_event_count(mut container: Vec<u8>, count: u64) -> Vec<u8> {
+        container[EVENT_COUNT_OFFSET..HEADER_LEN].copy_from_slice(&count.to_le_bytes());
+        let body_len = container.len() - CHECKSUM_LEN;
+        let checksum = *blake3::hash(&container[..body_len]).as_bytes();
+        container[body_len..].copy_from_slice(&checksum);
+        container
+    }
+
+    #[test]
+    fn reader_accepts_valid_session_at_all_decode_budget_boundaries() {
+        let container = one_image_container();
+        let encoded_limit = image_event_bytes(&container);
+        let decoded_limit = core::mem::size_of::<SessionEvent>() + 3;
+        let replay =
+            SessionReplayer::open_with_limits(&container, caps(1, encoded_limit, decoded_limit))
+                .expect("valid session exactly at each configured budget");
+        assert_eq!(replay.events().len(), 1);
+    }
+
+    #[test]
+    fn reader_reports_cumulative_decoded_total_when_payload_exceeds_budget() {
+        let container = one_image_container();
+        let encoded_limit = image_event_bytes(&container);
+        let decoded_limit = core::mem::size_of::<SessionEvent>() + 2;
+        let requested_total = core::mem::size_of::<SessionEvent>() + 3;
+        assert!(matches!(
+            SessionReplayer::open_with_limits(&container, caps(1, encoded_limit, decoded_limit)),
+            Err(SessionFormatError::BudgetExceeded {
+                what: "image data",
+                actual,
+                limit,
+            }) if actual == requested_total && limit == decoded_limit
+        ));
+    }
+
+    /// `open` accepts every session the recorder can write, including those
+    /// with `max_events` up to 10,000,000 and
+    /// `max_export_bytes` up to 1 GiB (`crates/auga/src/config.rs`), above
+    /// the recorder defaults. A session that large is too slow to build in a
+    /// debug test, so this proves the same at the bound level: `open` applies
+    /// no fixed cap, and its input-derived bounds alone admit such sessions.
+    #[test]
+    fn open_applies_no_fixed_cap() {
+        let open = SessionReplayer::OPEN_CAPS;
+        assert_eq!(open, caps(usize::MAX, usize::MAX, usize::MAX));
+
+        // 10,000,000 minimum records of 26 bytes (25-byte prefix + one
+        // payload byte) are all admitted: more than `DEFAULT_MAX_EVENTS`.
+        let events = 10_000_000_usize;
+        assert!(events > DEFAULT_MAX_EVENTS);
+        assert_eq!(open.event_count_limit(events * 26), events);
+        assert_eq!(open.event_count_limit(events * 26 - 1), events - 1);
+
+        // The decoded budget keeps growing at eight bytes per input byte past
+        // `DEFAULT_MAX_BYTES`; a 1 GiB + 1 input is not capped at 1 GiB.
+        let input = DEFAULT_MAX_BYTES + 1;
+        assert_eq!(open.decoded_limit(input), input.saturating_mul(8));
+        assert!(open.decoded_limit(input) > DEFAULT_MAX_BYTES);
+    }
+
+    /// Error values report `actual` and `limit` according to the
+    /// variant documents for each `what`. Expected numbers are counted by
+    /// hand: the one image event is a 25-byte prefix, a payload tag, width,
+    /// height, pixel format, data length and 3 data bytes = 25 + 1 + 4 + 4 +
+    /// 1 + 4 + 3 = 42 bytes, which holds 42 / 26 = 1 minimum record; the
+    /// config text `"[map]\n"` is 6 bytes.
+    #[test]
+    fn budget_exceeded_fields_match_their_documented_units() {
+        let container = one_image_container_with_config("[map]\n".to_owned());
+        assert_eq!(image_event_bytes(&container) - 6, 42);
+
+        // "event count", limited by a fixed cap below the input's count.
+        assert_eq!(
+            SessionReplayer::open_with_limits(&container, caps(0, usize::MAX, usize::MAX))
+                .map(|_| ()),
+            Err(SessionFormatError::BudgetExceeded {
+                what: "event count",
+                actual: 1,
+                limit: 0,
+            })
+        );
+        // "event count", limited by the bytes: two declared events, room
+        // for one minimum record.
+        assert_eq!(
+            SessionReplayer::open(&with_event_count(container.clone(), 2)).map(|_| ()),
+            Err(SessionFormatError::BudgetExceeded {
+                what: "event count",
+                actual: 2,
+                limit: 1,
+            })
+        );
+        // "encoded event bytes": the section length against its cap.
+        assert_eq!(
+            SessionReplayer::open_with_limits(&container, caps(usize::MAX, 41, usize::MAX))
+                .map(|_| ()),
+            Err(SessionFormatError::BudgetExceeded {
+                what: "encoded event bytes",
+                actual: 42,
+                limit: 41,
+            })
+        );
+        // A decoded-heap `what`: cumulative bytes (6 config bytes, no
+        // calibration, then the one-event list) against the decoded cap, so
+        // `actual` counts the config as well as the refused request.
+        let cumulative = 6 + core::mem::size_of::<SessionEvent>();
+        assert_eq!(
+            SessionReplayer::open_with_limits(
+                &container,
+                caps(usize::MAX, usize::MAX, cumulative - 1)
+            )
+            .map(|_| ()),
+            Err(SessionFormatError::BudgetExceeded {
+                what: "decoded event bytes",
+                actual: cumulative,
+                limit: cumulative - 1,
+            })
+        );
+    }
+
+    /// The decode budget factor bounds every
+    /// decoded/encoded element ratio the module's "Limits" section derives,
+    /// measured by `size_of` on a 64-bit target against the codec's encoded
+    /// lengths.
+    #[test]
+    fn decode_budget_factor_bounds_every_decoded_to_encoded_ratio() {
+        use core::mem::size_of;
+        let factor = DECODED_BYTES_PER_INPUT_BYTE;
+        let elements = [
+            (
+                "SessionEvent per minimum record",
+                size_of::<SessionEvent>(),
+                codec::MIN_RECORD_LEN,
+            ),
+            (
+                "RigidBodySample per pose sample",
+                size_of::<auga_core::RigidBodySample>(),
+                codec::POSE_SAMPLE_LEN,
+            ),
+            (
+                "MarkerSample per marker sample",
+                size_of::<auga_core::MarkerSample>(),
+                codec::MARKER_SAMPLE_LEN,
+            ),
+            (
+                "SensorMount per calibration record",
+                size_of::<SensorMount>(),
+                CALIBRATION_RECORD_LEN,
+            ),
+            (
+                "f32 per depth sample",
+                size_of::<f32>(),
+                codec::DEPTH_SAMPLE_LEN,
+            ),
+            ("image or config byte", size_of::<u8>(), 1),
+        ];
+        for (what, decoded, encoded) in elements {
+            assert!(
+                decoded <= factor * encoded,
+                "{what}: {decoded} decoded bytes per {encoded} encoded exceeds {factor}x"
+            );
+        }
+        // A validity mask of `m` flags decodes to `ceil(m / 64)` `u64` words
+        // and is encoded as a `u32` count plus `ceil(m / 8)` packed bytes.
+        for flags in 0..=4096_usize {
+            let decoded = flags.div_ceil(64) * size_of::<u64>();
+            let encoded = 4 + flags.div_ceil(8);
+            assert!(
+                decoded <= factor * encoded,
+                "validity mask of {flags}: {decoded} decoded bytes per {encoded} encoded"
+            );
         }
     }
 

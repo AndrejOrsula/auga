@@ -743,7 +743,7 @@ impl RosPublisher for ZenohRosPublisher {
             )));
         }
         let payload = cdr::encode(message)
-            .map_err(|e| PublishError::Failed(format!("CDR encode for {}: {e}", self.key)))?;
+            .map_err(|e| PublishError::Encode(format!("CDR encode for {}: {e}", self.key)))?;
         self.publish_encoded(payload)
     }
 }
@@ -939,7 +939,7 @@ mod tests {
         publisher.support = DIAGNOSTIC_ARRAY;
         assert!(matches!(
             publisher.try_publish(&invalid),
-            Err(PublishError::Failed(error)) if error.starts_with("CDR encode for test/health:")
+            Err(PublishError::Encode(error)) if error.starts_with("CDR encode for test/health:")
         ));
         assert_eq!(publisher.sequence_number, 1);
     }
