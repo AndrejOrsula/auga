@@ -36,8 +36,9 @@ fn main() -> ExitCode {
     }
 }
 
-/// Write `bytes` to `path` and its hex SHA-256 to `<path>.sha256` in
-/// `sha256sum -c`-compatible form, both through `write`.
+/// Write `bytes` to `path` and its hex SHA-256 to `<path>.sha256` in the
+/// form GNU `sha256sum` writes and `sha256sum -c` reads back
+/// ([`sidecar_line`]), both through `write`.
 fn write_with_sha(
     mut write: impl FnMut(&Path, &[u8]) -> Result<(), String>,
     path: &Path,
@@ -46,12 +47,35 @@ fn write_with_sha(
     write(path, bytes)?;
     let digest = hex(&sha256(bytes));
     let sidecar = sidecar_path(path);
+    write(&sidecar, sidecar_line(&digest, path).as_bytes())?;
+    Ok(digest)
+}
+
+/// The one-line `sha256sum` record for `digest` and `path`'s file name, as
+/// GNU coreutils `sha256sum` (checked against 9.4) writes it.
+///
+/// A name with no backslash, line feed or carriage return is written as
+/// `<digest>  <name>`. A name holding any of the three is written in GNU's
+/// escaped form: the line starts with `\`, and the name's backslashes, line
+/// feeds and carriage returns are written as `\\`, `\n` and `\r`, backslashes
+/// first so no escape is escaped again. A raw line feed would split the
+/// record in two, and `sha256sum -c` drops a raw carriage return that ends a
+/// line. `path` comes from a UTF-8 command-line argument, so the lossy
+/// conversion leaves the name unchanged.
+fn sidecar_line(digest: &str, path: &Path) -> String {
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    write(&sidecar, format!("{digest}  {file_name}\n").as_bytes())?;
-    Ok(digest)
+    if file_name.contains(['\\', '\n', '\r']) {
+        let escaped = file_name
+            .replace('\\', "\\\\")
+            .replace('\n', "\\n")
+            .replace('\r', "\\r");
+        format!("\\{digest}  {escaped}\n")
+    } else {
+        format!("{digest}  {file_name}\n")
+    }
 }
 
 fn sidecar_path(path: &Path) -> std::path::PathBuf {
@@ -157,5 +181,74 @@ fn run(cmd: Command) -> Result<(), String> {
             ));
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const DIGEST: &str = "0123456789abcdef";
+
+    #[test]
+    fn a_plain_sidecar_name_is_written_unchanged() {
+        assert_eq!(
+            sidecar_line(DIGEST, Path::new("dir/take.aucap")),
+            "0123456789abcdef  take.aucap\n"
+        );
+    }
+
+    #[test]
+    fn a_sidecar_name_with_a_newline_uses_the_escaped_form() {
+        // Spelled out as GNU coreutils writes it: a leading backslash, then
+        // `\n` for the newline.
+        assert_eq!(
+            sidecar_line(DIGEST, Path::new("dir/take\nraw.aucap")),
+            "\\0123456789abcdef  take\\nraw.aucap\n"
+        );
+    }
+
+    /// Off Unix a backslash separates path components, so no file name holds one.
+    #[cfg(unix)]
+    #[test]
+    fn a_sidecar_name_with_a_backslash_uses_the_escaped_form() {
+        // Spelled out as GNU coreutils writes it: a leading backslash, then
+        // `\\` for a backslash and `\n` for a newline.
+        assert_eq!(
+            sidecar_line(DIGEST, Path::new("take\\raw.aucap")),
+            "\\0123456789abcdef  take\\\\raw.aucap\n"
+        );
+        assert_eq!(
+            sidecar_line(DIGEST, Path::new("a\\n\nb")),
+            "\\0123456789abcdef  a\\\\n\\nb\n"
+        );
+    }
+
+    #[test]
+    fn a_sidecar_name_with_a_carriage_return_uses_the_escaped_form() {
+        // Spelled out as GNU coreutils 9.4 writes it: a leading backslash,
+        // then the two characters `\r` for the carriage return, then the
+        // line feed that ends the record.
+        assert_eq!(
+            sidecar_line(DIGEST, Path::new("dir/end\r")),
+            "\\0123456789abcdef  end\\r\n"
+        );
+        assert_eq!(
+            sidecar_line(DIGEST, Path::new("dir/mid\rcr")),
+            "\\0123456789abcdef  mid\\rcr\n"
+        );
+    }
+
+    /// Off Unix a backslash separates path components, so no file name holds one.
+    #[cfg(unix)]
+    #[test]
+    fn a_sidecar_name_with_every_escaped_character_matches_gnu() {
+        // The name `a\n` LF `b` CR `\r` (backslash-n and backslash-r are two
+        // characters each). GNU coreutils 9.4 wrote this record for it:
+        // `\<digest>  a\\n\nb\r\\r`, escaping backslashes before the rest.
+        assert_eq!(
+            sidecar_line(DIGEST, Path::new("a\\n\nb\r\\r")),
+            "\\0123456789abcdef  a\\\\n\\nb\\r\\\\r\n"
+        );
     }
 }

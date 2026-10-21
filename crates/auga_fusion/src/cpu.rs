@@ -536,23 +536,23 @@ pub struct IntegrateStats {
 }
 
 /// A failure to integrate an observation.
-///
-/// Manual `Display`/`Error` impls — `auga_fusion` deliberately adds no
-/// dependencies for this.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum IntegrateError {
     /// A constructor parameter failed validation.
+    #[error("invalid integrator parameter: {what}")]
     InvalidParams {
         /// What was wrong.
         what: &'static str,
     },
+    #[error("unsupported evidence: {what}")]
     UnsupportedEvidence {
         /// Why the evidence is rejected.
         what: &'static str,
     },
     /// The provider's raw id exceeds [`MAX_PROVIDER_BIT`] and cannot be
     /// recorded in the `u8` sources mask without aliasing.
+    #[error("provider id {provider} exceeds sources-bitmask bit {max}", max = MAX_PROVIDER_BIT)]
     ProviderUnrepresentable {
         /// The offending provider.
         provider: ProviderId,
@@ -560,64 +560,25 @@ pub enum IntegrateError {
     /// The evidence buffers disagree with each other or with the stated
     /// layout (e.g. depth length ≠ width·height, validity length
     /// mismatch).
+    #[error("malformed evidence: {what}")]
     MalformedEvidence {
         /// Which lengths disagree.
         what: &'static str,
     },
     /// A supplied normal is not finite and unit length within the geometry
     /// seam's f32 tolerance.
+    #[error("invalid normal at evidence index {index}: expected unit length")]
     InvalidNormal {
         /// Index of the invalid normal in the evidence buffer.
         index: usize,
     },
     /// A map-model error (pool exhaustion is the only one reachable —
     /// bounds rejections are counted, not errors).
-    Map(MapError),
-    Response(ResponseError),
-}
-
-impl core::fmt::Display for IntegrateError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::InvalidParams { what } => write!(f, "invalid integrator parameter: {what}"),
-            Self::UnsupportedEvidence { what } => write!(f, "unsupported evidence: {what}"),
-            Self::ProviderUnrepresentable { provider } => write!(
-                f,
-                "provider id {provider} exceeds sources-bitmask bit {MAX_PROVIDER_BIT}"
-            ),
-            Self::MalformedEvidence { what } => write!(f, "malformed evidence: {what}"),
-            Self::InvalidNormal { index } => {
-                write!(
-                    f,
-                    "invalid normal at evidence index {index}: expected unit length"
-                )
-            }
-            Self::Map(e) => write!(f, "map error: {e}"),
-            Self::Response(e) => write!(f, "response parameter error: {e}"),
-        }
-    }
-}
-
-impl core::error::Error for IntegrateError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Map(e) => Some(e),
-            Self::Response(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<MapError> for IntegrateError {
-    fn from(e: MapError) -> Self {
-        Self::Map(e)
-    }
-}
-
-impl From<ResponseError> for IntegrateError {
-    fn from(e: ResponseError) -> Self {
-        Self::Response(e)
-    }
+    #[error("map error: {0}")]
+    Map(#[from] MapError),
+    /// Response parameter validation failed during integration.
+    #[error("response parameter error: {0}")]
+    Response(#[from] ResponseError),
 }
 
 /// The tier-1 golden backend: hand-written, sequential, deterministic. One instance is owned by the map's single owner

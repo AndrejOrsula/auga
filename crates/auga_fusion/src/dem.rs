@@ -230,28 +230,16 @@ use auga_core::{
 use crate::cpu::M2_FIXED_ONE;
 
 /// A failure to construct the DEM view or its parameters.
-///
-/// Manual `Display`/`Error` impls — `auga_fusion` deliberately adds no
-/// dependencies for this.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DemError {
     /// A constructor parameter failed validation.
+    #[error("invalid DEM view parameter: {what}")]
     InvalidParams {
         /// What was wrong.
         what: &'static str,
     },
 }
-
-impl core::fmt::Display for DemError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::InvalidParams { what } => write!(f, "invalid DEM view parameter: {what}"),
-        }
-    }
-}
-
-impl core::error::Error for DemError {}
 
 /// The plumbed σ inputs of the five-term composition (module docs): the
 /// pose, calibration and age terms the extraction itself cannot measure.

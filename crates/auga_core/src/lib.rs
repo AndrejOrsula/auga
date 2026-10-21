@@ -111,7 +111,8 @@ pub use seam::ingest::{
     PixelFormat, Poll, SourceError, SourceHealth, StreamSource,
 };
 pub use seam::pose::{
-    PoseBuffer, PoseError, PoseSample, PoseSource, RigidBodySample, SensorMount, sensor_pose_at,
+    GapReason, IntervalAssessment, PoseBuffer, PoseError, PoseSample, PoseSource, RigidBodySample,
+    SensorMount, sensor_pose_at,
 };
 pub use seam::session::{ClockModel, Recorder, Replayer, SessionError, SessionEvent};
 pub use seam::sink::{Product, ProductKind, Rate, Sink, SinkError};

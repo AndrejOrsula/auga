@@ -12,6 +12,7 @@ gpu = ["dep:cubecl", "dep:wgpu"]
 [dependencies]
 auga_core = { path = "../auga_core", version = "0.1.0" }
 cubecl = { workspace = true, optional = true }
+thiserror = { workspace = true }
 wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]

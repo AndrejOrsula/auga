@@ -112,27 +112,14 @@ pub use photometric::AffineFit;
 pub use regions::ImageBox;
 
 /// Errors from constructing a change detector or its inputs.
-///
-/// Manual `Display`/`Error` impls — `auga_fusion` deliberately adds no
-/// dependency of its own beyond `auga_core` (matching
-/// [`DemError`](crate::dem::DemError)).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ChangeError {
     /// A construction parameter was out of range, non-finite or
     /// inconsistent. `what` names the offending parameter.
+    #[error("invalid change-detector parameters: {what}")]
     InvalidParams {
         /// Which parameter, and what was expected of it.
         what: &'static str,
     },
 }
-
-impl core::fmt::Display for ChangeError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::InvalidParams { what } => write!(f, "invalid change-detector parameters: {what}"),
-        }
-    }
-}
-
-impl core::error::Error for ChangeError {}

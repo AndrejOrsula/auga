@@ -325,4 +325,111 @@ mod tests {
         let backward = fit(&rr, &cr).expect("fit");
         assert_eq!(forward, backward);
     }
+
+    /// A clipped *current* sample voids the pair just as a clipped
+    /// reference sample does: no photometric relation holds at either end.
+    #[test]
+    fn a_clipped_current_sample_is_saturated() {
+        assert!(saturated(128, SAT_LOW));
+        assert!(saturated(128, SAT_HIGH));
+        assert!(!saturated(1, 254));
+        assert!(!saturated(254, 1));
+        assert_eq!(JointHistogram::build(&[100, 100], &[0, 255]).total(), 0);
+    }
+
+    /// Population σ of the reference over the usable pairs only. Of
+    /// r = [10, 20, 30, 40, 255] the clipped 255 is dropped; the remaining
+    /// four have mean 25 and squared deviations 225, 25, 25, 225, so
+    /// σ² = 500 / 4 = 125.
+    #[test]
+    fn reference_std_is_the_population_sigma_of_usable_pairs() {
+        let r = [10, 20, 30, 40, 255];
+        let c = [10, 20, 30, 40, 7];
+        let expected = 125.0_f64.sqrt();
+        let hist = JointHistogram::build(&r, &c);
+        assert_eq!(hist.total(), 4);
+        assert!(
+            (hist.reference_std() - expected).abs() < 1e-12,
+            "{} vs {expected}",
+            hist.reference_std()
+        );
+        let fit = fit(&r, &c).expect("fit");
+        assert!(
+            (fit.reference_std - expected).abs() < 1e-12,
+            "{} vs {expected}",
+            fit.reference_std
+        );
+    }
+
+    /// Two reference levels, 50 and 100, each with `per_level` pixels: ten
+    /// at `μ + 6`, `at_mean` at `μ`, and the rest at `μ − d`, where the
+    /// conditional means are μ(50) = 100 and μ(100) = 150 (so `d` balances
+    /// the +6 excess: 60 = (per_level − 10 − at_mean)·d).
+    ///
+    /// The ordinary least-squares line through two equally populated levels
+    /// passes through both conditional means, so the first fit is exactly
+    /// `cur = ref + 50`. Its residuals are +6 (the 20-pixel majority), 0 and
+    /// −d; their weighted median is +6 and the median absolute deviation
+    /// about it is 0, so the trimming band floors at ±1 and a re-fit keeps
+    /// only the `2·at_mean` residual-0 pixels — which again fit `ref + 50`
+    /// exactly. Whether that re-fit is accepted depends only on how many
+    /// pixels it keeps against `floor(0.2 · N)`.
+    fn trimmed_to_the_mean_pixels(at_mean: usize, below: usize, d: u8) -> (Vec<u8>, Vec<u8>) {
+        let mut r = Vec::new();
+        let mut c = Vec::new();
+        for (level, mean) in [(50_u8, 100_u8), (100, 150)] {
+            let column = std::iter::repeat_n(mean + 6, 10)
+                .chain(std::iter::repeat_n(mean, at_mean))
+                .chain(std::iter::repeat_n(mean - d, below));
+            for q in column {
+                r.push(level);
+                c.push(q);
+            }
+        }
+        (r, c)
+    }
+
+    /// N = 28 (10 + 2 + 2 per level, d = 30): the re-fit would keep 4 pixels,
+    /// fewer than floor(0.2 · 28) = 5, so it is rejected and the first fit
+    /// over all 28 pixels stands.
+    #[test]
+    fn a_refit_below_the_inlier_floor_is_rejected() {
+        let (r, c) = trimmed_to_the_mean_pixels(2, 2, 30);
+        assert_eq!(r.len(), 28);
+        assert_eq!(((28.0 * MIN_INLIER_FRACTION) as u64), 5);
+        let fit = fit(&r, &c).expect("fit");
+        assert_eq!((fit.gain, fit.offset, fit.inliers), (1.0, 50.0, 28));
+    }
+
+    /// N = 30 (10 + 3 + 2 per level, d = 30): the re-fit keeps 6 pixels,
+    /// exactly floor(0.2 · 30) = 6, which is not fewer than the floor, so it
+    /// is accepted.
+    #[test]
+    fn a_refit_exactly_at_the_inlier_floor_is_accepted() {
+        let (r, c) = trimmed_to_the_mean_pixels(3, 2, 30);
+        assert_eq!(r.len(), 30);
+        assert_eq!(((30.0 * MIN_INLIER_FRACTION) as u64), 6);
+        let fit = fit(&r, &c).expect("fit");
+        assert_eq!((fit.gain, fit.offset, fit.inliers), (1.0, 50.0, 6));
+    }
+
+    /// [`MIN_INLIER_FRACTION`] documents that a re-fit is "rejected if it
+    /// would keep fewer than this fraction of the usable pixels", but the
+    /// floor is truncated: with N = 34 (10 + 3 + 4 per level, d = 15) the
+    /// re-fit keeps 6 pixels = 17.6 % < 20 %, and floor(0.2 · 34) = 6 admits
+    /// it. Pinned to the documented behaviour and ignored until the
+    /// documentation or the code is corrected.
+    #[test]
+    #[ignore = "defect: MIN_INLIER_FRACTION doc says fewer than 20 % is rejected; floor(0.2 * N) admits 6 of 34 (17.6 %)"]
+    fn a_refit_below_the_documented_fraction_is_rejected() {
+        let (r, c) = trimmed_to_the_mean_pixels(3, 4, 15);
+        assert_eq!(r.len(), 34);
+        let fit = fit(&r, &c).expect("fit");
+        assert!(
+            (fit.inliers as f64) >= MIN_INLIER_FRACTION * (r.len() as f64),
+            "kept {} of {} pixels",
+            fit.inliers,
+            r.len()
+        );
+    }
 }

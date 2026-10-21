@@ -252,13 +252,11 @@ use auga_core::{DynamicsMask, ExclusionVolume};
 /// [`HullPolicyParams`] is built, [`MocapHull::plan`] is total — a pose the
 /// buffer will not answer becomes reported [`UncoveredWindow`], never an
 /// error and never a guess.
-///
-/// Manual `Display`/`Error` impls: `auga_fusion` deliberately adds no
-/// dependencies for this, matching [`crate::response`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DynamicsError {
     /// A policy parameter is out of contract.
+    #[error("invalid dynamics parameter `{what}`: {value}")]
     InvalidParams {
         /// Which parameter.
         what: &'static str,
@@ -266,18 +264,6 @@ pub enum DynamicsError {
         value: String,
     },
 }
-
-impl core::fmt::Display for DynamicsError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::InvalidParams { what, value } => {
-                write!(f, "invalid dynamics parameter `{what}`: {value}")
-            }
-        }
-    }
-}
-
-impl core::error::Error for DynamicsError {}
 
 /// `x` narrowed to `f32`, never rounding upward (`≤ x`).
 ///

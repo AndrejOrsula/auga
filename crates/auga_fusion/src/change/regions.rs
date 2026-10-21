@@ -24,26 +24,15 @@ pub struct ImageBox {
 }
 
 /// Failure to group a mask because its pixel indices do not fit in `u32`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 pub(super) enum RegionError {
     /// The image contains more pixels than the union-find index type supports.
+    #[error("mask has {pixels} pixels; maximum is {max}", max = u32::MAX)]
     TooManyPixels { pixels: u64 },
     /// A required image-sized scratch buffer could not be reserved.
+    #[error("mask scratch allocation failed")]
     AllocationFailed,
 }
-
-impl std::fmt::Display for RegionError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::TooManyPixels { pixels } => {
-                write!(f, "mask has {pixels} pixels; maximum is {}", u32::MAX)
-            }
-            Self::AllocationFailed => f.write_str("mask scratch allocation failed"),
-        }
-    }
-}
-
-impl std::error::Error for RegionError {}
 
 impl ImageBox {
     /// Area of the box in pixels (always ≥ [`Self::pixels`]).
@@ -286,6 +275,74 @@ mod tests {
         assert_eq!((got[1].min_u, got[1].pixels), (2, 2));
     }
 
+    /// Two arms that only meet at a later pixel keep the **smaller** root.
+    ///
+    /// On a 10 × 4 mask, a V: left arm (0,0) (1,1) (2,2), right arm (6,0)
+    /// (5,1) (4,2), joined diagonally by (3,3); plus a lone pixel (3,0)
+    /// touching neither. In raster order the arms are separate components
+    /// with roots 0 and 6 until pixel (3,3) links first to (2,2) — root 0 —
+    /// and then to (4,2) — root 6. Merging there must keep root 0, so the V
+    /// (first pixel index 0) is reported before the lone pixel (index 3).
+    /// Keeping the second root would key the V at 6 and report it second.
+    #[test]
+    fn arms_merging_at_a_later_pixel_keep_the_smaller_root() {
+        let on = [
+            (0, 0),
+            (1, 1),
+            (2, 2),
+            (6, 0),
+            (5, 1),
+            (4, 2),
+            (3, 3),
+            (3, 0),
+        ];
+        let got = components(&mask(10, 4, &on), 10, 4, 1).unwrap();
+        assert_eq!(got.len(), 2);
+        assert_eq!(
+            (
+                got[0].min_u,
+                got[0].min_v,
+                got[0].max_u,
+                got[0].max_v,
+                got[0].pixels
+            ),
+            (0, 0, 6, 3, 7),
+            "the V (first pixel index 0) must come first: {got:?}"
+        );
+        assert_eq!(
+            (
+                got[1].min_u,
+                got[1].min_v,
+                got[1].max_u,
+                got[1].max_v,
+                got[1].pixels
+            ),
+            (3, 0, 3, 0, 1)
+        );
+    }
+
+    /// The up-right neighbour of a right-edge pixel is outside the image;
+    /// it must not wrap to the first pixel of the pixel's own row. On a
+    /// 4 × 2 mask, (3,1) and (0,1) are three columns apart and stay two
+    /// components.
+    #[test]
+    fn a_right_edge_pixel_does_not_wrap_to_the_row_start() {
+        let got = components(&mask(4, 2, &[(0, 1), (3, 1)]), 4, 2, 1).unwrap();
+        assert_eq!(got.len(), 2, "{got:?}");
+        assert_eq!((got[0].min_u, got[0].pixels), (0, 1));
+        assert_eq!((got[1].min_u, got[1].pixels), (3, 1));
+    }
+
+    /// Exactly `u32::MAX` pixels still fit the `u32` index type:
+    /// 65,537 × 65,535 = 65,536² − 1 = 4,294,967,295. Only the pixel count
+    /// is under test, so an empty (wrong-length) mask is passed and the
+    /// answer is the ordinary "nothing" rather than `TooManyPixels`.
+    #[test]
+    fn exactly_u32_max_pixels_is_within_the_index_range() {
+        assert_eq!(65_537_u64 * 65_535, u64::from(u32::MAX));
+        assert_eq!(components(&[], 65_537, 65_535, 1), Ok(Vec::new()));
+    }
+
     #[test]
     fn speckle_below_min_pixels_is_dropped() {
         let got = components(&mask(9, 4, &[(0, 0), (1, 0), (7, 3)]), 9, 4, 2).unwrap();
@@ -315,5 +372,30 @@ mod tests {
             Forest::new(usize::MAX),
             Err(RegionError::AllocationFailed)
         ));
+    }
+
+    /// The derived error text retains the explicit maximum,
+    /// written out by hand (`u32::MAX` = 4,294,967,295), and neither
+    /// variant has a source.
+    #[test]
+    fn region_error_display_is_unchanged() {
+        use std::error::Error as _;
+
+        let table = [
+            (
+                RegionError::TooManyPixels {
+                    pixels: 4_294_967_296,
+                },
+                "mask has 4294967296 pixels; maximum is 4294967295",
+            ),
+            (
+                RegionError::AllocationFailed,
+                "mask scratch allocation failed",
+            ),
+        ];
+        for (error, display) in table {
+            assert_eq!(error.to_string(), display, "Display of {error:?}");
+            assert!(error.source().is_none(), "source() of {error:?}");
+        }
     }
 }

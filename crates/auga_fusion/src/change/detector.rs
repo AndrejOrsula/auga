@@ -961,6 +961,245 @@ mod tests {
         assert_eq!(a, b);
     }
 
+    /// Both fractions must lie in `(0, 1]`: zero, a negative value and NaN
+    /// are outside it however the other comparisons fall, while the closed
+    /// upper end and a tiny positive value are inside.
+    #[test]
+    fn each_fraction_bound_is_enforced_on_its_own() {
+        let with = |value: f64, saturated_field: bool| {
+            let mut config = ChangeConfig::spike_defaults();
+            if saturated_field {
+                config.max_saturated_fraction = value;
+            } else {
+                config.all_fraction = value;
+            }
+            config.validate()
+        };
+        for saturated_field in [false, true] {
+            for bad in [0.0, -0.25, f64::NAN, f64::INFINITY, f64::NEG_INFINITY, 1.5] {
+                assert!(
+                    matches!(
+                        with(bad, saturated_field),
+                        Err(ChangeError::InvalidParams { .. })
+                    ),
+                    "{bad} accepted (max_saturated_fraction: {saturated_field})"
+                );
+            }
+            for good in [1.0, 0.5, 1e-9] {
+                assert_eq!(
+                    with(good, saturated_field),
+                    Ok(()),
+                    "{good} rejected (max_saturated_fraction: {saturated_field})"
+                );
+            }
+        }
+    }
+
+    /// The reference-spread floor must be finite and non-negative; zero is
+    /// a legal floor (it disables the check) and is not the same as negative.
+    #[test]
+    fn the_reference_spread_floor_admits_zero_and_rejects_negative_or_non_finite() {
+        let with = |min_reference_std: f64| {
+            ChangeConfig {
+                min_reference_std,
+                ..ChangeConfig::spike_defaults()
+            }
+            .validate()
+        };
+        for bad in [
+            -1.0,
+            -f64::MIN_POSITIVE,
+            f64::NAN,
+            f64::INFINITY,
+            f64::NEG_INFINITY,
+        ] {
+            assert!(
+                matches!(with(bad), Err(ChangeError::InvalidParams { .. })),
+                "{bad} accepted"
+            );
+        }
+        for good in [0.0, 2.0] {
+            assert_eq!(with(good), Ok(()), "{good} rejected");
+        }
+    }
+
+    /// `max_saturated_fraction` is a strict bound: exactly a quarter of the
+    /// 32 × 24 = 768 pairs (192) clipped is still compared; one more (193)
+    /// is `Saturated`.
+    #[test]
+    fn exactly_the_saturation_budget_is_still_compared() {
+        let clipped = |extra: bool| {
+            let mut frame = textured();
+            for (i, slot) in frame.iter_mut().enumerate() {
+                if i % 4 == 0 || (extra && i == 1) {
+                    *slot = 255;
+                }
+            }
+            frame
+        };
+        assert_eq!(0.25 * f64::from(W * H), 192.0);
+
+        let mut d = detector();
+        d.update(&observation(7, 0, clipped(false), PixelFormat::Mono8));
+        let mask = d.update(&observation(7, 1, clipped(false), PixelFormat::Mono8));
+        assert_eq!(
+            mask,
+            ChangeMask::Regions(Vec::new()),
+            "{:?}",
+            d.last_report()
+        );
+        assert_eq!(d.last_report().saturated_pixels, 192);
+        assert_eq!(d.last_report().usable_pixels, 768 - 192);
+
+        let mut d = detector();
+        d.update(&observation(7, 0, clipped(true), PixelFormat::Mono8));
+        assert_eq!(
+            d.update(&observation(7, 1, clipped(true), PixelFormat::Mono8)),
+            ChangeMask::All
+        );
+        assert_eq!(d.last_report().degraded, Some(DegradeReason::Saturated));
+    }
+
+    /// A current frame that is one flat grey over a textured reference is
+    /// explained by `cur = 0·ref + 128` exactly: the least-squares numerator
+    /// `n·Σxy − Σx·Σy = n·128·Σx − Σx·128·n` is zero, so the gain is exactly
+    /// `0`, which is not a usable (strictly positive) gain.
+    #[test]
+    fn a_zero_gain_fit_is_not_a_photometric_fit() {
+        let reference = textured();
+        let flat = vec![128_u8; (W * H) as usize];
+        let fit = photometric::fit(&reference, &flat).expect("fit");
+        assert_eq!(
+            fit.gain.to_bits(),
+            0.0_f64.to_bits(),
+            "precondition: {fit:?}"
+        );
+
+        let mut d = detector();
+        d.update(&observation(7, 0, reference, PixelFormat::Mono8));
+        assert_eq!(
+            d.update(&observation(7, 1, flat, PixelFormat::Mono8)),
+            ChangeMask::All
+        );
+        assert_eq!(
+            d.last_report().degraded,
+            Some(DegradeReason::NoPhotometricFit)
+        );
+    }
+
+    /// `min_reference_std` is a strict floor. Columns alternating 100 / 104
+    /// have mean 102 and population σ exactly 2 (every deviation is ±2), equal to the
+    /// default floor: that reference is compared. A floor one ulp
+    /// above 2 rejects the same reference as too flat.
+    #[test]
+    fn a_reference_exactly_at_the_spread_floor_is_compared() {
+        let striped: Vec<u8> = (0..W * H)
+            .map(|i| if i % 2 == 0 { 100 } else { 104 })
+            .collect();
+
+        let mut d = detector();
+        d.update(&observation(7, 0, striped.clone(), PixelFormat::Mono8));
+        let mask = d.update(&observation(7, 1, striped.clone(), PixelFormat::Mono8));
+        assert_eq!(
+            mask,
+            ChangeMask::Regions(Vec::new()),
+            "{:?}",
+            d.last_report()
+        );
+        let fit = d.last_report().fit.expect("fit");
+        assert_eq!(fit.reference_std, 2.0);
+
+        let config = ChangeConfig {
+            min_reference_std: 2.0_f64.next_up(),
+            ..ChangeConfig::spike_defaults()
+        };
+        let mut d =
+            RefDiffChangeDetector::new(SourceId::new(7), camera(), config).expect("detector");
+        d.update(&observation(7, 0, striped.clone(), PixelFormat::Mono8));
+        assert_eq!(
+            d.update(&observation(7, 1, striped, PixelFormat::Mono8)),
+            ChangeMask::All
+        );
+        assert_eq!(
+            d.last_report().degraded,
+            Some(DegradeReason::ReferenceTooFlat)
+        );
+    }
+
+    /// `max_regions` is a strict bound: the single patch of
+    /// `a_bounded_patch_is_localised` is still reported when the budget is
+    /// exactly one region.
+    #[test]
+    fn exactly_max_regions_components_are_still_reported() {
+        let config = ChangeConfig {
+            max_regions: 1,
+            ..ChangeConfig::spike_defaults()
+        };
+        let mut d =
+            RefDiffChangeDetector::new(SourceId::new(7), camera(), config).expect("detector");
+        d.update(&observation(7, 0, textured(), PixelFormat::Mono8));
+        let mut changed = textured();
+        for v in 8..16_u32 {
+            for u in 10..20_u32 {
+                if let Some(slot) = changed.get_mut((v * W + u) as usize) {
+                    *slot = slot.saturating_add(25);
+                }
+            }
+        }
+        let mask = d.update(&observation(7, 1, changed, PixelFormat::Mono8));
+        let ChangeMask::Regions(regions) = mask else {
+            panic!("expected one region, got All: {:?}", d.last_report());
+        };
+        assert_eq!(regions.len(), 1);
+    }
+
+    /// Radius 1 is a 3 × 3 window. A single residual of 9 at the centre of
+    /// a 5 × 5 frame gives a box mean of exactly 1 to the nine pixels whose
+    /// window holds it (u, v ∈ 1..=3) and 0 to the sixteen border pixels.
+    #[test]
+    fn a_radius_one_window_spans_three_pixels() {
+        let mut residual = vec![0.0_f64; 25];
+        residual[2 * 5 + 2] = 9.0;
+        let grey = vec![128_u8; 25];
+        let flagged =
+            box_mean_over_threshold(&residual, 5, 5, 1, 0.5, &grey, &grey).expect("flags");
+        let expected: Vec<bool> = (0..25)
+            .map(|i| (1..=3).contains(&(i % 5)) && (1..=3).contains(&(i / 5)))
+            .collect();
+        assert_eq!(flagged, expected);
+    }
+
+    /// The bottom edge clamps to the last row rather than reading past it.
+    /// On a 3 × 3 frame whose bottom row has residual 1, a bottom-row pixel's
+    /// 3 × 3 window covers rows {1, 2, 2} — six residual-1 samples, mean 2/3 —
+    /// while a middle-row pixel's covers rows {0, 1, 2} — mean 1/3. With a
+    /// threshold of ½ exactly the bottom row is flagged.
+    #[test]
+    fn the_bottom_edge_clamps_to_the_last_row() {
+        let residual = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+        let grey = [128_u8; 9];
+        let flagged =
+            box_mean_over_threshold(&residual, 3, 3, 1, 0.5, &grey, &grey).expect("flags");
+        assert_eq!(
+            flagged,
+            [false, false, false, false, false, false, true, true, true]
+        );
+    }
+
+    /// The box mean must *exceed* the threshold: a uniform residual of 1
+    /// averages to exactly 1 over every 5 × 5 window, which a threshold of 1
+    /// does not flag and a threshold just below 1 flags everywhere.
+    #[test]
+    fn a_box_mean_equal_to_the_threshold_is_not_flagged() {
+        let residual = vec![1.0_f64; 25];
+        let grey = vec![128_u8; 25];
+        let at = box_mean_over_threshold(&residual, 5, 5, 2, 1.0, &grey, &grey).expect("flags");
+        assert_eq!(at, vec![false; 25]);
+        let below =
+            box_mean_over_threshold(&residual, 5, 5, 2, 0.999, &grey, &grey).expect("flags");
+        assert_eq!(below, vec![true; 25]);
+    }
+
     #[test]
     fn invalid_config_is_rejected() {
         let bad = ChangeConfig {

@@ -323,6 +323,13 @@ pub struct FrameContinuity {
     /// counted here rather than discarded silently, because it is evidence
     /// about the stream: repeated samples naming the same valid body in one
     /// frame collapse to one per-body frame tally and land here.
+    ///
+    /// The earlier sample may be in the same poses payload or in an earlier
+    /// poses payload of the same open frame: a body named once by each of
+    /// two poses payloads sharing a frame number counts one here and one
+    /// pose frame. A poses payload that arrives after a later frame has
+    /// opened is not folded into the body table, and only repeats within
+    /// that one payload count here.
     pub duplicate_bodies: u64,
 }
 
@@ -848,6 +855,13 @@ struct BodyAccum {
     malformed_residuals: u64,
     first_valid: Timestamp,
     last_valid: Timestamp,
+    /// The frame number of the latest folded poses payload that named this
+    /// body. A folded poses payload names a frame no earlier than the held
+    /// pose frame (`MocapHealthMonitor::pose_seq`), so a sample whose frame
+    /// number equals this one names a body the **same open frame** already
+    /// named — earlier in the same payload or in an earlier poses payload of
+    /// that frame — and is a duplicate, not a second pose frame.
+    named_seq: Option<u64>,
 }
 
 /// One mocap source's health monitor: a bounded, deterministic fold over its
@@ -1464,24 +1478,17 @@ impl MocapHealthMonitor {
             _ => obs.seq,
         });
         self.pose_frames = self.pose_frames.saturating_add(1);
+        // The bodies *this payload* names. The absence pass below charges a
+        // gap to every other known body, which keeps escape 1 of the module
+        // docs exactly as pinned: a body an earlier poses payload of this
+        // frame named and this one omits is still charged a gap here.
         let mut seen = BTreeSet::new();
 
-        // The bodies this frame delivered. `check_body_budget` has already
+        // The bodies this payload delivered. `check_body_budget` has already
         // proved they fit, so nothing here can fail part-way.
         for s in samples {
             let key = s.body.get();
-            // One frame is one observation of a body, so a single frame can
-            // name the same body twice — and counting that as two pose frames
-            // would inflate `pose_frames`, the
-            // denominator of `valid_fraction`, overstating tracking quality.
-            // The repeat is counted in `continuity.duplicate_bodies`
-            // and contributes its residual evidence like any other reading;
-            // only the per-frame tally is taken once.
-            let repeat = !seen.insert(key);
-            if repeat {
-                self.continuity.duplicate_bodies =
-                    self.continuity.duplicate_bodies.saturating_add(1);
-            }
+            seen.insert(key);
             let reading = Residual::from_reported(s.mean_marker_error);
             let accum = self.bodies.entry(key).or_insert(BodyAccum {
                 validity: TrackingValidity::Valid {
@@ -1498,8 +1505,22 @@ impl MocapHealthMonitor {
                 malformed_residuals: 0,
                 first_valid: s.stamp,
                 last_valid: s.stamp,
+                named_seq: None,
             });
-            if !repeat {
+            // One frame is one observation of a body, so a single frame can
+            // name the same body twice — in one poses payload, or in two
+            // poses payloads that share the open frame's number — and
+            // counting that as two pose frames would inflate `pose_frames`,
+            // the denominator of `valid_fraction`, overstating tracking quality.
+            // The repeat is counted in `continuity.duplicate_bodies`
+            // and contributes its residual evidence like any other reading;
+            // only the per-frame tally is taken once.
+            let repeat = accum.named_seq == Some(obs.seq);
+            accum.named_seq = Some(obs.seq);
+            if repeat {
+                self.continuity.duplicate_bodies =
+                    self.continuity.duplicate_bodies.saturating_add(1);
+            } else {
                 accum.pose_frames = accum.pose_frames.saturating_add(1);
                 accum.valid_frames = accum.valid_frames.saturating_add(1);
             }
@@ -1520,7 +1541,7 @@ impl MocapHealthMonitor {
             }
         }
 
-        // Every body known but *absent* from this frame is in a gap. The
+        // Every body known but *absent* from this payload is in a gap. The
         // decoder omits tracking-invalid bodies, so absence here is
         // exactly "no valid pose this frame" — a gap, never a stale repeat.
         for (key, accum) in &mut self.bodies {
@@ -2746,6 +2767,61 @@ mod tests {
         assert_eq!(rover.max_residual, Residual::Reported(9e-3));
         assert_eq!(rover.residual_spikes, 1);
         assert!(r.reasons.residual_spike || rover.residual_spikes > 0);
+    }
+
+    /// A body named once by each of two poses payloads sharing the open
+    /// frame's number is one pose frame and one duplicate body — the same
+    /// tally as two samples for it in one payload — whichever payload
+    /// arrives last.
+    #[test]
+    fn a_body_repeated_across_same_sequence_pose_payloads_is_one_duplicate_and_one_pose_frame() {
+        // The reference: both samples in one payload, the shape
+        // `a_body_named_twice_in_one_frame_is_one_pose_frame_not_two` pins.
+        let one_payload = |first: f64, second: f64| {
+            let mut m = tracking();
+            m.observe(&poses(
+                1,
+                0,
+                vec![sample(ROVER, 0, first), sample(ROVER, 0, second)],
+            ))
+            .expect("folds");
+            m.report()
+        };
+        for (first, second) in [(1e-3, 9e-3), (9e-3, 1e-3)] {
+            let mut m = tracking();
+            m.observe(&poses(1, 0, vec![sample(ROVER, 0, first)]))
+                .expect("folds");
+            m.observe(&poses(1, 0, vec![sample(ROVER, 0, second)]))
+                .expect("a second payload of the open frame folds");
+
+            let r = m.report();
+            assert_eq!(r.continuity.duplicate_bodies, 1, "{first} then {second}");
+            assert_eq!(r.continuity.frames, 1);
+            assert_eq!(r.continuity.repeated, 1, "two payloads, one frame");
+            let rover = r.body(BodyId::new(ROVER)).expect("seen");
+            assert_eq!(rover.pose_frames, 1, "one frame, not two");
+            assert_eq!(rover.valid_frames, 1);
+            assert_eq!(rover.gap_frames, 0);
+            // Both readings stay evidence: the 9 mm one is the worst and the
+            // one spike above the 5 mm threshold, in either order.
+            assert_eq!(rover.max_residual, Residual::Reported(9e-3));
+            assert_eq!(rover.residual_spikes, 1);
+            assert_eq!(
+                r.bodies,
+                one_payload(first, second).bodies,
+                "the same body row as two samples in one payload"
+            );
+
+            // Frame 2 omits it: two pose frames, one valid.
+            m.observe(&poses(2, 8_000_000, Vec::new())).expect("folds");
+            let r = m.report();
+            let rover = r.body(BodyId::new(ROVER)).expect("seen");
+            assert_eq!(rover.pose_frames, 2, "two frames, not three");
+            assert_eq!(rover.valid_frames, 1);
+            assert_eq!(rover.gap_frames, 1);
+            assert_eq!(rover.valid_fraction(), Some(0.5), "not 2/3");
+            assert_eq!(r.continuity.duplicate_bodies, 1);
+        }
     }
 
     #[test]

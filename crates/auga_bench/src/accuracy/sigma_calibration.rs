@@ -2,6 +2,10 @@
 //! Unobserved and out-of-domain cells have no σ or provider identity and stay coverage
 //! counts. Bins are half-open; the calibration ratio band is fixed and inclusive. A declared scale
 //! factor is recorded as metadata and never applied by this harness.
+//!
+//! Calibration groups cells into bins, so the ground-truth adapter scores each
+//! DEM cell once regardless of how many ground-truth points it holds
+//! ([`gt_calibration_cells`]); scoring points would weight cells by point density.
 
 use core::fmt;
 
@@ -10,6 +14,7 @@ use auga_core::{DemCell, DemColumn, ProviderId};
 use auga_fusion::dem::DemView;
 
 use super::AccuracyError;
+use super::harness::finite_mean;
 
 /// Inclusive lower calibration ratio bound.
 pub const SIGMA_RATIO_MIN: f64 = 0.7;
@@ -135,7 +140,10 @@ pub struct CoverageCounts {
     pub unobserved: usize,
     /// Measured cells outside the configured σ range.
     pub out_of_range: usize,
-    /// Points outside the DEM domain.
+    /// Cells outside the DEM domain. The ground-truth adapter
+    /// ([`evaluate_sigma_calibration_from_gt`]) also counts each in `unobserved`;
+    /// [`evaluate_sigma_calibration`] copies the caller's
+    /// [`CalibrationInput::out_of_domain`] without checking that relation.
     pub out_of_domain: usize,
 }
 
@@ -469,25 +477,60 @@ pub fn evaluate_sigma_calibration(
     })
 }
 
-/// Provenance bits are expanded to their complete ProviderId set; unobserved/out-of-domain
-/// points remain coverage only.
-pub fn evaluate_sigma_calibration_from_gt(
+/// One measured DEM cell scored once against every ground-truth point it contains.
+///
+/// The residual is the DEM height minus the **mean** of the cell's ground-truth heights.
+/// The cell's σ_gt is the **largest** σ_gt among those points, with no `√n` reduction:
+/// the penetration errors of contacts in one cell are correlated, so averaging them is not
+/// credited as independent samples. For reporting beside the result, σ_gt is
+/// available from [`gt_calibration_cells`] as [`sigma_gt_m`](Self::sigma_gt_m); it is not
+/// part of [`SigmaCalibration`]. The calibration ratio compares the residual with the DEM's
+/// predicted σ alone.
+#[derive(Debug, Clone, PartialEq)]
+pub struct GtCalibrationCell {
+    /// The DEM column that contains the points (`⌊x/v⌋, ⌊y/v⌋`).
+    pub column: DemColumn,
+    /// Number of ground-truth points in the cell; at least one.
+    pub points: usize,
+    /// Mean ground-truth height of those points, metres.
+    pub truth_m: f64,
+    /// Largest σ_gt among those points, metres.
+    pub sigma_gt_m: f64,
+    /// The one calibration sample the cell contributes: its provenance, freshness, the
+    /// DEM's predicted σ and `error_m` = DEM height − [`truth_m`](Self::truth_m).
+    pub sample: CalibrationSample,
+}
+
+/// Ground-truth points grouped into the DEM cells that contain them.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct GtCalibrationCells {
+    /// Measured cells, one per column, in ascending [`DemColumn`] order (`x`, then `y`):
+    /// the deterministic order every DEM product uses.
+    pub cells: Vec<GtCalibrationCell>,
+    /// Columns holding a point but no usable estimate, out-of-domain columns included;
+    /// each counted once.
+    pub unobserved: usize,
+    /// Columns holding a point that the view never extracted; each counted once.
+    pub out_of_domain: usize,
+}
+
+/// Provenance bits are expanded to
+/// their complete [`ProviderId`] set. Unobserved and out-of-domain columns remain coverage
+/// counts, one per column.
+pub fn gt_calibration_cells(
     file: &GroundTruthFile,
     view: &DemView,
     voxel_size: f32,
-    edges_m: &[f64],
-    min_samples_per_bin: usize,
-    sigma_model: impl AsRef<str>,
-    sigma_scale: f64,
-) -> Result<SigmaCalibration, CalibrationError> {
+) -> Result<GtCalibrationCells, CalibrationError> {
     let _gt_points = super::evaluate_gt_points(file, view, voxel_size)?;
     let voxel = f64::from(voxel_size);
     if !(voxel.is_finite() && voxel > 0.0) {
         return Err(CalibrationError::InvalidVoxelSize);
     }
-    let mut input = CalibrationInput::default();
-    input
-        .samples
+    // (column, point index, truth height, σ_gt), sorted by column and then by point index,
+    // so cells come out in column order and each cell's mean sums in file order.
+    let mut located: Vec<(DemColumn, usize, f64, f64)> = Vec::new();
+    located
         .try_reserve_exact(file.points.len())
         .map_err(|_| CalibrationError::AllocationFailed)?;
     for (index, point) in file.points.iter().enumerate() {
@@ -502,19 +545,45 @@ pub fn evaluate_sigma_calibration_from_gt(
         {
             return Err(CalibrationError::InvalidPoint { index });
         }
-        let Some(cell) = view.cell(DemColumn::new(gx as i64, gy as i64)) else {
-            input.unobserved += 1;
-            input.out_of_domain += 1;
+        located.push((
+            DemColumn::new(gx as i64, gy as i64),
+            index,
+            truth,
+            point.sigma_gt_m,
+        ));
+    }
+    located.sort_unstable_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+
+    // One buffer for every cell's heights; a cell never holds more than all points.
+    let mut truths: Vec<f64> = Vec::new();
+    truths
+        .try_reserve_exact(located.len())
+        .map_err(|_| CalibrationError::AllocationFailed)?;
+    let mut grouped = GtCalibrationCells::default();
+    for group in located.chunk_by(|a, b| a.0 == b.0) {
+        let Some(&(column, ..)) = group.first() else {
+            continue;
+        };
+        let Some(cell) = view.cell(column) else {
+            grouped.unobserved += 1;
+            grouped.out_of_domain += 1;
             continue;
         };
         let (variant, estimate) = match cell {
             DemCell::Observed { estimate, .. } => (CalibrationVariant::Observed, estimate),
             DemCell::Stale { estimate, .. } => (CalibrationVariant::Stale, estimate),
             DemCell::Unobserved { .. } => {
-                input.unobserved += 1;
+                grouped.unobserved += 1;
                 continue;
             }
         };
+        truths.clear();
+        truths.extend(group.iter().map(|&(_, _, truth, _)| truth));
+        let truth_m = finite_mean(&truths);
+        let sigma_gt_m = group
+            .iter()
+            .map(|&(.., sigma_gt)| sigma_gt)
+            .fold(0.0, f64::max);
         let mut providers = Vec::new();
         providers
             .try_reserve_exact(8)
@@ -524,13 +593,50 @@ pub fn evaluate_sigma_calibration_from_gt(
                 providers.push(ProviderId::new(bit));
             }
         }
-        input.samples.push(CalibrationSample {
-            providers,
-            variant,
-            sigma_m: f64::from(estimate.sigma.get()),
-            error_m: f64::from(estimate.height) - truth,
+        grouped
+            .cells
+            .try_reserve(1)
+            .map_err(|_| CalibrationError::AllocationFailed)?;
+        grouped.cells.push(GtCalibrationCell {
+            column,
+            points: group.len(),
+            truth_m,
+            sigma_gt_m,
+            sample: CalibrationSample {
+                providers,
+                variant,
+                sigma_m: f64::from(estimate.sigma.get()),
+                error_m: f64::from(estimate.height) - truth_m,
+            },
         });
     }
+    Ok(grouped)
+}
+
+/// Coverage counts cells, so
+/// the observed fraction is a fraction of cells.
+pub fn evaluate_sigma_calibration_from_gt(
+    file: &GroundTruthFile,
+    view: &DemView,
+    voxel_size: f32,
+    edges_m: &[f64],
+    min_samples_per_bin: usize,
+    sigma_model: impl AsRef<str>,
+    sigma_scale: f64,
+) -> Result<SigmaCalibration, CalibrationError> {
+    let grouped = gt_calibration_cells(file, view, voxel_size)?;
+    let mut input = CalibrationInput {
+        samples: Vec::new(),
+        unobserved: grouped.unobserved,
+        out_of_domain: grouped.out_of_domain,
+    };
+    input
+        .samples
+        .try_reserve_exact(grouped.cells.len())
+        .map_err(|_| CalibrationError::AllocationFailed)?;
+    input
+        .samples
+        .extend(grouped.cells.into_iter().map(|cell| cell.sample));
     evaluate_sigma_calibration(
         &input,
         edges_m,
@@ -773,6 +879,101 @@ mod tests {
             report.populations[0].key.providers,
             vec![ProviderId::new(0), ProviderId::new(1)]
         );
+    }
+
+    /// A 0.1 m-voxel view with one surface crossing in each of columns (0, 0) and (1, 0),
+    /// both from provider 0; every other column of block (0, 0, 0) is unobserved.
+    fn two_column_view() -> DemView {
+        use auga_core::map::{BlockId, Map, MapParams, SDF_FIXED_ONE, Voxel, VoxelIndex};
+        use auga_core::{Duration, Timestamp};
+        use auga_fusion::dem::{DemSigmaInputs, DemViewParams};
+        let mut map = Map::new(MapParams {
+            voxel_size: 0.1,
+            truncation_voxels: 1.0,
+            block_capacity: 2,
+            bounds: None,
+        })
+        .unwrap();
+        let id = BlockId::new(0, 0, 0);
+        let stamp = Timestamp::ORIGIN;
+        let block = map.allocate(id, stamp).unwrap();
+        for x in [0_u8, 1] {
+            for (z, sdf) in [(5_u8, SDF_FIXED_ONE), (4, -SDF_FIXED_ONE)] {
+                block.set_voxel(
+                    VoxelIndex::new(x, 0, z).unwrap(),
+                    Voxel {
+                        sdf,
+                        weight: 1,
+                        sources: 0b1,
+                        ..Voxel::default()
+                    },
+                );
+            }
+        }
+        map.record_observation(id, stamp);
+        let mut view = DemView::new(
+            DemViewParams {
+                stale_after: Duration::from_secs(1),
+                sigma: DemSigmaInputs::new(0.0, 0.0, 0.0).unwrap(),
+            },
+            stamp,
+        )
+        .unwrap();
+        view.rebuild(&map);
+        view
+    }
+
+    #[test]
+    fn a_cell_scores_once_with_its_mean_truth_and_largest_sigma_gt_in_column_order() {
+        let view = two_column_view();
+        let (a, b) = (DemColumn::new(0, 0), DemColumn::new(1, 0));
+        let height = |column| match view.cell(column) {
+            Some(DemCell::Observed { estimate, .. }) => f64::from(estimate.height),
+            other => panic!("fixture column {column:?} must be Observed, got {other:?}"),
+        };
+        let (ha, hb) = (height(a), height(b));
+        let template = GroundTruthFile::parse(GT_POINT).unwrap();
+        let point = |x: f64, z: f64, sigma_gt_m: f64| {
+            let mut point = template.points[0].clone();
+            point.position_m = [x, 0.05, z];
+            point.sigma_gt_m = sigma_gt_m;
+            point
+        };
+        let mut file = template.clone();
+        // Column (1, 0) comes first in the file: the output order must come from the
+        // column, not from the file.
+        file.points = vec![
+            point(0.15, hb + 0.5, 0.004),
+            point(0.02, ha - 0.25, 0.002),
+            point(0.17, hb + 0.5, 0.001),
+            point(0.05, ha, 0.005),
+            point(0.08, ha + 0.5, 0.003),
+        ];
+
+        let grouped = gt_calibration_cells(&file, &view, 0.1).unwrap();
+
+        assert_eq!((grouped.unobserved, grouped.out_of_domain), (0, 0));
+        let layout: Vec<_> = grouped.cells.iter().map(|c| (c.column, c.points)).collect();
+        assert_eq!(layout, vec![(a, 3), (b, 2)], "one entry per cell, x then y");
+        let [first, second] = grouped.cells.as_slice() else {
+            panic!("two measured cells expected, got {:?}", grouped.cells);
+        };
+        // Cell (0, 0): truths h−0.25, h, h+0.5 average to h + 0.25/3, so the residual is
+        // −0.25/3 = −1/12 m; its σ_gt is the largest of 2, 5 and 3 mm, not 5/√3 mm.
+        assert!(
+            (first.sample.error_m + 1.0 / 12.0).abs() < 1e-12,
+            "{}",
+            first.sample.error_m
+        );
+        assert!((first.truth_m - (ha + 0.25 / 3.0)).abs() < 1e-12);
+        assert_eq!(first.sigma_gt_m, 0.005);
+        // Cell (1, 0): two truths at h+0.5, residual exactly −0.5 m; σ_gt max(4, 1) mm.
+        assert_eq!(second.sample.error_m, -0.5);
+        assert_eq!(second.sigma_gt_m, 0.004);
+        for cell in [first, second] {
+            assert_eq!(cell.sample.providers, vec![ProviderId::new(0)]);
+            assert_eq!(cell.sample.variant, CalibrationVariant::Observed);
+        }
     }
 
     const GT_POINT: &str = r#"format_version = 1

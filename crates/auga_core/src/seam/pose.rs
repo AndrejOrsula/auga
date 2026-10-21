@@ -4,12 +4,14 @@
 //! **Pose is queried at an instant**: nothing here stores or
 //! exposes a "current pose". The only way to a pose is
 //! [`PoseBuffer::at(body, t)`](PoseBuffer::at) — a time-indexed query whose
-//! honest failure modes ([`PoseError::Gap`], [`PoseError::Extrapolation`])
-//! are part of the contract.
+//! honest failure modes ([`PoseError::Gap`], [`PoseError::Extrapolation`],
+//! [`PoseError::EvictedHistory`]) are part of the contract.
+//! [`PoseBuffer::assess_interval`] answers the interval question beside it:
+//! whether the declared motion envelope holds over `[from, until]`.
 
 use core::f64::consts::{PI, TAU};
-use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
+use core::num::NonZeroUsize;
+use std::collections::{BTreeMap, VecDeque};
 
 use nalgebra::{Matrix3, UnitQuaternion, Vector4};
 
@@ -48,6 +50,21 @@ const REMAINDER_SAFETY: f64 = 2.0;
 /// interpolate across — a larger separation is a tracking dropout it refuses
 /// to bridge ([`PoseError::Gap`]).
 const DEFAULT_MAX_EXTRAPOLATION: Duration = Duration::from_millis(20);
+
+/// The default retention window: a body keeps the samples no older
+/// than this before its own newest sample.
+const DEFAULT_RETENTION_WINDOW: Duration = Duration::from_secs(10);
+
+/// The default retention count: a body keeps at most this many
+/// samples. `1 + 65,535 = 65,536`, spelled as a saturating sum so the
+/// constant has no panic path. Provisional, like
+/// [`DEFAULT_RETENTION_WINDOW`].
+const DEFAULT_RETENTION_COUNT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(65_535);
+
+/// The smallest ring capacity reserved when a body's history has to grow.
+/// Growth doubles from here and stops at the count bound plus the one slot
+/// an insertion occupies before eviction (see `reserve_room`).
+const MIN_RING_CAPACITY: usize = 4;
 
 /// Default declared translational motion envelope, metres per second
 /// (see [`PoseBuffer::with_motion_envelope`]). 20 m/s = 72 km/h is far above
@@ -150,9 +167,76 @@ pub enum PoseError {
     /// The sample's declared body does not match its pose endpoint.
     #[error("pose sample body does not match its pose endpoint")]
     BodyMismatch,
+    /// Distinct from [`Gap`](Self::Gap), [`Extrapolation`](Self::Extrapolation)
+    /// and [`UnknownBody`](Self::UnknownBody): the history that would have
+    /// answered existed and was discarded, so the buffer neither extrapolates
+    /// backwards from the oldest retained sample nor reports a dropout it
+    /// cannot see. A body whose history was never evicted keeps the ordinary
+    /// answers before its first sample.
+    #[error("instant precedes the body's retained pose history (older samples were evicted)")]
+    EvictedHistory,
+    /// [`PoseBuffer::assess_interval`] was asked about an interval whose
+    /// start lies after its end.
+    #[error(
+        "interval start ({} ns) is after its end ({} ns)",
+        .from.as_nanos(),
+        .until.as_nanos()
+    )]
+    ReversedInterval {
+        /// The requested start of the interval.
+        from: Timestamp,
+        /// The requested end of the interval.
+        until: Timestamp,
+    },
+    /// The buffer could not reserve storage for one more sample of a body's
+    /// bounded history. The sample was not stored and the buffer is
+    /// unchanged.
+    #[error("could not reserve storage for the pose history")]
+    ReservationFailed,
     /// A core error (e.g. [`Error::NotImplemented`] from a stub).
     #[error(transparent)]
     Core(#[from] Error),
+}
+
+/// The answer of [`PoseBuffer::assess_interval`]: whether the declared motion
+/// envelope holds over an interval of a body's history.
+///
+/// **`Assessed` means sampled consistency, not proof of continuous motion.**
+/// Finitely many samples consistent with the declaration are never evidence
+/// that the body stayed inside it between them; they only fail to falsify
+/// it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum IntervalAssessment {
+    /// The queried interval lies within the retained samples' coverage, and
+    /// every sample interval meeting it, exact-sample endpoints included,
+    /// spans no more than `max_extrapolation` and passes the
+    /// declared-envelope checks.
+    Assessed,
+    /// The interval cannot be vouched for; the reason says why.
+    Gap(GapReason),
+}
+
+/// Why [`PoseBuffer::assess_interval`] answered
+/// [`IntervalAssessment::Gap`]. When several causes apply the most specific
+/// is reported: [`Falsified`](Self::Falsified), then
+/// [`Dropout`](Self::Dropout), then [`Unassessable`](Self::Unassessable).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum GapReason {
+    /// A sample interval meeting the query spans more than
+    /// `max_extrapolation`: a tracking dropout the buffer does not bridge.
+    Dropout,
+    /// A sample interval meeting the query, or a sample triple around one,
+    /// contradicts the declared [motion
+    /// envelope](PoseBuffer::with_motion_envelope): the declaration is false
+    /// for this stretch of history.
+    Falsified,
+    /// Part of the query lies outside the retained samples' coverage (before
+    /// the first or after the newest sample), no sample interval meets it at
+    /// all, or its assessment would need a sample evicted under the
+    /// retention bound — so nothing assesses it.
+    Unassessable,
 }
 
 /// The ingest side of the pose seam.
@@ -171,7 +255,9 @@ pub trait PoseSource: Send {
     /// # Errors
     ///
     /// Returns [`PoseError::BodyMismatch`] when the sample's declared body
-    /// differs from the body named by its pose endpoint.
+    /// differs from the body named by its pose endpoint, and
+    /// [`PoseError::ReservationFailed`] when [`PoseBuffer`] cannot reserve
+    /// storage for the sample.
     fn ingest(&mut self, sample: RigidBodySample) -> Result<(), PoseError>;
 }
 
@@ -192,12 +278,104 @@ impl Stored {
     }
 }
 
+/// One body's retained history: its samples, time-sorted and
+/// bounded, and whether any were evicted.
+#[derive(Debug)]
+struct History {
+    /// Time-sorted samples, oldest at the front. Never empty: a history is
+    /// created with its first sample, and eviction always keeps the newest.
+    samples: VecDeque<Stored>,
+    /// Whether a sample of this body was ever discarded under the retention
+    /// bound. Once set, a query before the oldest retained sample is
+    /// [`PoseError::EvictedHistory`].
+    evicted: bool,
+}
+
+impl History {
+    /// Applies the retention bound after an insertion: oldest first, drops
+    /// samples older than `window` before the newest sample, then any beyond
+    /// `count`. Deterministic, reads no clock, and never drops the newest
+    /// sample — so a window of zero or less keeps exactly that one. The
+    /// largest representable window, `i64::MAX` ns, is no time bound at all:
+    /// it is what a saturated span reads as, and two stamps can be further
+    /// apart than it.
+    fn evict(&mut self, window: Duration, count: NonZeroUsize) {
+        let Some(newest) = self.samples.back().map(|s| s.stamp.as_nanos()) else {
+            return;
+        };
+        // Ages on the exact `i128` difference: a saturating `Duration` would
+        // understate an age beyond `i64::MAX` ns.
+        let window = (window.as_nanos() != i64::MAX).then(|| i128::from(window.as_nanos()));
+        while self.samples.len() > 1 {
+            let Some(oldest) = self.samples.front() else {
+                break;
+            };
+            let too_many = self.samples.len() > count.get();
+            let age = i128::from(newest) - i128::from(oldest.stamp.as_nanos());
+            let too_old = window.is_some_and(|window| age > window);
+            if !too_many && !too_old {
+                break;
+            }
+            self.samples.pop_front();
+            self.evicted = true;
+        }
+    }
+}
+
+/// The capacity a full ring grows to: double, at least
+/// [`MIN_RING_CAPACITY`], and never more than `limit` (the count bound plus
+/// the slot an insertion occupies before eviction).
+fn grown_capacity(capacity: usize, limit: usize) -> usize {
+    capacity.saturating_mul(2).max(MIN_RING_CAPACITY).min(limit)
+}
+
+/// Makes room for one more sample without an infallible reallocation.
+///
+/// A ring with spare capacity is left alone. A full one grows by
+/// [`grown_capacity`] through a fallible reservation, so growth is
+/// amortised and stops at `limit`: once a body's history has reached its
+/// bound, inserting a sample and evicting the oldest reuses the same storage
+/// and never reallocates.
+///
+/// # Errors
+///
+/// [`PoseError::ReservationFailed`] if the allocator refuses.
+fn reserve_room(samples: &mut VecDeque<Stored>, limit: usize) -> Result<(), PoseError> {
+    let len = samples.len();
+    if len < samples.capacity() {
+        return Ok(());
+    }
+    let target = grown_capacity(samples.capacity(), limit).max(len.saturating_add(1));
+    reserve_exact(samples, target.saturating_sub(len))
+}
+
+/// `VecDeque::try_reserve_exact`, with its failure mapped to
+/// [`PoseError::ReservationFailed`].
+fn reserve_exact(samples: &mut VecDeque<Stored>, additional: usize) -> Result<(), PoseError> {
+    samples
+        .try_reserve_exact(additional)
+        .map_err(|_| PoseError::ReservationFailed)
+}
+
 /// Per-body time-indexed pose history answering interpolated queries at
 /// arbitrary instants.
 ///
-/// **Storage.** One time-sorted `Vec<Stored>` per body.
-/// A body appears only after its first ingested tracking-valid sample; an
-/// un-ingested body is [`PoseError::UnknownBody`], never a fabricated pose.
+/// **Storage.** One time-sorted, bounded ring of samples per body. A body appears only after its first ingested tracking-valid
+/// sample; an un-ingested body is [`PoseError::UnknownBody`], never a
+/// fabricated pose.
+///
+/// **Retention.** Each body's history is bounded by session time and
+/// by count: by default a body keeps the samples no older than 10 s before
+/// its own newest sample, and at most 65,536 of them
+/// ([`with_retention`](Self::with_retention) changes both). Eviction runs
+/// after each insertion, oldest sample first, and reads no clock. A query
+/// before the oldest retained sample of a body whose history was evicted is
+/// [`PoseError::EvictedHistory`] — refused, not extrapolated from what is
+/// left. A window of `i64::MAX` ns is no time bound. The ring grows through
+/// fallible reservations up to its count bound plus one (the slot an
+/// insertion occupies before eviction) and then reuses its storage; a
+/// refused reservation is
+/// [`PoseError::ReservationFailed`].
 ///
 /// **Bracketing & answer (see [`at`](Self::at)).** A query is served by the
 /// two samples bracketing `t`: translation by linear interpolation, rotation
@@ -303,13 +481,17 @@ impl Stored {
 /// optimistic the way estimating it would.
 ///
 /// This is *not* a cached "current pose": it only ever
-/// answers the `at(t)` query.
+/// answers the `at(t)` query and the
+/// [`assess_interval`](Self::assess_interval) question, from a history
+/// bounded as above.
 #[derive(Debug)]
 pub struct PoseBuffer {
-    by_body: BTreeMap<u32, Vec<Stored>>,
+    by_body: BTreeMap<u32, History>,
     bodies: Vec<BodyId>,
     max_extrapolation: Duration,
     envelope: Envelope,
+    retention_window: Duration,
+    retention_count: NonZeroUsize,
 }
 
 impl Default for PoseBuffer {
@@ -322,8 +504,8 @@ impl Default for PoseBuffer {
 }
 
 impl PoseBuffer {
-    /// Creates an empty buffer with the default `max_extrapolation`. An empty buffer honestly answers every query with
-    /// an error — there is nothing optimistic to default to.
+    /// An empty buffer honestly answers every
+    /// query with an error — there is nothing optimistic to default to.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -336,7 +518,50 @@ impl PoseBuffer {
                 max_acceleration: DEFAULT_MAX_ACCELERATION_M_S2,
                 max_angular_acceleration: DEFAULT_MAX_ANGULAR_ACCELERATION_RAD_S2,
             },
+            retention_window: DEFAULT_RETENTION_WINDOW,
+            retention_count: DEFAULT_RETENTION_COUNT,
         }
+    }
+
+    /// The same buffer with a caller-chosen retention bound: each
+    /// body keeps the samples no older than `window` before its own newest
+    /// sample, and at most `count` of them. Additive configuration — the
+    /// frozen [`new`](Self::new)/[`at`](Self::at) signatures are unchanged,
+    /// and no configuration key carries it.
+    ///
+    /// A use that must look further back
+    /// than that — fiducial alignment over a long window, a whole-session
+    /// replay — sizes the retention itself here.
+    ///
+    /// The window is inclusive: a sample exactly `window` older than the
+    /// newest is kept. A window of `Duration::from_nanos(i64::MAX)`, the
+    /// largest representable (and what a saturated span between two stamps
+    /// reads as), is no time bound at all — only `count` then evicts.
+    /// Eviction never drops a body's newest sample, so a window of zero or
+    /// less keeps exactly that one. Applying a tighter bound to a buffer that
+    /// already holds samples evicts at once, by the same rule.
+    #[must_use]
+    pub fn with_retention(mut self, window: Duration, count: NonZeroUsize) -> Self {
+        self.retention_window = window;
+        self.retention_count = count;
+        for history in self.by_body.values_mut() {
+            history.evict(window, count);
+        }
+        self
+    }
+
+    /// The configured retention window (see
+    /// [`with_retention`](Self::with_retention)).
+    #[must_use]
+    pub fn retention_window(&self) -> Duration {
+        self.retention_window
+    }
+
+    /// The configured per-body retention count (see
+    /// [`with_retention`](Self::with_retention)).
+    #[must_use]
+    pub fn retention_count(&self) -> NonZeroUsize {
+        self.retention_count
     }
 
     /// The same buffer with a caller-chosen `max_extrapolation`. Additive
@@ -432,6 +657,11 @@ impl PoseBuffer {
     /// time-sorted. A sample whose stamp coincides with an existing one
     /// replaces it (last write wins) rather than creating a zero-length
     /// interval.
+    ///
+    /// The retention bound is applied after the insertion, oldest
+    /// sample first: a late sample already older than the window, or the
+    /// oldest one once the count bound is full, is stored and evicted at
+    /// once, and the body's history then counts as evicted.
     fn store(&mut self, sample: RigidBodySample) -> Result<(), PoseError> {
         if sample.pose.from_instance() != Body::instance(sample.body) {
             return Err(PoseError::BodyMismatch);
@@ -445,19 +675,55 @@ impl PoseBuffer {
             rotation,
             mean_marker_error: sample.mean_marker_error,
         };
+        let (window, count) = (self.retention_window, self.retention_count);
+        // One slot beyond the count bound: an insertion lands before eviction
+        // trims the ring back to it.
+        let limit = count.get().saturating_add(1);
         let key = sample.body.get();
-        let series = match self.by_body.entry(key) {
-            Entry::Occupied(e) => e.into_mut(),
-            Entry::Vacant(v) => {
-                self.bodies.push(sample.body);
-                v.insert(Vec::new())
+        if let Some(history) = self.by_body.get_mut(&key) {
+            match history
+                .samples
+                .binary_search_by_key(&stored.stamp.as_nanos(), |s| s.stamp.as_nanos())
+            {
+                Ok(idx) => {
+                    if let Some(slot) = history.samples.get_mut(idx) {
+                        *slot = stored;
+                    }
+                }
+                Err(idx) => {
+                    // Reserve first, so the insertion itself cannot
+                    // reallocate (and so cannot abort).
+                    reserve_room(&mut history.samples, limit)?;
+                    history.samples.insert(idx, stored);
+                }
             }
-        };
-        match series.binary_search_by_key(&stored.stamp.as_nanos(), |s| s.stamp.as_nanos()) {
-            Ok(idx) => series[idx] = stored,
-            Err(idx) => series.insert(idx, stored),
+            history.evict(window, count);
+        } else {
+            // Every fallible step comes before the first mutation: a refused
+            // reservation leaves the buffer exactly as it was.
+            self.bodies
+                .try_reserve(1)
+                .map_err(|_| PoseError::ReservationFailed)?;
+            let mut samples = VecDeque::new();
+            reserve_room(&mut samples, limit)?;
+            samples.push_back(stored);
+            self.by_body.insert(
+                key,
+                History {
+                    samples,
+                    evicted: false,
+                },
+            );
+            self.bodies.push(sample.body);
         }
         Ok(())
+    }
+
+    /// The retained history of `body`.
+    fn history(&self, body: BodyId) -> Result<&History, PoseError> {
+        self.by_body
+            .get(&body.get())
+            .ok_or(PoseError::UnknownBody(body))
     }
 
     /// Interpolated pose of `body` at the instant `t` — the only way to a
@@ -466,55 +732,160 @@ impl PoseBuffer {
     /// Returns `Err(PoseError::Extrapolation)` beyond `max_extrapolation`
     /// rather than guessing, `Err(PoseError::Gap)` across a tracking dropout
     /// — or across a bracket whose observed displacement exceeds the
-    /// declared [motion envelope](Self::with_motion_envelope) — and
-    /// `Err(PoseError::UnknownBody)` for a body never ingested.
+    /// declared [motion envelope](Self::with_motion_envelope) —
+    /// `Err(PoseError::EvictedHistory)` before the oldest retained sample of
+    /// a body whose history was evicted ([`with_retention`](Self::with_retention)),
+    /// and `Err(PoseError::UnknownBody)` for a body never ingested.
     /// Interpolation uncertainty reaches
     /// [`PoseSample::sigma_t`]/[`sigma_r`](PoseSample::sigma_r) instead of
     /// vanishing, as an upper bound on the true miss (see [the type
     /// documentation](Self) for exactly what that bound assumes).
     ///
+    /// An exact sample instant is answered with the raw sample and checks no
+    /// interval; whether the declaration holds *around* it is
+    /// [`assess_interval`](Self::assess_interval)'s question.
+    ///
     /// # Errors
     ///
-    /// [`PoseError::UnknownBody`], [`PoseError::Extrapolation`],
-    /// [`PoseError::Gap`], or [`PoseError::Core`] if a σ somehow fails its
-    /// positivity invariant (it cannot in practice — the floors guarantee it).
+    /// [`PoseError::UnknownBody`], [`PoseError::EvictedHistory`],
+    /// [`PoseError::Extrapolation`], [`PoseError::Gap`], or
+    /// [`PoseError::Core`] if a σ somehow fails its positivity invariant (it
+    /// cannot in practice — the floors guarantee it).
     pub fn at(&self, body: BodyId, t: Timestamp) -> Result<PoseSample, PoseError> {
-        let series = self
-            .by_body
-            .get(&body.get())
-            .ok_or(PoseError::UnknownBody(body))?;
-        debug_assert!(!series.is_empty(), "a stored body always has >= 1 sample");
-
-        let t_ns = t.as_nanos();
-        match series.binary_search_by_key(&t_ns, |s| s.stamp.as_nanos()) {
+        let history = self.history(body)?;
+        let series = &history.samples;
+        let (Some(first), Some(last)) = (series.front(), series.back()) else {
+            return Err(unreachable_state("empty pose history (unreachable)"));
+        };
+        if history.evicted && t < first.stamp {
+            return Err(PoseError::EvictedHistory);
+        }
+        match series.binary_search_by_key(&t.as_nanos(), |s| s.stamp.as_nanos()) {
             // Exact sample instant: the raw pose, no interpolation term.
-            Ok(idx) => raw_sample(&series[idx], body),
-            Err(idx) => {
-                if idx == 0 {
-                    // Before the first sample.
-                    let d = series[0].stamp - t;
-                    if d > self.max_extrapolation {
-                        return Err(PoseError::Extrapolation);
-                    }
-                    self.extrapolate(series, body, t, Edge::Before)
-                } else if idx == series.len() {
-                    // After the last sample.
-                    let d = t - series[idx - 1].stamp;
-                    if d > self.max_extrapolation {
-                        return Err(PoseError::Extrapolation);
-                    }
-                    self.extrapolate(series, body, t, Edge::After)
-                } else {
-                    // Bracketed by series[idx-1] and series[idx].
-                    let gap = series[idx].stamp - series[idx - 1].stamp;
-                    if gap > self.max_extrapolation {
-                        // A dropout wider than the bound splits the buffer.
-                        return Err(PoseError::Gap);
-                    }
-                    self.interpolate(series, idx - 1, body, t)
+            Ok(idx) => match series.get(idx) {
+                Some(sample) => raw_sample(sample, body),
+                None => Err(unreachable_state("sample index (unreachable)")),
+            },
+            // Before the first sample.
+            Err(0) => {
+                if first.stamp - t > self.max_extrapolation {
+                    return Err(PoseError::Extrapolation);
                 }
+                self.extrapolate(series, body, t, Edge::Before)
+            }
+            // After the last sample.
+            Err(idx) if idx == series.len() => {
+                if t - last.stamp > self.max_extrapolation {
+                    return Err(PoseError::Extrapolation);
+                }
+                self.extrapolate(series, body, t, Edge::After)
+            }
+            // Bracketed by the samples at `idx - 1` and `idx`.
+            Err(idx) => {
+                let Some(i) = idx.checked_sub(1) else {
+                    return Err(unreachable_state("bracket index (unreachable)"));
+                };
+                let Some((s0, s1)) = pair(series, i) else {
+                    return Err(unreachable_state("bracket index (unreachable)"));
+                };
+                if s1.stamp - s0.stamp > self.max_extrapolation {
+                    // A dropout wider than the bound splits the buffer.
+                    return Err(PoseError::Gap);
+                }
+                self.interpolate(series, i, body, t)
             }
         }
+    }
+
+    /// Whether the declared [motion envelope](Self::with_motion_envelope)
+    /// holds for `body` over the closed interval `[from, until]`.
+    ///
+    /// Checks **every** sample interval that meets `[from, until]`,
+    /// exact-sample endpoints included: an endpoint that coincides with a
+    /// sample also checks the interval on each side of that sample that meets
+    /// the query. ([`at`](Self::at) answers an exact hit with the raw sample
+    /// and checks no interval at all; that is the bypass this query closes.)
+    /// Each such interval must be bracketed by retained samples no more than
+    /// `max_extrapolation` apart, and must pass the checks `at` applies
+    /// before interpolating inside it: chord and folded angle against the
+    /// declared rates, and the second divided differences of the sample
+    /// triples around it.
+    ///
+    /// [`IntervalAssessment::Assessed`] means exactly that and no more: the
+    /// samples are consistent with the declaration. Finitely many consistent
+    /// samples are never proof of continuous motion between them. Every other
+    /// outcome is an [`IntervalAssessment::Gap`] with its [`GapReason`] — a
+    /// dropout, a falsified interval, or coverage that cannot be assessed:
+    /// any part of `[from, until]` before the first or after the newest
+    /// retained sample (even where `at` would extrapolate), a query no sample
+    /// interval meets (a body with one sample), or, on a body whose history
+    /// was evicted, a query reaching the oldest retained interval, whose
+    /// checks would need the evicted sample before it.
+    ///
+    /// Reads only: [`at`](Self::at)'s answers do not depend on it.
+    ///
+    /// # Errors
+    ///
+    /// - [`PoseError::ReversedInterval`] if `from > until`;
+    /// - [`PoseError::UnknownBody`] for a body never ingested;
+    /// - [`PoseError::EvictedHistory`] if `from` precedes the oldest retained
+    ///   sample of a body whose history was evicted.
+    pub fn assess_interval(
+        &self,
+        body: BodyId,
+        from: Timestamp,
+        until: Timestamp,
+    ) -> Result<IntervalAssessment, PoseError> {
+        if from > until {
+            return Err(PoseError::ReversedInterval { from, until });
+        }
+        let history = self.history(body)?;
+        let series = &history.samples;
+        let (Some(first), Some(last)) = (series.front(), series.back()) else {
+            return Err(unreachable_state("empty pose history (unreachable)"));
+        };
+        if history.evicted && from < first.stamp {
+            return Err(PoseError::EvictedHistory);
+        }
+        // Interval `i` spans samples `i` and `i + 1`; it meets the closed
+        // query exactly when `stamp[i + 1] >= from` and `stamp[i] <= until`.
+        let start = series.partition_point(|s| s.stamp < from).saturating_sub(1);
+        let end = series
+            .partition_point(|s| s.stamp <= until)
+            .min(series.len().saturating_sub(1));
+        // On an evicted history the oldest retained interval's checks would
+        // need the evicted sample before it (its earlier triple, or the
+        // interval ending at `from`), so a query reaching it cannot be
+        // vouched for.
+        let mut unassessable =
+            from < first.stamp || until > last.stamp || (history.evicted && start == 0);
+        let mut dropout = false;
+        let mut falsified = false;
+        let mut met = false;
+        for i in start..end {
+            let Some((s0, s1)) = pair(series, i) else {
+                unassessable = true;
+                continue;
+            };
+            met = true;
+            if s1.stamp - s0.stamp > self.max_extrapolation {
+                // Not one continuous motion, so not evidence about the
+                // declaration either: a dropout, never a falsification.
+                dropout = true;
+            } else if !self.envelope_holds(series, i) {
+                falsified = true;
+                break;
+            }
+        }
+        Ok(if falsified {
+            IntervalAssessment::Gap(GapReason::Falsified)
+        } else if dropout {
+            IntervalAssessment::Gap(GapReason::Dropout)
+        } else if unassessable || !met {
+            IntervalAssessment::Gap(GapReason::Unassessable)
+        } else {
+            IntervalAssessment::Assessed
+        })
     }
 
     /// Constant-velocity / constant-angular-velocity continuation just past
@@ -528,20 +899,26 @@ impl PoseBuffer {
     /// [`PoseError::Extrapolation`] rather than guessed.
     fn extrapolate(
         &self,
-        series: &[Stored],
+        series: &VecDeque<Stored>,
         body: BodyId,
         t: Timestamp,
         edge: Edge,
     ) -> Result<PoseSample, PoseError> {
-        let n = series.len();
-        if n < 2 {
+        // The index of the anchor interval, at the end the query fell past.
+        let anchor = match edge {
+            Edge::After => series.len().checked_sub(2),
+            Edge::Before => (series.len() >= 2).then_some(0),
+        };
+        let Some(interval) = anchor else {
             return Err(PoseError::Extrapolation);
-        }
-        // The two anchor samples (`b` the nearer one) and the index of the
-        // anchor interval.
-        let (a, b, interval) = match edge {
-            Edge::After => (&series[n - 2], &series[n - 1], n - 2),
-            Edge::Before => (&series[1], &series[0], 0),
+        };
+        let Some((s0, s1)) = pair(series, interval) else {
+            return Err(PoseError::Extrapolation);
+        };
+        // The two anchor samples, `b` the nearer one.
+        let (a, b) = match edge {
+            Edge::After => (s0, s1),
+            Edge::Before => (s1, s0),
         };
         // Elapsed span across the anchor interval (always > 0) and the
         // extrapolation reach dt (> 0), both in seconds.
@@ -555,7 +932,7 @@ impl PoseBuffer {
         // meaning as on the interpolation path ([`PoseError::Gap`]):
         // continuing from a step no declared body could have taken would be a
         // guess, not a model.
-        let iv = Interval::of(series, interval);
+        let iv = Interval::between(s0, s1);
         if !self.envelope_holds(series, interval) {
             return Err(PoseError::Gap);
         }
@@ -565,9 +942,10 @@ impl PoseBuffer {
             b.translation[k] + vel * dt
         });
         // Constant-angular-velocity orientation: the a→b step, scaled to dt,
-        // continued past b.
+        // continued past b — on the geodesic even when the step is too small
+        // for nalgebra's SLERP to see (see `slerp`).
         let step = a.rotation.inverse() * b.rotation;
-        let scaled = UnitQuaternion::identity().try_slerp(&step, dt / h, 1e-9);
+        let scaled = slerp(&UnitQuaternion::identity(), &step, dt / h);
         let on_geodesic = scaled.is_some();
         let rotation = b.rotation * scaled.unwrap_or(step);
 
@@ -591,13 +969,14 @@ impl PoseBuffer {
     /// (lerp + SLERP) and folds a bound on the miss into σ.
     fn interpolate(
         &self,
-        series: &[Stored],
+        series: &VecDeque<Stored>,
         i: usize,
         body: BodyId,
         t: Timestamp,
     ) -> Result<PoseSample, PoseError> {
-        let s0 = &series[i];
-        let s1 = &series[i + 1];
+        let Some((s0, s1)) = pair(series, i) else {
+            return Err(unreachable_state("bracket index (unreachable)"));
+        };
         let h = s1.secs() - s0.secs();
         // `h > 0`: exact hits are handled before we ever bracket, and equal
         // stamps are de-duplicated on ingest.
@@ -608,7 +987,7 @@ impl PoseBuffer {
         // honest can be reported — refuse rather than answer
         // (see [`PoseBuffer`]).
         let env = self.envelope;
-        let iv = Interval::of(series, i);
+        let iv = Interval::between(s0, s1);
         if !self.envelope_holds(series, i) {
             return Err(PoseError::Gap);
         }
@@ -618,13 +997,13 @@ impl PoseBuffer {
         });
         // SLERP traces the great circle σ_r's derivation is anchored on: the
         // whole rotational bound compares the truth against *that* curve. If
-        // the shortest arc is not unique, `try_slerp` declines and the
-        // reported rotation is not that curve, so the derivation does not
-        // apply and the only honest σ_r left is `π`, the diameter of SO(3).
-        // (With nalgebra 0.35 this branch is unreachable — it flips the sign
-        // so the dot product is non-negative before interpolating — but the
+        // the shortest arc is not unique, `slerp` declines and the reported
+        // rotation is not that curve, so the derivation does not apply and
+        // the only honest σ_r left is `π`, the diameter of SO(3). (With
+        // nalgebra 0.35 this branch is unreachable — it flips the sign so the
+        // dot product is non-negative before interpolating — but the
         // guarantee should not rest on a dependency's internal branch.)
-        let slerped = s0.rotation.try_slerp(&s1.rotation, alpha, 1e-9);
+        let slerped = slerp(&s0.rotation, &s1.rotation, alpha);
         let on_geodesic = slerped.is_some();
         let rotation = slerped.unwrap_or(s1.rotation);
 
@@ -639,7 +1018,7 @@ impl PoseBuffer {
 
     /// Whether the samples around interval `i` are consistent with the
     /// declared envelope — the *falsification* test behind
-    /// [`PoseError::Gap`].
+    /// [`PoseError::Gap`] and [`GapReason::Falsified`].
     ///
     /// Every condition here is **necessary** for a trajectory obeying the
     /// declaration, so a violation proves the declaration wrong for this
@@ -661,16 +1040,20 @@ impl PoseBuffer {
     ///
     /// A triple whose halves straddle a dropout is *not* evidence about one
     /// continuous motion, so it is skipped rather than used to refuse.
-    fn envelope_holds(&self, series: &[Stored], i: usize) -> bool {
-        if !Interval::of(series, i).within_envelope(self.envelope) {
+    fn envelope_holds(&self, series: &VecDeque<Stored>, i: usize) -> bool {
+        let Some((s0, s1)) = pair(series, i) else {
+            // No such interval: nothing to vouch for, so refuse.
+            return false;
+        };
+        if !Interval::between(s0, s1).within_envelope(self.envelope) {
             return false;
         }
-        let starts = [
-            i.checked_sub(1),
-            if i + 2 < series.len() { Some(i) } else { None },
-        ];
-        for start in starts.into_iter().flatten() {
-            if !self.triple_holds(series, start) {
+        // The triples `(i − 1, i, i + 1)` and `(i, i + 1, i + 2)`, where the
+        // series has them.
+        for start in [i.checked_sub(1), Some(i)].into_iter().flatten() {
+            if let Some((a, b, c)) = triple(series, start)
+                && !self.triple_holds(a, b, c)
+            {
                 return false;
             }
         }
@@ -678,9 +1061,8 @@ impl PoseBuffer {
     }
 
     /// The second-derivative half of [`envelope_holds`](Self::envelope_holds)
-    /// for the triple `series[k ..= k + 2]`.
-    fn triple_holds(&self, series: &[Stored], k: usize) -> bool {
-        let (a, b, c) = (&series[k], &series[k + 1], &series[k + 2]);
+    /// for the consecutive samples `a`, `b`, `c`.
+    fn triple_holds(&self, a: &Stored, b: &Stored, c: &Stored) -> bool {
         let h1 = b.secs() - a.secs();
         let h2 = c.secs() - b.secs();
         if h1 <= 0.0 || h2 <= 0.0 {
@@ -788,6 +1170,53 @@ impl PoseSource for PoseBuffer {
     }
 }
 
+/// The two samples bounding interval `i` (samples `i` and `i + 1`), if the
+/// series has them.
+fn pair(series: &VecDeque<Stored>, i: usize) -> Option<(&Stored, &Stored)> {
+    Some((series.get(i)?, series.get(i.checked_add(1)?)?))
+}
+
+/// The three consecutive samples starting at `k`, if the series has them.
+fn triple(series: &VecDeque<Stored>, k: usize) -> Option<(&Stored, &Stored, &Stored)> {
+    let k1 = k.checked_add(1)?;
+    let k2 = k1.checked_add(1)?;
+    Some((series.get(k)?, series.get(k1)?, series.get(k2)?))
+}
+
+/// An internal invariant reported instead of a panic. None of
+/// these states is reachable through the public API.
+fn unreachable_state(what: &'static str) -> PoseError {
+    PoseError::Core(Error::NotImplemented(what))
+}
+
+/// Spherical linear interpolation from `from` towards `to` at fraction `t`
+/// (`t` outside `[0, 1]` continues along the same arc), on the shortest arc:
+/// `from · exp(t · log(from⁻¹ · to))`. `None` only where nalgebra declines an
+/// ambiguous (antipodal) arc.
+///
+/// nalgebra 0.35's `try_slerp` returns `from` itself, for every `t`, once
+/// the quaternion dot product rounds to `±1` — a rotation step below about
+/// 2.1e-8 rad — which leaves the curve σ_r is derived against. That case is
+/// computed here through the relative rotation's axis and angle instead,
+/// keeping the shortest-arc choice (`axis_angle` folds the angle into
+/// `[0, π]`); every other case is the unchanged `try_slerp` call, so its
+/// answers are bit-for-bit what they were.
+fn slerp(
+    from: &UnitQuaternion<f64>,
+    to: &UnitQuaternion<f64>,
+    t: f64,
+) -> Option<UnitQuaternion<f64>> {
+    if from.coords.dot(&to.coords).abs() >= 1.0 {
+        let relative = from.inverse() * to;
+        return Some(match relative.axis_angle() {
+            Some((axis, angle)) => from * UnitQuaternion::from_axis_angle(&axis, t * angle),
+            // No representable rotation between them: the arc is a point.
+            None => *from,
+        });
+    }
+    from.try_slerp(to, t, 1e-9)
+}
+
 /// Answers a query that landed exactly on a stored sample: the raw pose with
 /// no interpolation term (only the base measurement σ).
 fn raw_sample(s: &Stored, body: BodyId) -> Result<PoseSample, PoseError> {
@@ -858,9 +1287,8 @@ struct Interval {
 }
 
 impl Interval {
-    /// The geometry of the interval `[i, i+1]`.
-    fn of(series: &[Stored], i: usize) -> Self {
-        let (s0, s1) = (&series[i], &series[i + 1]);
+    /// The geometry of the interval from sample `s0` to sample `s1`.
+    fn between(s0: &Stored, s1: &Stored) -> Self {
         Self {
             h: (s1.secs() - s0.secs()).abs(),
             chord: distance(&s0.translation, &s1.translation),
@@ -1301,6 +1729,77 @@ mod tests {
     }
 
     #[test]
+    fn retention_defaults_are_ten_seconds_and_two_to_the_sixteenth_samples() {
+        let defaults = PoseBuffer::new();
+        assert_eq!(
+            defaults.retention_window(),
+            Duration::from_nanos(10_000_000_000)
+        );
+        assert_eq!(defaults.retention_count().get(), 1 << 16);
+
+        let count = NonZeroUsize::new(3).expect("non-zero");
+        let configured = PoseBuffer::new().with_retention(Duration::from_millis(30), count);
+        assert_eq!(configured.retention_window(), Duration::from_millis(30));
+        assert_eq!(configured.retention_count(), count);
+    }
+
+    // The ring grows 0 → 4 (the floor) → 6 (twice 4, capped at the count
+    // bound 5 plus the one slot an insertion occupies before eviction), and
+    // from then on every insertion reuses that storage.
+    #[test]
+    fn a_full_ring_reuses_its_storage() {
+        let mut poses = PoseBuffer::new().with_retention(
+            Duration::from_secs(3_600),
+            NonZeroUsize::new(5).expect("non-zero"),
+        );
+        let capacity = |poses: &PoseBuffer| {
+            poses
+                .by_body
+                .get(&body().get())
+                .map(|history| (history.samples.len(), history.samples.capacity()))
+        };
+        poses
+            .ingest(sample(0, [0.0; 3], 0.0))
+            .expect("valid pose sample");
+        assert_eq!(capacity(&poses), Some((1, 4)));
+        for ms in 1..5 {
+            poses
+                .ingest(sample(ms, [0.0; 3], 0.0))
+                .expect("valid pose sample");
+        }
+        assert_eq!(capacity(&poses), Some((4 + 1, 6)));
+        for ms in 5..1_000 {
+            poses
+                .ingest(sample(ms, [0.0; 3], 0.0))
+                .expect("valid pose sample");
+            assert_eq!(
+                capacity(&poses),
+                Some((5, 6)),
+                "after the sample at {ms} ms"
+            );
+        }
+    }
+
+    #[test]
+    fn ring_growth_doubles_from_a_floor_and_stops_at_the_limit() {
+        assert_eq!(grown_capacity(0, 100), 4);
+        assert_eq!(grown_capacity(4, 100), 8);
+        assert_eq!(grown_capacity(64, 100), 100);
+        assert_eq!(grown_capacity(0, 2), 2);
+        assert_eq!(grown_capacity(usize::MAX, 10), 10);
+    }
+
+    #[test]
+    fn a_refused_reservation_is_a_typed_error_not_an_abort() {
+        let mut samples = VecDeque::new();
+        assert_eq!(
+            reserve_exact(&mut samples, usize::MAX),
+            Err(PoseError::ReservationFailed)
+        );
+        assert_eq!(samples.capacity(), 0);
+    }
+
+    #[test]
     fn extrapolation_limit_is_inclusive_before_first_sample() {
         let mut poses = PoseBuffer::new().with_max_extrapolation(Duration::from_millis(10));
         poses
@@ -1445,7 +1944,7 @@ mod tests {
             at(base + 10_000_000, 2.0e-3),
         ];
         assert_eq!(series[0].secs(), series[1].secs());
-        assert!(PoseBuffer::new().triple_holds(&series, 0));
+        assert!(PoseBuffer::new().triple_holds(&series[0], &series[1], &series[2]));
     }
 
     #[test]
@@ -1458,7 +1957,11 @@ mod tests {
         ];
         poses.envelope.max_speed = 2.0e9;
         poses.envelope.max_acceleration = 1.0e9;
-        assert!(poses.triple_holds(&exactly_at_slack, 0));
+        assert!(poses.triple_holds(
+            &exactly_at_slack[0],
+            &exactly_at_slack[1],
+            &exactly_at_slack[2]
+        ));
         assert_eq!(
             second_divided_difference(
                 &exactly_at_slack[0].translation,
@@ -1477,7 +1980,11 @@ mod tests {
         ];
         poses.envelope.max_speed = 3.0e9;
         poses.envelope.max_acceleration = 2.0e9;
-        assert!(poses.triple_holds(&just_inside_slack, 0));
+        assert!(poses.triple_holds(
+            &just_inside_slack[0],
+            &just_inside_slack[1],
+            &just_inside_slack[2]
+        ));
     }
 
     #[test]
@@ -1494,7 +2001,7 @@ mod tests {
             max_acceleration: 10.0,
             max_angular_acceleration: 0.01,
         };
-        assert!(!poses.triple_holds(&series, 0));
+        assert!(!poses.triple_holds(&series[0], &series[1], &series[2]));
     }
 
     // Rotating by θ about z and back, one second apart: q₀ = q₂ = 1 and
@@ -1516,7 +2023,7 @@ mod tests {
             max_acceleration: 10.0,
             max_angular_acceleration: 2.0 * (curvature - 0.25 * 1.1 * 1.1),
         };
-        assert!(poses.triple_holds(&series, 0));
+        assert!(poses.triple_holds(&series[0], &series[1], &series[2]));
     }
 
     #[test]
@@ -1552,7 +2059,7 @@ mod tests {
         let q2 = aligned(&q1, &series[2].rotation.coords);
         let curvature = (2.0 / (h1 + h2)) * ((q2 - q1) / h2 - (q1 - q0) / h1).norm();
         assert!(curvature > poses.envelope.max_quaternion_curvature());
-        assert!(poses.triple_holds(&series, 0));
+        assert!(poses.triple_holds(&series[0], &series[1], &series[2]));
     }
 
     #[test]

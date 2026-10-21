@@ -501,8 +501,8 @@
 //!   header as
 //!   [`rotation_spread`](PivotArtifactIdentity::rotation_spread), so a
 //!   consumer can see it — this tool reports it and never acts on it.
-//!   The configured value is carried into every point
-//!   and echoed in the output header — the tool never invents it.
+//!   The configured value is carried into every point and echoed in the
+//!   output header — the tool never invents it.
 //!
 //! Composition rule: **sum in quadrature**,
 //! `σ_gt = √(tracking² + pivot² + penetration²)`. Under the same stated model the tracking
@@ -585,7 +585,6 @@
 //!   dropped. The plan is a plan, not a filter: capture is never rejected
 //!   for deviating from it; the deviation is what gets reported.
 
-use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -664,14 +663,14 @@ pub enum CaptureError {
     /// The penetration σ term is absent from the config.
     #[error(
         "refused: the capture config has no `[sigma] penetration_m` — the \
-         probe-penetration sigma is measured per material and must be supplied explicitly; material-specific penetration characterisation is the source of \
-         this number; this tool never invents it"
+         penetration sigma is required; it is measured per material and never assumed, so this tool \
+         never invents it"
     )]
     PenetrationSigmaMissing,
     #[error(
-        "refused: `[sigma] penetration_m = {value}` is not an explicitly \
-         positive finite number — a penetration σ that is zero, negative, \
-         infinite or `nan` is not a credible measurement ; the value must come from material-specific penetration characterisation"
+        "refused: `[sigma] penetration_m = {value}` is invalid — the \
+         penetration sigma must be a positive \
+         finite number; zero, negative, infinite and `nan` are refused; values are measured per material, never assumed"
     )]
     PenetrationSigmaNotPositive {
         /// The offending value.
@@ -1857,35 +1856,25 @@ pub fn run_capture(
         }
         .to_string()
     })?;
-    write_or_remove(output, |destination| {
-        destination.write_all(toml_text.as_bytes())?;
-        destination.flush()?;
-        destination.sync_all()
+    write_ground_truth(output, |destination| {
+        destination.write_all(toml_text.as_bytes())
     })
-    .map_err(|e| {
-        CaptureError::OutputWrite {
-            path: output.display().to_string(),
-            message: e.to_string(),
-        }
-        .to_string()
-    })?;
+    .map_err(|e| e.to_string())?;
 
     render_summary(&file, output, out).map_err(|e| e.to_string())
 }
 
-/// Write a newly-created artifact and remove it if any durability step fails.
-fn write_or_remove(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    if let Err(original) = write(&mut file) {
-        return match fs::remove_file(path) {
-            Ok(()) => Err(original),
-            Err(removal) => Err(io::Error::other(format!(
-                "{original}; failed to remove incomplete output {}: {removal}",
-                path.display()
-            ))),
-        };
-    }
-    Ok(())
+/// Writes the new ground-truth file at `path` through
+/// [`crate::write_new_file`]: created without replacing anything, synced
+/// before success, and on a failed write or sync left in place and named rather than removed by path.
+fn write_ground_truth(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<(), CaptureError> {
+    crate::write_new_file(path, write).map_err(|e| CaptureError::OutputWrite {
+        path: path.display().to_string(),
+        message: e.to_string(),
+    })
 }
 
 #[cfg(test)]
@@ -1893,28 +1882,38 @@ mod output_cleanup_tests {
     use std::io;
 
     #[test]
-    fn failed_ground_truth_write_removes_partial_file_and_keeps_original_error() {
+    fn failed_ground_truth_write_leaves_partial_file_and_names_it() {
         let path = std::env::temp_dir().join(format!(
             "auga-capture-write-failure-{}-{}.toml",
             std::process::id(),
             std::thread::current().name().unwrap_or("test")
         ));
-        let result = super::write_or_remove(&path, |file| {
-            use std::io::Write;
+        let result = super::write_ground_truth(&path, |file| {
             file.write_all(b"partial")?;
             Err(io::Error::other("injected writer failure"))
         });
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("injected writer failure")
+        let shown = path.display().to_string();
+        match result {
+            Err(super::CaptureError::OutputWrite {
+                path: named,
+                message,
+            }) => {
+                assert_eq!(named, shown);
+                assert_eq!(
+                    message,
+                    format!(
+                        "injected writer failure; a partial file remains at {shown} and must \
+                         be removed before retrying"
+                    )
+                );
+            }
+            other => panic!("expected OutputWrite, got {other:?}"),
+        }
+        assert_eq!(
+            std::fs::read(&path).expect("the partial file remains"),
+            b"partial"
         );
-        assert!(
-            !path.exists(),
-            "partial artifact remains at {}",
-            path.display()
-        );
+        std::fs::remove_file(&path).expect("remove test output");
     }
 }
 
@@ -2545,6 +2544,11 @@ max_gap_s = 0.25",
             let message = err.to_string();
             assert!(message.contains("penetration"), "{message}");
             assert!(message.contains("never invents"), "{message}");
+            assert!(
+                message.contains("penetration sigma is required"),
+                "{message}"
+            );
+            assert!(!message.contains("is open"), "{message}");
         }
     }
 
@@ -2567,6 +2571,14 @@ max_gap_s = 0.25",
                 "{value}: {err:?}"
             );
             assert!(message.contains("penetration"), "{message}");
+            assert!(
+                message.contains(
+                    "the penetration sigma must be a positive \
+                     finite number"
+                ),
+                "{message}"
+            );
+            assert!(!message.contains("is open"), "{message}");
             for named in ["zero", "negative", "infinite", "`nan`"] {
                 assert!(
                     message.contains(named),

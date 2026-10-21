@@ -352,43 +352,18 @@ fn duration_from_secs_f64(secs: f64) -> Duration {
 }
 
 /// A failure to build response parameters.
-///
-/// Manual `Display`/`Error` impls — `auga_fusion` deliberately adds no
-/// dependencies for this.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ResponseError {
     /// A parameter failed validation.
+    #[error("invalid response parameter: {what}")]
     InvalidParams {
         /// What was wrong.
         what: &'static str,
     },
     /// The source [`FusionResponseConfig`] violated its schema bounds.
-    Config(ConfigError),
-}
-
-impl core::fmt::Display for ResponseError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::InvalidParams { what } => write!(f, "invalid response parameter: {what}"),
-            Self::Config(e) => write!(f, "invalid response config: {e}"),
-        }
-    }
-}
-
-impl core::error::Error for ResponseError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Config(e) => Some(e),
-            Self::InvalidParams { .. } => None,
-        }
-    }
-}
-
-impl From<ConfigError> for ResponseError {
-    fn from(e: ConfigError) -> Self {
-        Self::Config(e)
-    }
+    #[error("invalid response config: {0}")]
+    Config(#[from] ConfigError),
 }
 
 #[cfg(test)]

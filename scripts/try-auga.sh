@@ -88,34 +88,44 @@ sim_is_ours() {
 sim_exited() {
   ! kill -0 "$1" 2>/dev/null
 }
+# Polls up to $2 times (default 20), 0.1 s apart, for the simulator to exit.
 poll_sim_exit() {
-  local pid="$1" count
-  for ((count = 0; count < 20; count++)); do
+  local pid="$1" polls="${2:-20}" count
+  for ((count = 0; count < polls; count++)); do
     sim_exited "$pid" && return 0
     sleep 0.1
   done
   sim_exited "$pid"
 }
+# After a complete take the simulator keeps streaming a tail of 2 x rate
+# frames, one frame period apart (crates/auga_cli/examples/loopback_motive.rs):
+# two seconds at any rate, longer on a loaded host. Wait for the tail plus
+# two seconds of margin before signalling it.
+sim_tail_polls=40
+# The signal this script last delivered to the simulator, if any.
+sim_signalled=
 signal_sim() {
   local signal="$1" pid="$sim"
   if ! sim_is_ours "$pid"; then
     echo "try-auga: cannot verify simulator PID $pid before $signal; refusing signal" >&2
     return 1
   fi
-  kill "-$signal" "$pid" 2>/dev/null || {
-    if ! sim_exited "$pid"; then
-      echo "try-auga: could not send $signal to simulator PID $pid" >&2
-      return 1
-    fi
-  }
+  if kill "-$signal" "$pid" 2>/dev/null; then
+    sim_signalled="$signal"
+  elif ! sim_exited "$pid"; then
+    echo "try-auga: could not send $signal to simulator PID $pid" >&2
+    return 1
+  fi
 }
+# Reaps the simulator into $sim_status, first waiting up to $1 polls
+# (default 20) for it to exit by itself.
 finish_simulator() {
-  local pid="$sim" wait_status
+  local pid="$sim" grace="${1:-20}" wait_status
   [ -n "$pid" ] || return 0
 
   # Never use wait as a timeout mechanism: first observe exit for a bounded
   # interval, then escalate, polling after each signal before calling wait.
-  if ! poll_sim_exit "$pid"; then
+  if ! poll_sim_exit "$pid" "$grace"; then
     if ! signal_sim TERM; then return 1; fi
     if ! poll_sim_exit "$pid"; then
       if ! signal_sim KILL; then return 1; fi
@@ -129,6 +139,13 @@ finish_simulator() {
     wait_status=0
   else
     wait_status=$?
+  fi
+  # 143 = 128 + SIGTERM: the simulator ended on this script's own cleanup
+  # TERM, which is expected. Any other nonzero status, including a TERM from
+  # elsewhere or a KILL after TERM went unanswered, is still a failure.
+  if [ "$wait_status" -eq 143 ] && [ "$sim_signalled" = TERM ]; then
+    echo "try-auga: the simulator was still streaming; stopped it with TERM"
+    wait_status=0
   fi
   sim_status=$wait_status
   sim=
@@ -155,7 +172,7 @@ set +e
 run_status=$?
 set -e
 if [ "$run_status" -eq 0 ]; then
-  if ! finish_simulator; then
+  if ! finish_simulator "$sim_tail_polls"; then
     echo "try-auga: simulator cleanup failed" >&2
     exit 1
   fi

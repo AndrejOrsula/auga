@@ -23,25 +23,16 @@ pub struct RgbdCalibration {
 }
 
 /// Rejection reasons for [`RgbdCalibration::new`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RgbdCalibrationError {
     /// The calibration reference was empty or whitespace-only.
+    #[error("calibration reference must not be empty")]
     EmptyReference,
     /// The calibration provenance was empty or whitespace-only.
+    #[error("calibration provenance must not be empty")]
     EmptyProvenance,
 }
-
-impl core::fmt::Display for RgbdCalibrationError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::EmptyReference => f.write_str("calibration reference must not be empty"),
-            Self::EmptyProvenance => f.write_str("calibration provenance must not be empty"),
-        }
-    }
-}
-
-impl std::error::Error for RgbdCalibrationError {}
 
 impl RgbdCalibration {
     /// Creates calibration with an explicit reference and provenance for

@@ -4,7 +4,7 @@
 //! `AUGASES` stream. It never reruns the live clock estimator and never trusts
 //! a derived result from the input bytes.
 
-use std::{collections::BTreeMap, fmt};
+use std::{collections::BTreeMap, fmt, num::NonZeroUsize};
 
 use auga_core::config::{ConfigHash, from_toml_str};
 use auga_core::hull::{BoxShape, GeometryProvenance, Hull, HullPart, InflationPolicy, Primitive};
@@ -1832,6 +1832,45 @@ impl CadenceRate {
     }
 }
 
+/// The pose-retention bound under which replay keeps every pose
+/// sample of `body` that the session carries.
+///
+/// Replay plans exclusions over the whole session after ingesting all of it,
+/// so it queries instants anywhere in the session; the live default (10 s
+/// before the newest sample, at most 65,536 samples) would evict history the
+/// export still asks for. The bound is sized from the session itself: the window is the
+/// span from the first to the last pose stamp of `body` (the window is
+/// inclusive, so the first sample is kept), and the count is the number of
+/// `body`'s pose samples — the largest per-body count of the buffer, which
+/// ingests no other body. A repeated stamp replaces its sample, so the count
+/// may exceed what is stored; that only loosens the bound. A session without
+/// such a sample gets the tightest legal bound and is refused later for
+/// having no valid pose.
+fn replay_pose_retention(events: &[SessionEvent], body: BodyId) -> (Duration, NonZeroUsize) {
+    let mut span: Option<(Timestamp, Timestamp)> = None;
+    let mut count = 0_usize;
+    for event in events {
+        let SessionEvent::Observation(obs) = event else {
+            continue;
+        };
+        let auga_core::Payload::Poses(samples) = &obs.payload else {
+            continue;
+        };
+        for sample in samples.iter().filter(|sample| sample.body == body) {
+            count = count.saturating_add(1);
+            span = Some(match span {
+                Some((first, last)) => (first.min(sample.stamp), last.max(sample.stamp)),
+                None => (sample.stamp, sample.stamp),
+            });
+        }
+    }
+    let window = span.map_or(Duration::ZERO, |(first, last)| last - first);
+    (
+        window,
+        NonZeroUsize::new(count).unwrap_or(NonZeroUsize::MIN),
+    )
+}
+
 fn replay_fold(
     bytes: &[u8],
     #[cfg(feature = "ros")] mut timeline: Option<&mut ReplayTimelineBuilder>,
@@ -1874,7 +1913,9 @@ fn replay_fold(
     let source = SourceId::new(config.source.source_id);
     let body = BodyId::new(config.body.id);
     let mut health_monitor = replay_health_monitor(&config)?;
+    let (retention_window, retention_count) = replay_pose_retention(replayer.events(), body);
     let mut poses = PoseBuffer::new()
+        .with_retention(retention_window, retention_count)
         .with_max_extrapolation(Duration::from_millis(
             config.pose.max_extrapolation_ms as i64,
         ))

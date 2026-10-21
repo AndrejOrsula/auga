@@ -686,14 +686,31 @@ fn validate_server_info(
     Ok(())
 }
 
+/// Resolves the configured body's streaming ID from MODELDEF.
+///
+/// A MODELDEF entry with a negative streaming ID that does not carry the
+/// configured name is skipped: it is neither a duplicate of another ID
+/// nor a match, and the frame decoder drops that body if it streams. The
+/// configured body itself must have a non-negative ID, and no two entries may
+/// share one non-negative ID.
+///
+/// # Errors
+///
+/// [`TransportError::Identity`] when an entry carrying the configured name
+/// has a negative streaming ID, or when two entries share a non-negative
+/// streaming ID; [`TransportError::BodyAmbiguity`] when the configured name
+/// does not resolve exactly once.
 fn resolve_identity(modeldef: &ModelDef, body_name: &str) -> Result<u32, TransportError> {
     let mut ids = BTreeSet::new();
     let mut matches = Vec::new();
     for (name, id) in modeldef.rigid_bodies() {
         if id < 0 {
-            return Err(TransportError::Identity(format!(
-                "rigid body `{name}` has negative streaming id {id}"
-            )));
+            if name == body_name {
+                return Err(TransportError::Identity(format!(
+                    "configured rigid body `{name}` has negative streaming id {id}"
+                )));
+            }
+            continue;
         }
         if !ids.insert(id) {
             return Err(TransportError::Identity(format!(
@@ -704,14 +721,14 @@ fn resolve_identity(modeldef: &ModelDef, body_name: &str) -> Result<u32, Transpo
             matches.push(id);
         }
     }
-    if matches.len() != 1 {
-        return Err(TransportError::BodyAmbiguity {
+    match matches.as_slice() {
+        [id] => u32::try_from(*id)
+            .map_err(|_| TransportError::Identity("body id overflows u32".to_owned())),
+        _ => Err(TransportError::BodyAmbiguity {
             name: body_name.to_owned(),
             matches: matches.len(),
-        });
+        }),
     }
-    u32::try_from(matches[0])
-        .map_err(|_| TransportError::Identity("body id overflows u32".to_owned()))
 }
 
 /// Refuses a frame whose number is negative or in which two rigid bodies share
@@ -836,6 +853,55 @@ mod tests {
         let duplicate = resolve_identity(&model(&[(7, "a"), (7, "b")]), "a")
             .expect_err("duplicate wire id must refuse");
         assert!(duplicate.to_string().contains("duplicate"));
+    }
+
+    #[test]
+    fn identity_resolution_skips_foreign_negative_ids_and_refuses_a_negative_configured_body() {
+        // A foreign negative entry is neither a duplicate nor a match.
+        assert_eq!(
+            resolve_identity(&model(&[(-1, "wand"), (7, "body")]), "body")
+                .expect("a foreign negative entry is skipped"),
+            7
+        );
+        // Two foreign entries sharing one negative ID, and one whose
+        // magnitude equals the configured ID, are still not duplicates.
+        assert_eq!(
+            resolve_identity(
+                &model(&[(7, "body"), (-7, "wand"), (-2, "x"), (-2, "y")]),
+                "body"
+            )
+            .expect("foreign negative entries are skipped"),
+            7
+        );
+
+        // The configured body's own negative ID refuses, naming the body,
+        // whether or not a non-negative entry also carries its name.
+        for listed in [
+            &[(-3, "body"), (7, "other")][..],
+            &[(7, "body"), (-3, "body")][..],
+        ] {
+            let refused = resolve_identity(&model(listed), "body")
+                .expect_err("a negative configured body must refuse");
+            assert!(
+                matches!(refused, TransportError::Identity(_)),
+                "{refused:?}"
+            );
+            let message = refused.to_string();
+            assert!(message.contains("`body`"), "{message}");
+            assert!(message.contains("negative streaming id -3"), "{message}");
+        }
+
+        // A shared non-negative ID still refuses beside a foreign negative.
+        let duplicate = resolve_identity(&model(&[(-1, "wand"), (7, "a"), (7, "body")]), "body")
+            .expect_err("a duplicate non-negative id must refuse");
+        assert!(
+            matches!(duplicate, TransportError::Identity(_)),
+            "{duplicate:?}"
+        );
+        assert!(
+            duplicate.to_string().contains("duplicate streaming id 7"),
+            "{duplicate}"
+        );
     }
 
     #[test]

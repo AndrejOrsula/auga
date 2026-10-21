@@ -687,6 +687,78 @@ mod tests {
         assert_eq!(CellState::from_code(3.0), None);
     }
 
+    /// The dense-grid limits are the documented 16 MiB across the four `f32`
+    /// layers: 16 · 1024 · 1024 = 16,777,216 bytes, and at 4 layers × 4 bytes
+    /// per cell that is 16,777,216 / 16 = 1,048,576 = 1024 × 1024 cells. The
+    /// window constructor accepts exactly that many and refuses one more.
+    #[test]
+    fn dense_grid_limit_is_sixteen_mebibytes_of_four_f32_layers() {
+        assert_eq!(MAX_GRID_MAP_DATA_BYTES, 16_777_216);
+        assert_eq!(MAX_GRID_MAP_CELLS, 1_048_576);
+
+        let at_limit =
+            DemWindow::new(DemColumn::new(0, 0), 1024, 1024, 0.05).expect("exactly at the limit");
+        assert_eq!(at_limit.cells(), 1_048_576);
+        assert!(DemWindow::new(DemColumn::new(0, 0), 1_048_576, 1, 0.05).is_ok());
+        assert_eq!(
+            DemWindow::new(DemColumn::new(0, 0), 1_048_577, 1, 0.05),
+            Err(RosEncodeError::WindowTooLarge { cells: 1_048_577 })
+        );
+        assert_eq!(
+            DemWindow::new(DemColumn::new(0, 0), 1025, 1024, 0.05),
+            Err(RosEncodeError::WindowTooLarge { cells: 1_049_600 })
+        );
+    }
+
+    /// `contains` is true on every column of the window, not merely false
+    /// off it.
+    #[test]
+    fn contains_is_true_on_every_covered_column() {
+        let w = window();
+        for x in 10..=12 {
+            for y in 20..=21 {
+                assert!(w.contains(DemColumn::new(x, y)), "({x}, {y}) is covered");
+            }
+        }
+    }
+
+    /// A census counts the input cells the window does not cover, and only
+    /// the covered ones reach the grid. Expected counts by hand: the 3 × 2
+    /// window holds one observed and one unobserved cell; three inputs lie
+    /// outside it; the other four grid cells were never extracted.
+    #[test]
+    fn census_counts_cells_outside_the_window() {
+        let observed = DemCell::Observed {
+            estimate: auga_core::SurfaceEstimate {
+                height: 0.25,
+                sigma: auga_core::PositiveFinite::new(0.01_f32).expect("positive"),
+                sources: auga_core::NonEmptySourceMask::new(0b1).expect("non-empty"),
+            },
+            age: auga_core::Duration::ZERO,
+        };
+        let unobserved = DemCell::Unobserved {
+            reason: auga_core::UnobservedReason::NoCrossing,
+        };
+        let cells = [
+            (DemColumn::new(10, 20), observed),
+            (DemColumn::new(9, 20), observed),
+            (DemColumn::new(12, 21), unobserved),
+            (DemColumn::new(13, 21), unobserved),
+            (DemColumn::new(11, 22), unobserved),
+        ];
+        assert_eq!(
+            census(&window(), &cells),
+            DemCensus {
+                cells: 6,
+                observed: 1,
+                stale: 0,
+                unobserved: 1,
+                not_extracted: 4,
+                outside_window: 3,
+            }
+        );
+    }
+
     #[test]
     fn centre_is_the_rectangle_midpoint() {
         // min (10, 20), 3 x 2 cells of 0.05 m: x spans [0.50, 0.65],

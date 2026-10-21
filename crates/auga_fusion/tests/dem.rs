@@ -754,3 +754,92 @@ fn extraction_is_deterministic_to_the_byte() {
     // Sorted, duplicate-free column order.
     assert!(pa.cells().windows(2).all(|w| w[0].0 < w[1].0));
 }
+
+/// The stated age rate reads back exactly as stated. Classification reads
+/// the field directly, so nothing else observes this accessor.
+#[test]
+fn age_rate_accessor_returns_the_stated_rate() {
+    let inputs = DemSigmaInputs::new(1e-3, 2e-3, 2.5e-3).expect("finite, non-negative inputs");
+    assert_eq!(inputs.pose_std_m(), 1e-3);
+    assert_eq!(inputs.calib_std_m(), 2e-3);
+    assert_eq!(inputs.age_std_m_per_s(), 2.5e-3);
+}
+
+/// σ_interp on its own, against its closed form.
+///
+/// With `m2 = 0` (σ_voxel = 0) and zero plumbed inputs at age zero,
+/// σ² = σ_interp². The bracketing pair of `single_crossing_map` stores
+/// ±0.025 m in a 0.2 m band: 0.025 / 0.2 · 32767 = 4095.875 rounds to 4096
+/// codes, so it decodes to s_u = −s_l = s = 4096·lsb. Then
+/// J_u = J_l = v·s/(2s)² = v/(4s), and
+/// σ_interp² = (J_u² + J_l²)·lsb²/12 = v²·lsb²/(96·s²), so
+/// σ = v / (4096·√96) — independent of the band. For v = 0.05 m that is
+/// 1.2459e-6 m.
+#[test]
+fn interp_only_sigma_matches_its_closed_form() {
+    let stamp = Timestamp::from_nanos(1_000);
+    let map = single_crossing_map(stamp, 0);
+    let mut view = new_view(zero_sigma(), Duration::from_secs(60), stamp);
+    let patch = view.update(&map, &all_dirty(&map));
+    let estimate = observed_estimate(patch.get(COLUMN).expect("column extracted"));
+
+    let expected = f64::from(VOXEL_SIZE) / (4096.0 * 96.0_f64.sqrt());
+    let got = f64::from(estimate.sigma.get());
+    assert!(
+        (got - expected).abs() <= expected * 1e-6,
+        "interp-only sigma {got} != v/(4096·√96) = {expected}"
+    );
+}
+
+/// A `now` so far before the evidence that `now − last_update` leaves the
+/// signed nanosecond range is still a caller inconsistency, and its age
+/// saturates to zero (module docs) — it is not the positive overflow that
+/// means "older than every threshold". Here `now = i64::MIN` ns and the
+/// evidence stamp is 1 000 ns, so `i64::MIN − 1 000` overflows.
+#[test]
+fn a_now_far_before_the_evidence_is_fresh_not_stale() {
+    let stamp = Timestamp::from_nanos(1_000);
+    let now = Timestamp::from_nanos(i64::MIN);
+    // The span really does overflow, so this is the overflow path.
+    assert!(now.checked_duration_since(stamp).is_none());
+
+    let map = single_crossing_map(stamp, 0);
+    let mut view = new_view(zero_sigma(), Duration::from_secs(60), now);
+    let patch = view.update(&map, &all_dirty(&map));
+    let cell = patch.get(COLUMN).expect("column extracted");
+    let DemCell::Observed { estimate, age } = cell else {
+        panic!("a now before the evidence must read as fresh, got {cell:?}");
+    };
+    assert_eq!(*age, Duration::ZERO);
+    // Midway between the voxel centres at z = 0.075 and z = 0.125.
+    assert!((f64::from(estimate.height) - 0.1).abs() < 1e-6);
+}
+
+/// Sparse dirty footprints: an earlier footprint whose only block was
+/// removed, followed by a later footprint that still holds a crossing.
+/// Footprint (−1, 0) has no allocated block left, so its run is empty; it
+/// must not consume footprint (0, 0)'s blocks.
+#[test]
+fn an_emptied_earlier_footprint_does_not_hide_a_later_one() {
+    let stamp = Timestamp::from_nanos(1_000);
+    let mut map = single_crossing_map(stamp, 0);
+    set_voxel_at(&mut map, -4, 4, 2, 0.025, 0b1, stamp);
+    let removed = BlockId::new(-1, 0, 0);
+    assert!(map.remove(removed), "test block is allocated");
+    let kept = BlockId::new(0, 0, 0);
+
+    let mut view = new_view(zero_sigma(), Duration::from_secs(60), stamp);
+    let patch = view.update(&map, &DirtySet::from_blocks(vec![removed, kept]));
+
+    // Two footprints, 64 columns each.
+    assert_eq!(patch.len(), 128);
+    assert_eq!(view.columns_scanned(), 128);
+    assert_eq!(
+        patch.get(DemColumn::new(-4, 4)),
+        Some(&DemCell::Unobserved {
+            reason: UnobservedReason::NeverObserved
+        })
+    );
+    let estimate = observed_estimate(patch.get(COLUMN).expect("column extracted"));
+    assert!((f64::from(estimate.height) - 0.1).abs() < 1e-6);
+}

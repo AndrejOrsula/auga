@@ -367,6 +367,57 @@ mod tests {
         assert!(GroundBand::new(0.0, f64::INFINITY).is_err());
     }
 
+    /// An oblique station, worked by hand, so the ray's world `z` slope is
+    /// not ±1 and the plane-crossing distance depends on it.
+    ///
+    /// Rotation about world `x` by φ with cos φ = −0.8, sin φ = 0.6
+    /// (quaternion `(√0.1, √0.9, 0, 0)`): optical `x ↦ (1, 0, 0)`,
+    /// `y ↦ (0, −0.8, 0.6)`, `z ↦ (0, −0.6, −0.8)`. The sensor ray through
+    /// image point `(u, v)` is `(x_s, y_s, 1)` with `x_s = (u − 50)/100`,
+    /// `y_s = (v − 50)/100`, i.e. world `(x_s, −0.8·y_s − 0.6, 0.6·y_s − 0.8)`.
+    /// From 2 m up it meets `z = 0` at `λ = 2 / (0.8 − 0.6·y_s)`.
+    ///
+    /// Pixel (50, 50) has corners `x_s, y_s ∈ {0, 0.01}`:
+    /// `y_s = 0` gives `λ = 2.5`, `y = −1.5`, `x ∈ {0, 0.025}`;
+    /// `y_s = 0.01` gives `λ = 2/0.794`, `y = −0.608·λ = −1.531486…`,
+    /// `x ∈ {0, 0.01·λ = 0.0251889…}`.
+    #[test]
+    fn oblique_lift_matches_hand_computed_footprint() {
+        let rot =
+            Rotation::from_quaternion(0.1_f64.sqrt(), 0.9_f64.sqrt(), 0.0, 0.0).expect("rotation");
+        let pose = Pose::<Sensor, World>::from_parts(SourceId::new(1), (), [0.0, 0.0, 2.0], rot);
+        let cam = FixedCameraModel::new(
+            intrinsics(100, 100, 100.0),
+            pose,
+            GroundBand::new(0.0, 0.0).expect("band"),
+        )
+        .expect("camera");
+        let aabb = cam
+            .lift(ImageBox {
+                min_u: 50,
+                min_v: 50,
+                max_u: 50,
+                max_v: 50,
+                pixels: 1,
+            })
+            .expect("lift");
+        // The far row (y_s = 0.01) bounds x above (0.0252 > 0.025) and y
+        // below; the near row (y_s = 0) bounds y above.
+        let far = 2.0 / 0.794;
+        let expected_min = [0.0, -0.608 * far, 0.0];
+        let expected_max = [0.01 * far, -1.5, 0.0];
+        for axis in 0..3 {
+            assert!(
+                (f64::from(aabb.min()[axis]) - expected_min[axis]).abs() < 1e-5,
+                "min[{axis}]: {aabb:?}"
+            );
+            assert!(
+                (f64::from(aabb.max()[axis]) - expected_max[axis]).abs() < 1e-5,
+                "max[{axis}]: {aabb:?}"
+            );
+        }
+    }
+
     #[test]
     fn lower_bound_cast_that_rounds_inward_is_stepped_outward() {
         let exact = 0.3_f64;

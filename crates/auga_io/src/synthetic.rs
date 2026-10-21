@@ -641,4 +641,75 @@ mod tests {
         // session timeline: 1.030 s.
         assert_eq!(obs.stamp.as_nanos(), 1_030_000_000);
     }
+
+    #[test]
+    fn quat_mul_is_the_hamilton_product() {
+        // (1 + 2i + 3j + 4k)(5 + 6i + 7j + 8k), expanded by hand with
+        // i² = j² = k² = ijk = -1.
+        assert_eq!(
+            quat_mul([1.0, 2.0, 3.0, 4.0], [5.0, 6.0, 7.0, 8.0]),
+            [-60.0, 12.0, 30.0, 24.0]
+        );
+        let one = [1.0, 0.0, 0.0, 0.0];
+        let i = [0.0, 1.0, 0.0, 0.0];
+        let j = [0.0, 0.0, 1.0, 0.0];
+        let k = [0.0, 0.0, 0.0, 1.0];
+        let neg = |q: [f64; 4]| q.map(|c: f64| -c);
+        assert_eq!(quat_mul(i, i), neg(one));
+        assert_eq!(quat_mul(i, j), k);
+        assert_eq!(quat_mul(j, i), neg(k));
+        assert_eq!(quat_mul(j, k), i);
+        assert_eq!(quat_mul(k, j), neg(i));
+        assert_eq!(quat_mul(k, i), j);
+        assert_eq!(quat_mul(i, k), neg(j));
+    }
+
+    /// One marker set whose name is `name_len` bytes, with one marker.
+    fn planned_with_name(version: Version, name_len: usize) -> natnet::Result<Vec<u8>> {
+        let src = SyntheticNatNetSource::new(SourceId::new(1), version, 1_000_000, 0.0);
+        let name = "x".repeat(name_len);
+        let markers = [[0.0_f64; 3]];
+        src.planned_datagram(
+            1,
+            0.0,
+            &[],
+            &[PlannedMarkerSet {
+                name: &name,
+                markers: &markers,
+            }],
+        )
+    }
+
+    #[test]
+    fn payload_limit_is_inclusive_for_both_section_layouts() {
+        // A marker set costs name + NUL + u32 count + 12 bytes per marker.
+        // NatNet 4.0 frame without it: frame number 4 + seven u32 counts 28
+        // + 46-byte trailer = 78, so a 65_440-byte name fills 65_535 exactly.
+        // NatNet 4.1 adds a u32 byte size per section (eight sections, 64
+        // bytes) and an 8-byte longer trailer: 4 + 64 + 54 = 122, so the
+        // limit falls at a 65_396-byte name.
+        for (version, name_len) in [(Version::new(4, 0, 0, 0), 65_440), (Version::V4_1, 65_396)] {
+            let datagram = planned_with_name(version, name_len)
+                .unwrap_or_else(|e| panic!("{version:?} at the limit: {e:?}"));
+            // 4-byte message header (id, payload size) + the payload.
+            assert_eq!(datagram.len(), 4 + 65_535, "{version:?}");
+            assert_eq!(
+                u16::from_le_bytes([datagram[2], datagram[3]]),
+                u16::MAX,
+                "{version:?}"
+            );
+        }
+        let result = planned_with_name(Version::V4_1, 65_397);
+        assert!(
+            matches!(
+                result,
+                Err(natnet::Error::LengthOverflow {
+                    field: "message payload size",
+                    length: 65_536,
+                    max: 65_535,
+                })
+            ),
+            "unexpected result: {result:?}"
+        );
+    }
 }

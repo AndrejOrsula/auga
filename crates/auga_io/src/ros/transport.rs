@@ -974,6 +974,105 @@ mod tests {
         assert_eq!(accepted.load(Ordering::Relaxed), 7);
     }
 
+    /// `Drop` joins the publisher thread before it returns. The stalled
+    /// worker is inside its first put, holding `release`'s receiver until
+    /// that put's own 5 s bound expires (nothing is sent on `release` before
+    /// `drop` returns). A worker that has been joined has dropped that
+    /// receiver, so the release can no longer be delivered.
+    #[test]
+    fn drop_joins_a_put_still_in_flight() {
+        let (publisher, release) = stalled_publisher();
+        drop(publisher);
+        assert!(
+            release.send(()).is_err(),
+            "drop returned while the publisher thread was still inside a put"
+        );
+    }
+
+    /// The caveat is constant: zenoh's congestion-drop discards carry no
+    /// signal, so this publisher never claims to report them.
+    #[test]
+    fn the_zenoh_publisher_never_claims_to_report_congestion_drops() {
+        let publisher = test_publisher(|_| Ok(()));
+        assert!(!publisher.reports_congestion_drops());
+        assert_eq!(publisher.key_expr(), "test/health");
+    }
+
+    /// A session that reaches no network: no listener, no connection, no
+    /// scouting. `id` pins its zenoh id when given.
+    fn offline_config(id: Option<&str>) -> zenoh::Config {
+        let mut config = zenoh::Config::default();
+        for (path, value) in [
+            ("listen/endpoints", "[]"),
+            ("connect/endpoints", "[]"),
+            ("scouting/multicast/enabled", "false"),
+            ("scouting/gossip/enabled", "false"),
+        ] {
+            config.insert_json5(path, value).unwrap();
+        }
+        if let Some(id) = id {
+            config.insert_json5("id", &format!("\"{id}\"")).unwrap();
+        }
+        config
+    }
+
+    /// The domain is carried by the topic and by the session, and a
+    /// publisher declared through the session publishes on the full key
+    /// (domain `7`, topic without its slash, the measured
+    /// `DiagnosticArray` type segments).
+    #[test]
+    fn topic_session_and_publisher_report_their_domain_and_key() {
+        assert_eq!(
+            RosTopic::new(7, "/health", DIAGNOSTIC_ARRAY)
+                .unwrap()
+                .domain_id(),
+            7
+        );
+        let session = RosSession::open(offline_config(None), 7).unwrap();
+        assert_eq!(session.domain_id(), 7);
+        let message = RosMessage::DiagnosticArray(DiagnosticArray {
+            header: Header {
+                stamp: Time { sec: 0, nanosec: 0 },
+                frame_id: "map".to_owned(),
+            },
+            status: vec![],
+        });
+        let publisher = session.declare_for("/health", &message).unwrap();
+        assert_eq!(
+            publisher.key_expr(),
+            "7/health/diagnostic_msgs::msg::dds_::DiagnosticArray_/\
+             RIHS01_5a8a36efb05fb25070fa0fb3810290c0e6cd4862b54a8fb975a1ee8dc55a333e"
+        );
+        drop(publisher);
+        session.close().unwrap();
+    }
+
+    /// The session GID is the zenoh id's little-endian bytes, zero-padded.
+    /// The id is pinned in the configuration as hex `1f2e3d4c5b6a7988`, the
+    /// integer `0x1f2e_3d4c_5b6a_7988`, whose little-endian bytes are written
+    /// out by hand below.
+    #[test]
+    fn session_gid_is_the_configured_zenoh_id_in_little_endian() {
+        let session = RosSession::open(offline_config(Some("1f2e3d4c5b6a7988")), 0).unwrap();
+        assert_eq!(
+            session.source_gid(),
+            [
+                0x88, 0x79, 0x6a, 0x5b, 0x4c, 0x3d, 0x2e, 0x1f, 0, 0, 0, 0, 0, 0, 0, 0
+            ]
+        );
+        session.close().unwrap();
+    }
+
+    /// `close` closes the shared session, which every clone observes.
+    #[test]
+    fn close_closes_the_session_for_every_clone() {
+        let session = RosSession::open(offline_config(None), 0).unwrap();
+        let clone = session.clone();
+        assert!(!clone.zenoh().is_closed());
+        session.close().unwrap();
+        assert!(clone.zenoh().is_closed());
+    }
+
     /// The independent current-format fixture follows the pinned
     /// `rmw_zenoh_cpp` 0.2.11 attachment helper: two little-endian `i64`
     /// values, then the length-prefixed 16-byte source GID. The expected

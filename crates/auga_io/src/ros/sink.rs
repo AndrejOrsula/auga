@@ -1132,6 +1132,136 @@ mod tests {
         assert_eq!(s.stats().emitted, 4);
     }
 
+    /// The gate reports the instant of the last **due attempt**, including
+    /// one the publisher refused, and nothing before the first.
+    #[test]
+    fn the_gate_reports_the_last_due_attempt_even_when_it_was_dropped() {
+        let mut gate = RateGate::new(Rate::from_hz(1.0).expect("positive"));
+        assert_eq!(gate.last_attempt(), None);
+        gate.record(Timestamp::from_nanos(5));
+        assert_eq!(gate.last_attempt(), Some(Timestamp::from_nanos(5)));
+
+        let mut s = sink(1.0, 0); // every hand-off refused
+        assert_eq!(s.gate().last_attempt(), None);
+        let due = Timestamp::from_nanos(2_000_000_000);
+        assert_eq!(s.offer(&msg(), due), EmitOutcome::Dropped);
+        assert_eq!(s.gate().last_attempt(), Some(due));
+        // A decimated offer is not an attempt and does not move the gate.
+        assert_eq!(
+            s.offer(&msg(), Timestamp::from_nanos(2_500_000_000)),
+            EmitOutcome::SkippedByRate
+        );
+        assert_eq!(s.gate().last_attempt(), Some(due));
+    }
+
+    /// Every outcome, classified by hand against the variant docs: only
+    /// `Emitted` reached the publisher, and only the three due-but-lost
+    /// outcomes are losses.
+    #[test]
+    fn emit_outcomes_are_classified_exactly() {
+        let table = [
+            (EmitOutcome::Emitted, true, false),
+            (EmitOutcome::RejectedKind, false, false),
+            (EmitOutcome::SkippedByRate, false, false),
+            (EmitOutcome::SkippedNonMonotonic, false, false),
+            (EmitOutcome::Dropped, false, true),
+            (EmitOutcome::TransportFailed, false, true),
+            (
+                EmitOutcome::EncodeFailed("bad frame".to_owned()),
+                false,
+                true,
+            ),
+        ];
+        for (outcome, emitted, lost) in table {
+            assert_eq!(outcome.is_emitted(), emitted, "{outcome:?}");
+            assert_eq!(outcome.is_lost(), lost, "{outcome:?}");
+        }
+    }
+
+    /// The accounting identity is a check, not a constant: an offer with no
+    /// outcome, or an outcome with no offer, breaks it.
+    #[test]
+    fn the_accounting_identity_detects_an_unaccounted_offer() {
+        assert!(SinkStats::default().accounts_for_every_offer());
+        let closed = SinkStats {
+            offered: 6,
+            emitted: 1,
+            dropped: 1,
+            encoding_failures: 1,
+            transport_failures: 1,
+            skipped_by_rate: 1,
+            skipped_non_monotonic: 1,
+        };
+        assert!(closed.accounts_for_every_offer());
+        assert!(
+            !SinkStats {
+                offered: 7,
+                ..closed
+            }
+            .accounts_for_every_offer(),
+            "an offer with no outcome"
+        );
+        assert!(
+            !SinkStats {
+                offered: 5,
+                ..closed
+            }
+            .accounts_for_every_offer(),
+            "an outcome with no offer"
+        );
+        assert!(
+            !SinkStats {
+                offered: 1,
+                ..SinkStats::default()
+            }
+            .accounts_for_every_offer()
+        );
+    }
+
+    /// The accessors return what the sink and publisher were built with and
+    /// what they counted.
+    #[test]
+    fn sink_and_queue_accessors_report_their_configuration_and_counts() {
+        let s = RosSink::new(
+            "dem-sink",
+            ProductKind::Health,
+            Rate::from_hz(1.0).expect("positive"),
+            BoundedQueuePublisher::new(3),
+        );
+        assert_eq!(s.name(), "dem-sink");
+        assert_eq!(s.publisher().capacity(), 3);
+
+        let mut queue = BoundedQueuePublisher::new(2);
+        assert!(queue.is_empty());
+        assert_eq!(queue.try_publish(&msg()), Ok(()));
+        assert!(!queue.is_empty());
+        assert_eq!(queue.len(), 1);
+        assert_eq!(queue.try_publish(&msg()), Ok(()));
+        assert!(queue.is_full());
+        assert_eq!(queue.try_publish(&msg()), Err(PublishError::WouldBlock));
+        assert_eq!(queue.try_publish(&msg()), Err(PublishError::WouldBlock));
+        assert_eq!(queue.attempts(), 4);
+        assert_eq!(queue.refusals(), 2);
+        assert_eq!(queue.drain_all().len(), 2);
+        assert!(queue.is_empty());
+        assert_eq!(queue.refusals(), 2, "draining does not forget refusals");
+    }
+
+    #[test]
+    fn dem_sink_reports_its_frame_id() {
+        let window =
+            DemWindow::new(auga_core::DemColumn::new(0, 0), 1, 1, 0.05).expect("small window");
+        let s = DemRosSink::new(
+            "dem",
+            Rate::from_hz(1.0).expect("positive"),
+            window,
+            "odom",
+            BoundedQueuePublisher::new(1),
+        )
+        .expect("valid sink");
+        assert_eq!(s.frame_id(), "odom");
+    }
+
     #[test]
     fn rate_skipped_dem_is_not_encoded() {
         let window =

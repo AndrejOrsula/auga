@@ -40,48 +40,30 @@ use crate::gpu::{geom, layout};
 
 /// A failure of the GPU integrator. Everything is checked — no panics on
 /// any reachable path.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum GpuError {
     /// No usable device: adapter absent or missing `SHADER_INT64` (the
     /// recorded requirement — [`gpu` module docs](crate::gpu)). Tests use
     /// this variant to SKIP with a printed reason on CPU-only machines.
+    #[error("gpu unavailable: {reason}")]
     Unavailable {
         /// Why the device is unusable.
         reason: String,
     },
     /// A device operation (readback) failed after launch.
+    #[error("gpu device error: {what}")]
     Device {
         /// The server error, stringified.
         what: String,
     },
     /// The same validation failures the CPU integrator reports.
-    Integrate(IntegrateError),
-}
-
-impl core::fmt::Display for GpuError {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        match self {
-            Self::Unavailable { reason } => write!(f, "gpu unavailable: {reason}"),
-            Self::Device { what } => write!(f, "gpu device error: {what}"),
-            Self::Integrate(e) => write!(f, "{e}"),
-        }
-    }
-}
-
-impl core::error::Error for GpuError {
-    fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
-        match self {
-            Self::Integrate(e) => Some(e),
-            _ => None,
-        }
-    }
-}
-
-impl From<IntegrateError> for GpuError {
-    fn from(e: IntegrateError) -> Self {
-        Self::Integrate(e)
-    }
+    ///
+    /// Displayed as the wrapped error's own text, with that error as
+    /// `source()` — deliberately not `#[error(transparent)]`, which would
+    /// forward `source()` to the wrapped error's source instead.
+    #[error("{0}")]
+    Integrate(#[from] IntegrateError),
 }
 
 impl From<auga_core::map::MapError> for GpuError {

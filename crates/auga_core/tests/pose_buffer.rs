@@ -10,9 +10,12 @@
     reason = "tests may panic on violated preconditions"
 )]
 
+use std::num::NonZeroUsize;
+
 use auga_core::{
-    Body, BodyId, Covariance6, Duration, Pose, PoseBuffer, PoseError, PoseSample, PoseSource,
-    PositiveFinite, Rotation, Sensor, SensorMount, SourceId, Timestamp, World, sensor_pose_at,
+    Body, BodyId, Covariance6, Duration, GapReason, IntervalAssessment, Pose, PoseBuffer,
+    PoseError, PoseSample, PoseSource, PositiveFinite, Rotation, Sensor, SensorMount, SourceId,
+    Timestamp, World, sensor_pose_at,
 };
 
 const BODY: u32 = 7;
@@ -104,11 +107,28 @@ fn tiny_angle_slerp_preserves_fractional_rotation_and_unit_norm() {
     // binary64 epsilons: a conservative ceiling, four times a chord
     // interpolation's midpoint deficit of about θ²/32. The angle assertion
     // is the tight one.
-
+    //
+    // At 1e-9 and 1e-12 rad the half-angle cosine 1 − θ²/8 rounds to exactly
+    // 1 (it does below about 2.1e-8 rad), so the samples' quaternion dot
+    // product is exactly 1 and nalgebra's SLERP returns the start rotation,
+    // angle 0, at every fraction. The fraction must still be honoured, on the
+    // relative rotation's axis-angle geodesic. Every step of
+    // the small-angle path — axis normalisation, the atan2 angle, the
+    // product with the fraction, the sine and cosine of the half-angle and
+    // this test's own atan2 — rounds with a relative error of an ulp or so,
+    // so eight ulps of the step bound them; 1e-15 rad is an absolute floor.
     let axis = [1.0, 2.0, 3.0];
-    let angle = 1.0e-6;
+    for (angle, angle_bound) in [
+        (1.0e-6, 8.0 * f64::EPSILON),
+        (1.0e-9, 8.0 * f64::EPSILON * 1.0e-9 + 1.0e-15),
+        (1.0e-12, 8.0 * f64::EPSILON * 1.0e-12 + 1.0e-15),
+    ] {
+        assert_tiny_angle_slerp(axis, angle, angle_bound);
+    }
+}
+
+fn assert_tiny_angle_slerp(axis: [f64; 3], angle: f64, angle_bound: f64) {
     let fractions = [0.125, 0.25, 0.5, 0.75, 0.875];
-    let angle_bound = 8.0 * f64::EPSILON;
     let norm_bound = angle * angle / 8.0 + 8.0 * f64::EPSILON;
 
     let mut buf = PoseBuffer::new();
@@ -143,6 +163,60 @@ fn tiny_angle_slerp_preserves_fractional_rotation_and_unit_norm() {
             (actual_angle - expected_angle).abs() <= angle_bound,
             "angle {angle:e}, fraction {fraction}: got {actual_angle:.17e}, expected {expected_angle:.17e}, quaternion {relative:?}"
         );
+    }
+}
+
+#[test]
+fn tiny_angle_extrapolation_continues_the_rotation_rate() {
+    // The extrapolation path scales the last step's relative rotation by
+    // dt / h, through the same SLERP. Samples 10 ms apart, one step of
+    // `step` rad about a non-axis-aligned axis: 5 ms after the newest sample
+    // the constant rate reaches 1.5·step about +axis; 5 ms before the oldest
+    // it reaches 0.5·step about −axis. Below about 2.1e-8 rad the step's dot
+    // product with the identity is exactly 1 and a plain SLERP returns the
+    // identity (1·step after, 0 before). Bound as in the interpolation
+    // test: eight ulps of the step plus 1e-15 rad.
+    let axis = [1.0, 2.0, 3.0];
+    for step in [1.0e-9, 1.0e-12] {
+        let bound = 8.0 * f64::EPSILON * step + 1.0e-15;
+        let mut buf = PoseBuffer::new();
+        buf.ingest(sample(t_ms(0.0), [0.0; 3], Rotation::identity()))
+            .expect("valid pose sample");
+        buf.ingest(sample(
+            t_ms(10.0),
+            [0.0; 3],
+            Rotation::from_axis_angle(axis, step).unwrap(),
+        ))
+        .expect("valid pose sample");
+
+        for (query, expected, direction) in [
+            (t_ms(15.0), 1.5 * step, 1.0),
+            (t_ms(-5.0), 0.5 * step, -1.0),
+        ] {
+            let ans = buf
+                .at(body(), query)
+                .expect("extrapolation within the bound answered");
+            assert!(ans.interpolated);
+            let [w, x, y, z] = ans.pose.rotation().quaternion();
+            let norm = (w * w + x * x + y * y + z * z).sqrt();
+            assert!(
+                (norm - 1.0).abs() <= 8.0 * f64::EPSILON,
+                "step {step:e}, query {query:?}: quaternion norm {norm:.17e}"
+            );
+            let actual = 2.0 * (x * x + y * y + z * z).sqrt().atan2(w.abs());
+            assert!(
+                (actual - expected).abs() <= bound,
+                "step {step:e}, query {query:?}: got {actual:.17e}, expected {expected:.17e}"
+            );
+            // About +axis after the newest sample, −axis before the oldest
+            // (the sign of w fixes which of q and −q is read).
+            let along = w.signum() * (x * axis[0] + y * axis[1] + z * axis[2]);
+            assert_eq!(
+                along.signum(),
+                direction,
+                "step {step:e}, query {query:?}: rotation about the wrong direction"
+            );
+        }
     }
 }
 
@@ -920,5 +994,453 @@ fn resolver_propagates_buffer_failures() {
     assert_eq!(
         sensor_pose_at(&mount, &buf, t_ms(0.0), clock).map(|_| ()),
         Err(PoseError::UnknownBody(body())),
+    );
+}
+
+fn ns(nanos: i64) -> Timestamp {
+    Timestamp::from_nanos(nanos)
+}
+
+fn count(n: usize) -> NonZeroUsize {
+    NonZeroUsize::new(n).unwrap()
+}
+
+/// A motionless sample of `body` at `stamp`.
+fn still_of(body: BodyId, stamp: Timestamp) -> auga_core::RigidBodySample {
+    auga_core::RigidBodySample {
+        body,
+        stamp,
+        pose: Pose::<Body, World>::from_parts(body, (), [0.0; 3], Rotation::identity()),
+        mean_marker_error: 0.0,
+    }
+}
+
+fn still(stamp: Timestamp) -> auga_core::RigidBodySample {
+    still_of(body(), stamp)
+}
+
+/// Whether `t` is answered with the raw sample stored at exactly `t`.
+fn is_raw_sample(buf: &PoseBuffer, body: BodyId, t: Timestamp) -> bool {
+    buf.at(body, t).is_ok_and(|answer| !answer.interpolated)
+}
+
+#[test]
+fn default_retention_keeps_ten_seconds_before_the_newest_sample() {
+    // 10 ms samples from 0 to 10 s inclusive: 1,001 samples, far below the
+    // 65,536 count bound, so only the 10 s window can act.
+    let mut buf = PoseBuffer::new();
+    for i in 0..=1_000_i64 {
+        buf.ingest(still(ns(i * 10_000_000)))
+            .expect("valid pose sample");
+    }
+    // The sample at 0 is exactly 10 s before the newest (10 s): the window
+    // is inclusive, so it is kept, and nothing was evicted — 5 ms before it
+    // is the ordinary extrapolated answer.
+    assert!(is_raw_sample(&buf, body(), ns(0)));
+    assert!(buf.at(body(), ns(-5_000_000)).is_ok_and(|a| a.interpolated));
+
+    // A sample at 10.01 s puts the one at 0 10.01 s back: evicted. The one
+    // at 10 ms is exactly 10 s back: kept.
+    buf.ingest(still(ns(10_010_000_000)))
+        .expect("valid pose sample");
+    assert_eq!(
+        buf.at(body(), ns(0)).expect_err("evicted"),
+        PoseError::EvictedHistory
+    );
+    // Before the oldest retained sample, even within the 20 ms reach that
+    // would otherwise extrapolate.
+    assert_eq!(
+        buf.at(body(), ns(5_000_000)).expect_err("evicted"),
+        PoseError::EvictedHistory
+    );
+    assert!(is_raw_sample(&buf, body(), ns(10_000_000)));
+    assert!(buf.at(body(), ns(15_000_000)).is_ok_and(|a| a.interpolated));
+}
+
+#[test]
+fn default_retention_keeps_at_most_65536_samples() {
+    // 100 µs samples: 65,537 of them span 6.5536 s, inside the 10 s window,
+    // so only the count bound (2^16 = 65,536) can act.
+    let mut buf = PoseBuffer::new();
+    for i in 0..65_536_i64 {
+        buf.ingest(still(ns(i * 100_000)))
+            .expect("valid pose sample");
+    }
+    assert!(is_raw_sample(&buf, body(), ns(0)));
+
+    buf.ingest(still(ns(65_536 * 100_000)))
+        .expect("valid pose sample");
+    assert_eq!(
+        buf.at(body(), ns(0)).expect_err("evicted"),
+        PoseError::EvictedHistory
+    );
+    assert!(is_raw_sample(&buf, body(), ns(100_000)));
+    assert!(is_raw_sample(&buf, body(), ns(65_536 * 100_000)));
+}
+
+#[test]
+fn configured_retention_window_is_inclusive_to_the_nanosecond() {
+    let mut buf = PoseBuffer::new().with_retention(Duration::from_millis(30), count(1_000));
+    for ms in [0, 10, 20, 30] {
+        buf.ingest(still(ns(ms * 1_000_000)))
+            .expect("valid pose sample");
+    }
+    // Newest 30,000,000 ns; the sample at 0 is exactly 30,000,000 ns back.
+    assert!(is_raw_sample(&buf, body(), ns(0)));
+
+    // Newest 30,000,001 ns: the sample at 0 is 30,000,001 ns back, one
+    // nanosecond past the window; the one at 10 ms is 20,000,001 ns back.
+    buf.ingest(still(ns(30_000_001)))
+        .expect("valid pose sample");
+    assert_eq!(
+        buf.at(body(), ns(0)).expect_err("evicted"),
+        PoseError::EvictedHistory
+    );
+    assert!(is_raw_sample(&buf, body(), ns(10_000_000)));
+}
+
+#[test]
+fn eviction_drops_the_oldest_sample_first_whatever_the_arrival_order() {
+    let ms = |ms: i64| ns(ms * 1_000_000);
+    let mut buf = PoseBuffer::new().with_retention(Duration::from_secs(3_600), count(3));
+    for stamp in [40, 10, 30] {
+        buf.ingest(still(ms(stamp))).expect("valid pose sample");
+    }
+    // Three samples, nothing evicted: 5 ms before the first is extrapolated.
+    assert!(buf.at(body(), ms(5)).is_ok_and(|a| a.interpolated));
+
+    // A fourth sample, arriving between them: the oldest (10 ms) goes.
+    buf.ingest(still(ms(20))).expect("valid pose sample");
+    assert_eq!(
+        buf.at(body(), ms(10)).expect_err("evicted"),
+        PoseError::EvictedHistory
+    );
+    for stamp in [20, 30, 40] {
+        assert!(is_raw_sample(&buf, body(), ms(stamp)), "{stamp} ms kept");
+    }
+
+    // A late sample older than everything retained is itself the oldest,
+    // so it is the one evicted.
+    buf.ingest(still(ms(5))).expect("valid pose sample");
+    assert_eq!(
+        buf.at(body(), ms(5)).expect_err("evicted"),
+        PoseError::EvictedHistory
+    );
+    for stamp in [20, 30, 40] {
+        assert!(is_raw_sample(&buf, body(), ms(stamp)), "{stamp} ms kept");
+    }
+
+    // A newer sample evicts the oldest retained one (20 ms).
+    buf.ingest(still(ms(50))).expect("valid pose sample");
+    assert_eq!(
+        buf.at(body(), ms(20)).expect_err("evicted"),
+        PoseError::EvictedHistory
+    );
+
+    // Replacing a retained sample does not grow the history: nothing goes.
+    buf.ingest(sample(ms(30), [1.0e-3, 0.0, 0.0], Rotation::identity()))
+        .expect("valid pose sample");
+    for stamp in [30, 40, 50] {
+        assert!(is_raw_sample(&buf, body(), ms(stamp)), "{stamp} ms kept");
+    }
+    assert_eq!(
+        buf.at(body(), ms(30)).unwrap().pose.translation(),
+        [1.0e-3, 0.0, 0.0]
+    );
+}
+
+#[test]
+fn a_body_never_evicted_keeps_its_ordinary_answers_before_its_first_sample() {
+    let ms = |ms: i64| ns(ms * 1_000_000);
+    let other = BodyId::new(8);
+    let mut buf = PoseBuffer::new().with_retention(Duration::from_secs(3_600), count(2));
+    // Interleaved: the count bound is per body, so `other`'s two samples
+    // stay while `body()` loses its first.
+    for stamp in [0, 10, 20] {
+        buf.ingest(still(ms(stamp))).expect("valid pose sample");
+        if stamp < 20 {
+            buf.ingest(still_of(other, ms(stamp)))
+                .expect("valid pose sample");
+        }
+    }
+    assert_eq!(
+        buf.at(body(), ms(5)).expect_err("evicted"),
+        PoseError::EvictedHistory
+    );
+    assert_eq!(
+        buf.at(body(), ms(-5)).expect_err("evicted"),
+        PoseError::EvictedHistory
+    );
+
+    // `other` was never evicted: 5 ms before its first sample is
+    // extrapolated, 25 ms before is past the 20 ms reach — never
+    // `EvictedHistory`.
+    assert!(is_raw_sample(&buf, other, ms(0)));
+    assert!(buf.at(other, ms(-5)).is_ok_and(|a| a.interpolated));
+    assert_eq!(
+        buf.at(other, ms(-25)).expect_err("too far"),
+        PoseError::Extrapolation
+    );
+    let unknown = BodyId::new(9);
+    assert_eq!(
+        buf.at(unknown, ms(0)).expect_err("unknown"),
+        PoseError::UnknownBody(unknown)
+    );
+}
+
+#[test]
+fn tightening_retention_on_a_filled_buffer_evicts_at_once() {
+    let ms = |ms: i64| ns(ms * 1_000_000);
+    let filled = || {
+        let mut buf = PoseBuffer::new();
+        for stamp in (0..10).map(|i| i * 10) {
+            buf.ingest(still(ms(stamp))).expect("valid pose sample");
+        }
+        buf
+    };
+
+    // Window: samples 0..=90 ms, newest 90 ms. A 30 ms window keeps the
+    // samples at most 30 ms older — 60, 70, 80, 90 ms — and evicts 0..=50.
+    let windowed = filled().with_retention(Duration::from_millis(30), count(100));
+    assert_eq!(
+        windowed.at(body(), ms(50)).expect_err("evicted"),
+        PoseError::EvictedHistory
+    );
+    for stamp in [60, 70, 80, 90] {
+        assert!(
+            is_raw_sample(&windowed, body(), ms(stamp)),
+            "{stamp} ms kept"
+        );
+    }
+
+    // Count: a bound of 2 keeps only the newest two, 80 and 90 ms.
+    let counted = filled().with_retention(Duration::from_secs(3_600), count(2));
+    assert_eq!(
+        counted.at(body(), ms(70)).expect_err("evicted"),
+        PoseError::EvictedHistory
+    );
+    for stamp in [80, 90] {
+        assert!(
+            is_raw_sample(&counted, body(), ms(stamp)),
+            "{stamp} ms kept"
+        );
+    }
+}
+
+#[test]
+fn the_largest_window_is_no_time_bound() {
+    // i64::MIN and i64::MAX ns are 2^64 − 1 ns apart, more than any
+    // `Duration` holds; the largest window, i64::MAX ns, must keep both.
+    let mut buf =
+        PoseBuffer::new().with_retention(Duration::from_nanos(i64::MAX), NonZeroUsize::MAX);
+    buf.ingest(still(ns(i64::MIN))).expect("valid pose sample");
+    buf.ingest(still(ns(i64::MAX))).expect("valid pose sample");
+    assert!(is_raw_sample(&buf, body(), ns(i64::MIN)));
+    assert!(is_raw_sample(&buf, body(), ns(i64::MAX)));
+
+    // One nanosecond less is an ordinary bound: the span exceeds it.
+    let mut bounded =
+        PoseBuffer::new().with_retention(Duration::from_nanos(i64::MAX - 1), NonZeroUsize::MAX);
+    bounded
+        .ingest(still(ns(i64::MIN)))
+        .expect("valid pose sample");
+    bounded
+        .ingest(still(ns(i64::MAX)))
+        .expect("valid pose sample");
+    assert_eq!(
+        bounded.at(body(), ns(i64::MIN)).expect_err("evicted"),
+        PoseError::EvictedHistory
+    );
+}
+
+/// A buffer of `body()` samples `(ms, x)` along +x, identity rotation, with
+/// the declared `max_speed` and generous rotation and acceleration limits,
+/// so that speed alone decides.
+fn translating(max_speed: f64, samples: &[(i64, f64)]) -> PoseBuffer {
+    let mut buf = PoseBuffer::new().with_motion_envelope(
+        PositiveFinite::new(max_speed).unwrap(),
+        PositiveFinite::new(20.0).unwrap(),
+        PositiveFinite::new(1.0e9).unwrap(),
+        PositiveFinite::new(20.0).unwrap(),
+    );
+    for &(nanos, x) in samples {
+        buf.ingest(sample(ns(nanos), [x, 0.0, 0.0], Rotation::identity()))
+            .expect("valid pose sample");
+    }
+    buf
+}
+
+const MS: i64 = 1_000_000;
+
+#[test]
+fn a_sampled_excursion_falsifies_the_interval_though_at_hits_the_sample() {
+    // 0 → 5 m → 0 in 10 ms steps is 500 m/s against a declared 5 m/s.
+    let buf = translating(5.0, &[(0, 0.0), (10 * MS, 5.0), (20 * MS, 0.0)]);
+    // `at` answers the exact middle instant with the raw sample …
+    let middle = buf.at(body(), ns(10 * MS)).expect("exact sample instant");
+    assert!(!middle.interpolated);
+    assert_eq!(middle.pose.translation(), [5.0, 0.0, 0.0]);
+    assert_eq!(
+        buf.at(body(), ns(5 * MS)).expect_err("falsified bracket"),
+        PoseError::Gap
+    );
+    // … but the interval through it is falsified.
+    for (from, until) in [(10 * MS, 10 * MS), (0, 20 * MS)] {
+        assert_eq!(
+            buf.assess_interval(body(), ns(from), ns(until)),
+            Ok(IntervalAssessment::Gap(GapReason::Falsified)),
+            "[{from}, {until}] ns"
+        );
+    }
+
+    // The conformant twin, 2 m/s, is assessed over the same intervals.
+    let twin = translating(5.0, &[(0, 0.0), (10 * MS, 0.02), (20 * MS, 0.04)]);
+    for (from, until) in [(10 * MS, 10 * MS), (0, 20 * MS)] {
+        assert_eq!(
+            twin.assess_interval(body(), ns(from), ns(until)),
+            Ok(IntervalAssessment::Assessed),
+            "[{from}, {until}] ns"
+        );
+    }
+}
+
+#[test]
+fn the_declared_speed_boundary_is_assessed_and_one_nanosecond_beyond_is_not() {
+    // 0.05 m in 10,000,000 ns is exactly the declared 5 m/s. The envelope
+    // comparison carries a relative slack of 1e-9 against rounding noise;
+    // covering the same 0.05 m one nanosecond sooner is 0.05 / 0.009999999
+    // ≈ 5.0000005 m/s, a relative excess of 1e-7 — a hundred times the
+    // slack, so it falsifies.
+    let at_limit = translating(5.0, &[(0, 0.0), (10_000_000, 0.05)]);
+    assert_eq!(
+        at_limit.assess_interval(body(), ns(0), ns(10_000_000)),
+        Ok(IntervalAssessment::Assessed)
+    );
+    let beyond = translating(5.0, &[(0, 0.0), (9_999_999, 0.05)]);
+    assert_eq!(
+        beyond.assess_interval(body(), ns(0), ns(9_999_999)),
+        Ok(IntervalAssessment::Gap(GapReason::Falsified))
+    );
+}
+
+#[test]
+fn interval_endpoints_are_included() {
+    // The only violation is the last step, 20 → 30 ms (500 m/s). A query
+    // ending at 19 ms meets no sample interval that includes it; one ending
+    // at exactly 20 ms meets the interval starting there.
+    let buf = translating(
+        5.0,
+        &[(0, 0.0), (10 * MS, 0.0), (20 * MS, 0.0), (30 * MS, 5.0)],
+    );
+    assert_eq!(
+        buf.assess_interval(body(), ns(10 * MS), ns(19 * MS)),
+        Ok(IntervalAssessment::Assessed)
+    );
+    assert_eq!(
+        buf.assess_interval(body(), ns(10 * MS), ns(20 * MS)),
+        Ok(IntervalAssessment::Gap(GapReason::Falsified))
+    );
+}
+
+#[test]
+fn a_dropout_is_a_gap_never_a_falsification() {
+    // Default bridging bound 20 ms; 10 → 50 ms is a 40 ms dropout.
+    let buf = translating(
+        5.0,
+        &[(0, 0.0), (10 * MS, 0.0), (50 * MS, 0.0), (60 * MS, 0.0)],
+    );
+    assert_eq!(
+        buf.assess_interval(body(), ns(0), ns(9 * MS)),
+        Ok(IntervalAssessment::Assessed)
+    );
+    for (from, until) in [(0, 10 * MS), (20 * MS, 40 * MS), (0, 60 * MS)] {
+        assert_eq!(
+            buf.assess_interval(body(), ns(from), ns(until)),
+            Ok(IntervalAssessment::Gap(GapReason::Dropout)),
+            "[{from}, {until}] ns"
+        );
+    }
+
+    // A falsified step after the dropout outranks it.
+    let both = translating(
+        5.0,
+        &[
+            (0, 0.0),
+            (10 * MS, 0.0),
+            (50 * MS, 0.0),
+            (60 * MS, 5.0),
+            (70 * MS, 0.0),
+        ],
+    );
+    assert_eq!(
+        both.assess_interval(body(), ns(0), ns(70 * MS)),
+        Ok(IntervalAssessment::Gap(GapReason::Falsified))
+    );
+}
+
+#[test]
+fn coverage_beyond_the_samples_is_unassessable() {
+    let buf = translating(5.0, &[(0, 0.0), (10 * MS, 0.0), (20 * MS, 0.0)]);
+    // `at` extrapolates 5 ms past the newest and before the oldest sample …
+    assert!(buf.at(body(), ns(25 * MS)).is_ok_and(|a| a.interpolated));
+    assert!(buf.at(body(), ns(-5 * MS)).is_ok_and(|a| a.interpolated));
+    // … but no sample assesses those stretches.
+    for (from, until) in [(10 * MS, 25 * MS), (-5 * MS, 10 * MS)] {
+        assert_eq!(
+            buf.assess_interval(body(), ns(from), ns(until)),
+            Ok(IntervalAssessment::Gap(GapReason::Unassessable)),
+            "[{from}, {until}] ns"
+        );
+    }
+    // A single sample meets no interval at all.
+    let single = translating(5.0, &[(0, 0.0)]);
+    assert!(is_raw_sample(&single, body(), ns(0)));
+    assert_eq!(
+        single.assess_interval(body(), ns(0), ns(0)),
+        Ok(IntervalAssessment::Gap(GapReason::Unassessable))
+    );
+}
+
+#[test]
+fn interval_assessment_errors_are_typed() {
+    let buf = translating(5.0, &[(0, 0.0), (10 * MS, 0.0)]);
+    assert_eq!(
+        buf.assess_interval(body(), ns(10 * MS), ns(0)),
+        Err(PoseError::ReversedInterval {
+            from: ns(10 * MS),
+            until: ns(0),
+        })
+    );
+    let unknown = BodyId::new(9);
+    assert_eq!(
+        buf.assess_interval(unknown, ns(0), ns(10 * MS)),
+        Err(PoseError::UnknownBody(unknown))
+    );
+}
+
+#[test]
+fn interval_assessment_of_evicted_history_is_refused_or_unassessable() {
+    let mut buf = PoseBuffer::new().with_retention(Duration::from_secs(3_600), count(4));
+    for stamp in [0, 10, 20, 30, 40] {
+        buf.ingest(still(ns(stamp * MS)))
+            .expect("valid pose sample");
+    }
+    // Retained: 10, 20, 30, 40 ms; the sample at 0 was evicted.
+    assert_eq!(
+        buf.assess_interval(body(), ns(5 * MS), ns(20 * MS)),
+        Err(PoseError::EvictedHistory)
+    );
+    // Reaching the oldest retained interval (10 → 20 ms) needs the evicted
+    // sample for its checks: up to and including a query starting at 20 ms.
+    for from in [10, 15, 20] {
+        assert_eq!(
+            buf.assess_interval(body(), ns(from * MS), ns(40 * MS)),
+            Ok(IntervalAssessment::Gap(GapReason::Unassessable)),
+            "from {from} ms"
+        );
+    }
+    assert_eq!(
+        buf.assess_interval(body(), ns(25 * MS), ns(40 * MS)),
+        Ok(IntervalAssessment::Assessed)
     );
 }

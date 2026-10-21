@@ -58,7 +58,6 @@
 //! value `√(n·λ_min)`), i.e. ≤ ~7 ε at `λ_min = 0.02` — bounded, and small
 //! against the centimetres a single-axis pivot can silently hide.
 
-use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::path::Path;
 
@@ -475,12 +474,7 @@ pub fn run_wand_pivot(
         let artifact = crate::pivot_artifact::PivotArtifact::from_accepted(&fit, body, &replayer)
             .map_err(|e| e.to_string())?;
         let text = artifact.to_toml().map_err(|e| e.to_string())?;
-        write_or_remove(path, |file| {
-            file.write_all(text.as_bytes())?;
-            file.flush()?;
-            file.sync_all()
-        })
-        .map_err(|e| format!("cannot write pivot artifact {}: {e}", path.display()))?;
+        write_artifact(path, |file| file.write_all(text.as_bytes()))?;
     }
     let [px, py, pz] = fit.tip_offset_m;
     let [cx, cy, cz] = fit.pivot_world_m;
@@ -524,19 +518,15 @@ pub fn run_wand_pivot(
         .map_err(|e| e.to_string())
 }
 
-/// Write a newly-created artifact and remove it if any durability step fails.
-fn write_or_remove(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
-    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    if let Err(original) = write(&mut file) {
-        return match fs::remove_file(path) {
-            Ok(()) => Err(original),
-            Err(removal) => Err(io::Error::other(format!(
-                "{original}; failed to remove incomplete output {}: {removal}",
-                path.display()
-            ))),
-        };
-    }
-    Ok(())
+/// Writes the new pivot artifact at `path` through
+/// [`crate::write_new_file`]: created without replacing anything, synced
+/// before success, and on a failed write or sync left in place and named rather than removed by path.
+fn write_artifact(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<(), String> {
+    crate::write_new_file(path, write)
+        .map_err(|e| format!("cannot write pivot artifact {}: {e}", path.display()))
 }
 
 #[cfg(test)]
@@ -544,28 +534,29 @@ mod output_cleanup_tests {
     use std::io;
 
     #[test]
-    fn failed_pivot_write_removes_partial_file_and_keeps_original_error() {
+    fn failed_pivot_write_leaves_partial_file_and_names_it() {
         let path = std::env::temp_dir().join(format!(
             "auga-pivot-write-failure-{}-{}.toml",
             std::process::id(),
             std::thread::current().name().unwrap_or("test")
         ));
-        let result = super::write_or_remove(&path, |file| {
-            use std::io::Write;
+        let result = super::write_artifact(&path, |file| {
             file.write_all(b"partial")?;
             Err(io::Error::other("injected writer failure"))
         });
-        assert!(
-            result
-                .unwrap_err()
-                .to_string()
-                .contains("injected writer failure")
+        let shown = path.display().to_string();
+        assert_eq!(
+            result.expect_err("injected writer fails"),
+            format!(
+                "cannot write pivot artifact {shown}: injected writer failure; a partial \
+                 file remains at {shown} and must be removed before retrying"
+            )
         );
-        assert!(
-            !path.exists(),
-            "partial artifact remains at {}",
-            path.display()
+        assert_eq!(
+            std::fs::read(&path).expect("the partial artifact remains"),
+            b"partial"
         );
+        std::fs::remove_file(&path).expect("remove test output");
     }
 }
 

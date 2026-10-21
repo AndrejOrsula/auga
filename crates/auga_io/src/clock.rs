@@ -1851,4 +1851,242 @@ mod tests {
         assert_eq!(ids, vec![2, 5, 9]);
         assert_eq!(a.digest(), b.digest(), "insertion order must not reach it");
     }
+
+    #[test]
+    fn window_resize_keeps_exactly_the_newest_samples() {
+        // 16 samples 10 ms apart in source time, 5 ms constant delay.
+        let mut est = ClockEstimator::new(SourceId::new(1), source_clock_evidence(), declaration());
+        for s in constant_delay(16, 10e-3, 5e-3) {
+            est.observe(s);
+        }
+        // A window equal to the occupancy evicts nothing.
+        let est = est.with_window(16).expect("non-zero window");
+        assert_eq!((est.window(), est.len()), (16, 16));
+        // Shrinking to 8 keeps the newest 8: source stamps 80 ms ..= 150 ms.
+        let est = est.with_window(8).expect("non-zero window");
+        assert_eq!((est.window(), est.len()), (8, 8));
+        let fit = est.fit().expect("eight distinct source stamps");
+        assert_eq!(fit.samples, 8);
+        assert!(
+            (fit.reference_secs - 0.150).abs() < 1e-12,
+            "reference {}",
+            fit.reference_secs
+        );
+        // Span of the retained stamps: 7 intervals of 10 ms.
+        assert!(
+            (fit.span_secs - 7.0 * 10e-3).abs() < 1e-12,
+            "span {}",
+            fit.span_secs
+        );
+        // Growing the window keeps every retained sample.
+        let est = est.with_window(32).expect("non-zero window");
+        assert_eq!((est.window(), est.len()), (32, 8));
+    }
+
+    #[test]
+    fn set_evidence_reclassifies_and_is_empty_tracks_the_window() {
+        let mut est =
+            ClockEstimator::new(SourceId::new(1), StampEvidence::default(), declaration());
+        assert!(est.is_empty());
+        assert_eq!(est.len(), 0);
+        for s in constant_delay(16, 10e-3, 25e-3) {
+            est.observe(s);
+        }
+        assert!(!est.is_empty());
+        assert_eq!(est.len(), 16);
+        let before = est.report();
+        assert_eq!(before.tier, ClockTier::ArrivalOnly);
+        assert_eq!(
+            before.basis,
+            OffsetBasis::Unestimated(Unestimable::NoSourceStamp)
+        );
+
+        est.set_evidence(source_clock_evidence());
+        assert_eq!(est.evidence(), source_clock_evidence());
+        let after = est.report();
+        assert_eq!(after.tier, ClockTier::SourceClock);
+        assert!(
+            matches!(after.basis, OffsetBasis::MinDelayEnvelope(_)),
+            "basis {:?}",
+            after.basis
+        );
+        // The constant 25 ms delay is the offset, to the nanosecond rounding
+        // of the sample stamps.
+        assert!(
+            (after.model.offset.as_nanos() - 25_000_000).abs() <= 1,
+            "offset {:?}",
+            after.model.offset
+        );
+    }
+
+    #[test]
+    fn fiducial_offset_is_admitted_only_when_its_negation_is_a_duration() {
+        // 2^63 ns expressed in seconds (the f64 nearest 9_223_372_036.854_775_808);
+        // this f64 times 1e9 is exactly 2^63 again.
+        let limit_secs = 2.0_f64.powi(63) / 1e9;
+        assert_eq!(limit_secs * 1e9, 2.0_f64.powi(63));
+        let estimate = |offset_secs| FiducialEstimate {
+            offset_secs,
+            sigma_secs: 1e-3,
+            observations: 8,
+            reduced_chi_squared: 0.5,
+            curvature: 2e6,
+        };
+
+        // The reported offset is the negation: -2^63 ns = i64::MIN, which is
+        // representable, so the estimate is accepted.
+        let mut accepted =
+            ClockEstimator::new(SourceId::new(1), StampEvidence::default(), declaration());
+        accepted.set_fiducial(Ok(estimate(limit_secs)));
+        let report = accepted.report();
+        assert_eq!(
+            report.basis,
+            OffsetBasis::FiducialAlignment(estimate(limit_secs))
+        );
+        assert_eq!(report.model.offset, Duration::from_nanos(i64::MIN));
+
+        // The negation of -2^63 ns is +2^63 ns, one past i64::MAX.
+        let mut refused =
+            ClockEstimator::new(SourceId::new(1), StampEvidence::default(), declaration());
+        refused.set_fiducial(Ok(estimate(-limit_secs)));
+        assert_eq!(
+            refused.report().basis,
+            OffsetBasis::Unestimated(Unestimable::FiducialNotConverged(
+                AlignmentFailure::InvalidEstimate
+            ))
+        );
+    }
+
+    #[test]
+    fn source_model_refuses_a_non_finite_span_or_sigma() {
+        let mut est = ClockEstimator::new(SourceId::new(1), source_clock_evidence(), declaration());
+        for s in constant_delay(8, 10e-3, 25e-3) {
+            est.observe(s);
+        }
+        let valid = EnvelopeFit {
+            min_delay_secs: 25e-3,
+            drift: 0.0,
+            reference_secs: 70e-3,
+            samples: 8,
+            support: [0, 7],
+            support_sensitivity_secs: 0.0,
+            span_secs: 70e-3,
+        };
+        assert_eq!(
+            est.source_model(&valid),
+            Ok((Duration::from_millis(25), 0.0))
+        );
+        for span_secs in [f64::INFINITY, f64::NAN] {
+            let fit = EnvelopeFit { span_secs, ..valid };
+            assert_eq!(
+                est.source_model(&fit),
+                Err(Unestimable::MappingOutOfRange),
+                "span {span_secs}"
+            );
+        }
+        // A finite sensitivity whose square overflows: σ is +∞.
+        let fit = EnvelopeFit {
+            support_sensitivity_secs: 1e200,
+            ..valid
+        };
+        assert!(est.envelope_sigma(&fit).is_infinite());
+        assert_eq!(est.source_model(&fit), Err(Unestimable::MappingOutOfRange));
+    }
+
+    #[test]
+    fn natnet_tick_origin_is_restored_to_the_nearest_nanosecond() {
+        // A 3 MHz camera clock whose first frame is at tick 2, i.e. 666.67 ns
+        // after the source zero, received 25.000667 ms after the session
+        // origin, then one frame per millisecond (3000 ticks) with the same
+        // delay. Source zero therefore maps to 25_000_667 - 666.67 =
+        // 25_000_000.33 ns, i.e. an offset of 25_000_000 ns.
+        const FREQUENCY: u64 = 3_000_000;
+        let server = natnet::SyntheticServer::new(natnet::Version::V4_1, FREQUENCY);
+        let mut frame = server.frame(1, 0.0, &[]);
+        let evidence = natnet_stamp_evidence(&frame, FREQUENCY);
+        assert_eq!(evidence.tier(), ClockTier::SourceClock);
+        let mut est = ClockEstimator::new(SourceId::new(1), evidence, declaration());
+        for i in 0..16_u64 {
+            frame.timing.camera_mid_exposure = 2 + 3_000 * i;
+            let receive_ns = 25_000_667 + 1_000_000 * i64::try_from(i).expect("small");
+            est.observe_natnet(&frame, Timestamp::from_nanos(receive_ns), FREQUENCY)
+                .expect("non-zero clock frequency");
+        }
+        let report = est.report();
+        assert!(
+            matches!(report.basis, OffsetBasis::MinDelayEnvelope(_)),
+            "basis {:?}",
+            report.basis
+        );
+        assert_eq!(report.model.offset, Duration::from_nanos(25_000_000));
+    }
+
+    #[test]
+    fn envelope_sigma_ignores_a_negative_tick_period() {
+        let evidence = StampEvidence {
+            hardware_sync: false,
+            source_clock_period_secs: Some(-0.5),
+        };
+        let est = ClockEstimator::new(SourceId::new(1), evidence, declaration());
+        let fit = EnvelopeFit {
+            min_delay_secs: 25e-3,
+            drift: 0.0,
+            reference_secs: 70e-3,
+            samples: 8,
+            support: [0, 7],
+            support_sensitivity_secs: 0.0,
+            span_secs: 70e-3,
+        };
+        // No sensitivity and no admissible period: only the declared latency
+        // RMS, D/√3 with D = 50 ms, remains.
+        let latency_rms = 50e-3 / 3.0_f64.sqrt();
+        let sigma = est.envelope_sigma(&fit);
+        assert!(
+            (sigma - latency_rms).abs() < 1e-15,
+            "sigma {sigma} vs {latency_rms}"
+        );
+    }
+
+    #[test]
+    fn negative_sigma_claims_no_confidence() {
+        // A negative σ is not a small σ; within (-σ_ref, 0) the formula alone
+        // would claim confidence above 1.
+        for sigma in [-1e-3, -4e-3] {
+            assert_eq!(confidence_from_sigma(sigma).get(), 0.0, "sigma {sigma}");
+        }
+    }
+
+    #[test]
+    fn registry_accessors_see_registered_sources() {
+        let mut registry = ClockRegistry::new();
+        assert_eq!(registry.len(), 0);
+        assert!(registry.is_empty());
+        for id in [7_u32, 3] {
+            registry.insert(ClockEstimator::new(
+                SourceId::new(id),
+                StampEvidence::default(),
+                declaration(),
+            ));
+        }
+        assert_eq!(registry.len(), 2);
+        assert!(!registry.is_empty());
+        assert_eq!(
+            registry.get(SourceId::new(3)).map(ClockEstimator::source),
+            Some(SourceId::new(3))
+        );
+        assert!(registry.get(SourceId::new(5)).is_none());
+        registry
+            .get_mut(SourceId::new(7))
+            .expect("registered")
+            .set_evidence(source_clock_evidence());
+        assert_eq!(
+            registry.get(SourceId::new(7)).map(ClockEstimator::evidence),
+            Some(source_clock_evidence())
+        );
+        assert_eq!(
+            registry.get(SourceId::new(3)).map(ClockEstimator::evidence),
+            Some(StampEvidence::default())
+        );
+        assert!(registry.get_mut(SourceId::new(5)).is_none());
+    }
 }

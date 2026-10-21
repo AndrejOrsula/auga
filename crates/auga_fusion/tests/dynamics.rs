@@ -2265,3 +2265,228 @@ fn lerp(lo: f32, hi: f32, i: u32, n: u32) -> f32 {
     let frac = i as f32 / (n - 1) as f32;
     lo + (hi - lo) * frac
 }
+
+/// A ball of radius 0.5 m on the body origin: reach = |offset| +
+/// circumradius = 0 + 0.5 = 0.5 m. No margin, no hull error, k = 1.
+fn ball_hull() -> Hull {
+    Hull::new(
+        ROVER,
+        "ball",
+        vec![
+            HullPart::new(
+                "ball",
+                Primitive::Sphere(SphereShape::new(0.5).unwrap()),
+                [0.0; 3],
+                Rotation::identity(),
+                GeometryProvenance::Assumed,
+            )
+            .unwrap(),
+        ],
+        InflationPolicy::new(0.0, 0.0, 1.0).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Declared envelope 1.5 m/s and 1 rad/s, so every point of
+/// [`ball_hull`] moves at most `v + ω·reach = 1.5 + 1.0·0.5 = 2.0` m/s.
+const BALL_POINT_SPEED_M_S: f64 = 2.0;
+
+/// A stationary [`ball_hull`] body at the origin, sampled at each stamp
+/// (nanoseconds), under the 1.5 m/s / 1 rad/s envelope.
+///
+/// `PoseBuffer::new()` keeps 10 s and 65,536 samples per body.
+/// The full-domain test below puts samples 2^64 − 1 ns apart, so the default
+/// window would evict the earlier one: this buffer has no time bound
+/// (`Duration::from_nanos(i64::MAX)`) and keeps the default count.
+fn ball_buffer(stamps_ns: &[i64]) -> PoseBuffer {
+    let defaults = PoseBuffer::new();
+    let count = defaults.retention_count();
+    let mut poses = defaults
+        .with_retention(Duration::from_nanos(i64::MAX), count)
+        .with_motion_envelope(
+            PositiveFinite::new(1.5).unwrap(),
+            PositiveFinite::new(1.0).unwrap(),
+            PositiveFinite::new(1.0).unwrap(),
+            PositiveFinite::new(1.0).unwrap(),
+        );
+    for &ns in stamps_ns {
+        poses
+            .ingest(RigidBodySample {
+                body: ROVER,
+                stamp: Timestamp::from_nanos(ns),
+                pose: Pose::<Body, World>::from_parts(ROVER, (), [0.0; 3], Rotation::identity()),
+                mean_marker_error: MEAN_MARKER_ERROR_M,
+            })
+            .expect("valid pose sample");
+    }
+    poses
+}
+
+/// The parameter and mask accessors read back what was configured. The
+/// plan reads the fields directly, so nothing else observes the getters.
+#[test]
+fn configured_parameters_read_back_through_their_accessors() {
+    let params = HullPolicyParams::new(
+        Duration::from_millis(3),
+        37,
+        GapPolicy::DropCoverage,
+        40_000,
+    )
+    .unwrap();
+    assert_eq!(params.max_substep(), Duration::from_millis(3));
+    assert_eq!(params.max_substeps(), 37);
+    assert_eq!(params.occupied_weight_q16(), 40_000);
+
+    let poses = ball_buffer(&[0, 10_000_000]);
+    let hulls = [ball_hull()];
+    let mut policy = MocapHull::new(&hulls, &poses, params);
+    assert_eq!(policy.params().max_substeps(), 37);
+    let mask = policy.plan(ts(0.0), ts(10.0));
+    assert_eq!(mask.occupied_weight_q16(), 40_000);
+    // …and that factor is what an occupied point gets.
+    assert_eq!(mask.weight_factor_q16([0.0; 3], ts(5.0)), 40_000);
+}
+
+/// A window wholly before the first sample by more than
+/// `max_extrapolation` (20 ms default) is reported with the seam's own
+/// reason, `PoseExtrapolation` — not folded into `PoseOther`.
+#[test]
+fn a_window_beyond_max_extrapolation_reports_extrapolation() {
+    // Samples at 100 ms and 110 ms; the window [0, 10] ms sits 100 ms and
+    // 90 ms before the first sample.
+    let poses = ball_buffer(&[100_000_000, 110_000_000]);
+    for t in [ts(0.0), ts(10.0)] {
+        assert_eq!(refusal(&poses, t), Some(PoseError::Extrapolation));
+    }
+    let hulls = [ball_hull()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(10, GapPolicy::DropCoverage, HullPolicyParams::SUPPRESS),
+    );
+    let mask = policy.plan(ts(0.0), ts(10.0));
+    assert!(mask.exclusions().is_empty());
+    assert!(mask.renders().is_empty());
+    assert_eq!(mask.uncovered().len(), 1);
+    let window = mask.uncovered()[0];
+    assert_eq!((window.from, window.until), (ts(0.0), ts(10.0)));
+    assert_eq!(window.reason, UncoveredReason::PoseExtrapolation);
+}
+
+/// Sub-steps of unequal length: each render is dilated by the bridge of
+/// its **own** longest neighbouring sub-step.
+///
+/// An 8 ns window at `max_substep = 1 ns` wants 8 sub-steps and is capped at
+/// 6, so its boundaries are `⌊8·i/6⌋` = 0, 1, 2, 4, 5, 6, 8 ns and its
+/// sub-step lengths are 1, 1, 2, 1, 1, 2 ns. At 2.0 m/s a sub-step of `h` ns
+/// bridges `2.0 · h/2 · 1e-9 = h · 1e-9` m. Boundary `k` takes the longer of
+/// sub-steps `k − 1` and `k`: 1, 1, 2, 2, 1, 2, 2 ns.
+#[test]
+fn uneven_substeps_dilate_each_render_by_its_longest_neighbour() {
+    let poses = ball_buffer(&[0, 8]);
+    let hulls = [ball_hull()];
+    let params = HullPolicyParams::new(
+        Duration::from_nanos(1),
+        6,
+        GapPolicy::DropCoverage,
+        HullPolicyParams::SUPPRESS,
+    )
+    .unwrap();
+    let mut policy = MocapHull::new(&hulls, &poses, params);
+    let mask = policy.plan(Timestamp::from_nanos(0), Timestamp::from_nanos(8));
+    assert_eq!(mask.substeps(), 6);
+    assert!(mask.clamped());
+    assert!(mask.uncovered().is_empty());
+
+    let close = |got: f64, ns: f64| {
+        let want = BALL_POINT_SPEED_M_S * 0.5 * ns * 1e-9;
+        (got - want).abs() <= want * 1e-12
+    };
+
+    let substep_ns = [1.0, 1.0, 2.0, 1.0, 1.0, 2.0];
+    assert_eq!(mask.exclusions().len(), substep_ns.len());
+    for (k, (e, ns)) in mask.exclusions().iter().zip(substep_ns).enumerate() {
+        assert!(
+            close(e.bridge_m, ns),
+            "sub-step {k}: bridge {} m",
+            e.bridge_m
+        );
+    }
+
+    let boundary_ns = [0_i64, 1, 2, 4, 5, 6, 8];
+    let longest_neighbour_ns = [1.0, 1.0, 2.0, 2.0, 1.0, 2.0, 2.0];
+    assert_eq!(mask.renders().len(), boundary_ns.len());
+    for (k, render) in mask.renders().iter().enumerate() {
+        assert_eq!(render.stamp, Timestamp::from_nanos(boundary_ns[k]));
+        assert!(
+            close(render.extra_dilation_m, longest_neighbour_ns[k]),
+            "boundary {k}: extra dilation {} m",
+            render.extra_dilation_m
+        );
+    }
+}
+
+/// Full-range timestamp interval at the `MocapHull::plan` call site.
+///
+/// One sub-step spans the whole timestamp domain, `i64::MIN ..= i64::MAX`:
+/// `2^64 − 1` = 18,446,744,073,709,551,615 ns, beyond `Duration`'s `i64`
+/// range. Both boundaries are exact samples, so both place. Its midpoint is
+/// `(2^64 − 1)/2` ns = 9,223,372,036.854 775 807 5 s from either boundary, so
+/// at the hull's 2.0 m/s point speed the exclusion must bridge
+/// 2.0 × 9,223,372,036.854 775 807 5 = 18,446,744,073.709 551 615 m. A span
+/// clipped to `i64::MAX` ns would bridge only half that.
+#[test]
+fn a_full_domain_substep_bridges_its_midpoint_through_the_plan() {
+    #[allow(
+        clippy::excessive_precision,
+        reason = "the exact hand-derived value, written out; f64 rounds it"
+    )]
+    const MIDPOINT_REACH_S: f64 = 9_223_372_036.854_775_807_5;
+    // An f64 ulp at 1.8e10 is 2^-18 m ≈ 3.8 µm.
+    const TOL_M: f64 = 2e-5;
+    let expected_bridge_m = BALL_POINT_SPEED_M_S * MIDPOINT_REACH_S;
+
+    let from = Timestamp::from_nanos(i64::MIN);
+    let until = Timestamp::from_nanos(i64::MAX);
+    let poses = ball_buffer(&[i64::MIN, i64::MAX]);
+    let hulls = [ball_hull()];
+    let params = HullPolicyParams::new(
+        Duration::from_nanos(i64::MAX),
+        1,
+        GapPolicy::DropCoverage,
+        HullPolicyParams::SUPPRESS,
+    )
+    .unwrap();
+    let mut policy = MocapHull::new(&hulls, &poses, params);
+    let mask = policy.plan(from, until);
+
+    assert_eq!(mask.substeps(), 1);
+    assert!(mask.uncovered().is_empty(), "{:?}", mask.uncovered());
+    let [exclusion] = mask.exclusions() else {
+        panic!("one sub-step, one exclusion: {:?}", mask.exclusions());
+    };
+    assert_eq!(
+        (exclusion.volume.from, exclusion.volume.until),
+        (from, until)
+    );
+    assert!(
+        (exclusion.bridge_m - expected_bridge_m).abs() <= TOL_M,
+        "exclusion bridge {} m, want {expected_bridge_m} m",
+        exclusion.bridge_m
+    );
+    // The volume itself reaches at least that far from the ball's centre on
+    // every axis (the 0.5 m radius is margin on top of the tolerance).
+    let (lo, hi) = (exclusion.volume.volume.min(), exclusion.volume.volume.max());
+    for ax in 0..3 {
+        assert!(
+            f64::from(lo[ax]) <= -expected_bridge_m,
+            "axis {ax}: min {} m",
+            lo[ax]
+        );
+        assert!(
+            f64::from(hi[ax]) >= expected_bridge_m,
+            "axis {ax}: max {} m",
+            hi[ax]
+        );
+    }
+}

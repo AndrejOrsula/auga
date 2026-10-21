@@ -1213,6 +1213,201 @@ mod tests {
         assert_eq!(out.len(), CALIBRATION_RECORD_LEN);
     }
 
+    /// Rotations whose own components **and** one normalising pass are both
+    /// non-canonical, so [`canonical_quaternion`] has to search; one for each
+    /// of the ten positions in the documented one-step candidate order (index
+    /// 0 is the joint nudge towards zero, 1 the joint nudge away from zero,
+    /// then component 0 down and up, component 1 down and up, and so on).
+    ///
+    /// Found by a seeded scan (the [`Lcg`] above, seed `0x2026_1021_0001`,
+    /// four raw components in `[-1, 1)` per draw) and stored as bit patterns,
+    /// so each input is reproduced exactly. The expected representative is
+    /// not stored: the test below derives it independently.
+    const SEARCHED_ROTATIONS: [(usize, [u64; 4]); 10] = [
+        (
+            0,
+            [
+                0x3fd6_254d_898e_8ba8,
+                0x3fcd_59f3_ae3b_e550,
+                0x3fdb_dacd_5bae_dc18,
+                0x3fea_9e2b_18c7_a4a0,
+            ],
+        ),
+        (
+            1,
+            [
+                0xbfec_93d2_2593_686e,
+                0xbfd4_5bd1_545e_8e18,
+                0xbfef_29db_cbbf_0f94,
+                0x3fe1_36bc_8b04_6644,
+            ],
+        ),
+        (
+            2,
+            [
+                0xbfee_c784_3dd5_24ea,
+                0x3fe7_26c3_0b38_6510,
+                0x3fec_6b98_7910_51fe,
+                0x3fce_a9fa_47fa_d1e8,
+            ],
+        ),
+        (
+            3,
+            [
+                0x3fdf_82e4_678a_5d20,
+                0xbfcb_37e7_6566_9bc8,
+                0xbfd7_8e40_461f_5dbc,
+                0x3fcd_f0e7_6327_ea88,
+            ],
+        ),
+        (
+            4,
+            [
+                0xbfc8_00e0_1614_9908,
+                0xbfdf_5033_d07f_4e74,
+                0x3fdf_6fbd_0a9a_5b7c,
+                0xbfe1_9889_6282_f64e,
+            ],
+        ),
+        (
+            5,
+            [
+                0x3fdb_2dd1_d180_4f48,
+                0xbfe5_25da_0d97_794a,
+                0x3fb4_e7fe_8ccf_ae70,
+                0xbfe9_fb3e_57f0_9df2,
+            ],
+        ),
+        (
+            6,
+            [
+                0xbfd7_43a9_0d91_2e28,
+                0xbfd6_2551_da2c_042c,
+                0xbfe2_a978_abb9_6642,
+                0xbfea_904c_e32b_11d8,
+            ],
+        ),
+        (
+            7,
+            [
+                0xbfd8_1899_c467_4cf8,
+                0xbfe8_ae6d_987b_2460,
+                0x3fe5_dcb9_0757_6b72,
+                0x3fe7_9814_48d3_39f2,
+            ],
+        ),
+        (
+            8,
+            [
+                0xbfe4_868e_3188_4752,
+                0x3fca_9d22_12bb_bbd0,
+                0x3fe5_b114_5932_84e6,
+                0xbfe9_ad51_0a33_85fa,
+            ],
+        ),
+        (
+            9,
+            [
+                0xbfef_ab74_9b86_0b46,
+                0xbfe3_8e93_1ae7_95e2,
+                0x3fee_b8ab_7f75_2f4c,
+                0x3fef_6af4_836a_b4d4,
+            ],
+        ),
+    ];
+
+    /// Canonical by definition: a reader's `from_quaternion` hands the same
+    /// four components back.
+    fn reads_back_unchanged(q: [f64; 4]) -> bool {
+        Rotation::from_quaternion(q[0], q[1], q[2], q[3]).is_ok_and(|r| r.quaternion() == q)
+    }
+
+    /// `x` with its magnitude one representable value smaller (towards
+    /// zero), sign kept; `None` for a zero, which has no smaller magnitude.
+    fn one_ulp_towards_zero(x: f64) -> Option<f64> {
+        if x == 0.0 {
+            None
+        } else if x.is_sign_positive() {
+            Some(x.next_down())
+        } else {
+            Some(x.next_up())
+        }
+    }
+
+    /// `x` with its magnitude one representable value larger, sign kept;
+    /// `None` if that leaves the finite range.
+    fn one_ulp_away_from_zero(x: f64) -> Option<f64> {
+        let moved = if x.is_sign_positive() {
+            x.next_up()
+        } else {
+            x.next_down()
+        };
+        moved.is_finite().then_some(moved)
+    }
+
+    /// The documented one-step candidate order, built with `next_up` /
+    /// `next_down` rather than the codec's bit arithmetic.
+    fn documented_one_step_order(q: [f64; 4]) -> [Option<[f64; 4]>; 10] {
+        let joint = |step: fn(f64) -> Option<f64>| -> Option<[f64; 4]> {
+            Some([step(q[0])?, step(q[1])?, step(q[2])?, step(q[3])?])
+        };
+        let single = |index: usize, step: fn(f64) -> Option<f64>| -> Option<[f64; 4]> {
+            let mut out = q;
+            out[index] = step(q[index])?;
+            Some(out)
+        };
+        [
+            joint(one_ulp_towards_zero),
+            joint(one_ulp_away_from_zero),
+            single(0, one_ulp_towards_zero),
+            single(0, one_ulp_away_from_zero),
+            single(1, one_ulp_towards_zero),
+            single(1, one_ulp_away_from_zero),
+            single(2, one_ulp_towards_zero),
+            single(2, one_ulp_away_from_zero),
+            single(3, one_ulp_towards_zero),
+            single(3, one_ulp_away_from_zero),
+        ]
+    }
+
+    /// When neither the rotation's own components nor one normalising pass
+    /// is canonical, the recorded representative is the **first** canonical
+    /// candidate one step out, in the documented order — at every position
+    /// of that order. The recorded bytes, and so every pinned stream hash,
+    /// depend on which candidate wins, so the order is a contract and not an
+    /// implementation detail.
+    #[test]
+    fn the_search_records_the_first_canonical_candidate_in_documented_order() {
+        for (slot, bits) in SEARCHED_ROTATIONS {
+            let [w, x, y, z] = bits.map(f64::from_bits);
+            let rotation = Rotation::from_quaternion(w, x, y, z).expect("finite, non-zero norm");
+            let own = rotation.quaternion();
+            assert!(
+                !reads_back_unchanged(own),
+                "slot {slot}: own components must need more"
+            );
+            let once = Rotation::from_quaternion(own[0], own[1], own[2], own[3])
+                .expect("unit quaternion")
+                .quaternion();
+            assert!(
+                !reads_back_unchanged(once),
+                "slot {slot}: one pass must not suffice"
+            );
+
+            let (first, expected) = documented_one_step_order(once)
+                .into_iter()
+                .enumerate()
+                .find_map(|(i, c)| c.filter(|c| reads_back_unchanged(*c)).map(|c| (i, c)))
+                .expect("a canonical candidate one step out");
+            assert_eq!(first, slot, "fixture: the first canonical candidate moved");
+            assert_eq!(
+                canonical_quaternion(&rotation),
+                expected,
+                "slot {slot}: not the first canonical candidate in documented order"
+            );
+        }
+    }
+
     /// A trailing byte inside an event record is corruption, not slack.
     #[test]
     fn trailing_bytes_in_a_record_are_refused() {

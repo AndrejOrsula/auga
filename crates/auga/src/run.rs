@@ -3,7 +3,7 @@
 //! snapshots into the existing `AUGASES` container.
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::Path;
 use std::time::Duration as StdDuration;
 
@@ -14,7 +14,10 @@ use auga_core::{
 };
 use auga_io::mocap::health::{HealthPolicy, MocapHealthMonitor};
 use auga_io::mocap::transport::DecodedNatNetFrame;
-use auga_io::{DeliveryMode, NatNetSession, NatNetTransportConfig, SessionHeader, SessionRecorder};
+use auga_io::{
+    DeliveryMode, NatNetSession, NatNetTransportConfig, SessionFinishError, SessionHeader,
+    SessionRecorder,
+};
 
 use crate::config::DeploymentConfig;
 
@@ -94,6 +97,9 @@ pub struct RunSummary {
     pub skipped_message_strings: u64,
     /// NatNet datagrams skipped because they came from another peer.
     pub skipped_wrong_peers: u64,
+    /// Bodies dropped for negative streaming IDs, summed across received frames
+    /// even if health or recording later refuses the frame.
+    pub dropped_body_ids: usize,
     /// Differences in the latest skipped server-info datagram, or `None` if
     /// skipped datagrams matched the negotiated one.
     pub last_server_info_change: Option<String>,
@@ -116,6 +122,9 @@ pub struct RunSummary {
 /// frame may be partially recorded if a recorder refusal follows an earlier
 /// accepted event from that frame. A zero-valid-pose take is still written;
 /// callers must treat it as a failed run.
+///
+/// The session streams into the new output file and is synced to storage
+/// before this returns `Ok`.
 pub fn run_session(
     config_path: &Path,
     output_path: &Path,
@@ -284,6 +293,7 @@ where
     // `received` bounds the loop and paces progress; `counts` reports only
     // what the recorder accepted.
     let mut received = 1_usize;
+    let mut dropped_body_ids = first.dropped_body_ids;
     let mut counts = RunCounts::default();
     let mut stop = None;
     if let Err(error) = record_frame(first, &mut recorder, &mut health, body_id, &mut counts) {
@@ -304,6 +314,7 @@ where
             }
         };
         received = received.saturating_add(1);
+        dropped_body_ids = dropped_body_ids.saturating_add(decoded.dropped_body_ids);
         if let Err(error) = record_frame(decoded, &mut recorder, &mut health, body_id, &mut counts)
         {
             stop = Some(error.to_string());
@@ -313,9 +324,6 @@ where
             next_progress_seconds += 1.0;
         }
     }
-    let bytes = recorder
-        .finish()
-        .map_err(|e| RunError::Record(e.to_string()))?;
     let output = OpenOptions::new()
         .write(true)
         .create_new(true)
@@ -326,10 +334,8 @@ where
                 output_path.display()
             ))
         })?;
-    let created = created_file_id(&output);
-    write_session(output, output_path, &bytes, |path| {
-        remove_if_created(path, created)
-    })?;
+    let created = open_file_id(&output);
+    let bytes = write_session(recorder, &output, output_path, created, fs::File::sync_all)?;
     Ok(RunSummary {
         frames: counts.frames,
         valid_poses: counts.valid_poses,
@@ -338,9 +344,10 @@ where
         skipped_server_info: session.skipped_server_info(),
         skipped_message_strings: session.skipped_message_strings(),
         skipped_wrong_peers: session.skipped_wrong_peers(),
+        dropped_body_ids,
         last_server_info_change: session.last_server_info_change().map(str::to_owned),
         latest_position: counts.latest_position,
-        bytes: bytes.len(),
+        bytes,
         config_hash,
         stop: stop.map_or(RunStop::FrameLimit, RunStop::Early),
     })
@@ -366,83 +373,137 @@ pub fn read_bounded_config(mut input: impl Read) -> Result<String, RunError> {
     Ok(contents)
 }
 
-/// Writes `bytes` to `output`, the file this run has just created at `path`.
-/// A failed write leaves a partial file that is not a valid session and would
-/// make a retry under the same name refuse before connecting, so it is removed
-/// with `remove` while `output` is still open — an open file's inode cannot be
-/// freed and reused by a replacement, so an identity check inside `remove`
-/// stays meaningful — and closed afterwards. The error names the write
-/// failure and, if the removal fails too, that failure. Only call this for a
-/// file the caller created.
+/// Returns the bytes written, which
+/// equal the length of [`SessionRecorder::finish`]'s image.
+///
+/// A failed write, flush or sync leaves whatever is at `path` in place:
+/// removing it by path could remove a file another process put there since,
+/// and no platform-neutral identity check closes that window. The
+/// [`RunError::Output`] names the path and says what it holds after the
+/// failure ([`leftover_clause`], given `created`, the id of the file this run
+/// created). A format failure is a [`RunError::Record`]; the file exists by
+/// then, so that error names it too.
 fn write_session<W: Write>(
-    mut output: W,
+    recorder: SessionRecorder,
+    output: W,
     path: &Path,
-    bytes: &[u8],
-    remove: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> Result<(), RunError> {
-    let Err(error) = output.write_all(bytes) else {
-        return Ok(());
+    created: Option<FileId>,
+    sync: impl FnOnce(W) -> io::Result<()>,
+) -> Result<usize, RunError> {
+    let mut writer = CountingWriter {
+        inner: BufWriter::new(output),
+        bytes: 0,
     };
-    let removed = remove(path);
-    drop(output);
-    let message = match removed {
-        Ok(()) => format!(
-            "cannot write session to {}: {error}; the partial file was removed",
-            path.display()
-        ),
-        Err(remove_error) => format!(
-            "cannot write session to {}: {error}; removing the partial file also failed: {remove_error}",
-            path.display()
-        ),
-    };
-    Err(RunError::Output(message))
-}
-
-/// Identity of a file this run created (device and inode on Unix), taken from
-/// its open handle; `None` when the platform or the handle cannot say.
-type CreatedFileId = Option<(u64, u64)>;
-
-#[cfg(unix)]
-fn created_file_id(file: &fs::File) -> CreatedFileId {
-    use std::os::unix::fs::MetadataExt;
-    file.metadata().ok().map(|m| (m.dev(), m.ino()))
-}
-
-#[cfg(not(unix))]
-fn created_file_id(_file: &fs::File) -> CreatedFileId {
-    None
-}
-
-/// Removes `path` only while it still names the file this run created: a
-/// path replaced since (another process in a shared directory) is left in
-/// place and reported. Without a known identity nothing is removed. Call it
-/// while the created file is still open, so its inode cannot have been freed
-/// and reused by a replacement. A replacement between this check and the
-/// removal itself cannot be excluded without platform-specific
-/// unlink-at-handle support.
-fn remove_if_created(path: &Path, created: CreatedFileId) -> std::io::Result<()> {
-    let Some(created) = created else {
-        return Err(std::io::Error::other(
-            "the created file's identity is unknown, so it was left in place",
-        ));
-    };
-    if file_id_at(path)? != Some(created) {
-        return Err(std::io::Error::other(
-            "the path no longer names the file this run created, so it was left in place",
-        ));
+    match recorder.finish_to(&mut writer) {
+        Ok(()) => {}
+        Err(SessionFinishError::Format(error)) => {
+            return Err(RunError::Record(format!(
+                "cannot finish session for {}: {error}; {}",
+                path.display(),
+                leftover_clause(path, created)
+            )));
+        }
+        Err(SessionFinishError::Io(error)) => return Err(write_failed(path, created, &error)),
+        // A variant added later: the destination may hold a partial image.
+        Err(error) => return Err(write_failed(path, created, &error)),
     }
-    fs::remove_file(path)
+    let bytes = writer.bytes;
+    let output = writer
+        .inner
+        .into_inner()
+        .map_err(|error| write_failed(path, created, error.error()))?;
+    sync(output).map_err(|error| {
+        RunError::Output(format!(
+            "cannot sync session to storage at {}: {error}; {}",
+            path.display(),
+            leftover_clause(path, created)
+        ))
+    })?;
+    Ok(bytes)
 }
 
+/// The [`RunError::Output`] for a session write that failed after `path` was
+/// created.
+fn write_failed(path: &Path, created: Option<FileId>, error: &dyn std::fmt::Display) -> RunError {
+    RunError::Output(format!(
+        "cannot write session to {}: {error}; {}",
+        path.display(),
+        leftover_clause(path, created)
+    ))
+}
+
+/// Device and inode numbers: on Unix, what tells whether a path still names
+/// the file this run created. `auga_cli` keeps its own copy of this check for
+/// its file writers.
+type FileId = (u64, u64);
+
+/// The id of `metadata`'s file.
 #[cfg(unix)]
-fn file_id_at(path: &Path) -> std::io::Result<CreatedFileId> {
+fn file_id(metadata: &fs::Metadata) -> FileId {
     use std::os::unix::fs::MetadataExt;
-    fs::symlink_metadata(path).map(|m| Some((m.dev(), m.ino())))
+    (metadata.dev(), metadata.ino())
 }
 
-#[cfg(not(unix))]
-fn file_id_at(_path: &Path) -> std::io::Result<CreatedFileId> {
-    Ok(None)
+/// The id of the open `file`: `None` off Unix, which has no such id here, or
+/// when its metadata cannot be read.
+fn open_file_id(file: &fs::File) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        file.metadata().ok().map(|metadata| file_id(&metadata))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+/// `created` is
+/// the id of the file this run created, read from the handle it still holds
+/// open, so no other file can have taken that id since. Only the file this
+/// run wrote is called partial and to be removed before retrying (a retry
+/// refuses an existing output); the error never asks to remove anything else.
+fn leftover_clause(path: &Path, created: Option<FileId>) -> String {
+    #[cfg(not(unix))]
+    let _ = created;
+    let shown = path.display();
+    match fs::symlink_metadata(path) {
+        Err(error) if error.kind() == io::ErrorKind::NotFound => format!(
+            "nothing remains at {shown}: the partial output was removed or moved by something else"
+        ),
+        #[cfg(unix)]
+        Ok(now) if created == Some(file_id(&now)) => {
+            format!("a partial file remains at {shown} and must be removed before retrying")
+        }
+        #[cfg(unix)]
+        Ok(_) if created.is_some() => format!(
+            "{shown} now holds a file this run did not write, which this run left untouched"
+        ),
+        // Off Unix, or the id or the path's metadata could not be read.
+        _ => format!(
+            "the output at {shown} may be partial and this run left it in place; check it is \
+             the file this run wrote before removing it"
+        ),
+    }
+}
+
+/// Counts the bytes `inner` accepted, so the summary reports the session size
+/// without holding the image.
+struct CountingWriter<W> {
+    inner: W,
+    bytes: usize,
+}
+
+impl<W: Write> Write for CountingWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let written = self.inner.write(buf)?;
+        self.bytes = self.bytes.saturating_add(written);
+        Ok(written)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
 }
 
 /// Counts of what the recorder accepted, so every reported number matches the
@@ -525,31 +586,58 @@ fn record_frame(
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+    use std::fs::{self, OpenOptions};
     use std::io::{self, Write};
     use std::path::{Path, PathBuf};
 
-    use super::{
-        MAX_CONFIG_BYTES, RunError, created_file_id, read_bounded_config, remove_if_created,
-        write_session,
+    use auga_core::config::ConfigHash;
+    use auga_core::{
+        ClockModel, Duration, Probability, Recorder, SessionEvent, SourceId, Timestamp,
     };
+    use auga_io::{SessionHeader, SessionRecorder};
 
-    /// Accepts `budget` bytes, then fails every write.
-    struct FailingWriter {
+    use super::{MAX_CONFIG_BYTES, RunError, open_file_id, read_bounded_config, write_session};
+
+    /// A recorder holding `events` clock snapshots. Every call with the same
+    /// count builds the same recorder, so two calls finish to the same bytes.
+    fn recorder(events: usize) -> SessionRecorder {
+        let header = SessionHeader::new(ConfigHash::from_bytes([7; 32]), String::new());
+        let mut recorder = SessionRecorder::new(header).expect("recorder");
+        for millis in 0..events {
+            recorder
+                .record(&SessionEvent::Clock {
+                    source: SourceId::new(1),
+                    model: ClockModel {
+                        offset: Duration::ZERO,
+                        drift_ppm: 0.0,
+                        confidence: Probability::new(0.5).expect("probability"),
+                        updated: Timestamp::from_nanos(millis as i64 * 1_000_000),
+                    },
+                })
+                .expect("clock event");
+        }
+        recorder
+    }
+
+    /// Passes the first `budget` bytes to `inner`, then fails every write.
+    struct FailAfter<W> {
+        inner: W,
         budget: usize,
     }
 
-    impl Write for FailingWriter {
+    impl<W: Write> Write for FailAfter<W> {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
             if self.budget == 0 {
                 return Err(io::Error::other("disk full (test)"));
             }
-            let n = buf.len().min(self.budget);
+            let n = self.inner.write(&buf[..buf.len().min(self.budget)])?;
             self.budget -= n;
             Ok(n)
         }
 
         fn flush(&mut self) -> io::Result<()> {
-            Ok(())
+            self.inner.flush()
         }
     }
 
@@ -557,47 +645,102 @@ mod tests {
         std::env::temp_dir().join(format!("auga-run-{}-{name}", std::process::id()))
     }
 
+    fn create_new(path: &Path) -> fs::File {
+        OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(path)
+            .expect("create scratch output")
+    }
+
+    /// Off Unix the run
+    /// cannot tell, so it says the output may be partial.
+    fn partial_clause(path: &Path) -> String {
+        if cfg!(unix) {
+            format!(
+                "a partial file remains at {} and must be removed before retrying",
+                path.display()
+            )
+        } else {
+            format!(
+                "the output at {} may be partial and this run left it in place; check it is the \
+                 file this run wrote before removing it",
+                path.display()
+            )
+        }
+    }
+
     #[test]
-    fn a_failed_write_removes_the_partial_file() {
+    fn a_failed_write_leaves_the_partial_file_and_names_it() {
         let path = scratch("partial");
-        std::fs::write(&path, b"par").expect("scratch file");
+        let file = create_new(&path);
+        let synced = Cell::new(false);
         let error = write_session(
-            FailingWriter { budget: 3 },
+            recorder(4),
+            FailAfter {
+                inner: &file,
+                budget: 3,
+            },
             &path,
-            b"partial session",
-            |p| std::fs::remove_file(p),
+            open_file_id(&file),
+            |_| {
+                synced.set(true);
+                Ok(())
+            },
         )
         .expect_err("the write fails");
+        drop(file);
         let RunError::Output(message) = error else {
             panic!("expected an output error, got {error:?}");
         };
-        assert!(message.contains("disk full (test)"), "{message}");
         assert!(
-            message.contains("the partial file was removed"),
+            message.starts_with(&format!("cannot write session to {}: ", path.display())),
             "{message}"
         );
-        assert!(!path.exists(), "the partial file is gone");
+        assert!(message.contains("disk full (test)"), "{message}");
+        assert!(message.contains(&partial_clause(&path)), "{message}");
+        assert!(!synced.get(), "a failed write is never synced");
+        // The three bytes that reached the file: the start of the `AUGASES\0`
+        // magic.
+        assert_eq!(fs::read(&path).expect("the partial file remains"), b"AUG");
+        fs::remove_file(&path).expect("remove test output");
     }
 
-    /// Replaces the output pathname after writing a prefix, then fails the
-    /// next write while the original file handle remains open.
+    /// Unlinks the output pathname after writing a prefix — then puts
+    /// `replacement` there, if any — and fails the next write while the
+    /// original file handle remains open.
     #[cfg(unix)]
-    struct ReplacePathThenFail {
-        output: std::fs::File,
+    struct DisturbPathThenFail {
+        output: fs::File,
         path: PathBuf,
-        replaced: bool,
+        replacement: Option<&'static [u8]>,
+        disturbed: bool,
     }
 
     #[cfg(unix)]
-    impl Write for ReplacePathThenFail {
+    impl DisturbPathThenFail {
+        fn new(path: &Path, replacement: Option<&'static [u8]>) -> Self {
+            Self {
+                output: create_new(path),
+                path: path.to_path_buf(),
+                replacement,
+                disturbed: false,
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    impl Write for DisturbPathThenFail {
         fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
-            if self.replaced {
+            if self.disturbed {
                 Err(io::Error::other("disk full (test)"))
             } else {
-                self.replaced = true;
+                self.disturbed = true;
                 let n = self.output.write(&buf[..buf.len().min(3)])?;
-                std::fs::remove_file(&self.path)?;
-                std::fs::write(&self.path, b"replacement")?;
+                fs::remove_file(&self.path)?;
+                if let Some(replacement) = self.replacement {
+                    fs::write(&self.path, replacement)?;
+                }
                 Ok(n)
             }
         }
@@ -609,88 +752,99 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn failed_write_keeps_a_replacement_output_path() {
+    fn a_failed_write_never_touches_a_replacement_at_the_output_path() {
         let path = scratch("replacement");
-        let output = std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .expect("create output");
-        let id = created_file_id(&output);
-        let error = write_session(
-            ReplacePathThenFail {
-                output,
-                path: path.clone(),
-                replaced: false,
-            },
-            &path,
-            b"partial session",
-            |path| remove_if_created(path, id),
-        )
-        .expect_err("the write fails");
-
+        let output = DisturbPathThenFail::new(&path, Some(b"replacement"));
+        let created = open_file_id(&output.output);
+        let error = write_session(recorder(4), output, &path, created, |_| Ok(()))
+            .expect_err("the write fails");
         let message = error.to_string();
         assert!(message.contains("disk full (test)"), "{message}");
-        assert!(message.contains("no longer names"), "{message}");
+        assert!(
+            message.ends_with(&format!(
+                "; {} now holds a file this run did not write, which this run left untouched",
+                path.display()
+            )),
+            "{message}"
+        );
+        assert!(!message.contains("remove"), "{message}");
         assert_eq!(
-            std::fs::read(&path).expect("replacement remains"),
+            fs::read(&path).expect("replacement remains"),
             b"replacement"
         );
-        std::fs::remove_file(path).expect("remove test replacement");
-    }
-
-    #[test]
-    fn a_failed_removal_is_reported_with_the_write_error() {
-        let path = Path::new("/nonexistent/auga-run-test.augases");
-        let error = write_session(FailingWriter { budget: 0 }, path, b"x", |_| {
-            Err(io::Error::other("read-only (test)"))
-        })
-        .expect_err("the write fails");
-        let message = error.to_string();
-        assert!(message.contains("disk full (test)"), "{message}");
-        assert!(
-            message.contains("removing the partial file also failed: read-only (test)"),
-            "{message}"
-        );
-        assert!(
-            message.contains("/nonexistent/auga-run-test.augases"),
-            "{message}"
-        );
+        fs::remove_file(path).expect("remove test replacement");
     }
 
     #[cfg(unix)]
     #[test]
-    fn removal_only_takes_the_file_this_run_created() {
-        let path = scratch("identity");
-        let created = std::fs::File::create(&path).expect("scratch file");
-        let id = created_file_id(&created);
-        assert!(id.is_some());
-        // Another process replaces the path; the open handle keeps the
-        // original inode alive, so the replacement's identity differs.
-        std::fs::remove_file(&path).expect("unlink original");
-        std::fs::write(&path, b"someone else's file").expect("replacement");
-        let error = remove_if_created(&path, id).expect_err("replacement kept");
-        assert!(error.to_string().contains("no longer names"), "{error}");
-        assert_eq!(
-            std::fs::read(&path).expect("still there"),
-            b"someone else's file"
+    fn a_failed_write_after_its_file_was_unlinked_says_nothing_remains() {
+        let path = scratch("unlinked");
+        let output = DisturbPathThenFail::new(&path, None);
+        let created = open_file_id(&output.output);
+        let error = write_session(recorder(4), output, &path, created, |_| Ok(()))
+            .expect_err("the write fails");
+        let message = error.to_string();
+        assert!(message.contains("disk full (test)"), "{message}");
+        assert!(
+            message.ends_with(&format!(
+                "; nothing remains at {}: the partial output was removed or moved by something \
+                 else",
+                path.display()
+            )),
+            "{message}"
         );
-        drop(created);
-
-        let own = std::fs::File::create(&path).expect("own file");
-        let id = created_file_id(&own);
-        drop(own);
-        remove_if_created(&path, id).expect("own file removed");
-        assert!(!path.exists());
-        assert!(remove_if_created(&path, None).is_err(), "unknown identity");
+        assert!(!message.contains("must be removed"), "{message}");
+        assert_eq!(
+            fs::symlink_metadata(&path)
+                .expect_err("nothing at the path")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
     }
 
-    /// Fails every write and records when it is dropped.
-    struct DropFlag<'a>(&'a std::cell::Cell<bool>);
+    /// A failed sync is an output error handled as a failed write — the
+    /// file stays and the error names it.
+    #[test]
+    fn a_failed_sync_is_an_output_error_that_leaves_the_file() {
+        let path = scratch("sync");
+        let file = create_new(&path);
+        let error = write_session(recorder(4), &file, &path, open_file_id(&file), |_| {
+            Err(io::Error::other("sync failed (test)"))
+        })
+        .expect_err("the sync fails");
+        drop(file);
+        let RunError::Output(message) = error else {
+            panic!("expected an output error, got {error:?}");
+        };
+        assert!(
+            message.starts_with(&format!(
+                "cannot sync session to storage at {}: sync failed (test); ",
+                path.display()
+            )),
+            "{message}"
+        );
+        assert!(message.contains(&partial_clause(&path)), "{message}");
+        assert_eq!(
+            fs::read(&path).expect("the file remains"),
+            recorder(4).finish().expect("finish")
+        );
+        fs::remove_file(&path).expect("remove test output");
+    }
 
-    impl Write for DropFlag<'_> {
-        fn write(&mut self, _buf: &[u8]) -> io::Result<usize> {
-            Err(io::Error::other("disk full (test)"))
+    /// Records every write call the session makes.
+    #[derive(Default)]
+    struct RecordingWriter {
+        bytes: Vec<u8>,
+        calls: usize,
+        largest: usize,
+    }
+
+    impl Write for RecordingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.calls += 1;
+            self.largest = self.largest.max(buf.len());
+            self.bytes.extend_from_slice(buf);
+            Ok(buf.len())
         }
 
         fn flush(&mut self) -> io::Result<()> {
@@ -698,35 +852,36 @@ mod tests {
         }
     }
 
-    impl Drop for DropFlag<'_> {
-        fn drop(&mut self) {
-            self.0.set(true);
-        }
-    }
-
     #[test]
-    fn the_partial_file_is_removed_while_its_handle_is_still_open() {
-        let dropped = std::cell::Cell::new(false);
-        let removed_while_open = std::cell::Cell::new(false);
-        let _ = write_session(DropFlag(&dropped), Path::new("unused"), b"x", |_| {
-            removed_while_open.set(!dropped.get());
-            Ok(())
-        });
-        assert!(
-            removed_while_open.get(),
-            "remove ran after the handle closed"
-        );
-        assert!(dropped.get(), "the handle is closed afterwards");
-    }
-
-    #[test]
-    fn a_complete_write_keeps_the_file_and_never_removes() {
-        let mut sink = Vec::new();
-        write_session(&mut sink, Path::new("unused"), b"session", |_| {
-            panic!("nothing to remove")
-        })
+    fn a_complete_write_streams_the_finish_bytes_and_syncs_after_the_last_byte() {
+        let expected = recorder(1_000).finish().expect("finish");
+        // Larger than two `BufWriter` default buffers (8 KiB), so streaming
+        // is observable as several writes.
+        assert!(expected.len() > 16 * 1024, "{}", expected.len());
+        let mut sink = RecordingWriter::default();
+        let synced_at = Cell::new(None);
+        let bytes = write_session(
+            recorder(1_000),
+            &mut sink,
+            Path::new("unused"),
+            None,
+            |sink: &mut RecordingWriter| {
+                assert!(synced_at.get().is_none(), "synced twice");
+                synced_at.set(Some(sink.bytes.len()));
+                Ok(())
+            },
+        )
         .expect("the write succeeds");
-        assert_eq!(sink, b"session");
+        assert_eq!(bytes, expected.len());
+        assert_eq!(sink.bytes, expected);
+        assert_eq!(synced_at.get(), Some(expected.len()));
+        assert!(
+            sink.calls > 1 && sink.largest < expected.len(),
+            "{} writes, largest {} of {} bytes",
+            sink.calls,
+            sink.largest,
+            expected.len()
+        );
     }
 
     #[test]

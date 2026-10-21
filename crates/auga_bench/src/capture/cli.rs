@@ -2,7 +2,7 @@
 //! kept in the library so the refusal behaviour is unit-testable.
 
 use std::ffi::OsString;
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Component, Path, PathBuf};
@@ -279,19 +279,34 @@ fn validate_sanitize_paths(full: &Path, subset: &Path, manifest: &Path) -> Resul
 }
 
 /// Creates every `natnet_capture` output exclusively. Existing paths,
-/// including FIFOs, are refused by `create_new` without opening them; a
-/// partial file is retained if a write fails.
+/// including FIFOs, are refused by `create_new` without opening them. Each
+/// output is synchronised to storage before the write reports success; a
+/// partial or unsynchronised file is retained, never removed, if its write or
+/// sync fails.
 #[derive(Debug, Default)]
 pub struct OutputGuard;
 
 impl OutputGuard {
-    /// Write `bytes` to `path` without opening or replacing an existing path.
+    /// Write `bytes` to `path` without opening or replacing an existing path,
+    /// then `sync_all` it, so a deferred write-back failure such as `ENOSPC`
+    /// is reported here rather than after the tool has reported success.
     ///
     /// # Errors
     ///
     /// The refusal or I/O failure as text naming `path`. A refusal leaves the
-    /// existing file untouched; outputs written earlier in the run remain.
+    /// existing file untouched; outputs written earlier in the run remain. A
+    /// failed write or sync leaves the new file in place.
     pub fn write(path: &Path, bytes: &[u8]) -> Result<(), String> {
+        Self::write_then_sync(path, bytes, File::sync_all)
+    }
+
+    /// [`Self::write`] with its synchronisation step supplied by the caller,
+    /// so a failed sync can be exercised without a failing file system.
+    fn write_then_sync(
+        path: &Path,
+        bytes: &[u8],
+        sync: impl FnOnce(&File) -> std::io::Result<()>,
+    ) -> Result<(), String> {
         let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -307,7 +322,13 @@ impl OutputGuard {
                 }
             })?;
         file.write_all(bytes)
-            .map_err(|error| format!("write {}: {error}", path.display()))
+            .map_err(|error| format!("write {}: {error}", path.display()))?;
+        sync(&file).map_err(|error| {
+            format!(
+                "sync {}: {error}; the output may be incomplete and is left in place",
+                path.display()
+            )
+        })
     }
 }
 
@@ -770,6 +791,39 @@ mod tests {
         let e = result.expect_err("an existing output must be refused");
         assert!(e.contains("output already exists"), "{e}");
         assert_eq!(kept, b"a longer prior output");
+    }
+
+    #[test]
+    fn the_output_guard_syncs_each_output_after_writing_all_of_it() {
+        let root = guard_scratch("sync");
+        let out = root.join("out");
+        let mut synced_lengths = Vec::new();
+        let result = OutputGuard::write_then_sync(&out, b"container", |file| {
+            synced_lengths.push(file.metadata()?.len());
+            Ok(())
+        });
+        remove_scratch(&root);
+
+        assert_eq!(result, Ok(()));
+        // Exactly one sync, after all nine bytes of "container" were written.
+        assert_eq!(synced_lengths, vec![9]);
+    }
+
+    #[test]
+    fn a_failed_sync_is_an_error_that_names_the_output_and_leaves_it() {
+        let root = guard_scratch("sync-failure");
+        let out = root.join("out");
+        let result = OutputGuard::write_then_sync(&out, b"container", |_| {
+            Err(std::io::Error::other("injected write-back failure"))
+        });
+        let kept = std::fs::read(&out).expect("the output is left in place");
+        remove_scratch(&root);
+
+        let e = result.expect_err("a failed sync must not report success");
+        assert!(e.contains(&out.display().to_string()), "{e}");
+        assert!(e.contains("injected write-back failure"), "{e}");
+        assert!(e.contains("left in place"), "{e}");
+        assert_eq!(kept, b"container");
     }
 
     #[cfg(unix)]

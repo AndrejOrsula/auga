@@ -144,9 +144,85 @@ impl HullPolicyParams {
 
 #[cfg(test)]
 mod tests {
-    use super::{GapPolicy, HullPolicyParams};
+    use super::{GapPolicy, HullPolicyParams, SubStepPlan, boundary_bridge, substep_bridge};
     use crate::dynamics::DynamicsError;
-    use auga_core::Duration;
+    use auga_core::{Duration, Timestamp};
+
+    /// A sub-step spanning the whole timestamp
+    /// domain, `i64::MIN ..= i64::MAX`, is `2^64 − 1` =
+    /// 18,446,744,073,709,551,615 ns long, beyond `Duration`'s `i64`
+    /// range. Its midpoint lies `(2^64 − 1) / 2` ns = 9,223,372,036.8547758075 s
+    /// from both boundaries, so a body declared at 1 m/s can be
+    /// 9,223,372,036.8547758075 m from either boundary placement there, and
+    /// both bridge paths must reach that far. A span clipped to `i64::MAX` ns
+    /// bridges only `i64::MAX / 2` ns × 1 m/s = 4,611,686,018.4273879035 m.
+    #[test]
+    fn full_range_substep_bridge_covers_its_midpoint() {
+        // By hand: (2^64 − 1) ns / 2 × 1 m/s, in metres.
+        #[allow(
+            clippy::excessive_precision,
+            reason = "the exact hand-derived value, written out; f64 rounds it"
+        )]
+        const MIDPOINT_REACH_M: f64 = 9_223_372_036.854_775_807_5;
+        // An f64 ulp at this magnitude is 2^-19 m ≈ 1.9 µm.
+        const TOL_M: f64 = 1e-5;
+        let from = Timestamp::from_nanos(i64::MIN);
+        let until = Timestamp::from_nanos(i64::MAX);
+
+        // `MocapHull::plan`'s exclusion volume (`HullExclusion::bridge_m`).
+        let bridge = substep_bridge(1.0, from, until);
+        assert!(
+            (bridge - MIDPOINT_REACH_M).abs() <= TOL_M,
+            "exclusion bridge {bridge} m, want {MIDPOINT_REACH_M} m"
+        );
+
+        // The render dilation (`HullRender::extra_dilation_m`), over one
+        // sub-step covering the whole domain: ⌈(2^64 − 1) / (2^63 − 1)⌉ = 3
+        // sub-steps wanted, capped to 1.
+        let plan = SubStepPlan::new(from, until, Duration::from_nanos(i64::MAX), 1);
+        assert_eq!(plan.count(), 1);
+        assert_eq!(plan.substep(0), (from, until));
+        for k in 0..=1 {
+            let extra = boundary_bridge(&plan, k, 1.0);
+            assert!(
+                (extra - MIDPOINT_REACH_M).abs() <= TOL_M,
+                "render {k} dilation {extra} m, want {MIDPOINT_REACH_M} m"
+            );
+        }
+    }
+
+    /// Every placement refusal maps to its own [`UncoveredReason`](super::UncoveredReason).
+    ///
+    /// `Hull::place_at` never returns `HullError::Bounds` today, so the plan
+    /// path cannot reach that arm; the mapping is pinned here directly.
+    #[test]
+    fn each_placement_refusal_maps_to_its_own_reason() {
+        use super::UncoveredReason;
+        use auga_core::hull::HullError;
+        use auga_core::map::Aabb;
+        use auga_core::{BodyId, PoseError};
+
+        let unrepresentable = Aabb::new([f32::NAN; 3], [0.0; 3]).expect_err("non-finite corner");
+        let table = [
+            (HullError::Pose(PoseError::Gap), UncoveredReason::PoseGap),
+            (
+                HullError::Pose(PoseError::Extrapolation),
+                UncoveredReason::PoseExtrapolation,
+            ),
+            (
+                HullError::Pose(PoseError::UnknownBody(BodyId::new(3))),
+                UncoveredReason::UnknownBody,
+            ),
+            (HullError::Bounds(unrepresentable), UncoveredReason::Bounds),
+            (
+                HullError::Pose(PoseError::BodyMismatch),
+                UncoveredReason::PoseOther,
+            ),
+        ];
+        for (error, reason) in table {
+            assert_eq!(UncoveredReason::of(&error), reason, "{error:?}");
+        }
+    }
 
     #[test]
     fn max_substeps_bounds_policy_planning_work() {
@@ -349,7 +425,7 @@ impl<'a> MocapHull<'a> {
                 let (a, b) = plan.substep(k);
                 let pair = (&placements[k as usize], &placements[(k + 1) as usize]);
                 if let (Ok(pa), Ok(pb)) = pair {
-                    let bridge = point_speed * 0.5 * (b - a).as_secs_f64();
+                    let bridge = substep_bridge(point_speed, a, b);
                     let (min_a, max_a) = pa.bounds_f64();
                     let (min_b, max_b) = pb.bounds_f64();
                     let min = core::array::from_fn(|ax| min_a[ax].min(min_b[ax]) - bridge);
@@ -490,13 +566,33 @@ fn boundary_bridge(plan: &SubStepPlan, k: u32, point_speed: f64) -> f64 {
     let mut longest = 0.0_f64;
     if k > 0 {
         let (a, b) = plan.substep(k - 1);
-        longest = longest.max((b - a).as_secs_f64());
+        longest = longest.max(span_secs(a, b));
     }
     if k < n {
         let (a, b) = plan.substep(k);
-        longest = longest.max((b - a).as_secs_f64());
+        longest = longest.max(span_secs(a, b));
     }
     point_speed * 0.5 * longest
+}
+
+/// The bridging dilation of the sub-step `[a, b]`,
+/// `point_speed · h/2` ([`HullExclusion::bridge_m`]).
+fn substep_bridge(point_speed: f64, a: Timestamp, b: Timestamp) -> f64 {
+    point_speed * 0.5 * span_secs(a, b)
+}
+
+/// The length of `[a, b]` in seconds, both endpoints widened to `i128`
+/// before subtraction.
+///
+/// Two valid timestamps can be up to `2^64 − 1` ns apart, beyond
+/// [`Duration`]'s `i64` range; the saturating `Timestamp - Timestamp` would
+/// clip such a span to `i64::MAX` ns and so halve the bridge. For a span that
+/// fits in `i64` the result is bit-identical to
+/// `Duration::as_secs_f64`: both convert the same exact integer to `f64`
+/// and scale it by the same `1e-9`.
+fn span_secs(a: Timestamp, b: Timestamp) -> f64 {
+    let ns = i128::from(b.as_nanos()) - i128::from(a.as_nanos());
+    ns as f64 * 1e-9
 }
 
 /// An [`Aabb`] from `f64` bounds, each face rounded **outward** into `f32`.

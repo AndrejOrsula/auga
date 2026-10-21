@@ -512,6 +512,8 @@ fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
             .contains("skipped NatNet datagrams: server_info=2 message_string=1 wrong_peer=1"),
         "{run_stderr}"
     );
+    // No negative-ID body was sent, so the output has no dropped-body line.
+    assert!(!run_stderr.contains("dropped NatNet"), "{run_stderr}");
     assert!(
         run_stderr.contains(&format!(
             "NatNet server info changed mid-session in fields that do not affect decoding or \
@@ -721,6 +723,32 @@ fn run_short_loopback_take_with(
     sent_frames: &[(i32, f64, bool)],
     extra_args: &[&str],
 ) -> (std::process::Output, PathBuf) {
+    let sent_frames: Vec<(i32, f64, Vec<natnet::PlannedBody>)> = sent_frames
+        .iter()
+        .map(|&(frame, time, valid)| {
+            let body = if valid {
+                natnet::PlannedBody::tracked(
+                    7,
+                    [frame as f32 * 0.01, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                )
+            } else {
+                natnet::PlannedBody::dropout(7)
+            };
+            (frame, time, vec![body])
+        })
+        .collect();
+    run_loopback_take_with_bodies(name, max_frames, max_events, &sent_frames, extra_args)
+}
+
+/// [`run_short_loopback_take_with`] sending each frame's bodies as given.
+fn run_loopback_take_with_bodies(
+    name: &str,
+    max_frames: usize,
+    max_events: usize,
+    sent_frames: &[(i32, f64, Vec<natnet::PlannedBody>)],
+    extra_args: &[&str],
+) -> (std::process::Output, PathBuf) {
     let command_server =
         UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
     let command_addr = match command_server.local_addr().unwrap() {
@@ -766,17 +794,8 @@ fn run_short_loopback_take_with(
         command_server.send_to(&modeldef_datagram, peer).unwrap();
         thread::sleep(StdDuration::from_millis(60));
         let source = SyntheticServer::new(Version::V4_1, 0);
-        for (frame, time, valid) in sent_frames {
-            let body = if valid {
-                natnet::PlannedBody::tracked(
-                    7,
-                    [frame as f32 * 0.01, 0.0, 0.0],
-                    [0.0, 0.0, 0.0, 1.0],
-                )
-            } else {
-                natnet::PlannedBody::dropout(7)
-            };
-            let wire = source.datagram(frame, time, &[body]).unwrap();
+        for (frame, time, bodies) in sent_frames {
+            let wire = source.datagram(frame, time, &bodies).unwrap();
             data_server
                 .send_to(&wire, SocketAddrV4::new(Ipv4Addr::LOCALHOST, data_port))
                 .unwrap();
@@ -809,6 +828,57 @@ fn run_short_loopback_take_with(
     let run = auga(&args);
     command_thread.join().unwrap();
     (run, session_path)
+}
+
+#[test]
+fn run_reports_bodies_dropped_for_a_negative_streaming_id() {
+    let tracked = |frame: i32| {
+        natnet::PlannedBody::tracked(7, [frame as f32 * 0.01, 0.0, 0.0], [0.0, 0.0, 0.0, 1.0])
+    };
+    let negative =
+        |id: i32| natnet::PlannedBody::tracked(id, [9.0, 9.0, 9.0], [0.0, 0.0, 0.0, 1.0]);
+    // One negative body in frame 0, none in frame 1, two in frame 2 and none
+    // in frame 3: 1 + 0 + 2 + 0 = 3.
+    let (run, session_path) = run_loopback_take_with_bodies(
+        "run_negative_body_ids",
+        4,
+        4096,
+        &[
+            (0, 0.00, vec![negative(-3), tracked(0)]),
+            (1, 0.05, vec![tracked(1)]),
+            (2, 0.10, vec![tracked(2), negative(-1), negative(-2)]),
+            (3, 0.15, vec![tracked(3)]),
+        ],
+        &[],
+    );
+    assert!(run.status.success(), "{run:?}");
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    assert!(
+        stdout.contains("recorded frames=4 valid_poses=4"),
+        "{stdout}"
+    );
+    let stderr = String::from_utf8(run.stderr).unwrap();
+    assert!(
+        stderr.contains("dropped NatNet rigid bodies: negative_streaming_id=3\n"),
+        "{stderr}"
+    );
+    // Only body 7 reaches the session, and the summary's byte count is the
+    // size of the streamed file.
+    let session = std::fs::read(&session_path).unwrap();
+    assert!(
+        stdout.contains(&format!(" bytes={} ", session.len())),
+        "{stdout}"
+    );
+    let replayer = SessionReplayer::open(&session).unwrap();
+    let mut bodies = Vec::new();
+    for event in replayer.events() {
+        if let SessionEvent::Observation(observation) = event
+            && let Payload::Poses(samples) = &observation.payload
+        {
+            bodies.extend(samples.iter().map(|sample| sample.body.get()));
+        }
+    }
+    assert_eq!(bodies, [7, 7, 7, 7]);
 }
 
 #[test]
@@ -1800,14 +1870,16 @@ fn capture_without_penetration_sigma_refuses_by_name() {
         .success()
     );
 
-    for (name, config_text) in [
+    for (name, config_text, requirement) in [
         (
             "nosigma_missing.toml",
             CAPTURE_CONFIG.replace("[sigma]\npenetration_m = 0.003\n", ""),
+            "penetration sigma is required",
         ),
         (
             "nosigma_zero.toml",
             CAPTURE_CONFIG.replace("penetration_m = 0.003", "penetration_m = 0.0"),
+            "penetration sigma must be a positive finite number",
         ),
     ] {
         let config = write_file(name, &config_text);
@@ -1827,8 +1899,24 @@ fn capture_without_penetration_sigma_refuses_by_name() {
         assert!(!run.status.success(), "{name}: {run:?}");
         let stderr = String::from_utf8(run.stderr).unwrap();
         assert!(stderr.contains("penetration"), "{name}: {stderr}");
+        assert!(stderr.contains(requirement), "{name}: {stderr}");
+        assert!(!stderr.contains("is open"), "{name}: {stderr}");
         assert!(!output.exists(), "{name}: output written after a refusal");
     }
+}
+
+#[test]
+fn ground_truth_help_requires_the_measured_penetration_sigma() {
+    let output = auga(&["capture", "ground-truth", "--help"]);
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        help.contains(
+            "a required config input with no default: penetration sigma, a positive finite number"
+        ),
+        "{help}"
+    );
+    assert!(!help.contains("is open"), "{help}");
 }
 
 /// Records a capture session from explicit `(payload stamp ms, tip)` pairs,

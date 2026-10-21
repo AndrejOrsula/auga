@@ -706,6 +706,56 @@ fn a_withheld_closed_frame_marker_updates_cumulative_counts_only() {
     assert_eq!(monitor.report().continuity.out_of_order, 1);
 }
 
+/// Repeated delivery through real wire bytes: a datagram delivered twice decodes to two
+/// poses payloads sharing one frame number. Each body it names is one
+/// duplicate and one pose frame, so the body rows match a single delivery.
+#[test]
+fn a_datagram_delivered_twice_counts_each_named_body_once_per_frame() {
+    let src = SyntheticNatNetSource::new(SourceId::new(SOURCE), Version::V4_1, 1_000_000, 0.0);
+    let frame = |frame: i32, tool_tracked: bool| Scripted {
+        frame,
+        tool_tracked,
+        rover_residual: NOMINAL_RESIDUAL,
+        wand_markers: 3,
+    };
+    let [poses_1, markers_1] = observations(&src, &frame(1, true));
+    let [poses_2, markers_2] = observations(&src, &frame(2, false));
+    assert_eq!(poses_1.seq, 1, "a decoded poses payload names its frame");
+
+    let fold = |stream: &[&Observation]| {
+        let mut monitor = monitor();
+        for obs in stream {
+            monitor
+                .observe(obs)
+                .expect("this source's own payloads fold");
+        }
+        monitor.report()
+    };
+    let twice = fold(&[&poses_1, &poses_1, &markers_1, &poses_2, &markers_2]);
+    let once = fold(&[&poses_1, &markers_1, &poses_2, &markers_2]);
+
+    // Frame 1 names the rover and the tool, each a second time in the
+    // repeated payload: two duplicates. Frame 2 names the rover only (the
+    // tool is a scheduled dropout there).
+    assert_eq!(twice.continuity.duplicate_bodies, 2);
+    assert_eq!(once.continuity.duplicate_bodies, 0);
+    assert_eq!(twice.continuity.frames, 2);
+    // Frame 1: the repeated poses payload and its markers payload; frame 2:
+    // its markers payload.
+    assert_eq!(twice.continuity.repeated, 3);
+    let rover = twice.body(BodyId::new(ROVER)).expect("rover seen");
+    assert_eq!(
+        (rover.pose_frames, rover.valid_frames, rover.gap_frames),
+        (2, 2, 0)
+    );
+    let tool = twice.body(BodyId::new(TOOL)).expect("tool seen");
+    assert_eq!(
+        (tool.pose_frames, tool.valid_frames, tool.gap_frames),
+        (2, 1, 1)
+    );
+    assert_eq!(twice.bodies, once.bodies, "the repeat changes no body row");
+}
+
 #[test]
 fn inclusive_frame_count_returns_none_when_range_exceeds_u64() {
     use auga_io::mocap::health::FrameContinuity;

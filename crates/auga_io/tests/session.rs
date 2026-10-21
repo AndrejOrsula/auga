@@ -1714,3 +1714,197 @@ fn reader_accepts_event_count_at_minimum_wire_boundary() {
         1
     );
 }
+
+/// A minimal one-record observation: a 25-byte record prefix and a 1-byte
+/// illumination payload tag, 26 bytes in all (counted by hand from the
+/// event-section layout in the module documentation).
+fn illumination_at(ns: i64) -> SessionEvent {
+    SessionEvent::Observation(Observation {
+        source: SourceId::new(0),
+        seq: 0,
+        stamp: Timestamp::from_nanos(ns),
+        payload: Payload::Illumination(auga_core::IlluminationSample::new()),
+    })
+}
+
+fn stamp_of(event: &SessionEvent) -> i64 {
+    match event {
+        SessionEvent::Observation(observation) => observation.stamp.as_nanos(),
+        other => panic!("expected an observation, got {other:?}"),
+    }
+}
+
+/// `len` and `is_empty` count accepted events exactly, and a refused event
+/// is not counted.
+#[test]
+fn recorder_len_and_is_empty_count_accepted_events_only() {
+    let header = SessionHeader::new(ConfigHash::from_bytes([1; 32]), String::new());
+    let mut recorder = SessionRecorder::with_limits(header, 3, usize::MAX).expect("header encodes");
+    assert_eq!(recorder.len(), 0);
+    assert!(recorder.is_empty());
+
+    recorder.record(&illumination_at(10)).expect("first event");
+    assert_eq!(recorder.len(), 1);
+    assert!(!recorder.is_empty());
+
+    recorder.record(&illumination_at(20)).expect("second event");
+    recorder.record(&illumination_at(30)).expect("third event");
+    assert_eq!(recorder.len(), 3);
+
+    assert!(
+        recorder.record(&illumination_at(40)).is_err(),
+        "the event bound is 3"
+    );
+    assert_eq!(recorder.len(), 3, "a refused event is not counted");
+    assert!(!recorder.is_empty());
+}
+
+/// The byte bound admits an event that fills it **exactly**: two 26-byte
+/// records under a 52-byte bound are both accepted, and a third is refused.
+#[test]
+fn recorder_byte_bound_admits_an_event_that_fills_it_exactly() {
+    const RECORD_LEN: usize = 25 + 1;
+    let header = SessionHeader::new(ConfigHash::from_bytes([1; 32]), String::new());
+    let mut recorder =
+        SessionRecorder::with_limits(header, usize::MAX, 2 * RECORD_LEN).expect("header encodes");
+    recorder
+        .record(&illumination_at(10))
+        .expect("26 of 52 bytes");
+    recorder
+        .record(&illumination_at(20))
+        .expect("52 of 52 bytes: exactly at the bound is within it");
+    match recorder.record(&illumination_at(30)) {
+        Err(SessionError::Storage(msg)) => {
+            assert!(msg.contains("78 event bytes (limit 52)"), "{msg}");
+        }
+        other => panic!("expected the byte bound to refuse, got {other:?}"),
+    }
+    let bytes = recorder.finish().expect("finishes");
+    assert_eq!(
+        bytes.len(),
+        96 + 2 * RECORD_LEN + 32,
+        "header, two records, checksum"
+    );
+}
+
+/// The two length checks before the checksum, at their exact boundaries:
+/// eight bytes is a whole magic (so a foreign one is `BadMagic` and our own
+/// is a truncated *header*), and 96 + 32 = 128 bytes is a whole header plus
+/// checksum (so the smallest possible session opens and one byte less is a
+/// truncated header, not a checksum failure).
+#[test]
+fn open_length_checks_are_exact_at_magic_and_header_boundaries() {
+    assert_eq!(
+        SessionReplayer::open(b"AUGASES").map(|_| ()),
+        Err(SessionFormatError::Truncated {
+            what: "session magic"
+        })
+    );
+    assert_eq!(
+        SessionReplayer::open(b"AUGACAP\0").map(|_| ()),
+        Err(SessionFormatError::BadMagic),
+        "eight bytes of foreign magic are a whole magic"
+    );
+    assert_eq!(
+        SessionReplayer::open(&MAGIC).map(|_| ()),
+        Err(SessionFormatError::Truncated {
+            what: "session header"
+        }),
+        "eight bytes of our magic are a whole magic and nothing more"
+    );
+
+    // No config text, no calibration, no events: header and checksum only.
+    let header = SessionHeader::new(ConfigHash::from_bytes([1; 32]), String::new());
+    let minimal = SessionRecorder::new(header)
+        .expect("header encodes")
+        .finish()
+        .expect("finishes");
+    assert_eq!(minimal.len(), 96 + 32);
+    let replayer = SessionReplayer::open(&minimal).expect("the smallest session opens");
+    assert!(replayer.events().is_empty());
+    assert!(replayer.header().calibration.is_empty());
+
+    // One byte short of a header plus checksum, with valid magic: refused as
+    // a truncated header before any checksum is computed.
+    let mut short = MAGIC.to_vec();
+    short.resize(96 + 32 - 1, 0);
+    assert_eq!(
+        SessionReplayer::open(&short).map(|_| ()),
+        Err(SessionFormatError::Truncated {
+            what: "session header"
+        })
+    );
+}
+
+/// Byte-identical calibration mounts are a legal header (the calibration is
+/// a plain `Vec` with no duplicate rejection), so the reader must reopen what
+/// the writer wrote: equal neighbours are canonical order, not a violation.
+#[test]
+fn duplicate_calibration_mounts_reopen() {
+    let mount = fixture_calibration().remove(0);
+    let header = SessionHeader::new(ConfigHash::from_bytes([1; 32]), String::new())
+        .with_calibration(vec![mount, mount]);
+    let bytes = SessionRecorder::new(header)
+        .expect("header encodes")
+        .finish()
+        .expect("finishes");
+    let replayer = SessionReplayer::open(&bytes).expect("a recorder-written session opens");
+    assert_eq!(replayer.header().calibration.len(), 2);
+}
+
+/// The same event recorded twice is two byte-identical records, adjacent in
+/// canonical order; the reader must reopen them rather than call equal
+/// neighbours out of order.
+#[test]
+fn duplicate_events_reopen() {
+    let header = SessionHeader::new(ConfigHash::from_bytes([1; 32]), String::new());
+    let mut recorder = SessionRecorder::new(header).expect("header encodes");
+    recorder.record(&illumination_at(10)).expect("records");
+    recorder.record(&illumination_at(10)).expect("records");
+    let bytes = recorder.finish().expect("finishes");
+    let replayer = SessionReplayer::open(&bytes).expect("a recorder-written session opens");
+    assert_eq!(replayer.events().len(), 2);
+}
+
+/// A recorded hash that is not the BLAKE3 of the recorded text is reported
+/// as such; the matching hash is reported as matching.
+#[test]
+fn config_hash_check_reports_a_hash_that_does_not_describe_the_text() {
+    let text = "[map]\nvoxel_m = 0.05\n";
+    let open_with = |hash: ConfigHash| {
+        let bytes = SessionRecorder::new(SessionHeader::new(hash, text.to_owned()))
+            .expect("header encodes")
+            .finish()
+            .expect("finishes");
+        SessionReplayer::open(&bytes).expect("opens")
+    };
+    let matching = ConfigHash::from_bytes(*blake3::hash(text.as_bytes()).as_bytes());
+    assert!(open_with(matching).config_hash_matches_config());
+    assert!(!open_with(ConfigHash::from_bytes([7; 32])).config_hash_matches_config());
+}
+
+/// `remaining` is the not-yet-replayed suffix of the canonical stream.
+#[test]
+fn remaining_is_the_unreplayed_suffix() {
+    let header = SessionHeader::new(ConfigHash::from_bytes([1; 32]), String::new());
+    let mut recorder = SessionRecorder::new(header).expect("header encodes");
+    for ns in [30, 10, 20] {
+        recorder.record(&illumination_at(ns)).expect("records");
+    }
+    let bytes = recorder.finish().expect("finishes");
+    let mut replayer = SessionReplayer::open(&bytes).expect("opens");
+
+    let stamps = |events: &[SessionEvent]| events.iter().map(stamp_of).collect::<Vec<_>>();
+    assert_eq!(stamps(replayer.remaining()), [10, 20, 30]);
+    assert_eq!(replayer.next().map(|e| stamp_of(&e)), Some(10));
+    assert_eq!(stamps(replayer.remaining()), [20, 30]);
+    assert_eq!(replayer.next().map(|e| stamp_of(&e)), Some(20));
+    assert_eq!(replayer.next().map(|e| stamp_of(&e)), Some(30));
+    assert!(replayer.remaining().is_empty());
+    assert!(replayer.next().is_none());
+    assert_eq!(
+        stamps(replayer.events()),
+        [10, 20, 30],
+        "events() is not consumed"
+    );
+}

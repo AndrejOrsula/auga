@@ -899,4 +899,399 @@ mod tests {
         assert_eq!(a.offset_secs.to_bits(), b.offset_secs.to_bits());
         assert_eq!(a.sigma_secs.to_bits(), b.sigma_secs.to_bits());
     }
+
+    /// The 120 Hz sample period of every buffer here, nanoseconds.
+    const DT_NS: i64 = 8_333_333;
+
+    fn about_x(angle: f64) -> Rotation {
+        Rotation::from_axis_angle([1.0, 0.0, 0.0], angle).expect("valid axis")
+    }
+
+    #[test]
+    fn bracket_accepts_valid_searches_and_ignores_inadmissible_arguments() {
+        let default = FiducialAligner::new();
+        let fine = default.with_bracket(0.05, 100).expect("1 ms grid");
+        assert_eq!(fine.search_bound_secs(), 0.05);
+        assert_eq!(fine.coarse_steps, 100);
+        // The largest admissible grid is accepted, not refused.
+        let densest = default
+            .with_bracket(1.0, MAX_COARSE_STEPS)
+            .expect("2 µs grid");
+        assert_eq!(densest.coarse_steps, MAX_COARSE_STEPS);
+        // A bracket of ±4e9 s (4e18 ns) still fits the signed timeline.
+        let widest = default.with_bracket(4e9, 200).expect("4e7 s grid");
+        assert_eq!(widest.search_bound_secs(), 4e9);
+        // Non-finite or non-positive bounds and fewer than two steps leave
+        // the aligner untouched.
+        for (bound_secs, steps) in [
+            (-0.05, 200),
+            (0.0, 200),
+            (f64::INFINITY, 200),
+            (f64::NAN, 200),
+            (0.05, 1),
+        ] {
+            assert_eq!(
+                default.with_bracket(bound_secs, steps),
+                Ok(default),
+                "bound {bound_secs}, steps {steps}"
+            );
+        }
+    }
+
+    #[test]
+    fn bracket_refuses_a_top_grid_point_that_rounds_off_the_timeline() {
+        // A bound two ulps below 2^63 ns, in seconds, chosen so that the
+        // bound itself is representable but the top grid point
+        // `17 · (2b / 17) − b` rounds up to 2^63 ns.
+        let bound_secs = f64::from_bits(0x4201_2e0b_e826_d693);
+        let limit_ns = 2.0_f64.powi(63);
+        assert!((bound_secs * 1e9).round() < limit_ns);
+        let top_secs = 17.0 * (2.0 * bound_secs / 17.0) - bound_secs;
+        assert!((top_secs * 1e9).round() >= limit_ns);
+        assert_eq!(
+            FiducialAligner::new().with_bracket(bound_secs, 17),
+            Err(ClockError::MappingOutOfRange("fiducial search grid"))
+        );
+    }
+
+    #[test]
+    fn convergence_limits_are_set_and_read_back() {
+        let default = FiducialAligner::new();
+        assert_eq!(default.max_sigma_secs(), DEFAULT_MAX_SIGMA_SECS);
+        assert_eq!(
+            default.max_reduced_chi_squared(),
+            DEFAULT_MAX_REDUCED_CHI_SQUARED
+        );
+        assert_eq!(default.with_max_sigma_secs(2e-3).max_sigma_secs(), 2e-3);
+        assert_eq!(
+            default
+                .with_max_reduced_chi_squared(2.5)
+                .max_reduced_chi_squared(),
+            2.5
+        );
+        for ignored in [-1e-3, 0.0, f64::INFINITY, f64::NAN] {
+            assert_eq!(default.with_max_sigma_secs(ignored), default, "{ignored}");
+            assert_eq!(
+                default.with_max_reduced_chi_squared(ignored),
+                default,
+                "{ignored}"
+            );
+        }
+    }
+
+    #[test]
+    fn minimum_observation_count_is_configurable_and_inclusive() {
+        let (buf, body) = reference(360);
+        let observed = |i: i64| {
+            let true_t = Timestamp::from_nanos(i * DT_NS);
+            observation(
+                true_t + Duration::from_millis(30),
+                circle_pose(body, true_t),
+            )
+        };
+        let two = [observed(100), observed(200)];
+        assert_eq!(
+            FiducialAligner::new()
+                .with_min_observations(3)
+                .align(&two, &buf, body),
+            Err(AlignmentFailure::TooFewObservations { have: 2, need: 3 })
+        );
+        // Fewer than two is not a usable minimum and is ignored.
+        assert_eq!(
+            FiducialAligner::new()
+                .with_min_observations(1)
+                .align(&two, &buf, body),
+            Err(AlignmentFailure::TooFewObservations {
+                have: 2,
+                need: DEFAULT_MIN_OBSERVATIONS
+            })
+        );
+        // Exactly the default minimum, every one answerable across the
+        // bracket, is enough.
+        let eight: Vec<FiducialObservation> = (0..8).map(|k| observed(40 + 35 * k)).collect();
+        let est = FiducialAligner::new()
+            .align(&eight, &buf, body)
+            .expect("eight supported observations meet the minimum");
+        assert_eq!(est.observations, 8);
+        assert!((est.offset_secs - 0.030).abs() < 1e-4, "{est:?}");
+    }
+
+    /// θ(t) = 0.5 t + 0.1 t²: the circle of [`circle_pose`] speeding up, so
+    /// that χ² is not symmetric about its minimum.
+    fn accelerating_pose(body: BodyId, t: Timestamp) -> Pose<Body, World> {
+        let s = t.as_secs_f64();
+        let theta = 0.5 * s + 0.1 * s * s;
+        Pose::from_parts(
+            body,
+            (),
+            [0.6 * theta.cos(), 0.6 * theta.sin(), 0.5],
+            about_z(theta + core::f64::consts::FRAC_PI_2),
+        )
+    }
+
+    /// χ²(τ) written out from its definition, independently of
+    /// `chi_squared`, as its (translational, rotational) parts: Euclidean
+    /// translation residual and the angle of the relative rotation (composed
+    /// with `Rotation::then`, read off as `2·atan2(|v|, |w|)`), each over the
+    /// `hypot` of the reference's and the observer's σ.
+    fn oracle_chi_squared_parts(
+        observations: &[FiducialObservation],
+        buf: &PoseBuffer,
+        body: BodyId,
+        tau: f64,
+    ) -> (f64, f64) {
+        let shift_ns = (tau * 1e9).round() as i64;
+        observations
+            .iter()
+            .map(|o| {
+                let answer = buf
+                    .at(body, o.stamp - Duration::from_nanos(shift_ns))
+                    .expect("answerable across the bracket");
+                let [x0, y0, z0] = o.pose.translation();
+                let [x1, y1, z1] = answer.pose.translation();
+                let dp = (x0 - x1).hypot(y0 - y1).hypot(z0 - z1);
+                let [w, x, y, z] = o
+                    .pose
+                    .rotation()
+                    .inverse()
+                    .then(&answer.pose.rotation())
+                    .quaternion();
+                let dr = 2.0 * x.hypot(y).hypot(z).atan2(w.abs());
+                let st = dp / answer.sigma_t.get().hypot(o.sigma_t.get());
+                let sr = dr / answer.sigma_r.get().hypot(o.sigma_r.get());
+                (st.powi(2), sr.powi(2))
+            })
+            .fold((0.0, 0.0), |(t, r), (st2, sr2)| (t + st2, r + sr2))
+    }
+
+    fn relative_error(got: f64, want: f64) -> f64 {
+        ((got - want) / want).abs()
+    }
+
+    #[test]
+    fn estimate_matches_an_independent_objective() {
+        let body = BodyId::new(3);
+        let mut buf = PoseBuffer::new().with_motion_envelope(
+            PositiveFinite::new(1.0).expect("positive"),
+            PositiveFinite::new(2.0).expect("positive"),
+            PositiveFinite::new(2.0).expect("positive"),
+            PositiveFinite::new(2.0).expect("positive"),
+        );
+        for i in 0..360 {
+            let t = Timestamp::from_nanos(i * DT_NS);
+            buf.ingest(RigidBodySample {
+                body,
+                stamp: t,
+                pose: accelerating_pose(body, t),
+                mean_marker_error: 0.0,
+            })
+            .expect("valid pose sample");
+        }
+        // Off-grid 30.4 ms latency, and an observer whose attitude is tilted
+        // 10 µrad about its own x axis, so χ² keeps a rotational residual at
+        // its minimum.
+        let sigma = PositiveFinite::new(2e-5).expect("positive");
+        let observations: Vec<FiducialObservation> = (40..320)
+            .map(|i| {
+                let true_t = Timestamp::from_nanos(i * DT_NS);
+                let truth = accelerating_pose(body, true_t);
+                FiducialObservation {
+                    stamp: true_t + Duration::from_nanos(30_400_000),
+                    pose: Pose::from_parts(
+                        body,
+                        (),
+                        truth.translation(),
+                        about_x(1e-5).then(&truth.rotation()),
+                    ),
+                    sigma_t: sigma,
+                    sigma_r: sigma,
+                }
+            })
+            .collect();
+        let aligner = FiducialAligner::new();
+        let est = aligner
+            .align(&observations, &buf, body)
+            .expect("a moving body converges");
+        let chi2 = |tau: f64| {
+            let (translational, rotational) =
+                oracle_chi_squared_parts(&observations, &buf, body, tau);
+            translational + rotational
+        };
+        let tau = est.offset_secs;
+
+        assert_eq!(est.observations, 280);
+        // The injected latency, to the refinement's sub-nanosecond bracket,
+        // and a minimum of the independent objective.
+        assert!((tau - 0.0304).abs() < 1e-8, "offset {tau}");
+        let at_minimum = chi2(tau);
+        for probe in [-1e-5, -1e-6, 1e-6, 1e-5] {
+            assert!(
+                chi2(tau + probe) >= at_minimum,
+                "χ²({tau} + {probe}) = {} < χ²({tau}) = {at_minimum}",
+                chi2(tau + probe)
+            );
+        }
+
+        // Reduced χ²: χ²(τ*) over 2 residuals per observation. The tilt
+        // keeps the rotational part non-zero (it dominates).
+        let (_, rotational) = oracle_chi_squared_parts(&observations, &buf, body, tau);
+        assert!(rotational > 0.5 * at_minimum, "rotational χ² {rotational}");
+        assert!(
+            relative_error(est.reduced_chi_squared, at_minimum / 560.0) < 1e-9,
+            "reduced χ² {} vs {}",
+            est.reduced_chi_squared,
+            at_minimum / 560.0
+        );
+
+        // Curvature: central second difference with the documented probe of
+        // one eighth of the 1 ms coarse step. The objective is neither
+        // quadratic (the probe width matters) nor symmetric about τ*.
+        let step = 2.0 * DEFAULT_SEARCH_BOUND_SECS / DEFAULT_COARSE_STEPS as f64;
+        let second_difference =
+            |h: f64| (chi2(tau - h) - 2.0 * at_minimum + chi2(tau + h)) / (h * h);
+        let curvature = second_difference(step / 8.0);
+        for wider in [step, 8.0 * step] {
+            assert!(relative_error(second_difference(wider), curvature) > 1e-2);
+        }
+        assert!(relative_error(chi2(tau - step / 8.0), chi2(tau + step / 8.0)) > 1e-3);
+        assert!(
+            relative_error(est.curvature, curvature) < 1e-9,
+            "curvature {} vs {curvature}",
+            est.curvature
+        );
+        assert!(
+            relative_error(est.sigma_secs, (2.0 / curvature).sqrt()) < 1e-9,
+            "σ {} vs {}",
+            est.sigma_secs,
+            (2.0 / curvature).sqrt()
+        );
+
+        // The σ and reduced-χ² gates are inclusive limits.
+        assert_eq!(
+            aligner
+                .with_max_sigma_secs(est.sigma_secs)
+                .align(&observations, &buf, body),
+            Ok(est)
+        );
+        assert_eq!(
+            aligner
+                .with_max_sigma_secs(est.sigma_secs / 2.0)
+                .align(&observations, &buf, body),
+            Err(AlignmentFailure::SigmaAboveLimit {
+                sigma_secs: est.sigma_secs,
+                limit_secs: est.sigma_secs / 2.0,
+            })
+        );
+        assert_eq!(
+            aligner
+                .with_max_reduced_chi_squared(est.reduced_chi_squared)
+                .align(&observations, &buf, body),
+            Ok(est)
+        );
+    }
+
+    #[test]
+    fn a_tied_coarse_minimum_takes_the_earliest_grid_point() {
+        // At rest at the origin with identity attitude until sample 120, then
+        // accelerating along x at 1 m/s². Observations at rest, stamped on
+        // the reference timeline, up to sample 114: χ² is exactly zero for
+        // every τ ≥ (114 − 120) · DT ≈ −50 ms, i.e. on a plateau of tied
+        // grid points running to the bracket's upper edge.
+        let body = BodyId::new(5);
+        let mut buf = PoseBuffer::new().with_motion_envelope(
+            PositiveFinite::new(1.0).expect("positive"),
+            PositiveFinite::new(2.0).expect("positive"),
+            PositiveFinite::new(2.0).expect("positive"),
+            PositiveFinite::new(2.0).expect("positive"),
+        );
+        let stop_secs = Timestamp::from_nanos(120 * DT_NS).as_secs_f64();
+        for i in 0..=156 {
+            let t = Timestamp::from_nanos(i * DT_NS);
+            let moving = (t.as_secs_f64() - stop_secs).max(0.0);
+            buf.ingest(RigidBodySample {
+                body,
+                stamp: t,
+                pose: Pose::from_parts(
+                    body,
+                    (),
+                    [0.5 * moving * moving, 0.0, 0.0],
+                    Rotation::identity(),
+                ),
+                mean_marker_error: 0.0,
+            })
+            .expect("valid pose sample");
+        }
+        let rest = Pose::<Body, World>::from_parts(body, (), [0.0; 3], Rotation::identity());
+        let observations: Vec<FiducialObservation> = (20..=114)
+            .map(|i| observation(Timestamp::from_nanos(i * DT_NS), rest))
+            .collect();
+        // The earliest tied grid point is interior, so the search refines
+        // into the plateau and finds it flat. Taking the last tied point
+        // would instead land on the bracket edge.
+        assert_eq!(
+            FiducialAligner::new().align(&observations, &buf, body),
+            Err(AlignmentFailure::ObjectiveFlat)
+        );
+    }
+
+    #[test]
+    fn geodesic_angle_agrees_with_the_dot_product_form_off_axis() {
+        // Oblique, non-commuting rotations whose pairwise angles keep `acos`
+        // well-conditioned (no pair is near-identical), so the naive form is
+        // an adequate oracle.
+        let rotations = [
+            Rotation::from_axis_angle([0.3, -0.5, 0.8], 1.1).expect("valid axis"),
+            Rotation::from_axis_angle([-0.7, 0.2, 0.4], 2.3).expect("valid axis"),
+            Rotation::from_axis_angle([0.1, 0.9, -0.3], -1.7).expect("valid axis"),
+            Rotation::from_quaternion(0.2, -0.4, 0.6, 0.66).expect("non-zero"),
+        ];
+        for (i, a) in rotations.iter().enumerate() {
+            for (j, b) in rotations.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let got = geodesic_angle(a, b).expect("unit rotations");
+                let want = naive_geodesic(a, b);
+                assert!(
+                    want > 0.5 && (got - want).abs() < 1e-12,
+                    "pair ({i}, {j}): {got} vs {want}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn geodesic_angle_of_a_half_turn_is_pi_about_each_axis_and_sign() {
+        let identity = Rotation::identity();
+        for axis in 1..4 {
+            for sign in [1.0, -1.0] {
+                let mut q = [0.0; 4];
+                q[axis] = sign;
+                let half = Rotation::from_quaternion(q[0], q[1], q[2], q[3]).expect("unit");
+                assert_eq!(
+                    geodesic_angle(&identity, &half),
+                    Some(core::f64::consts::PI),
+                    "axis {axis}, sign {sign}"
+                );
+                assert_eq!(
+                    geodesic_angle(&half, &identity),
+                    Some(core::f64::consts::PI),
+                    "axis {axis}, sign {sign}, reversed"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn distance_is_euclidean_in_all_three_axes() {
+        // A 3-4-12 displacement: √(9 + 16 + 144) = 13.
+        assert_eq!(distance([1.0, 2.0, 3.0], [4.0, 6.0, 15.0]), 13.0);
+    }
+
+    #[test]
+    fn seconds_below_the_signed_timeline_do_not_saturate() {
+        // -1e10 s = -1e19 ns, below i64::MIN ≈ -9.22e18 ns.
+        assert_eq!(seconds_to_nanos(-1e10), None);
+        assert_eq!(shift(Timestamp::ORIGIN, -1e10), None);
+    }
 }

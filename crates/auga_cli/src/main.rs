@@ -14,7 +14,7 @@ mod pivot_artifact;
 mod publish_replay;
 
 use std::fs::{self, OpenOptions};
-use std::io::{IsTerminal, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -139,8 +139,8 @@ enum CaptureCommand {
     /// `auga calibrate wand-pivot --output`, and a capture config; detects
     /// dwells of the calibrated wand tip; and writes contact points, each
     /// carrying its composed σ_gt, plus coverage against the configured
-    /// stratified plan. These points are evaluation-only and never feed
-    /// the map.
+    /// stratified plan. These points are evaluation-only and never
+    /// feed the map.
     GroundTruth {
         /// Path to the recorded `AUGASES` capture session.
         #[arg(long)]
@@ -270,6 +270,12 @@ fn run(cli: &Cli) -> Result<(), String> {
                     summary.skipped_server_info,
                     summary.skipped_message_strings,
                     summary.skipped_wrong_peers
+                );
+            }
+            if summary.dropped_body_ids > 0 {
+                eprintln!(
+                    "dropped NatNet rigid bodies: negative_streaming_id={}",
+                    summary.dropped_body_ids
                 );
             }
             if let Some(change) = &summary.last_server_info_change {
@@ -491,38 +497,170 @@ fn refuse_existing(path: &Path) -> Result<(), String> {
     }
 }
 
-/// Creates an output file without following or replacing an existing path.
+/// Creates the `description` output at `path` with [`write_new_file`],
+/// rendering its failure for stderr.
 fn write_new_output(
     path: &Path,
     description: &str,
-    write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
 ) -> Result<(), String> {
-    let mut file = create_new_output(path, description)?;
-    if let Err(error) = write(&mut file) {
-        drop(file);
-        let original = format!("cannot write {}: {error}", path.display());
-        return match fs::remove_file(path) {
-            Ok(()) => Err(original),
-            Err(cleanup) => Err(format!(
-                "{original}; cleanup failed for {}: {cleanup}",
-                path.display()
-            )),
-        };
-    }
-    Ok(())
+    write_new_file(path, write).map_err(|error| match error {
+        NewFileError::Create(e) => format!(
+            "cannot create {description} {} without replacing an existing path: {e}",
+            path.display()
+        ),
+        partial @ NewFileError::Partial { .. } => {
+            format!("cannot write {description} {}: {partial}", path.display())
+        }
+    })
 }
 
-/// Creates an output file without following or replacing an existing path.
-fn create_new_output(path: &Path, description: &str) -> Result<fs::File, String> {
-    OpenOptions::new()
+/// Why [`write_new_file`] failed.
+#[derive(Debug)]
+pub(crate) enum NewFileError {
+    /// The path could not be created; this call left nothing there.
+    Create(io::Error),
+    /// The created file could not be written, flushed or synced.
+    Partial {
+        /// The underlying failure.
+        error: io::Error,
+        /// The output path, as displayed.
+        path: String,
+        /// What the path holds after the failure.
+        left: Leftover,
+    },
+}
+
+/// What a failed [`write_new_file`] left at its path, checked after the
+/// failure. This mirrors the check in `auga::run`, which keeps its own copy.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg_attr(
+    not(unix),
+    allow(
+        dead_code,
+        reason = "off Unix the created file cannot be told from another file"
+    )
+)]
+pub(crate) enum Leftover {
+    /// The path still names the file this call created and holds open: the
+    /// partial file, which a retry under the same name would refuse.
+    PartialFile,
+    /// Nothing is at the path: something else removed or moved the file.
+    Nothing,
+    /// The path names a different file, which this call never wrote.
+    OtherFile,
+    /// Unknown whether the path names the created file: off Unix, or the
+    /// file's or the path's metadata could not be read.
+    Unknown,
+}
+
+/// Device and inode numbers: on Unix, what tells whether a path still names
+/// the file this call created.
+type FileId = (u64, u64);
+
+/// The id of `metadata`'s file.
+#[cfg(unix)]
+fn file_id(metadata: &fs::Metadata) -> FileId {
+    use std::os::unix::fs::MetadataExt;
+    (metadata.dev(), metadata.ino())
+}
+
+/// The id of the open `file`: `None` off Unix, which has no such id here, or
+/// when its metadata cannot be read.
+fn open_file_id(file: &fs::File) -> Option<FileId> {
+    #[cfg(unix)]
+    {
+        file.metadata().ok().map(|metadata| file_id(&metadata))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = file;
+        None
+    }
+}
+
+impl Leftover {
+    /// What `path` holds now. `created` is the id of the file this call
+    /// created, read from the handle it still holds open, so no other file
+    /// can have taken that id since.
+    fn at(path: &Path, created: Option<FileId>) -> Self {
+        #[cfg(not(unix))]
+        let _ = created;
+        match fs::symlink_metadata(path) {
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Self::Nothing,
+            #[cfg(unix)]
+            Ok(now) if created == Some(file_id(&now)) => Self::PartialFile,
+            #[cfg(unix)]
+            Ok(_) if created.is_some() => Self::OtherFile,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+impl std::fmt::Display for NewFileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Create(error) => write!(f, "{error}"),
+            Self::Partial { error, path, left } => match left {
+                Leftover::PartialFile => write!(
+                    f,
+                    "{error}; a partial file remains at {path} and must be removed before \
+                     retrying"
+                ),
+                Leftover::Nothing => write!(
+                    f,
+                    "{error}; nothing remains at {path}: the partial output was removed or \
+                     moved by something else"
+                ),
+                Leftover::OtherFile => write!(
+                    f,
+                    "{error}; {path} now holds a file this run did not write, which this run \
+                     left untouched"
+                ),
+                Leftover::Unknown => write!(
+                    f,
+                    "{error}; the output at {path} may be partial and this run left it in \
+                     place; check it is the file this run wrote before removing it"
+                ),
+            },
+        }
+    }
+}
+
+/// Creates `path` without following or replacing an existing path, fills it
+/// with `write`, then flushes it and syncs it to storage (`sync_all`) before
+/// reporting success. Every CLI file writer goes through here.
+pub(crate) fn write_new_file(
+    path: &Path,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+) -> Result<(), NewFileError> {
+    let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(path)
-        .map_err(|e| {
-            format!(
-                "cannot create {description} {} without replacing an existing path: {e}",
-                path.display()
-            )
+        .map_err(NewFileError::Create)?;
+    let created = open_file_id(&file);
+    fill_and_sync(&mut file, path, created, write, fs::File::sync_all)
+}
+
+/// [`write_new_file`] after the create: `write`, flush, then `sync`. Any
+/// failure is [`NewFileError::Partial`], leaves `output` and `path` as they
+/// are and says what `path` holds ([`Leftover::at`], given `created`, the id
+/// of the file created there).
+fn fill_and_sync<W: Write>(
+    output: &mut W,
+    path: &Path,
+    created: Option<FileId>,
+    write: impl FnOnce(&mut dyn Write) -> io::Result<()>,
+    sync: impl FnOnce(&W) -> io::Result<()>,
+) -> Result<(), NewFileError> {
+    write(output)
+        .and_then(|()| output.flush())
+        .and_then(|()| sync(output))
+        .map_err(|error| NewFileError::Partial {
+            error,
+            path: path.display().to_string(),
+            left: Leftover::at(path, created),
         })
 }
 
@@ -556,14 +694,16 @@ fn connection_line(body_name: &str, body_id: u32) -> String {
 #[cfg(test)]
 mod tests {
     use super::{
-        RunProgress, RunStop, RunSummary, connection_line, final_progress, panel_wanted,
-        read_panel_config, sanitize_error, write_new_output,
+        NewFileError, RunProgress, RunStop, RunSummary, connection_line, fill_and_sync,
+        final_progress, open_file_id, panel_wanted, read_panel_config, sanitize_error,
+        write_new_output,
     };
     use auga::config::DeploymentConfig;
     use auga_core::ConfigHash;
+    use std::cell::Cell;
     use std::io;
     use std::io::Cursor;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     fn temp_path() -> PathBuf {
@@ -600,28 +740,189 @@ mod tests {
         assert_eq!(line.lines().count(), 1);
     }
 
+    /// A combining mark cannot attach to the `=` before the name; one
+    /// inside the name is escaped too.
     #[test]
-    fn failed_new_output_write_removes_its_file_and_keeps_write_error() {
-        let path = temp_path();
-        let result = write_new_output(&path, "test output", |_| {
-            Err(io::Error::other("injected write failure"))
-        });
-        let error = result.expect_err("injected writer fails");
-        assert!(error.contains("injected write failure"), "{error}");
-        assert!(!path.exists(), "failed new output remains");
+    fn connection_line_escapes_combining_marks() {
+        assert_eq!(
+            connection_line("\u{0338}leo", 7),
+            "connected body=\\u{0338}leo natnet_id=7"
+        );
+        assert_eq!(
+            connection_line("le\u{0338}o", 7),
+            "connected body=le\\u{0338}o natnet_id=7"
+        );
+    }
+
+    /// Off Unix the writer
+    /// cannot tell, so it says the output may be partial.
+    fn partial_clause(path: &Path) -> String {
+        if cfg!(unix) {
+            format!(
+                "a partial file remains at {} and must be removed before retrying",
+                path.display()
+            )
+        } else {
+            format!(
+                "the output at {} may be partial and this run left it in place; check it is the \
+                 file this run wrote before removing it",
+                path.display()
+            )
+        }
     }
 
     #[test]
-    fn failed_cleanup_is_reported_with_original_write_error() {
+    fn failed_new_output_write_leaves_its_file_and_names_it() {
+        let path = temp_path();
+        let result = write_new_output(&path, "test output", |file| {
+            file.write_all(b"partial")?;
+            Err(io::Error::other("injected write failure"))
+        });
+        let error = result.expect_err("injected writer fails");
+        assert!(
+            error.starts_with(&format!(
+                "cannot write test output {}: injected write failure; ",
+                path.display()
+            )),
+            "{error}"
+        );
+        assert!(error.contains(&partial_clause(&path)), "{error}");
+        assert_eq!(
+            std::fs::read(&path).expect("the partial file remains"),
+            b"partial"
+        );
+        std::fs::remove_file(&path).expect("remove test output");
+    }
+
+    #[test]
+    fn failed_new_output_write_never_removes_a_replacement() {
         let path = temp_path();
         let closure_path = path.clone();
         let result = write_new_output(&path, "test output", move |_| {
-            std::fs::remove_file(closure_path)?;
+            std::fs::remove_file(&closure_path)?;
+            std::fs::write(&closure_path, b"replacement")?;
             Err(io::Error::other("injected write failure"))
         });
         let error = result.expect_err("injected writer fails");
         assert!(error.contains("injected write failure"), "{error}");
-        assert!(error.contains("cleanup failed"), "{error}");
+        assert!(!error.contains("must be removed"), "{error}");
+        #[cfg(unix)]
+        assert!(
+            error.ends_with(&format!(
+                "; {} now holds a file this run did not write, which this run left untouched",
+                path.display()
+            )),
+            "{error}"
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("the replacement remains"),
+            b"replacement"
+        );
+        std::fs::remove_file(&path).expect("remove test replacement");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_new_output_write_after_an_unlink_says_nothing_remains() {
+        let path = temp_path();
+        let closure_path = path.clone();
+        let result = write_new_output(&path, "test output", move |file| {
+            file.write_all(b"partial")?;
+            std::fs::remove_file(&closure_path)?;
+            Err(io::Error::other("injected write failure"))
+        });
+        let error = result.expect_err("injected writer fails");
+        assert!(error.contains("injected write failure"), "{error}");
+        assert!(
+            error.ends_with(&format!(
+                "; nothing remains at {}: the partial output was removed or moved by something \
+                 else",
+                path.display()
+            )),
+            "{error}"
+        );
+        assert!(!error.contains("must be removed"), "{error}");
+        assert_eq!(
+            std::fs::symlink_metadata(&path)
+                .expect_err("nothing at the path")
+                .kind(),
+            io::ErrorKind::NotFound
+        );
+    }
+
+    /// A path that cannot be created claims no partial file: nothing was
+    /// written there.
+    #[test]
+    fn an_existing_output_is_refused_without_a_partial_file_claim() {
+        let path = temp_path();
+        std::fs::write(&path, b"keep me").expect("existing output");
+        let error = write_new_output(&path, "test output", |_| {
+            panic!("an existing output is never opened for writing")
+        })
+        .expect_err("existing output refused");
+        assert!(
+            error.starts_with(&format!(
+                "cannot create test output {} without replacing an existing path: ",
+                path.display()
+            )),
+            "{error}"
+        );
+        assert!(!error.contains("partial"), "{error}");
+        assert_eq!(std::fs::read(&path).expect("kept"), b"keep me");
+        std::fs::remove_file(&path).expect("remove test output");
+    }
+
+    /// The output is flushed and synced after the last byte, before
+    /// success is reported.
+    #[test]
+    fn new_output_syncs_after_the_last_byte_before_success() {
+        let mut sink = Vec::new();
+        let synced_at = Cell::new(None);
+        fill_and_sync(
+            &mut sink,
+            Path::new("unused"),
+            None,
+            |file| file.write_all(b"report"),
+            |sink: &Vec<u8>| {
+                assert!(synced_at.get().is_none(), "synced twice");
+                synced_at.set(Some(sink.len()));
+                Ok(())
+            },
+        )
+        .expect("written and synced");
+        assert_eq!(sink, b"report");
+        assert_eq!(synced_at.get(), Some(6), "one sync, after all 6 bytes");
+    }
+
+    #[test]
+    fn a_failed_sync_is_reported_as_a_partial_output() {
+        let path = temp_path();
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create test output");
+        let created = open_file_id(&file);
+        let error = fill_and_sync(
+            &mut file,
+            &path,
+            created,
+            |file| file.write_all(b"report"),
+            |_| Err(io::Error::other("injected sync failure")),
+        )
+        .expect_err("the sync fails");
+        drop(file);
+        assert!(matches!(error, NewFileError::Partial { .. }), "{error:?}");
+        assert_eq!(
+            error.to_string(),
+            format!("injected sync failure; {}", partial_clause(&path))
+        );
+        assert_eq!(
+            std::fs::read(&path).expect("the file remains"),
+            b"report",
+            "nothing is undone"
+        );
+        std::fs::remove_file(&path).expect("remove test output");
     }
 
     #[test]
@@ -663,6 +964,7 @@ mod tests {
             skipped_server_info: 0,
             skipped_message_strings: 0,
             skipped_wrong_peers: 0,
+            dropped_body_ids: 0,
             last_server_info_change: None,
             latest_position: Some([1.0, 2.0, 0.3]),
             bytes: 1,
