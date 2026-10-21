@@ -238,10 +238,10 @@ pub struct ScenarioReport {
     pub map_hash: MapStateHash,
     /// Observations integrated.
     pub observations: usize,
-    /// Wall-clock for evidence generation + integration, bench exemption.
-    pub integrate_wall: core::time::Duration,
-    /// Wall-clock for the DEM extraction, bench exemption.
-    pub dem_wall: core::time::Duration,
+    /// Wall-clock for evidence generation, integration and DEM extraction.
+    pub evidence_integrate_extract_wall: core::time::Duration,
+    /// Wall-clock for scoring extracted DEM cells against analytic truth.
+    pub dem_evaluation_wall: core::time::Duration,
     /// The device/environment label.
     pub env: EnvLabel,
 }
@@ -251,10 +251,12 @@ impl ScenarioReport {
     /// no cell was `Observed` — an unmeasured claim never passes).
     #[must_use]
     pub fn meets_a2a(&self) -> bool {
-        self.accuracy
-            .errors
-            .as_ref()
-            .is_some_and(|e| e.rms_m <= A2A_TARGET_RMS_M)
+        self.accuracy.observed > 0
+            && self
+                .accuracy
+                .errors
+                .as_ref()
+                .is_some_and(|e| e.rms_m <= A2A_TARGET_RMS_M)
     }
 }
 
@@ -301,14 +303,20 @@ impl core::fmt::Display for ScenarioReport {
             self.stats.rejected_stale_blocks,
             self.stats.faded_out_blocks,
         )?;
-        #[allow(clippy::cast_precision_loss)] // observation counts ≪ 2^52
-        let per_obs = self.integrate_wall.as_secs_f64() / self.observations.max(1) as f64;
+        let per_obs = if self.observations == 0 {
+            "unavailable".to_owned()
+        } else {
+            #[allow(clippy::cast_precision_loss)] // observation counts ≪ 2^52
+            let rate =
+                self.evidence_integrate_extract_wall.as_secs_f64() / self.observations as f64;
+            format!("{rate:.3}")
+        };
         writeln!(
             f,
-            "  latency (benchmark wall-clock): evidence+integrate \
-             {:.3} s ({per_obs:.3} s/obs), DEM extraction {:.3} s",
-            self.integrate_wall.as_secs_f64(),
-            self.dem_wall.as_secs_f64(),
+            "  latency (benchmark wall-clock): evidence+integrate+DEM extraction \
+             {:.3} s ({per_obs} s/obs), DEM evaluation {:.3} s",
+            self.evidence_integrate_extract_wall.as_secs_f64(),
+            self.dem_evaluation_wall.as_secs_f64(),
         )?;
         write!(f, "  environment: {}", self.env)
     }
@@ -340,7 +348,7 @@ pub fn run_scenario(scenario: &Scenario, env: EnvLabel) -> Result<ScenarioReport
         1_000_000,
         Duration::from_secs(60),
     )?;
-    let integrate_wall = watch.elapsed();
+    let evidence_integrate_extract_wall = watch.elapsed();
     let region = EvalRegion::from_metres(
         scenario.eval_bounds[0],
         scenario.eval_bounds[1],
@@ -349,8 +357,8 @@ pub fn run_scenario(scenario: &Scenario, env: EnvLabel) -> Result<ScenarioReport
         scenario.voxel_size,
     )?;
     let watch = Stopwatch::start();
-    let accuracy = evaluate_dem(&view, &scene, &region, scenario.voxel_size);
-    let dem_wall = watch.elapsed();
+    let accuracy = evaluate_dem(&view, &scene, &region, scenario.voxel_size)?;
+    let dem_evaluation_wall = watch.elapsed();
     let memory = MemoryReport::measure(&output.map, accuracy.observed);
     Ok(ScenarioReport {
         name: scenario.name,
@@ -361,8 +369,97 @@ pub fn run_scenario(scenario: &Scenario, env: EnvLabel) -> Result<ScenarioReport
         stats: output.stats,
         map_hash: output.map.state_hash(),
         observations: output.observations,
-        integrate_wall,
-        dem_wall,
+        evidence_integrate_extract_wall,
+        dem_evaluation_wall,
         env,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn latency_report_names_the_measured_intervals() {
+        let report = ScenarioReport {
+            name: "test",
+            scene: SceneSpec::InclinedPlane {
+                a: 1.0,
+                b: 2.0,
+                c: 1.0,
+            },
+            voxel_size: 0.01,
+            accuracy: DemAccuracy {
+                observed: 0,
+                stale: 0,
+                unobserved: 0,
+                errors: None,
+            },
+            memory: MemoryReport {
+                allocated_blocks: 0,
+                capacity_blocks: 0,
+                logical_map_bytes: 0,
+                resident_block_bytes: 0,
+                pool_capacity_bytes: 0,
+                covered_area_m2: 0.0,
+                voxel_size_m: 0.01,
+            },
+            stats: IntegrateStats::default(),
+            map_hash: MapStateHash::from_bytes([0; 32]),
+            observations: 0,
+            evidence_integrate_extract_wall: core::time::Duration::from_secs(1),
+            dem_evaluation_wall: core::time::Duration::from_secs(2),
+            env: EnvLabel::host("test device"),
+        };
+        let rendered = report.to_string();
+        assert!(rendered.contains("evidence+integrate+DEM extraction 1.000 s"));
+        assert!(rendered.contains("DEM evaluation 2.000 s"));
+        assert!(rendered.contains("unavailable s/obs"));
+        assert!(!rendered.contains("DEM extraction 2.000 s"));
+    }
+
+    #[test]
+    fn a2a_does_not_pass_without_observed_cells() {
+        let mut report = ScenarioReport {
+            name: "test",
+            scene: SceneSpec::InclinedPlane {
+                a: 1.0,
+                b: 2.0,
+                c: 1.0,
+            },
+            voxel_size: 0.01,
+            accuracy: DemAccuracy {
+                observed: 0,
+                stale: 0,
+                unobserved: 1,
+                errors: Some(super::super::harness::ErrorStats {
+                    rms_m: 0.0,
+                    bias_m: 0.0,
+                    p50_m: 0.0,
+                    p90_m: 0.0,
+                    p99_m: 0.0,
+                    max_m: 0.0,
+                }),
+            },
+            memory: MemoryReport {
+                allocated_blocks: 0,
+                capacity_blocks: 0,
+                logical_map_bytes: 0,
+                resident_block_bytes: 0,
+                pool_capacity_bytes: 0,
+                covered_area_m2: 0.0,
+                voxel_size_m: 0.01,
+            },
+            stats: IntegrateStats::default(),
+            map_hash: MapStateHash::from_bytes([0; 32]),
+            observations: 0,
+            evidence_integrate_extract_wall: core::time::Duration::ZERO,
+            dem_evaluation_wall: core::time::Duration::ZERO,
+            env: EnvLabel::host("test device"),
+        };
+        assert!(!report.meets_a2a(), "no observed cells cannot pass");
+
+        report.accuracy.observed = 1;
+        assert!(report.meets_a2a(), "a measured zero-RMS result passes");
+    }
 }

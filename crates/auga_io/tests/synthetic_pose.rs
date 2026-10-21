@@ -65,7 +65,7 @@ fn ingest_session(sess: &SyntheticPoseSession) -> (PoseBuffer, u64) {
         let obs = src.decode(&dg).expect("emitted bytes decode");
         if let Payload::Poses(poses) = obs.payload {
             for s in poses {
-                buf.ingest(s);
+                buf.ingest(s).expect("valid pose sample");
             }
         }
     }
@@ -106,9 +106,18 @@ fn exact_sample_instants_recover_the_closed_form_pose() {
     // Ground truth on the TRUE timeline (the offset is a clock artefact).
     let truth = traj.pose_at(true_time).unwrap();
     let d = dist(ans.pose.translation(), truth.translation());
+    let rotation_err = ans
+        .pose
+        .rotation()
+        .then(&truth.rotation().inverse())
+        .angle();
     assert!(
         d < 1e-5,
         "decoded sample within f32 wire precision, got {d:e} m"
+    );
+    assert!(
+        rotation_err < 1e-5,
+        "exact-sample rotation error {rotation_err:e} rad"
     );
     assert!(ans.sigma_t.get() > 0.0 && ans.sigma_r.get() > 0.0);
 }
@@ -128,9 +137,20 @@ fn interior_query_interpolates_close_to_truth() {
     let true_instant = query - Duration::from_millis(OFFSET_MS); // 15 ms true
     let truth = traj.pose_at(true_instant).unwrap();
     let err = dist(ans.pose.translation(), truth.translation());
+    let rotation_err = ans
+        .pose
+        .rotation()
+        .then(&truth.rotation().inverse())
+        .angle();
     // A 10 ms interval on this circle → sub-mm interpolation error; the
     // reported σ must still bound it (the folded-curvature guarantee).
     assert!(err < 5e-4, "interior interpolation error {err:e} m");
+    // The trajectory's yaw changes linearly, so SLERP is exact; 10 µrad
+    // allows for f32 quaternion quantization in the NatNet wire samples.
+    assert!(
+        rotation_err < 1e-5,
+        "interior interpolation rotation error {rotation_err:e} rad"
+    );
     assert!(
         ans.sigma_t.get() >= err,
         "σ_t {:e} must bound interpolation error {err:e}",

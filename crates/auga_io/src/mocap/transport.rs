@@ -7,8 +7,13 @@ use std::time::{Duration as StdDuration, Instant};
 
 use auga_core::{Observation, SessionEvent, SourceId, Timestamp};
 use natnet::command::request_modeldef;
-use natnet::net::{CommandClient, DataClient, MIN_DATA_BUFFER};
-use natnet::{FrameOfData, ModelDef, ServerInfo};
+#[cfg(test)]
+use natnet::net::MIN_DATA_BUFFER;
+use natnet::net::{CommandClient, DataClient, MAX_IPV4_UDP_PAYLOAD};
+use natnet::{
+    FrameOfData, MessageHeader, ModelDef, NAT_FRAMEOFDATA, NAT_MESSAGESTRING, NAT_SERVERINFO,
+    ParsePolicy, ServerInfo,
+};
 
 use crate::clock::{
     ClockDeclaration, ClockEstimator, ClockTier, SourceClockReport, StampEvidence,
@@ -91,9 +96,9 @@ impl NatNetTransportConfig {
                 "transport timeout must be nonzero",
             ));
         }
-        if !(MIN_DATA_BUFFER..=65_507).contains(&self.max_datagram_bytes) {
+        if !(1..=MAX_IPV4_UDP_PAYLOAD).contains(&self.max_datagram_bytes) {
             return Err(TransportError::InvalidConfig(
-                "max_datagram_bytes must cover one full IPv4 UDP datagram",
+                "max_datagram_bytes must be between 1 and the maximum IPv4 UDP payload",
             ));
         }
         if self.clock_epoch_frames == 0 || self.clock_window == 0 {
@@ -206,9 +211,25 @@ pub enum TransportError {
         /// Configured server data endpoint.
         expected: SocketAddrV4,
     },
+    /// No accepted frame arrived within the configured receive deadline.
+    #[error(
+        "NatNet receive timeout after {timeout_ms} ms; skipped {skipped} datagrams without a usable frame"
+    )]
+    Timeout {
+        /// Configured timeout, rounded down to whole milliseconds.
+        timeout_ms: u128,
+        /// Datagrams skipped in this receive call before timing out:
+        /// mid-session SERVERINFO, message strings and datagrams from an
+        /// unexpected peer or over the configured size bound.
+        skipped: u64,
+    },
     /// The server's advertised delivery settings contradict deployment.
     #[error("NatNet SERVERINFO delivery mismatch: {0}")]
     DeliveryMismatch(String),
+    /// A mid-session SERVERINFO changed the negotiated protocol version or
+    /// clock frequency, which fix the frame layout and timestamp conversion.
+    #[error("NatNet SERVERINFO changed during the session: {0}")]
+    ServerInfoChanged(String),
     /// MODELDEF identity is not safe to resolve.
     #[error("invalid NatNet MODELDEF identity: {0}")]
     Identity(String),
@@ -230,6 +251,7 @@ pub enum TransportError {
 pub struct NatNetSession {
     data: DataClient,
     decoder: NatNetDecoder,
+    server_info: ServerInfo,
     estimator: ClockEstimator,
     source: SourceId,
     identity: NatNetIdentity,
@@ -240,6 +262,11 @@ pub struct NatNetSession {
     max_datagram_bytes: usize,
     clock_epoch_frames: usize,
     received_frames: usize,
+    skipped_server_info: u64,
+    skipped_message_strings: u64,
+    skipped_wrong_peers: u64,
+    skipped_oversized_datagrams: u64,
+    last_server_info_change: Option<String>,
     previous_clock_state: Option<(ClockTier, bool)>,
 }
 
@@ -300,6 +327,7 @@ impl NatNetSession {
         Ok(Self {
             data,
             decoder: NatNetDecoder::new(source, info.protocol_version),
+            server_info: info.clone(),
             estimator,
             source,
             identity: NatNetIdentity {
@@ -314,11 +342,16 @@ impl NatNetSession {
             },
             expected_peer,
             session_origin,
-            receive_buffer: vec![0_u8; config.max_datagram_bytes],
+            receive_buffer: vec![0_u8; config.max_datagram_bytes + 1],
             timeout: config.timeout,
             max_datagram_bytes: config.max_datagram_bytes,
             clock_epoch_frames: config.clock_epoch_frames,
             received_frames: 0,
+            skipped_server_info: 0,
+            skipped_message_strings: 0,
+            skipped_wrong_peers: 0,
+            skipped_oversized_datagrams: 0,
+            last_server_info_change: None,
             previous_clock_state: None,
         })
     }
@@ -339,6 +372,41 @@ impl NatNetSession {
     #[must_use]
     pub const fn body_id(&self) -> u32 {
         self.identity.body_id
+    }
+
+    /// Number of mid-session SERVERINFO datagrams skipped: those whose
+    /// protocol version and clock frequency match the negotiated ones.
+    #[must_use]
+    pub const fn skipped_server_info(&self) -> u64 {
+        self.skipped_server_info
+    }
+
+    /// The latest skipped mid-session SERVERINFO that differed from the
+    /// negotiated one in fields that do not affect decoding or timing
+    /// (application name, server version, data port, multicast settings),
+    /// as `field: negotiated -> received` text. `None` when every skipped
+    /// SERVERINFO was identical.
+    #[must_use]
+    pub fn last_server_info_change(&self) -> Option<&str> {
+        self.last_server_info_change.as_deref()
+    }
+
+    /// Number of mid-session MESSAGESTRING datagrams skipped.
+    #[must_use]
+    pub const fn skipped_message_strings(&self) -> u64 {
+        self.skipped_message_strings
+    }
+
+    /// Number of datagrams skipped because they came from another peer.
+    #[must_use]
+    pub const fn skipped_wrong_peers(&self) -> u64 {
+        self.skipped_wrong_peers
+    }
+
+    /// Number of datagrams refused because their length exceeded the configured bound.
+    #[must_use]
+    pub const fn skipped_oversized_datagrams(&self) -> u64 {
+        self.skipped_oversized_datagrams
     }
 
     /// Receives and decodes one accepted datagram. The returned frame is the
@@ -378,27 +446,114 @@ impl NatNetSession {
     where
         F: FnMut(Timestamp),
     {
-        let received = self.data.recv(&mut self.receive_buffer);
-        let elapsed = self.session_origin.elapsed();
-        let (len, peer) = received?;
-        let measured = timestamp_from_elapsed(elapsed)?;
-        let local_receive = explicit_receive.unwrap_or(measured);
-        after_read(local_receive);
-        if !data_peer_matches(peer, self.expected_peer) {
-            return Err(TransportError::WrongPeer {
-                found: peer,
-                expected: self.expected_peer,
-            });
-        }
-        if len > self.max_datagram_bytes {
-            return Err(TransportError::Decode(
-                "datagram exceeds configured bound".to_owned(),
-            ));
-        }
-        let frame = self
-            .decoder
-            .parse_frame(&self.receive_buffer[..len])
-            .map_err(|e| TransportError::Decode(e.to_string()))?;
+        let call_started = Instant::now();
+        let mut skipped = 0_u64;
+        let (frame, local_receive, peer) = loop {
+            if skipped > 0 {
+                // A zero read timeout is rejected by the socket layer, so an
+                // exhausted budget is reported here rather than as an I/O error.
+                let remaining = self.timeout.saturating_sub(call_started.elapsed());
+                if remaining.is_zero() {
+                    return Err(receive_timeout_error(self.timeout, skipped));
+                }
+                self.data.set_read_timeout(Some(remaining))?;
+            }
+            let received = self.data.recv(&mut self.receive_buffer);
+            let elapsed = self.session_origin.elapsed();
+            let (len, peer) = match received {
+                Ok(received) => received,
+                Err(error)
+                    if error.kind() == std::io::ErrorKind::TimedOut
+                        || error.kind() == std::io::ErrorKind::WouldBlock =>
+                {
+                    if skipped > 0 {
+                        self.data.set_read_timeout(Some(self.timeout))?;
+                    }
+                    return Err(receive_timeout_error(self.timeout, skipped));
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::InvalidData => {
+                    if skipped > 0 {
+                        self.data.set_read_timeout(Some(self.timeout))?;
+                    }
+                    self.skipped_oversized_datagrams =
+                        self.skipped_oversized_datagrams.saturating_add(1);
+                    skipped = skipped.saturating_add(1);
+                    continue;
+                }
+                Err(error) => {
+                    if skipped > 0 {
+                        self.data.set_read_timeout(Some(self.timeout))?;
+                    }
+                    return Err(TransportError::Io(error));
+                }
+            };
+            if skipped > 0 {
+                self.data.set_read_timeout(Some(self.timeout))?;
+            }
+            let measured = timestamp_from_elapsed(elapsed)?;
+            let local_receive = explicit_receive.unwrap_or(measured);
+            after_read(local_receive);
+            if !data_peer_matches(peer, self.expected_peer) {
+                self.skipped_wrong_peers = self.skipped_wrong_peers.saturating_add(1);
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
+            if len > self.max_datagram_bytes {
+                // The buffer holds one byte past the bound, so a full read is
+                // a datagram over it: refused and counted like the receiver's
+                // `InvalidData` truncation report above, never parsed.
+                self.skipped_oversized_datagrams =
+                    self.skipped_oversized_datagrams.saturating_add(1);
+                skipped = skipped.saturating_add(1);
+                continue;
+            }
+            let datagram = &self.receive_buffer[..len];
+            let header = MessageHeader::parse(datagram)
+                .map_err(|error| TransportError::Decode(error.to_string()))?;
+            match header.message_id {
+                NAT_FRAMEOFDATA => {
+                    let frame = self
+                        .decoder
+                        .parse_frame(datagram)
+                        .map_err(|error| TransportError::Decode(error.to_string()))?;
+                    break (frame, local_receive, peer);
+                }
+                NAT_SERVERINFO => {
+                    let info = ServerInfo::parse_with_policy(datagram, ParsePolicy::Strict)
+                        .map_err(|error| {
+                            TransportError::Decode(format!("mid-session SERVERINFO: {error}"))
+                        })?;
+                    // The negotiated protocol version fixes the frame layout
+                    // and the clock frequency fixes timestamp conversion; a
+                    // change to either invalidates the session. The remaining
+                    // fields are provenance and are reported, not enforced.
+                    if info.protocol_version != self.server_info.protocol_version
+                        || info.high_res_clock_frequency
+                            != self.server_info.high_res_clock_frequency
+                    {
+                        return Err(TransportError::ServerInfoChanged(server_info_difference(
+                            &self.server_info,
+                            &info,
+                        )));
+                    }
+                    if info != self.server_info {
+                        self.last_server_info_change =
+                            Some(server_info_difference(&self.server_info, &info));
+                    }
+                    self.skipped_server_info = self.skipped_server_info.saturating_add(1);
+                    skipped = skipped.saturating_add(1);
+                }
+                NAT_MESSAGESTRING => {
+                    self.skipped_message_strings = self.skipped_message_strings.saturating_add(1);
+                    skipped = skipped.saturating_add(1);
+                }
+                message_id => {
+                    return Err(TransportError::Decode(format!(
+                        "unexpected NatNet message id {message_id} on the data channel"
+                    )));
+                }
+            }
+        };
         if !frame.timing.timestamp.is_finite() {
             return Err(TransportError::Decode(
                 "NatNet software timestamp is non-finite".to_owned(),
@@ -582,6 +737,64 @@ fn data_peer_matches(found: SocketAddr, expected: SocketAddrV4) -> bool {
     found == SocketAddr::V4(expected)
 }
 
+/// Names each SERVERINFO field that differs, with the negotiated and the
+/// received value (`field: negotiated -> received`).
+fn server_info_difference(expected: &ServerInfo, found: &ServerInfo) -> String {
+    let mut fields = Vec::new();
+    if expected.application_name != found.application_name {
+        fields.push(format!(
+            "application name: {:?} -> {:?}",
+            expected.application_name, found.application_name
+        ));
+    }
+    if expected.server_version != found.server_version {
+        fields.push(format!(
+            "server version: {} -> {}",
+            expected.server_version, found.server_version
+        ));
+    }
+    if expected.protocol_version != found.protocol_version {
+        fields.push(format!(
+            "protocol version: {} -> {}",
+            expected.protocol_version, found.protocol_version
+        ));
+    }
+    if expected.high_res_clock_frequency != found.high_res_clock_frequency {
+        fields.push(format!(
+            "clock frequency: {} -> {}",
+            expected.high_res_clock_frequency, found.high_res_clock_frequency
+        ));
+    }
+    if expected.connection.data_port != found.connection.data_port {
+        fields.push(format!(
+            "data port: {} -> {}",
+            expected.connection.data_port, found.connection.data_port
+        ));
+    }
+    if expected.connection.multicast != found.connection.multicast {
+        fields.push(format!(
+            "multicast flag: {} -> {}",
+            expected.connection.multicast, found.connection.multicast
+        ));
+    }
+    if expected.connection.multicast_group != found.connection.multicast_group {
+        fields.push(format!(
+            "multicast group: {} -> {}",
+            Ipv4Addr::from(expected.connection.multicast_group),
+            Ipv4Addr::from(found.connection.multicast_group)
+        ));
+    }
+    format!("differing fields: {}", fields.join("; "))
+}
+
+/// Builds the typed timeout reported after the configured receive deadline.
+fn receive_timeout_error(timeout: StdDuration, skipped: u64) -> TransportError {
+    TransportError::Timeout {
+        timeout_ms: timeout.as_millis(),
+        skipped,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::net::UdpSocket;
@@ -683,6 +896,7 @@ mod tests {
         let session = NatNetSession {
             data: DataClient::from_socket(receiver),
             decoder: NatNetDecoder::new(source, Version::V4_1),
+            server_info: test_server_info(high_res_clock_frequency),
             estimator,
             source,
             identity: NatNetIdentity {
@@ -702,9 +916,42 @@ mod tests {
             max_datagram_bytes: MIN_DATA_BUFFER,
             clock_epoch_frames,
             received_frames: 0,
+            skipped_server_info: 0,
+            skipped_message_strings: 0,
+            skipped_wrong_peers: 0,
+            skipped_oversized_datagrams: 0,
+            last_server_info_change: None,
             previous_clock_state: None,
         };
         (session, sender, receiver_addr, receiver_probe)
+    }
+
+    fn test_server_info(high_res_clock_frequency: u64) -> ServerInfo {
+        ServerInfo {
+            application_name: "test".to_owned(),
+            server_version: Version::new(1, 0, 0, 0),
+            protocol_version: Version::V4_1,
+            high_res_clock_frequency,
+            connection: natnet::serverinfo::ConnectionInfo {
+                data_port: 1511,
+                multicast: false,
+                multicast_group: [0; 4],
+            },
+        }
+    }
+
+    fn test_frame() -> Vec<u8> {
+        SyntheticServer::new(Version::V4_1, 0)
+            .datagram(
+                1,
+                0.01,
+                &[natnet::PlannedBody::tracked(
+                    7,
+                    [0.0, 0.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                )],
+            )
+            .expect("synthetic frame")
     }
 
     #[test]
@@ -717,6 +964,15 @@ mod tests {
         assert!(config.validate().is_err());
         config = valid_config();
         config.command_port = config.data_port;
+        assert!(config.validate().is_err());
+    }
+
+    #[test]
+    fn configured_datagram_bound_may_be_smaller_than_the_ipv4_payload_limit() {
+        let mut config = valid_config();
+        config.max_datagram_bytes = 1;
+        assert!(config.validate().is_ok());
+        config.max_datagram_bytes = 0;
         assert!(config.validate().is_err());
     }
 
@@ -777,6 +1033,221 @@ mod tests {
             .parse_frame(&[0x07, 0x00, 0x00])
             .expect_err("truncated datagram");
         assert!(error.to_string().contains("decode") || error.to_string().contains("truncated"));
+    }
+
+    #[test]
+    fn identical_serverinfo_is_skipped_before_frame_and_callback_runs_twice() {
+        let (mut session, sender, receiver_addr, _probe) = test_session();
+        let info = test_server_info(0)
+            .to_datagram()
+            .expect("SERVERINFO datagram");
+        sender
+            .send_to(&info, receiver_addr)
+            .expect("send SERVERINFO");
+        sender
+            .send_to(&test_frame(), receiver_addr)
+            .expect("send frame");
+        let mut reads = 0;
+        let decoded = session
+            .recv_with_callback(None, |_| reads += 1)
+            .expect("frame after identical SERVERINFO");
+        assert_eq!(decoded.frame.frame_number, 1);
+        assert_eq!(session.skipped_server_info(), 1);
+        assert_eq!(reads, 2);
+        assert_eq!(session.received_frames, 1);
+    }
+
+    #[test]
+    fn message_string_is_skipped_before_frame() {
+        let (mut session, sender, receiver_addr, _probe) = test_session();
+        sender
+            .send_to(&[NAT_MESSAGESTRING as u8, 0, 0, 0, b'x'], receiver_addr)
+            .expect("send MESSAGESTRING");
+        sender
+            .send_to(&test_frame(), receiver_addr)
+            .expect("send frame");
+        let decoded = session.recv().expect("frame after MESSAGESTRING");
+        assert_eq!(decoded.frame.frame_number, 1);
+        assert_eq!(session.skipped_message_strings(), 1);
+        assert_eq!(session.received_frames, 1);
+    }
+
+    #[test]
+    fn changed_serverinfo_is_refused_with_field_name() {
+        let (mut session, sender, receiver_addr, _probe) = test_session();
+        let mut changed = test_server_info(0);
+        changed.high_res_clock_frequency = 42;
+        sender
+            .send_to(
+                &changed.to_datagram().expect("SERVERINFO datagram"),
+                receiver_addr,
+            )
+            .expect("send changed SERVERINFO");
+        let error = session.recv().expect_err("changed SERVERINFO must refuse");
+        assert!(matches!(error, TransportError::ServerInfoChanged(_)));
+        assert!(
+            error.to_string().contains("clock frequency: 0 -> 42"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn provenance_only_serverinfo_change_is_skipped_and_reported() {
+        let (mut session, sender, receiver_addr, _probe) = test_session();
+        let mut announced = test_server_info(0);
+        "Motive".clone_into(&mut announced.application_name);
+        announced.server_version = Version::new(3, 1, 0, 0);
+        announced.connection.data_port = 1600;
+        sender
+            .send_to(
+                &announced.to_datagram().expect("SERVERINFO datagram"),
+                receiver_addr,
+            )
+            .expect("send announced SERVERINFO");
+        sender
+            .send_to(&test_frame(), receiver_addr)
+            .expect("send frame");
+        let decoded = session.recv().expect("frame after provenance change");
+        assert_eq!(decoded.frame.frame_number, 1);
+        assert_eq!(session.skipped_server_info(), 1);
+        assert_eq!(
+            session.last_server_info_change(),
+            Some(
+                "differing fields: application name: \"test\" -> \"Motive\"; \
+                 server version: 1.0.0.0 -> 3.1.0.0; data port: 1511 -> 1600"
+            )
+        );
+    }
+
+    #[test]
+    fn protocol_version_change_is_refused_with_values() {
+        let (mut session, sender, receiver_addr, _probe) = test_session();
+        let mut changed = test_server_info(0);
+        changed.protocol_version = Version::new(3, 0, 0, 0);
+        sender
+            .send_to(
+                &changed.to_datagram().expect("SERVERINFO datagram"),
+                receiver_addr,
+            )
+            .expect("send changed SERVERINFO");
+        let error = session.recv().expect_err("protocol change must refuse");
+        assert!(matches!(error, TransportError::ServerInfoChanged(_)));
+        assert!(
+            error
+                .to_string()
+                .contains("protocol version: 4.1.0.0 -> 3.0.0.0"),
+            "{error}"
+        );
+        assert_eq!(session.last_server_info_change(), None);
+    }
+
+    #[test]
+    fn modeldef_and_unknown_ids_are_refused_with_message_id() {
+        for message_id in [natnet::NAT_MODELDEF, 42] {
+            let (mut session, sender, receiver_addr, _probe) = test_session();
+            let bytes = [message_id as u8, 0, 0, 0];
+            sender
+                .send_to(&bytes, receiver_addr)
+                .expect("send unknown id");
+            let error = session.recv().expect_err("non-frame id must refuse");
+            assert!(
+                error
+                    .to_string()
+                    .contains(&format!("message id {message_id}"))
+            );
+        }
+    }
+
+    #[test]
+    fn non_frame_only_stream_times_out_with_skip_count() {
+        let (mut session, sender, receiver_addr, _probe) = test_session();
+        sender
+            .send_to(&[NAT_MESSAGESTRING as u8, 0, 0, 0], receiver_addr)
+            .expect("send MESSAGESTRING");
+        let started = Instant::now();
+        let error = session
+            .recv()
+            .expect_err("silence after skip must time out");
+        assert!(
+            error
+                .to_string()
+                .contains("NatNet receive timeout after 100 ms")
+        );
+        assert!(
+            error
+                .to_string()
+                .contains("skipped 1 datagrams without a usable frame")
+        );
+        assert!(matches!(
+            error,
+            TransportError::Timeout {
+                timeout_ms: 100,
+                skipped: 1
+            }
+        ));
+        assert!(started.elapsed() >= StdDuration::from_millis(80));
+        assert!(started.elapsed() < StdDuration::from_secs(1));
+    }
+
+    #[test]
+    fn wrong_peer_is_skipped_before_a_valid_frame() {
+        let (mut session, sender, receiver_addr, _probe) = test_session();
+        let impostor =
+            UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)).expect("impostor bind");
+        impostor
+            .send_to(&test_frame(), receiver_addr)
+            .expect("send wrong-peer frame");
+        sender
+            .send_to(&test_frame(), receiver_addr)
+            .expect("send valid frame");
+        let decoded = session.recv().expect("valid frame after wrong peer");
+        assert_eq!(decoded.frame.frame_number, 1);
+        assert_eq!(session.skipped_wrong_peers(), 1);
+    }
+
+    #[test]
+    fn read_timeout_is_restored_after_a_late_skip() {
+        let (mut session, sender, receiver_addr, probe) = test_session();
+        // `NatNetSession::connect` arms the socket with the configured
+        // timeout; the test fixture builds the session directly.
+        probe
+            .set_read_timeout(Some(session.timeout))
+            .expect("arm read timeout");
+        let configured = probe.read_timeout().expect("read timeout");
+        assert_eq!(configured, Some(StdDuration::from_millis(100)));
+        let late = std::thread::spawn(move || {
+            std::thread::sleep(StdDuration::from_millis(40));
+            sender
+                .send_to(&[NAT_MESSAGESTRING as u8, 0, 0, 0], receiver_addr)
+                .expect("send MESSAGESTRING");
+            sender
+                .send_to(&test_frame(), receiver_addr)
+                .expect("send frame");
+        });
+        let decoded = session.recv().expect("frame after late skip");
+        late.join().expect("sender thread");
+        assert_eq!(decoded.frame.frame_number, 1);
+        assert_eq!(session.skipped_message_strings(), 1);
+        // The frame read ran with the ~60 ms left of the call's budget; the
+        // next call must start from the full configured timeout again.
+        assert_eq!(probe.read_timeout().expect("read timeout"), configured);
+    }
+
+    #[test]
+    fn malformed_mid_session_serverinfo_is_a_decode_error() {
+        let (mut session, sender, receiver_addr, _probe) = test_session();
+        sender
+            .send_to(&[NAT_SERVERINFO as u8, 0, 0, 0], receiver_addr)
+            .expect("send truncated SERVERINFO");
+        let error = session
+            .recv()
+            .expect_err("malformed SERVERINFO must refuse");
+        assert!(matches!(error, TransportError::Decode(_)), "{error:?}");
+        assert!(
+            error.to_string().contains("mid-session SERVERINFO"),
+            "{error}"
+        );
+        assert_eq!(session.skipped_server_info(), 0);
     }
 
     #[test]
@@ -1412,5 +1883,44 @@ mod tests {
             .expect_err("malformed frame must refuse");
         assert!(callback_stamp.is_some(), "read callback must precede parse");
         assert!(error.to_string().contains("decode") || error.to_string().contains("truncated"));
+    }
+
+    #[test]
+    fn oversized_datagram_is_counted_and_skipped_before_next_frame() {
+        let (mut session, sender, receiver_addr, _probe) = test_session();
+        let valid_frame = test_frame();
+        session.max_datagram_bytes = valid_frame.len();
+        session.receive_buffer = vec![0; session.max_datagram_bytes + 1];
+        let oversized = vec![0; session.max_datagram_bytes + 1];
+        sender
+            .send_to(&oversized, receiver_addr)
+            .expect("oversized send");
+        sender
+            .send_to(&valid_frame, receiver_addr)
+            .expect("valid frame send");
+
+        let decoded = session.recv().expect("valid frame follows oversized input");
+        assert_eq!(decoded.frame.frame_number, 1);
+        assert_eq!(session.skipped_oversized_datagrams(), 1);
+    }
+
+    #[test]
+    fn oversized_datagram_filling_a_full_size_buffer_is_counted_and_skipped() {
+        let (mut session, sender, receiver_addr, _probe) = test_session();
+        // At `MIN_DATA_BUFFER` the receiver returns a full read as `Ok`
+        // rather than `InvalidData`, so the bound check refuses it.
+        session.max_datagram_bytes = MIN_DATA_BUFFER - 1;
+        session.receive_buffer = vec![0; MIN_DATA_BUFFER];
+        let oversized = vec![0; MIN_DATA_BUFFER];
+        sender
+            .send_to(&oversized, receiver_addr)
+            .expect("oversized send");
+        sender
+            .send_to(&test_frame(), receiver_addr)
+            .expect("valid frame send");
+
+        let decoded = session.recv().expect("valid frame follows oversized input");
+        assert_eq!(decoded.frame.frame_number, 1);
+        assert_eq!(session.skipped_oversized_datagrams(), 1);
     }
 }

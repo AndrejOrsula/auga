@@ -61,6 +61,19 @@ pub enum CdrError {
         /// Number of elements.
         len: usize,
     },
+    /// A ROS `Time` has nanoseconds outside the current second.
+    #[error("time nanoseconds {nanosec} are outside 0..1_000_000_000")]
+    InvalidTimeNanosec {
+        /// Nanoseconds supplied by the message.
+        nanosec: u32,
+    },
+    /// An alignment is neither a no-op (0 or 1) nor one of the CDR primitive
+    /// alignments supported here (2, 4 or 8).
+    #[error("unsupported CDR alignment {align}; expected 0, 1, 2, 4, or 8")]
+    UnsupportedAlignment {
+        /// Requested alignment.
+        align: usize,
+    },
 }
 
 /// An append-only CDR little-endian buffer.
@@ -115,13 +128,27 @@ impl CdrWriter {
 
     /// Pads with `0x00` until the body offset is a multiple of `align`.
     ///
-    /// Every call site inside this module passes 2, 4 or 8. `align_to` is
-    /// public, so 0 and 1 are handled rather than assumed away: both are
-    /// no-ops, and 0 in particular is never used as a divisor.
-    pub fn align_to(&mut self, align: usize) {
-        if align < 2 {
-            return;
+    /// - `0` and `1` are no-ops: every offset is 1-aligned, and `0` is never
+    ///   used as a divisor.
+    /// - `2`, `4` and `8`, the CDR primitive alignments, pad with `0x00`.
+    /// - Any other value is refused without changing the buffer.
+    ///
+    /// # Errors
+    ///
+    /// [`CdrError::UnsupportedAlignment`] unless `align` is 0, 1, 2, 4 or 8.
+    pub fn align_to(&mut self, align: usize) -> Result<(), CdrError> {
+        match align {
+            0 | 1 => Ok(()),
+            2 | 4 | 8 => {
+                self.align_valid(align);
+                Ok(())
+            }
+            _ => Err(CdrError::UnsupportedAlignment { align }),
         }
+    }
+
+    /// Aligns using a primitive width known to be valid at each call site.
+    fn align_valid(&mut self, align: usize) {
         let pad = (align - (self.body_len() % align)) % align;
         for _ in 0..pad {
             self.buf.push(0);
@@ -140,19 +167,19 @@ impl CdrWriter {
 
     /// Writes a `uint16`, alignment 2.
     pub fn u16(&mut self, v: u16) {
-        self.align_to(2);
+        self.align_valid(2);
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
     /// Writes a `uint32`, alignment 4.
     pub fn u32(&mut self, v: u32) {
-        self.align_to(4);
+        self.align_valid(4);
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
     /// Writes an `int32`, alignment 4.
     pub fn i32(&mut self, v: i32) {
-        self.align_to(4);
+        self.align_valid(4);
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -161,13 +188,13 @@ impl CdrWriter {
     /// The bit pattern is written unchanged, so a NaN elevation stays
     /// a NaN on the wire.
     pub fn f32(&mut self, v: f32) {
-        self.align_to(4);
+        self.align_valid(4);
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
     /// Writes a `float64`, alignment 8.
     pub fn f64(&mut self, v: f64) {
-        self.align_to(8);
+        self.align_valid(8);
         self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
@@ -220,9 +247,9 @@ impl CdrWriter {
 /// # Errors
 ///
 /// A [`CdrError`] when a string or sequence in `message` cannot be
-/// represented — see that type. A `RosMessage` variant that does not exist
-/// today has no verdict here; adding one breaks the match rather than
-/// silently widening this sentence.
+/// represented — see that type. A `RosMessage` variant that
+/// does not exist today has no verdict here; adding one breaks the match
+/// rather than silently widening this sentence.
 ///
 /// ```
 /// use auga_core::Timestamp;
@@ -249,6 +276,11 @@ pub fn encode(message: &RosMessage) -> Result<Vec<u8>, CdrError> {
 
 /// `std_msgs/msg/Header`: `builtin_interfaces/Time stamp`, `string frame_id`.
 fn write_header(w: &mut CdrWriter, h: &Header) -> Result<(), CdrError> {
+    if h.stamp.nanosec >= 1_000_000_000 {
+        return Err(CdrError::InvalidTimeNanosec {
+            nanosec: h.stamp.nanosec,
+        });
+    }
     w.i32(h.stamp.sec);
     w.u32(h.stamp.nanosec);
     w.string("header.frame_id", &h.frame_id)
@@ -439,6 +471,26 @@ mod tests {
     }
 
     #[test]
+    fn point_cloud2_bigendian_true_is_encoded_as_one() {
+        let msg = RosMessage::PointCloud2(PointCloud2 {
+            header: default_header(),
+            height: 0,
+            width: 0,
+            fields: Vec::new(),
+            is_bigendian: true,
+            point_step: 0,
+            row_step: 0,
+            data: Vec::new(),
+            is_dense: false,
+        });
+        let bytes = encode(&msg).unwrap();
+
+        // Header ends at body offset 13; height, width and fields count end
+        // at body offset 28, where is_bigendian is the next byte.
+        assert_eq!(bytes[32], 1, "CDR bool true is encoded as byte one");
+    }
+
+    #[test]
     fn default_grid_map_reproduces_the_live_capture() {
         let msg = RosMessage::GridMap(GridMap {
             header: default_header(),
@@ -622,6 +674,33 @@ mod tests {
     }
 
     #[test]
+    fn cdr_refuses_time_nanoseconds_outside_one_second() {
+        let mut header = default_header();
+        header.stamp.nanosec = 1_000_000_000;
+        let msg = DiagnosticArray {
+            header,
+            status: Vec::new(),
+        };
+
+        assert_eq!(
+            encode(&RosMessage::DiagnosticArray(msg)),
+            Err(CdrError::InvalidTimeNanosec {
+                nanosec: 1_000_000_000,
+            })
+        );
+
+        let mut header = default_header();
+        header.stamp.nanosec = 999_999_999;
+        assert!(
+            encode(&RosMessage::DiagnosticArray(DiagnosticArray {
+                header,
+                status: Vec::new(),
+            }))
+            .is_ok()
+        );
+    }
+
+    #[test]
     fn a_multi_array_dimension_writes_label_size_stride_in_that_order() {
         let a = Float32MultiArray {
             layout: MultiArrayLayout {
@@ -680,8 +759,32 @@ mod tests {
     fn align_to_one_and_zero_are_no_ops() {
         let mut w = CdrWriter::new();
         w.u8(1);
-        w.align_to(1);
-        w.align_to(0);
+        assert_eq!(w.align_to(1), Ok(()));
+        assert_eq!(w.align_to(0), Ok(()));
         assert_eq!(w.body_len(), 1);
+    }
+
+    #[test]
+    fn align_to_accepts_only_cdr_alignments() {
+        let mut w = CdrWriter::new();
+        w.u8(1);
+        assert_eq!(w.align_to(1), Ok(()));
+        assert_eq!(w.body_len(), 1);
+
+        for align in [3, 16, usize::MAX] {
+            let before = w.clone().into_bytes();
+            assert_eq!(
+                w.align_to(align),
+                Err(CdrError::UnsupportedAlignment { align })
+            );
+            assert_eq!(w.clone().into_bytes(), before, "align={align}");
+        }
+
+        assert_eq!(w.align_to(2), Ok(()));
+        assert_eq!(w.body_len(), 2);
+        assert_eq!(w.align_to(4), Ok(()));
+        assert_eq!(w.body_len(), 4);
+        assert_eq!(w.align_to(8), Ok(()));
+        assert_eq!(w.body_len(), 8);
     }
 }

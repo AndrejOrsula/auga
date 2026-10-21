@@ -6,11 +6,13 @@
 //! hello. It contains no `SetProperty` code path and decodes
 //! nothing beyond the 4-byte id+size framing peek (telemetry only).
 
+#![forbid(unsafe_code)]
+
 use std::io::Write as _;
 use std::path::Path;
 use std::process::ExitCode;
 
-use auga_bench::capture::cli::{self, Command};
+use auga_bench::capture::cli::{self, Command, OutputGuard};
 use auga_bench::capture::container::encode_container;
 use auga_bench::capture::net::run_capture;
 use auga_bench::capture::sanitize::{Manifest, sanitize, verify};
@@ -35,18 +37,27 @@ fn main() -> ExitCode {
 }
 
 /// Write `bytes` to `path` and its hex SHA-256 to `<path>.sha256` in
-/// `sha256sum -c`-compatible form.
-fn write_with_sha(path: &Path, bytes: &[u8]) -> Result<String, String> {
-    std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))?;
+/// `sha256sum -c`-compatible form, both through `write`.
+fn write_with_sha(
+    mut write: impl FnMut(&Path, &[u8]) -> Result<(), String>,
+    path: &Path,
+    bytes: &[u8],
+) -> Result<String, String> {
+    write(path, bytes)?;
     let digest = hex(&sha256(bytes));
     let sidecar = sidecar_path(path);
     let file_name = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
         .unwrap_or_else(|| path.display().to_string());
-    std::fs::write(&sidecar, format!("{digest}  {file_name}\n"))
-        .map_err(|e| format!("write {}: {e}", sidecar.display()))?;
+    write(&sidecar, format!("{digest}  {file_name}\n").as_bytes())?;
     Ok(digest)
+}
+
+/// `capture` replaces an existing output: its container and sidecar cannot
+/// alias each other, and it has no input to protect.
+fn replace(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    std::fs::write(path, bytes).map_err(|e| format!("write {}: {e}", path.display()))
 }
 
 fn sidecar_path(path: &Path) -> std::path::PathBuf {
@@ -68,8 +79,8 @@ fn run(cmd: Command) -> Result<(), String> {
                 config.iface, config.mode, config.bounds
             ));
             let capture = run_capture(&config).map_err(|e| e.to_string())?;
-            let image = encode_container(&capture.records);
-            let digest = write_with_sha(&path, &image)?;
+            let image = encode_container(&capture.records).map_err(|e| e.to_string())?;
+            let digest = write_with_sha(replace, &path, &image)?;
             say(format!("stopped by: {}", capture.stop));
             say(format!(
                 "packets: {}  payload bytes: {}",
@@ -108,8 +119,16 @@ fn run(cmd: Command) -> Result<(), String> {
             // Prove before writing: the subset must resolve or nothing is
             // emitted.
             verify(&full_bytes, &s.subset_container, &s.manifest).map_err(|e| e.to_string())?;
-            let digest = write_with_sha(&subset, &s.subset_container)?;
-            let manifest_digest = write_with_sha(&manifest, s.manifest.render().as_bytes())?;
+            // Four outputs that path checks alone cannot always tell apart
+            // (case-insensitive names, hard links): none may replace the
+            // input or another output.
+            let mut guard = OutputGuard::protecting(&[&full]);
+            let digest = write_with_sha(|p, b| guard.write(p, b), &subset, &s.subset_container)?;
+            let manifest_digest = write_with_sha(
+                |p, b| guard.write(p, b),
+                &manifest,
+                s.manifest.render().as_bytes(),
+            )?;
             say(format!("rule: {}", rule.describe()));
             say(format!(
                 "subset: {} ({} packets of {}), sha256 {digest}",

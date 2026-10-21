@@ -15,13 +15,26 @@ pub(super) fn run(session_path: &Path) -> Result<(), String> {
     let first_stamp = validate_timeline(&timeline)?;
 
     let session = RosSession::open_from_env(0).map_err(|_| {
-        "cannot open ROS domain 0 session; set ZENOH_CONFIG to a readable Zenoh JSON5 configuration file and check its endpoints".to_owned()
+        "cannot open ROS domain 0 session; set ZENOH_CONFIG to a readable Zenoh JSON, JSON5 or YAML configuration file (.json, .json5, .yaml or .yml) and check its endpoints".to_owned()
     })?;
-    let publication = publish_timeline(&session, &timeline, first_stamp);
-    let close = session.close().map_err(|error| error.to_string());
+    let counts = publish_and_close(
+        session,
+        |session| publish_timeline(session, &timeline, first_stamp),
+        |session| session.close().map_err(|error| error.to_string()),
+    )?;
+    print_summary(&timeline, counts)
+}
 
+/// Runs one publication attempt and closes its owned session exactly once.
+fn publish_and_close<S>(
+    session: S,
+    publish: impl FnOnce(&S) -> Result<AcceptedPuts, PublishFailure>,
+    close: impl FnOnce(S) -> Result<(), String>,
+) -> Result<AcceptedPuts, String> {
+    let publication = publish(&session);
+    let close = close(session);
     match (publication, close) {
-        (Ok(counts), Ok(())) => print_summary(&timeline, counts),
+        (Ok(counts), Ok(())) => Ok(counts),
         (Err(failure), Ok(())) => Err(failure.message()),
         (Ok(counts), Err(close_error)) => Err(format!(
             "publication completed with accepted puts dem={} cloud={} health={}; session close failed: {close_error}",
@@ -60,11 +73,11 @@ fn validate_timeline(timeline: &ReplayTimeline) -> Result<i64, String> {
     Ok(first_stamp)
 }
 
-#[derive(Debug, Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct AcceptedPuts {
-    dem: usize,
-    cloud: usize,
-    health: usize,
+    dem: u64,
+    cloud: u64,
+    health: u64,
 }
 
 #[derive(Debug)]
@@ -108,42 +121,50 @@ fn publish_timeline(
 
     // Transport setup is complete; recorded time now maps to process-local time.
     let origin = Instant::now();
-    let mut counts = AcceptedPuts::default();
-    for (index, snapshot) in timeline.snapshots.iter().enumerate() {
-        let elapsed = i128::from(snapshot.stamp.as_nanos()) - i128::from(first_stamp);
-        let offset = u64::try_from(elapsed)
-            .map(Duration::from_nanos)
-            .map_err(|_| PublishFailure {
-                counts,
-                cause: format!("snapshot {index} duration does not fit monotonic clock"),
+    let publication = (|| -> Result<(), String> {
+        for (index, snapshot) in timeline.snapshots.iter().enumerate() {
+            let elapsed = i128::from(snapshot.stamp.as_nanos()) - i128::from(first_stamp);
+            let offset = u64::try_from(elapsed)
+                .map(Duration::from_nanos)
+                .map_err(|_| format!("snapshot {index} duration does not fit monotonic clock"))?;
+            let deadline = origin.checked_add(offset).ok_or_else(|| {
+                format!("snapshot {index} deadline exceeds monotonic clock range")
             })?;
-        let deadline = origin.checked_add(offset).ok_or_else(|| PublishFailure {
-            counts,
-            cause: format!("snapshot {index} deadline exceeds monotonic clock range"),
-        })?;
-        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
 
-        if let Err(error) = dem.publish_encoded(snapshot.ros_products.serialized[0].clone()) {
-            return Err(PublishFailure {
-                counts,
-                cause: format!("DEM put for snapshot {index} failed: {error}"),
-            });
+            for (name, publisher, payload) in [
+                ("DEM", &mut dem, &snapshot.ros_products.serialized[0]),
+                ("cloud", &mut cloud, &snapshot.ros_products.serialized[1]),
+                ("health", &mut health, &snapshot.ros_products.serialized[2]),
+            ] {
+                publisher
+                    .publish_encoded_blocking(payload.clone())
+                    .map_err(|error| format!("{name} put for snapshot {index} failed: {error}"))?;
+            }
         }
-        counts.dem += 1;
-        if let Err(error) = cloud.publish_encoded(snapshot.ros_products.serialized[1].clone()) {
-            return Err(PublishFailure {
-                counts,
-                cause: format!("cloud put for snapshot {index} failed: {error}"),
-            });
+        Ok(())
+    })();
+
+    let mut counts = AcceptedPuts::default();
+    let mut failure = None;
+    for (name, publisher, count) in [
+        ("DEM", dem, &mut counts.dem),
+        ("cloud", cloud, &mut counts.cloud),
+        ("health", health, &mut counts.health),
+    ] {
+        // Settle accepted counts even on failure: finish consumes the publisher
+        // and returns only the error when a put failed. Always join all three.
+        let _ = publisher.drain(Duration::MAX);
+        *count = publisher.published();
+        match publisher.finish() {
+            Ok(accepted) => *count = accepted,
+            Err(error) => {
+                failure.get_or_insert_with(|| format!("{name} put failed: {error}"));
+            }
         }
-        counts.cloud += 1;
-        if let Err(error) = health.publish_encoded(snapshot.ros_products.serialized[2].clone()) {
-            return Err(PublishFailure {
-                counts,
-                cause: format!("health put for snapshot {index} failed: {error}"),
-            });
-        }
-        counts.health += 1;
+    }
+    if let Some(cause) = failure.or_else(|| publication.err()) {
+        return Err(PublishFailure { counts, cause });
     }
     Ok(counts)
 }
@@ -165,4 +186,84 @@ fn print_summary(timeline: &ReplayTimeline, counts: AcceptedPuts) -> Result<(), 
         counts.health,
     )
     .map_err(|error| error.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use super::{AcceptedPuts, PublishFailure, publish_and_close};
+
+    fn counts() -> AcceptedPuts {
+        AcceptedPuts {
+            dem: 2,
+            cloud: 1,
+            health: 0,
+        }
+    }
+
+    fn assert_close_behavior(
+        publication: Result<AcceptedPuts, PublishFailure>,
+        close_result: Result<(), String>,
+        expected: Result<AcceptedPuts, String>,
+    ) {
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let publish_calls = Rc::clone(&calls);
+        let close_calls = Rc::clone(&calls);
+        let actual = publish_and_close(
+            (),
+            move |()| {
+                publish_calls.borrow_mut().push("publish");
+                publication
+            },
+            move |()| {
+                close_calls.borrow_mut().push("close");
+                close_result
+            },
+        );
+        assert_eq!(actual, expected);
+        assert_eq!(*calls.borrow(), ["publish", "close"]);
+    }
+
+    #[test]
+    fn success_and_close_success_returns_counts_and_closes_once() {
+        assert_close_behavior(Ok(counts()), Ok(()), Ok(counts()));
+    }
+
+    #[test]
+    fn publication_error_closes_once_and_preserves_partial_counts() {
+        assert_close_behavior(
+            Err(PublishFailure {
+                counts: counts(),
+                cause: "publish failed".to_owned(),
+            }),
+            Ok(()),
+            Err(
+                "publication failed after accepted puts dem=2 cloud=1 health=0: publish failed"
+                    .to_owned(),
+            ),
+        );
+    }
+
+    #[test]
+    fn close_error_after_publication_preserves_counts_and_cause() {
+        assert_close_behavior(
+            Ok(counts()),
+            Err("close failed".to_owned()),
+            Err("publication completed with accepted puts dem=2 cloud=1 health=0; session close failed: close failed".to_owned()),
+        );
+    }
+
+    #[test]
+    fn publication_and_close_errors_are_both_preserved() {
+        assert_close_behavior(
+            Err(PublishFailure {
+                counts: counts(),
+                cause: "publish failed".to_owned(),
+            }),
+            Err("close failed".to_owned()),
+            Err("publication failed after accepted puts dem=2 cloud=1 health=0: publish failed; session close failed: close failed".to_owned()),
+        );
+    }
 }

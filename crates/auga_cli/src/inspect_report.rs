@@ -2,8 +2,9 @@
 //! (the time scrubber) are inline, and every string that came from the session
 //! is escaped. The figures draw the selected body's path and tracking state.
 //! They never draw terrain: a body path is not a terrain measurement,
-//! and the ROS window is drawn as `Unobserved` whenever the session carries
-//! no terrain-capable payload.
+//! and the ROS window is labelled terrain `Unobserved` when the session
+//! carries no terrain-capable payload, and terrain `not evaluated` when it
+//! carries image or depth payloads this report does not evaluate.
 
 use std::fmt::Write as _;
 
@@ -31,17 +32,33 @@ fn num(value: f64, decimals: usize) -> String {
 /// Decimals that keep six time ticks over `span` seconds distinct.
 fn tick_decimals(span: f64) -> usize {
     let step = span / 6.0;
-    if step >= 0.1 {
-        1
-    } else if step >= 0.01 {
-        2
-    } else {
-        3
+    if !step.is_finite() || step <= 0.0 {
+        return 3;
     }
+
+    let mut decimals = 1;
+    let mut scale = 10.0;
+    while step * scale < 1.0 {
+        decimals += 1;
+        scale *= 10.0;
+    }
+    decimals
 }
 
 fn opt(value: Option<f64>, decimals: usize) -> String {
     value.map_or_else(|| "–".to_owned(), |v| num(v, decimals))
+}
+
+fn foreign_source_count(value: Option<u64>) -> String {
+    value.map_or_else(|| "unknown".to_owned(), |count| count.to_string())
+}
+
+fn gap_summary(track: &BodyTrack, decimals: usize) -> String {
+    format!(
+        "maximum run {} frames; longest recovered duration {} s",
+        track.longest_gap_frames,
+        opt(track.longest_gap_secs, decimals)
+    )
 }
 
 fn pct(value: Option<f64>) -> String {
@@ -130,7 +147,7 @@ fn loopback(config: &DeploymentConfig) -> bool {
 /// The terminal report for `inspection` of the file named `name`.
 pub fn render_text(inspection: &SessionInspection, name: &str) -> String {
     let mut out = String::new();
-    let _ = writeln!(out, "auga inspect: {name}");
+    let _ = writeln!(out, "auga inspect: {}", field(name));
     match &inspection.replay {
         ReplayVerdict::Accepted(d) => {
             let _ = writeln!(
@@ -140,7 +157,7 @@ pub fn render_text(inspection: &SessionInspection, name: &str) -> String {
             );
         }
         ReplayVerdict::Refused(reason) => {
-            let _ = writeln!(out, "  replay        REFUSED: {reason}");
+            let _ = writeln!(out, "  replay        REFUSED: {}", field(reason));
         }
     }
     let _ = writeln!(out, "\nSession");
@@ -164,7 +181,7 @@ pub fn render_text(inspection: &SessionInspection, name: &str) -> String {
             let _ = writeln!(out, "  stream hash   {hash}");
         }
         Err(error) => {
-            let _ = writeln!(out, "  stream hash   unavailable: {error}");
+            let _ = writeln!(out, "  stream hash   unavailable: {}", field(error));
         }
     }
     let _ = writeln!(out, "  calibration   {}", inspection.calibration_hash);
@@ -179,14 +196,14 @@ pub fn render_text(inspection: &SessionInspection, name: &str) -> String {
         e.images,
         e.depth,
         e.illumination,
-        e.foreign_source,
+        foreign_source_count(e.foreign_source),
         e.other
     );
 
     match &inspection.config {
         Ok(config) => text_config(&mut out, config),
         Err(error) => {
-            let _ = writeln!(out, "\nRecorded config does not parse: {error}");
+            let _ = writeln!(out, "\nRecorded config does not parse: {}", field(error));
         }
     }
     if let Some(track) = &inspection.track {
@@ -199,7 +216,7 @@ pub fn render_text(inspection: &SessionInspection, name: &str) -> String {
             inspection.track.as_ref().and_then(|t| t.origin),
         ),
         Some(Err(error)) => {
-            let _ = writeln!(out, "\nHealth fold refused the session: {error}");
+            let _ = writeln!(out, "\nHealth fold refused the session: {}", field(error));
         }
         None => {}
     }
@@ -230,9 +247,9 @@ fn text_config(out: &mut String, config: &DeploymentConfig) {
     let _ = writeln!(
         out,
         "  server        {} {}, NatNet {}, clock {} Hz{}",
-        id.application_name,
-        id.server_version,
-        id.protocol_version,
+        field(&id.application_name),
+        field(&id.server_version),
+        field(&id.protocol_version),
         id.high_res_clock_frequency,
         if loopback(config) {
             "  [loopback: synthetic, not Motive]"
@@ -241,29 +258,34 @@ fn text_config(out: &mut String, config: &DeploymentConfig) {
         }
     );
     let delivery = if source.delivery == "multicast" {
-        format!("multicast {}:{}", source.multicast_group, source.data_port)
+        format!(
+            "multicast {}:{}",
+            field(&source.multicast_group),
+            source.data_port
+        )
     } else {
-        format!("{} data port {}", source.delivery, source.data_port)
+        format!("{} data port {}", field(&source.delivery), source.data_port)
     };
     let _ = writeln!(
         out,
         "  endpoint      {} ({delivery}, interface {})",
-        id.server_endpoint, source.interface
+        field(&id.server_endpoint),
+        field(&source.interface)
     );
-    let _ = writeln!(out, "  deployment    {}", source.deployment);
-    let _ = writeln!(out, "  modeldef      {}", id.modeldef_digest);
+    let _ = writeln!(out, "  deployment    {}", field(&source.deployment));
+    let _ = writeln!(out, "  modeldef      {}", field(&id.modeldef_digest));
     let _ = writeln!(out, "  nominal rate  {} Hz", num(source.nominal_rate_hz, 1));
     let _ = writeln!(
         out,
         "  clock         tier {}, basis {}, σ {} ms",
         config.clock.observed_tier,
-        config.clock.observed_basis,
+        field(&config.clock.observed_basis),
         num(config.clock.observed_sigma_secs * 1000.0, 3)
     );
     let _ = writeln!(
         out,
         "  hull          {} half extents [{}, {}, {}] m",
-        config.body.hull_label,
+        field(&config.body.hull_label),
         num(config.hull.half_extents[0], 3),
         num(config.hull.half_extents[1], 3),
         num(config.hull.half_extents[2], 3)
@@ -306,7 +328,8 @@ fn text_track(out: &mut String, track: &BodyTrack) {
     let _ = writeln!(
         out,
         "\nBody {} (NatNet id {})",
-        track.body_name, track.body_id
+        field(&track.body_name),
+        track.body_id
     );
     let _ = writeln!(
         out,
@@ -320,18 +343,20 @@ fn text_track(out: &mut String, track: &BodyTrack) {
     );
     let _ = writeln!(
         out,
-        "  tracked       {} frames, {} of frames since first seen; first seen after {} frames",
+        "  tracked       {} frames, {} of frames since first seen; {}",
         track.tracked_frames,
         pct(s.valid_fraction),
-        track.unseen_leading_frames
+        track.first_seen_secs.map_or_else(
+            || "never seen".to_owned(),
+            |_| format!("first seen after {} frames", track.unseen_leading_frames)
+        )
     );
     let _ = writeln!(
         out,
-        "  gaps          {} runs, {} frames; longest {} frames ({} s)",
+        "  gaps          {} runs, {} frames; {}",
         track.gap_count,
         track.gap_frames,
-        track.longest_gap_frames,
-        opt(track.longest_gap_secs, 3)
+        gap_summary(track, 3)
     );
     let _ = writeln!(
         out,
@@ -424,13 +449,45 @@ fn text_health(out: &mut String, health: &SourceMocapHealth, origin: Option<auga
     );
 }
 
-/// `text` safe to write to a terminal: every control character but the line
-/// feed replaced with `?`, so a body name or path recorded in a session
-/// cannot carry escape sequences.
+/// The rendered report `text` safe to write to a terminal: control and
+/// format characters are rendered visibly, except the line feeds that
+/// separate report lines. Session strings are already escaped by [`field`]
+/// as the report interpolates them, line feeds included, so a crafted string
+/// cannot fake a report line; this pass is the backstop for terminal
+/// controls.
 pub fn terminal_safe(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() && c != '\n' { '?' } else { c })
-        .collect()
+    escape_unsafe(text, |c| c != '\n' && unsafe_terminal_char(c))
+}
+
+/// A session or command-line string as one report field: every control and
+/// format character, line feeds included, is rendered visibly.
+pub fn field(text: &str) -> String {
+    escape_unsafe(text, unsafe_terminal_char)
+}
+
+fn escape_unsafe(text: &str, unsafe_char: impl Fn(char) -> bool) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if unsafe_char(c) {
+            let _ = write!(out, "\\u{{{:04X}}}", u32::from(c));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}
+
+fn unsafe_terminal_char(c: char) -> bool {
+    c.is_control() || is_format_char(c)
+}
+
+fn is_format_char(c: char) -> bool {
+    matches!(u32::from(c),
+        0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F | 0x0890..=0x0891 |
+        0x08E2 | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E | 0x2060..=0x2064 |
+        0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB | 0x110BD | 0x110CD |
+        0x13430..=0x1343F | 0x1BCA0..=0x1BCA3 | 0x1D173..=0x1D17A | 0xE0001 |
+        0xE0020..=0xE007F)
 }
 
 // HTML
@@ -445,6 +502,9 @@ pub fn esc(text: &str) -> String {
             '>' => out.push_str("&gt;"),
             '"' => out.push_str("&quot;"),
             '\'' => out.push_str("&#39;"),
+            other if unsafe_terminal_char(other) => {
+                let _ = write!(out, "\\u{{{:04X}}}", u32::from(other));
+            }
             other => out.push(other),
         }
     }
@@ -486,6 +546,17 @@ impl View {
     }
     fn py(&self, y: f64) -> f64 {
         (self.y1 - y) * self.scale + self.pad
+    }
+}
+
+/// The terrain state the HTML labels claim: `Unobserved` only when the
+/// session carries no terrain-capable payload; image or depth payloads exist
+/// but are not evaluated here, so they are not called unobserved terrain.
+fn terrain_label(inspection: &SessionInspection) -> &'static str {
+    if inspection.terrain_payloads() == 0 {
+        "terrain Unobserved"
+    } else {
+        "terrain not evaluated"
     }
 }
 
@@ -550,13 +621,14 @@ fn top_view(inspection: &SessionInspection, frames: &[&FrameSample]) -> (String,
     if let Some((wx0, wy0, wx1, wy1)) = window {
         let _ = write!(
             svg,
-            r##"<rect x="{}" y="{}" width="{}" height="{}" fill="url(#hatch)" stroke="#59657a" stroke-dasharray="6 4"/><text x="{}" y="{}" class="lbl">ROS map window · terrain Unobserved</text>"##,
+            r##"<rect x="{}" y="{}" width="{}" height="{}" fill="url(#hatch)" stroke="#59657a" stroke-dasharray="6 4"/><text x="{}" y="{}" class="lbl">ROS map window · {}</text>"##,
             num(view.px(wx0), 1),
             num(view.py(wy1), 1),
             num((wx1 - wx0) * scale, 1),
             num((wy1 - wy0) * scale, 1),
             num(view.px(wx0) + 6.0, 1),
-            num(view.py(wy1) + 16.0, 1)
+            num(view.py(wy1) + 16.0, 1),
+            terrain_label(inspection)
         );
     }
     // A 1, 2 or 5 × 10^k m grid with at most about sixteen lines per axis.
@@ -913,7 +985,7 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
 </style></head><body><main>
 <h1>{}</h1>
 <div class="sub">{}</div>
-<div><span class="badge {}">{}</span>{}<span class="badge warn">terrain Unobserved</span></div>
+<div><span class="badge {}">{}</span>{}<span class="badge warn">{}</span></div>
 "#,
         esc(&title),
         esc(&title),
@@ -924,7 +996,8 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
             r#"<span class="badge warn">synthetic loopback source — not Motive</span>"#
         } else {
             ""
-        }
+        },
+        terrain_label(inspection)
     );
 
     // Tiles.
@@ -940,11 +1013,7 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
             if good { "good" } else { "alert" },
         ));
         html.push_str(&tile(
-            &format!(
-                "tracking gaps · longest {} frames ({} s)",
-                track.longest_gap_frames,
-                opt(track.longest_gap_secs, 2)
-            ),
+            &format!("tracking gaps · {}", gap_summary(track, 2)),
             &track.gap_count.to_string(),
             if track.gap_count == 0 { "good" } else { "" },
         ));
@@ -986,8 +1055,9 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
     let _ = write!(
         html,
         r#"<div class="card"><h2>Top view — World X–Y (Z-up), metres</h2>{top}
-<div class="legend"><span><i class="sw" style="background:#4fc3f7"></i>tracked path</span><span><i class="sw" style="background:#ffb74d"></i>gap (not measured, straight connector)</span><span><i class="sw" style="background:#66bb6a"></i>start</span><span><i class="sw" style="background:#ef5350"></i>end</span><span><i class="sw" style="background:repeating-linear-gradient(45deg,#3a4250 0 2px,#141821 2px 6px);border:1px dashed #59657a"></i>ROS window, terrain Unobserved</span></div>
+<div class="legend"><span><i class="sw" style="background:#4fc3f7"></i>tracked path</span><span><i class="sw" style="background:#ffb74d"></i>gap (not measured, straight connector)</span><span><i class="sw" style="background:#66bb6a"></i>start</span><span><i class="sw" style="background:#ef5350"></i>end</span><span><i class="sw" style="background:repeating-linear-gradient(45deg,#3a4250 0 2px,#141821 2px 6px);border:1px dashed #59657a"></i>ROS window, {}</span></div>
 <div class="scrub"><input id="scrub" type="range" min="0" max="{}" value="0" aria-label="time"><span id="readout">drag to scrub through the take</span></div></div>"#,
+        terrain_label(inspection),
         drawn.len().saturating_sub(1)
     );
 
@@ -1093,7 +1163,7 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
         "events",
         &format!(
             "{} total · {} clock · {} pose · {} marker · {} image · {} depth · {} illumination · {} foreign · {} other",
-            e.total, e.clock, e.pose_observations, e.marker_observations, e.images, e.depth, e.illumination, e.foreign_source, e.other
+            e.total, e.clock, e.pose_observations, e.marker_observations, e.images, e.depth, e.illumination, foreign_source_count(e.foreign_source), e.other
         ),
     ));
     html.push_str("</table></div>");
@@ -1282,8 +1352,78 @@ mod tests {
     fn terminal_text_keeps_line_feeds_and_drops_escapes() {
         assert_eq!(
             terminal_safe("body \u{1b}[2Jx\r\t\u{9b}2J\nnext\n"),
-            "body ?[2Jx???2J\nnext\n"
+            "body \\u{001B}[2Jx\\u{000D}\\u{0009}\\u{009B}2J\nnext\n"
         );
+        assert_eq!(terminal_safe("x\u{202E}y"), "x\\u{202E}y");
+        assert_eq!(
+            field("body \u{1b}[2J\nnext\u{202E}"),
+            "body \\u{001B}[2J\\u{000A}next\\u{202E}"
+        );
+    }
+
+    #[test]
+    fn foreign_source_count_renders_unknown_or_preserves_known_number() {
+        let make_inspection = |foreign_source| SessionInspection {
+            format_version: 1,
+            config_hash: String::new(),
+            config_hash_matches: true,
+            calibration_hash: String::new(),
+            stream_hash: Ok(String::new()),
+            config: Err("invalid config".to_owned()),
+            events: auga::EventCounts {
+                foreign_source,
+                ..auga::EventCounts::default()
+            },
+            track: None,
+            health: None,
+            replay: ReplayVerdict::Refused("invalid config".to_owned()),
+        };
+
+        let unknown = make_inspection(None);
+        let text = render_text(&unknown, "fixture");
+        assert!(text.contains("unknown foreign source"), "{text}");
+        let html = render_html(&unknown, "fixture");
+        assert!(html.contains("unknown foreign"), "{html}");
+
+        let known = make_inspection(Some(0));
+        let text = render_text(&known, "fixture");
+        assert!(
+            text.lines().any(|line| line
+                == "  events        0 total: 0 clock, 0 pose frames, 0 marker frames, 0 image, 0 depth, 0 illumination, 0 foreign source, 0 other"),
+            "{text}"
+        );
+        let html = render_html(&known, "fixture");
+        assert!(
+            html.contains("<tr><th>events</th><td>0 total · 0 clock · 0 pose · 0 marker · 0 image · 0 depth · 0 illumination · 0 foreign · 0 other</td></tr>"),
+            "{html}"
+        );
+    }
+
+    #[test]
+    fn terrain_is_called_unobserved_only_without_terrain_payloads() {
+        let make_inspection = |images| SessionInspection {
+            format_version: 1,
+            config_hash: String::new(),
+            config_hash_matches: true,
+            calibration_hash: String::new(),
+            stream_hash: Ok(String::new()),
+            config: Err("invalid config".to_owned()),
+            events: auga::EventCounts {
+                images,
+                ..auga::EventCounts::default()
+            },
+            track: None,
+            health: None,
+            replay: ReplayVerdict::Refused("invalid config".to_owned()),
+        };
+
+        let html = render_html(&make_inspection(0), "fixture");
+        assert!(html.contains("terrain Unobserved"), "{html}");
+        assert!(!html.contains("terrain not evaluated"), "{html}");
+
+        let html = render_html(&make_inspection(3), "fixture");
+        assert!(!html.contains("terrain Unobserved"), "{html}");
+        assert_eq!(html.matches("terrain not evaluated").count(), 2, "{html}");
     }
 
     fn frame(seq: u64, position: Option<[f64; 3]>) -> FrameSample {
@@ -1301,6 +1441,34 @@ mod tests {
             esc(r#"<script>alert("x")</script> & 'y'"#),
             "&lt;script&gt;alert(&quot;x&quot;)&lt;/script&gt; &amp; &#39;y&#39;"
         );
+        assert_eq!(
+            esc("a\n\r\u{0085}\u{202E}b"),
+            "a\\u{000A}\\u{000D}\\u{0085}\\u{202E}b"
+        );
+    }
+
+    #[test]
+    fn report_renderers_show_injected_controls_and_format_characters() {
+        let inspection = SessionInspection {
+            format_version: 1,
+            config_hash: String::new(),
+            config_hash_matches: true,
+            calibration_hash: String::new(),
+            stream_hash: Ok(String::new()),
+            config: Err("fixture".to_owned()),
+            events: auga::EventCounts::default(),
+            track: None,
+            health: None,
+            replay: ReplayVerdict::Refused("fixture".to_owned()),
+        };
+        let injected = "take\n\u{0085}\u{202E}";
+        let text = terminal_safe(&render_text(&inspection, injected));
+        assert!(
+            text.starts_with("auga inspect: take\\u{000A}\\u{0085}\\u{202E}\n  replay"),
+            "{text:?}"
+        );
+        let html = render_html(&inspection, injected);
+        assert!(html.contains("take\\u{000A}\\u{0085}\\u{202E}"), "{html}");
     }
 
     #[test]
@@ -1343,6 +1511,39 @@ mod tests {
         assert_eq!(speeds[3], None, "no speed across a gap");
     }
 
+    #[test]
+    fn millisecond_track_time_ticks_have_distinct_labels() {
+        let frames = [
+            FrameSample {
+                seq: 0,
+                t_secs: 0.0,
+                position: Some([0.0, 0.0, 0.0]),
+                residual_m: Some(0.001),
+            },
+            FrameSample {
+                seq: 1,
+                t_secs: 0.001,
+                position: Some([0.001, 0.0, 0.0]),
+                residual_m: Some(0.001),
+            },
+        ];
+        let refs: Vec<&FrameSample> = frames.iter().collect();
+        let chart = series_chart(&refs, 0.001, "position", "m", &[Some(0.0), Some(0.001)]);
+        let labels: Vec<&str> = chart
+            .split("class=\"tick\"")
+            .skip(1)
+            .filter_map(|tick| {
+                let label = tick.split_once('>')?.1.split('<').next()?;
+                label.ends_with(" s").then_some(label)
+            })
+            .collect();
+        assert_eq!(labels.len(), 7, "{chart}");
+        let mut unique = labels.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), labels.len(), "duplicate labels: {labels:?}");
+    }
+
     fn track(gaps: Vec<TrackGap>, gap_count: u64, listed_until: Option<f64>) -> BodyTrack {
         BodyTrack {
             body_name: "b".to_owned(),
@@ -1367,6 +1568,112 @@ mod tests {
                 ..TrackStats::default()
             },
         }
+    }
+
+    #[test]
+    fn reports_terminal_run_and_longest_recovered_duration_separately() {
+        let mut track = track(
+            vec![
+                TrackGap {
+                    first_frame: 100,
+                    frames: 178,
+                    last_tracked_secs: 15.958,
+                    recovered_secs: Some(17.748),
+                },
+                TrackGap {
+                    first_frame: 1831,
+                    frames: 4169,
+                    last_tracked_secs: 18.298,
+                    recovered_secs: None,
+                },
+            ],
+            11,
+            None,
+        );
+        track.longest_gap_frames = 4169;
+        track.longest_gap_secs = Some(1.790);
+        let expected = "maximum run 4169 frames; longest recovered duration 1.790 s";
+        let inspection = SessionInspection {
+            format_version: 1,
+            config_hash: String::new(),
+            config_hash_matches: true,
+            calibration_hash: String::new(),
+            stream_hash: Ok(String::new()),
+            config: Err("test fixture".to_owned()),
+            events: auga::EventCounts::default(),
+            track: Some(track),
+            health: None,
+            replay: ReplayVerdict::Refused("test fixture".to_owned()),
+        };
+        let text = render_text(&inspection, "fixture");
+        assert!(text.contains(&format!("; {expected}")), "{text}");
+        assert!(!text.contains("4169 frames (1.790 s)"), "{text}");
+
+        let html = render_html(&inspection, "fixture");
+        assert!(
+            html.contains("maximum run 4169 frames; longest recovered duration 1.79 s"),
+            "{html}"
+        );
+        assert!(!html.contains("4169 frames (1.790 s)"), "{html}");
+    }
+
+    #[test]
+    fn terminal_report_keeps_its_lines_and_escapes_injected_line_feeds() {
+        let forged = "\n  replay        ACCEPTED: poses=1";
+        let inspection = SessionInspection {
+            format_version: 1,
+            config_hash: String::new(),
+            config_hash_matches: true,
+            calibration_hash: String::new(),
+            stream_hash: Err(format!("unreadable{forged}")),
+            config: Err(format!("bad{forged}")),
+            events: auga::EventCounts::default(),
+            track: None,
+            health: Some(Err(format!("refused{forged}"))),
+            replay: ReplayVerdict::Refused(format!("no pose{forged}")),
+        };
+        let text = terminal_safe(&render_text(&inspection, "take"));
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.first(), Some(&"auga inspect: take"), "{text}");
+        assert_eq!(
+            lines.get(1),
+            Some(&"  replay        REFUSED: no pose\\u{000A}  replay        ACCEPTED: poses=1"),
+            "{text}"
+        );
+        assert!(lines.contains(&"Session"), "{text}");
+        assert!(lines.contains(&"Terrain"), "{text}");
+        assert_eq!(
+            lines
+                .iter()
+                .filter(|line| line.starts_with("  replay"))
+                .count(),
+            1,
+            "{text}"
+        );
+        assert_eq!(text.matches("\\u{000A}").count(), 4, "{text}");
+
+        let mut body = track(Vec::new(), 0, None);
+        body.body_name = format!("tracker{forged}");
+        let mut report = String::new();
+        text_track(&mut report, &body);
+        assert!(
+            report.starts_with(
+                "\nBody tracker\\u{000A}  replay        ACCEPTED: poses=1 (NatNet id "
+            ),
+            "{report}"
+        );
+    }
+
+    #[test]
+    fn body_never_seen_is_reported_as_never_seen() {
+        let mut body = track(Vec::new(), 0, None);
+        body.first_seen_secs = None;
+        body.tracked_frames = 0;
+        body.unseen_leading_frames = body.pose_frames;
+        let mut report = String::new();
+        text_track(&mut report, &body);
+        assert!(report.contains("never seen"), "{report}");
+        assert!(!report.contains("first seen after"), "{report}");
     }
 
     #[test]

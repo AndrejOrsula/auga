@@ -25,7 +25,7 @@ case "$CARGO_TARGET_DIR" in
   *) CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR" ;;
 esac
 case "$seconds" in
-  ''|*[!0-9]*) echo "try-auga: SECONDS must be a whole number from 1 to 3600" >&2; exit 2 ;;
+  ''|*[!0123456789]*) echo "try-auga: SECONDS must be a whole number from 1 to 3600" >&2; exit 2 ;;
 esac
 seconds="${seconds#"${seconds%%[!0]*}"}" # drop leading zeros
 case "$seconds" in
@@ -51,14 +51,78 @@ bin="$CARGO_TARGET_DIR/release"
 echo "== starting the synthetic Motive (loopback 127.0.0.2)"
 "$bin/examples/loopback_motive" --config-out "$out/demo.toml" --seconds "$seconds" >"$out/loopback_motive.log" 2>&1 &
 sim=$!
-cleanup() {
-  local pid="$sim"
-  local wait_status=0
-  [ -n "$pid" ] || return 0
-  if kill -0 "$pid" 2>/dev/null; then
-    if ! kill "$pid" 2>/dev/null && kill -0 "$pid" 2>/dev/null; then
-      echo "try-auga: could not stop simulator PID $pid" >&2
+# The start time (field 22 of /proc/<pid>/stat, clock ticks since boot) of
+# the process now holding PID $1. The command name (field 2) may contain
+# spaces and parentheses, so fields are counted after its last ')'.
+proc_start_time() {
+  local stat
+  local -a fields
+  IFS= read -r stat 2>/dev/null <"/proc/$1/stat" || return 1
+  read -r -a fields <<<"${stat##*) }"
+  [ "${#fields[@]}" -ge 20 ] || return 1
+  case "${fields[19]}" in
+    ''|*[!0123456789]*) return 1 ;;
+  esac
+  printf '%s\n' "${fields[19]}"
+}
+# Once the simulator exits, bash reaps it and its PID can be reused by an
+# unrelated process. Prefer the /proc start time; when /proc cannot be read,
+# use Bash's own child-job table as the identity check before each signal.
+sim_start="$(proc_start_time "$sim")" || sim_start=
+sim_is_ours() {
+  local now
+  if [ -n "$sim_start" ]; then
+    if now="$(proc_start_time "$1")"; then
+      [ "$now" = "$sim_start" ]
+      return
+    fi
+  fi
+  # /proc is unreadable (or unavailable). jobs -p is Bash's record of child
+  # jobs started by this shell. Use it afresh for every signal.
+  local job
+  while IFS= read -r job; do
+    [ "$job" = "$1" ] && return 0
+  done < <(jobs -p)
+  return 1
+}
+sim_exited() {
+  ! kill -0 "$1" 2>/dev/null
+}
+poll_sim_exit() {
+  local pid="$1" count
+  for ((count = 0; count < 20; count++)); do
+    sim_exited "$pid" && return 0
+    sleep 0.1
+  done
+  sim_exited "$pid"
+}
+signal_sim() {
+  local signal="$1" pid="$sim"
+  if ! sim_is_ours "$pid"; then
+    echo "try-auga: cannot verify simulator PID $pid before $signal; refusing signal" >&2
+    return 1
+  fi
+  kill "-$signal" "$pid" 2>/dev/null || {
+    if ! sim_exited "$pid"; then
+      echo "try-auga: could not send $signal to simulator PID $pid" >&2
       return 1
+    fi
+  }
+}
+finish_simulator() {
+  local pid="$sim" wait_status
+  [ -n "$pid" ] || return 0
+
+  # Never use wait as a timeout mechanism: first observe exit for a bounded
+  # interval, then escalate, polling after each signal before calling wait.
+  if ! poll_sim_exit "$pid"; then
+    if ! signal_sim TERM; then return 1; fi
+    if ! poll_sim_exit "$pid"; then
+      if ! signal_sim KILL; then return 1; fi
+      if ! poll_sim_exit "$pid"; then
+        echo "try-auga: simulator PID $pid remains after KILL" >&2
+        return 1
+      fi
     fi
   fi
   if wait "$pid" 2>/dev/null; then
@@ -66,11 +130,13 @@ cleanup() {
   else
     wait_status=$?
   fi
+  sim_status=$wait_status
   sim=
-  if kill -0 "$pid" 2>/dev/null; then
-    echo "try-auga: simulator PID $pid remains after wait (status $wait_status)" >&2
-    return 1
-  fi
+  return 0
+}
+cleanup() {
+  [ -n "$sim" ] || return 0
+  finish_simulator
 }
 trap cleanup EXIT
 for _ in $(seq 1 100); do
@@ -89,18 +155,18 @@ set +e
 run_status=$?
 set -e
 if [ "$run_status" -eq 0 ]; then
-  if wait "$sim"; then
-    sim_status=0
-  else
-    sim_status=$?
+  if ! finish_simulator; then
+    echo "try-auga: simulator cleanup failed" >&2
+    exit 1
+  fi
+  if [ "$sim_status" -ne 0 ]; then
     echo "try-auga: simulator exited with status $sim_status" >&2
-    sim=
     exit "$sim_status"
   fi
-  sim=
 else
   if ! cleanup; then
     echo "try-auga: simulator cleanup failed after auga run status $run_status" >&2
+    exit 1
   fi
 fi
 trap - EXIT

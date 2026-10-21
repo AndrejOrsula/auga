@@ -6,14 +6,17 @@
 //!
 //! A doc comment in this repository is not visible to someone subscribed to
 //! the topic, so [`dem_status`] carries the absence as a
-//! [`KeyValue`] on every published health message
+//! [`KeyValue`] on each DEM status it builds. The caller must include that
+//! status in the published array for a consumer to see it; sink statuses do
+//! not carry this key
 //! ([`PROVENANCE_ABSENCE_KEY`] / [`PROVENANCE_ABSENCE_NOTE`]). Two things
 //! are named as absent:
 //!
 //! - **per-cell provider provenance** —
-//!   [`NonEmptySourceMask`](auga_core::NonEmptySourceMask) is a bitmask over
-//!   [`ProviderId`](auga_core::ProviderId)s. Packing it into a float layer
-//!   would be lossy for ids ≥ 24 and unreadable in any case;
+//!   [`NonEmptySourceMask`](auga_core::NonEmptySourceMask) is an 8-bit mask
+//!   over [`ProviderId`](auga_core::ProviderId)s 0–7. Its current integer
+//!   value fits exactly in `f32`, but this compatibility view has no layer
+//!   that carries that mask and its provider semantics;
 //! - **the reason a cell is unobserved** —
 //!   [`UnobservedReason`](auga_core::UnobservedReason) is
 //!   `#[non_exhaustive]`, so no fixed float code can be closed over it. The
@@ -26,7 +29,7 @@
 //!
 //! | Component | Level |
 //! |---|---|
-//! | sink, no loss | `OK` |
+//! | sink, no reported loss | `OK` |
 //! | sink, `dropped > 0` | `WARN` |
 //! | sink, `transport_failures > 0` | `ERROR` |
 //! | DEM, at least one current measurement | `OK` |
@@ -35,8 +38,10 @@
 //!
 //! The last row is deliberate. A DEM that measured nothing is not a fault —
 //! a mocap-only session legitimately has no terrain — and reporting it as
-//! `ERROR` would train a consumer to ignore the level. The counts say what
-//! happened; the level says whether the *sink* is healthy.
+//! `ERROR` would train a consumer to ignore the level. The counts and level
+//! reflect what the sink observed and reported. A transport that silently
+//! loses a sample can still report `OK` here; this status is not proof of
+//! delivery or loss-free operation.
 //!
 //! `hardware_id` is empty on every status; these diagnostics contain no hardware identity.
 
@@ -104,9 +109,11 @@ pub fn sink_status(name: &str, stats: SinkStats, rate: Rate) -> DiagnosticStatus
     }
 }
 
+/// Returns `None` if the census's observed-plus-stale count overflows.
 #[must_use]
-pub fn dem_status(name: &str, census: DemCensus) -> DiagnosticStatus {
-    let level = if census.measured() > 0 && census.observed == 0 {
+pub fn dem_status(name: &str, census: DemCensus) -> Option<DiagnosticStatus> {
+    let measured = census.measured()?;
+    let level = if measured > 0 && census.observed == 0 {
         DIAGNOSTIC_STALE
     } else {
         DIAGNOSTIC_OK
@@ -115,7 +122,7 @@ pub fn dem_status(name: &str, census: DemCensus) -> DiagnosticStatus {
         "{} cells: {} observed, {} stale, {} unobserved, {} never extracted",
         census.cells, census.observed, census.stale, census.unobserved, census.not_extracted
     );
-    DiagnosticStatus {
+    Some(DiagnosticStatus {
         level,
         name: name.to_owned(),
         message,
@@ -139,11 +146,11 @@ pub fn dem_status(name: &str, census: DemCensus) -> DiagnosticStatus {
                 census.not_extracted.to_string(),
             ),
             KeyValue::new("outside_window", census.outside_window.to_string()),
-            KeyValue::new("measured", census.measured().to_string()),
+            KeyValue::new("measured", measured.to_string()),
             KeyValue::new(STATE_LEGEND_KEY, STATE_LEGEND),
             KeyValue::new(PROVENANCE_ABSENCE_KEY, PROVENANCE_ABSENCE_NOTE),
         ],
-    }
+    })
 }
 
 /// Assembles the health message.
@@ -200,7 +207,7 @@ mod tests {
 
     #[test]
     fn the_absence_clause_and_the_legend_are_on_every_dem_status() {
-        let s = dem_status("dem window", DemCensus::default());
+        let s = dem_status("dem window", DemCensus::default()).unwrap();
         let note = s
             .values
             .iter()
@@ -224,14 +231,14 @@ mod tests {
             stale: 4,
             ..DemCensus::default()
         };
-        assert_eq!(dem_status("d", all_stale).level, DIAGNOSTIC_STALE);
+        assert_eq!(dem_status("d", all_stale).unwrap().level, DIAGNOSTIC_STALE);
         let nothing = DemCensus {
             cells: 4,
             unobserved: 4,
             ..DemCensus::default()
         };
         assert_eq!(
-            dem_status("d", nothing).level,
+            dem_status("d", nothing).unwrap().level,
             DIAGNOSTIC_OK,
             "an honest empty DEM is not a fault"
         );
@@ -241,6 +248,18 @@ mod tests {
             stale: 3,
             ..DemCensus::default()
         };
-        assert_eq!(dem_status("d", fresh).level, DIAGNOSTIC_OK);
+        assert_eq!(dem_status("d", fresh).unwrap().level, DIAGNOSTIC_OK);
+    }
+
+    #[test]
+    fn an_overflowing_measured_count_is_propagated() {
+        let census = DemCensus {
+            observed: usize::MAX,
+            stale: 1,
+            ..DemCensus::default()
+        };
+
+        assert_eq!(census.measured(), None);
+        assert_eq!(dem_status("d", census), None);
     }
 }

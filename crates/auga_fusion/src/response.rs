@@ -176,8 +176,8 @@ pub fn recency_q16(age: Duration, tau: Duration) -> u32 {
 
 /// Applies a Q0.16 factor to an integer weight with the documented
 /// rounding: `rnd(w · factor / 65536)`. Exact identity at
-/// `factor = `[`RESP_ONE`]; the workhorse of both recency attenuation and
-/// contradiction decay.
+/// `factor = `[`RESP_ONE`]; results above `u16::MAX` saturate. The workhorse
+/// of both recency attenuation and contradiction decay.
 ///
 /// ```
 /// use auga_fusion::response::{RESP_ONE, apply_factor_q16};
@@ -187,9 +187,10 @@ pub fn recency_q16(age: Duration, tau: Duration) -> u32 {
 /// ```
 #[must_use]
 pub fn apply_factor_q16(w: u16, factor_q16: u32) -> u16 {
-    // w ≤ 65535 and factor ≤ 65536: product < 2^33, fits i64; the
-    // quotient is ≤ w, so the u16 cast cannot truncate.
+    // The public factor may exceed RESP_ONE: the product still fits i64,
+    // while the rounded result must saturate before narrowing to u16.
     let q = div_round_half_away(i64::from(w) * i64::from(factor_q16), i64::from(RESP_ONE));
+    let q = q.min(i64::from(u16::MAX));
     #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
     let q = q as u16;
     q
@@ -473,6 +474,13 @@ mod tests {
         assert_eq!(apply_factor_q16(64, 0), 0);
         assert_eq!(apply_factor_q16(0, RESP_ONE), 0);
         assert_eq!(apply_factor_q16(u16::MAX, RESP_ONE), u16::MAX);
+    }
+
+    #[test]
+    fn factor_application_saturates_before_narrowing() {
+        // An out-of-range public factor can round to 65536, which must not
+        // wrap to zero when narrowed to u16.
+        assert_eq!(apply_factor_q16(u16::MAX, RESP_ONE + 1), u16::MAX);
     }
 
     #[test]

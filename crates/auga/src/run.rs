@@ -3,7 +3,7 @@
 //! snapshots into the existing `AUGASES` container.
 
 use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::Path;
 use std::time::Duration as StdDuration;
 
@@ -17,6 +17,9 @@ use auga_io::mocap::transport::DecodedNatNetFrame;
 use auga_io::{DeliveryMode, NatNetSession, NatNetTransportConfig, SessionHeader, SessionRecorder};
 
 use crate::config::DeploymentConfig;
+
+/// Maximum size of the deployment TOML accepted by `auga run`.
+const MAX_CONFIG_BYTES: u64 = 1024 * 1024;
 
 /// Run-path failure.
 #[derive(Debug, thiserror::Error)]
@@ -85,6 +88,15 @@ pub struct RunSummary {
     pub lost_frames: usize,
     /// Events accepted by the session recorder.
     pub events: usize,
+    /// NatNet server-info datagrams skipped while receiving frames.
+    pub skipped_server_info: u64,
+    /// NatNet message-string datagrams skipped while receiving frames.
+    pub skipped_message_strings: u64,
+    /// NatNet datagrams skipped because they came from another peer.
+    pub skipped_wrong_peers: u64,
+    /// Differences in the latest skipped server-info datagram, or `None` if
+    /// skipped datagrams matched the negotiated one.
+    pub last_server_info_change: Option<String>,
     /// The resolved body's `World` position (metres, Z-up) in the last
     /// recorded frame; `None` when it was not tracked in that frame.
     pub latest_position: Option<[f64; 3]>,
@@ -127,7 +139,8 @@ pub fn run_session_with_progress<F>(
 where
     F: FnMut(&RunProgress),
 {
-    let input = fs::read_to_string(config_path).map_err(|e| RunError::Config(e.to_string()))?;
+    let config_file = fs::File::open(config_path).map_err(|e| RunError::Config(e.to_string()))?;
+    let input = read_bounded_config(config_file)?;
     let input_config =
         DeploymentConfig::from_toml(&input).map_err(|e| RunError::Config(e.to_string()))?;
     let source = SourceId::new(input_config.source.source_id);
@@ -319,11 +332,35 @@ where
         valid_poses: counts.valid_poses,
         lost_frames: counts.lost_frames,
         events: counts.events,
+        skipped_server_info: session.skipped_server_info(),
+        skipped_message_strings: session.skipped_message_strings(),
+        skipped_wrong_peers: session.skipped_wrong_peers(),
+        last_server_info_change: session.last_server_info_change().map(str::to_owned),
         latest_position: counts.latest_position,
         bytes: bytes.len(),
         config_hash,
         stop: stop.map_or(RunStop::FrameLimit, RunStop::Early),
     })
+}
+
+/// Reads deployment TOML while enforcing the facade's config byte limit.
+///
+/// Reads at most one byte beyond the limit, so oversized input is rejected
+/// without materializing the complete file. Returns the same config error as
+/// [`run_session`].
+pub fn read_bounded_config(mut input: impl Read) -> Result<String, RunError> {
+    let mut contents = String::new();
+    input
+        .by_ref()
+        .take(MAX_CONFIG_BYTES + 1)
+        .read_to_string(&mut contents)
+        .map_err(|e| RunError::Config(e.to_string()))?;
+    if contents.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(RunError::Config(format!(
+            "config exceeds the {MAX_CONFIG_BYTES}-byte limit"
+        )));
+    }
+    Ok(contents)
 }
 
 /// Writes `bytes` to `output`, the file this run has just created at `path`.
@@ -488,7 +525,10 @@ mod tests {
     use std::io::{self, Write};
     use std::path::{Path, PathBuf};
 
-    use super::{RunError, created_file_id, remove_if_created, write_session};
+    use super::{
+        MAX_CONFIG_BYTES, RunError, created_file_id, read_bounded_config, remove_if_created,
+        write_session,
+    };
 
     /// Accepts `budget` bytes, then fails every write.
     struct FailingWriter {
@@ -534,6 +574,66 @@ mod tests {
             "{message}"
         );
         assert!(!path.exists(), "the partial file is gone");
+    }
+
+    /// Replaces the output pathname after writing a prefix, then fails the
+    /// next write while the original file handle remains open.
+    #[cfg(unix)]
+    struct ReplacePathThenFail {
+        output: std::fs::File,
+        path: PathBuf,
+        replaced: bool,
+    }
+
+    #[cfg(unix)]
+    impl Write for ReplacePathThenFail {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.replaced {
+                Err(io::Error::other("disk full (test)"))
+            } else {
+                self.replaced = true;
+                let n = self.output.write(&buf[..buf.len().min(3)])?;
+                std::fs::remove_file(&self.path)?;
+                std::fs::write(&self.path, b"replacement")?;
+                Ok(n)
+            }
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            self.output.flush()
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn failed_write_keeps_a_replacement_output_path() {
+        let path = scratch("replacement");
+        let output = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .expect("create output");
+        let id = created_file_id(&output);
+        let error = write_session(
+            ReplacePathThenFail {
+                output,
+                path: path.clone(),
+                replaced: false,
+            },
+            &path,
+            b"partial session",
+            |path| remove_if_created(path, id),
+        )
+        .expect_err("the write fails");
+
+        let message = error.to_string();
+        assert!(message.contains("disk full (test)"), "{message}");
+        assert!(message.contains("no longer names"), "{message}");
+        assert_eq!(
+            std::fs::read(&path).expect("replacement remains"),
+            b"replacement"
+        );
+        std::fs::remove_file(path).expect("remove test replacement");
     }
 
     #[test]
@@ -624,5 +724,33 @@ mod tests {
         })
         .expect("the write succeeds");
         assert_eq!(sink, b"session");
+    }
+
+    #[test]
+    fn config_reader_accepts_the_limit_and_rejects_one_byte_over() {
+        let exact_limit = vec![b'x'; MAX_CONFIG_BYTES as usize];
+        assert_eq!(
+            read_bounded_config(std::io::Cursor::new(exact_limit.clone()))
+                .expect("config exactly at limit")
+                .len(),
+            MAX_CONFIG_BYTES as usize
+        );
+
+        let oversized = [exact_limit.as_slice(), b"x"].concat();
+        let error = read_bounded_config(std::io::Cursor::new(oversized))
+            .expect_err("config over limit rejected");
+        assert!(error.to_string().contains("1048576-byte limit"));
+    }
+
+    #[test]
+    fn config_reader_consumes_only_one_byte_over_the_limit() {
+        let bytes = vec![b'x'; MAX_CONFIG_BYTES as usize + 128];
+        let mut input = std::io::Cursor::new(bytes);
+        read_bounded_config(&mut input).expect_err("oversized config rejected");
+        assert_eq!(
+            input.position(),
+            MAX_CONFIG_BYTES + 1,
+            "reader must stop after the first byte proving the input is oversized"
+        );
     }
 }

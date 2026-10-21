@@ -44,8 +44,18 @@ const PINNED_MAP_HASH_5MM: &str =
 fn twin_rendered_depth_reproduces_analytic_a2a() {
     let session = FidelitySession::load_committed().expect("fidelity fixture loads");
     let dem = DemScene::new(committed_analytic_dem().expect("analytic DEM loads"));
+    let scenarios = fidelity_matrix();
+    let identities: Vec<_> = scenarios
+        .iter()
+        .map(|scenario| (scenario.name, scenario.voxel_size))
+        .collect();
+    assert_eq!(
+        identities,
+        [("bed-nadir-10mm", 0.010), ("bed-nadir-5mm", 0.005)],
+        "twin fidelity must cover the bed at both distinct voxel sizes exactly once"
+    );
 
-    for scenario in fidelity_matrix() {
+    for scenario in scenarios {
         let report = run_fidelity(
             &session,
             &dem,
@@ -92,10 +102,18 @@ fn twin_rendered_depth_reproduces_analytic_a2a() {
         );
         // The evaluated square must be genuinely covered (not a sliver).
         assert!(
-            report.accuracy.observed_fraction() >= 0.95,
+            report
+                .accuracy
+                .observed_fraction()
+                .expect("valid DEM counts")
+                >= 0.95,
             "`{}`: only {:.1}% Observed — the check does not cover its region",
             report.name,
-            report.accuracy.observed_fraction() * 100.0,
+            report
+                .accuracy
+                .observed_fraction()
+                .expect("valid DEM counts")
+                * 100.0,
         );
         // Honesty wiring: gaps always reported.
         let text = report.to_string();

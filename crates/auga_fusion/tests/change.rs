@@ -46,11 +46,38 @@ use auga_core::{
     Timestamp, World,
 };
 use auga_fusion::change::{
-    ChangeConfig, FixedCameraModel, GroundBand, ImageBox, RefDiffChangeDetector,
+    ChangeConfig, ChangeError, DegradeReason, FixedCameraModel, GroundBand, ImageBox,
+    RefDiffChangeDetector,
 };
 
 /// The camera this fixture was rendered from.
 const CAMERA_SOURCE: SourceId = SourceId::new(1);
+
+#[test]
+fn window_radius_is_bounded_without_rejecting_the_limit() {
+    let base = ChangeConfig::spike_defaults();
+    for radius in [17, u32::MAX] {
+        assert_eq!(
+            ChangeConfig {
+                window_radius: radius,
+                ..base
+            }
+            .validate(),
+            Err(ChangeError::InvalidParams {
+                what: "window_radius must be at most 16",
+            }),
+            "radius {radius} must be rejected with the documented error"
+        );
+    }
+    assert!(
+        ChangeConfig {
+            window_radius: 16,
+            ..base
+        }
+        .validate()
+        .is_ok()
+    );
+}
 
 /// Elevation band the detector cuts region rays against, world metres. The
 /// generated scene relief is `±0.5 · DISPLACE_STRENGTH = ±0.09 m`; ±0.15 m is a
@@ -1073,6 +1100,68 @@ fn the_no_reference_and_mismatch_paths_report_all() {
 
     d.forget_reference();
     assert_eq!(d.update(&fx.observation(reference)), ChangeMask::All);
+}
+
+/// Mismatched observations must not make the detector forget its comparison
+/// frame. A foreign source leaves the reference untouched; a valid image with
+/// incompatible geometry reports that mismatch, then the next valid frame
+/// restores a usable reference.
+#[test]
+fn mismatches_preserve_or_recover_the_reference_for_the_next_valid_update() {
+    let fx = load_fixture();
+    let reference = fx.by_name("reference");
+
+    let mut foreign_detector = fx.detector(ChangeConfig::spike_defaults());
+    assert_eq!(
+        foreign_detector.update(&fx.observation(reference)),
+        ChangeMask::All
+    );
+    let foreign = Observation {
+        source: SourceId::new(99),
+        ..fx.observation(reference)
+    };
+    assert_eq!(foreign_detector.update(&foreign), ChangeMask::All);
+    assert_eq!(
+        foreign_detector.last_report().degraded,
+        Some(DegradeReason::ForeignSource)
+    );
+    assert_eq!(
+        foreign_detector.update(&fx.observation(reference)),
+        ChangeMask::Regions(Vec::new()),
+        "the original reference must still be used after a foreign source"
+    );
+
+    let mut geometry_detector = fx.detector(ChangeConfig::spike_defaults());
+    assert_eq!(
+        geometry_detector.update(&fx.observation(reference)),
+        ChangeMask::All
+    );
+    let half = ImageBuf::new(
+        fx.width / 2,
+        fx.height,
+        PixelFormat::Mono8,
+        Buf::from_vec(vec![128; (fx.width / 2 * fx.height) as usize]),
+    )
+    .expect("image");
+    let resized = Observation {
+        payload: Payload::Image(half),
+        ..fx.observation(reference)
+    };
+    assert_eq!(geometry_detector.update(&resized), ChangeMask::All);
+    assert_eq!(
+        geometry_detector.last_report().degraded,
+        Some(DegradeReason::GeometryMismatch)
+    );
+    assert_eq!(
+        geometry_detector.update(&fx.observation(reference)),
+        ChangeMask::Regions(Vec::new()),
+        "the original reference must still be used after a geometry mismatch"
+    );
+    assert_eq!(
+        geometry_detector.last_report().degraded,
+        None,
+        "the valid update must compare against the retained reference"
+    );
 }
 
 // Determinism with a pinned hash

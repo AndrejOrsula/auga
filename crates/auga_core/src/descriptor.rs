@@ -282,3 +282,27 @@ impl SourceDescriptor {
         self.capabilities.ingest_path()
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{CalibrationRef, Capability, CapabilitySet};
+
+    #[test]
+    fn capability_set_with_adds_capabilities_idempotently() {
+        let set = CapabilitySet::EMPTY
+            .with(Capability::Pose)
+            .with(Capability::SceneRgb);
+
+        assert!(set.contains(Capability::Pose));
+        assert!(set.contains(Capability::SceneRgb));
+        assert!(!set.contains(Capability::Markers));
+        assert_eq!(set.with(Capability::Pose), set);
+    }
+
+    #[test]
+    fn calibration_ref_returns_the_original_reference() {
+        let calibration = CalibrationRef::new("calibration/session-7.json");
+
+        assert_eq!(calibration.as_str(), "calibration/session-7.json");
+    }
+}

@@ -97,7 +97,17 @@ fn preserves_invalid_pixels_and_computes_axial_stereo_sigma() {
         &[true, true, true, true, true],
         source,
         stamp,
-        Some(intrinsics(5, 1)),
+        Some(
+            Intrinsics::new(
+                5,
+                1,
+                PositiveFinite::new(200.0).expect("positive x focal length"),
+                PositiveFinite::new(100.0).expect("positive y focal length"),
+                2.5,
+                0.5,
+            )
+            .expect("valid unequal-focal intrinsics"),
+        ),
     )
     .expect("valid depth frame")
     .remove(0);
@@ -123,8 +133,8 @@ fn preserves_invalid_pixels_and_computes_axial_stereo_sigma() {
         depth_uncertainty.range_std_dev.as_slice()[1].get(),
         f32::MAX
     );
-    // σ = 2²·0.5 / (100·0.2) = 0.1 m.
-    assert!((depth_uncertainty.range_std_dev.as_slice()[0].get() - 0.1).abs() < 1e-7);
+    // σ = 2²·0.5 / (fx=200·0.2) = 0.05 m; fy is deliberately 100.
+    assert!((depth_uncertainty.range_std_dev.as_slice()[0].get() - 0.05).abs() < 1e-7);
     let expected_view_uncertainty = uncertainty();
     assert_ne!(
         expected_view_uncertainty.pose_covariance,
@@ -239,6 +249,76 @@ fn sigma_scales_quadratically_with_depth_and_inversely_with_baseline() {
     assert!((sigma_double_baseline / sigma_1 - 0.5).abs() < 1e-6);
 }
 
+#[test]
+fn sigma_formula_avoids_overflowing_intermediate_products() {
+    let source = SourceId::new(5);
+    let stamp = Timestamp::ORIGIN;
+    let baseline = PositiveFinite::new(1.0e40).expect("finite baseline");
+    let noise = PositiveFinite::new(1.0e300).expect("finite disparity noise");
+    let calibration = RgbdCalibration::new(
+        "extreme-scale".to_owned(),
+        baseline,
+        noise,
+        "independent arithmetic fixture".to_owned(),
+    )
+    .expect("calibration");
+    let fx = PositiveFinite::new(1.0e300).expect("finite focal length");
+    let fy = PositiveFinite::new(1.0).expect("finite focal length");
+    let intr = Intrinsics::new(1, 1, fx, fy, 0.5, 0.5).expect("intrinsics");
+    let mut provider = RgbdProvider::new(ProviderId::new(2), source, calibration);
+    let result = provider
+        .produce(ProviderBatch::new(
+            vec![observation(
+                source,
+                stamp,
+                Payload::Depth(depth(1, 1, vec![1.0e20_f32], &[true])),
+            )],
+            vec![view(source, stamp, Some(intr))],
+        ))
+        .expect("rescaled finite uncertainty");
+    let GeometryEvidence::DepthMap { uncertainty, .. } = &result[0].evidence else {
+        panic!("DepthMap expected")
+    };
+    let sigma = uncertainty.range_std_dev.as_slice()[0].get();
+    assert!((sigma - 1.0).abs() <= 1.0e-6, "sigma {sigma}");
+}
+
+#[test]
+fn sigma_survives_an_underflowing_ratio_times_an_overflowing_ratio() {
+    // z / baseline = 1e-30 / 1e300 underflows f64 to 0 while noise / fx =
+    // 1e300 / 1e-30 overflows to infinity, so the direct product is 0 · ∞ =
+    // NaN. By hand, σ = z² · noise / (fx · baseline) = 1e-60 · 1e300 /
+    // (1e-30 · 1e300) = 1e-30, well inside f32's range.
+    let source = SourceId::new(5);
+    let stamp = Timestamp::ORIGIN;
+    let calibration = RgbdCalibration::new(
+        "underflow-times-overflow".to_owned(),
+        PositiveFinite::new(1.0e300).expect("finite baseline"),
+        PositiveFinite::new(1.0e300).expect("finite disparity noise"),
+        "independent arithmetic fixture".to_owned(),
+    )
+    .expect("calibration");
+    let fx = PositiveFinite::new(1.0e-30).expect("finite focal length");
+    let fy = PositiveFinite::new(1.0).expect("finite focal length");
+    let intr = Intrinsics::new(1, 1, fx, fy, 0.5, 0.5).expect("intrinsics");
+    let mut provider = RgbdProvider::new(ProviderId::new(2), source, calibration);
+    let result = provider
+        .produce(ProviderBatch::new(
+            vec![observation(
+                source,
+                stamp,
+                Payload::Depth(depth(1, 1, vec![1.0e-30_f32], &[true])),
+            )],
+            vec![view(source, stamp, Some(intr))],
+        ))
+        .expect("σ inside f32 range despite out-of-range intermediates");
+    let GeometryEvidence::DepthMap { uncertainty, .. } = &result[0].evidence else {
+        panic!("DepthMap expected")
+    };
+    let sigma = f64::from(uncertainty.range_std_dev.as_slice()[0].get());
+    assert!((sigma / 1.0e-30 - 1.0).abs() <= 1.0e-6, "sigma {sigma}");
+}
+
 fn observation(source: SourceId, stamp: Timestamp, payload: Payload) -> auga_core::Observation {
     auga_core::Observation {
         source,
@@ -254,6 +334,15 @@ fn one_pixel_depth() -> Payload {
 
 fn provider(source: SourceId) -> RgbdProvider {
     RgbdProvider::new(ProviderId::new(2), source, calibration(0.2, 0.5))
+}
+
+#[test]
+fn demand_uses_configured_source_and_self_paced_cadence() {
+    let source = SourceId::new(5);
+    let demand = provider(source).demand();
+
+    assert_eq!(demand.sources, vec![source]);
+    assert_eq!(demand.cadence_hz, None);
 }
 
 #[test]

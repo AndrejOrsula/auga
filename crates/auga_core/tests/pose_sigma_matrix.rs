@@ -125,7 +125,8 @@ impl Family {
                 stamp: Timestamp::from_nanos(ns),
                 pose: Pose::<Body, World>::from_parts(body(), (), p, r),
                 mean_marker_error: 0.0,
-            });
+            })
+            .expect("valid pose sample");
         }
         buf
     }
@@ -576,7 +577,8 @@ fn default_envelope_answers_or_refuses_without_understating_sigma() {
                     Rotation::identity(),
                 ),
                 mean_marker_error: 0.0,
-            });
+            })
+            .expect("valid pose sample");
         }
         let ns = 2 * H_NS + H_NS / 2;
         let t = ns as f64 * 1e-9;
@@ -689,7 +691,8 @@ fn the_sigma_formula_is_pinned_term_by_term() {
                 rot_z(angle * i as f64),
             ),
             mean_marker_error: 0.0,
-        });
+        })
+        .expect("valid pose sample");
     }
     let safety = 2.0_f64;
     for alpha in [0.01_f64, 0.25, 0.5, 0.75, 0.99] {
@@ -754,7 +757,8 @@ fn the_reachability_arm_governs_when_it_is_the_smaller_bound() {
                 rot_z(0.001 * i as f64),
             ),
             mean_marker_error: 0.0,
-        });
+        })
+        .expect("valid pose sample");
     }
     let ans = buf
         .at(body(), Timestamp::from_nanos(H_NS / 2))
@@ -798,7 +802,8 @@ fn sigma_is_monotone_in_every_declared_limit() {
                     rot_z(0.5 * t),
                 ),
                 mean_marker_error: 0.0,
-            });
+            })
+            .expect("valid pose sample");
         }
         let ans = buf
             .at(body(), Timestamp::from_nanos(H_NS / 2))
@@ -841,7 +846,8 @@ fn sigma_at_the_delivered_cadence_with_default_declaration() {
                 rot_z(0.02 * i as f64),
             ),
             mean_marker_error: 0.0,
-        });
+        })
+        .expect("valid pose sample");
     }
     let ans = buf
         .at(body(), Timestamp::from_nanos(H_NS / 2))

@@ -11,6 +11,32 @@ use crate::support::{
 };
 use crate::time::Timestamp;
 
+/// Checks a supplied `f32` surface normal against unit length without
+/// normalising it. The absolute squared-norm tolerance is `1e-5`, matching
+/// the fusion crate's existing f32 geometry comparison tolerance.
+pub fn is_unit_normal(normal: [f32; 3]) -> bool {
+    if !normal.iter().all(|component| component.is_finite()) {
+        return false;
+    }
+    let [x, y, z] = normal.map(f64::from);
+    let norm_squared = x * x + y * y + z * z;
+    norm_squared.is_finite() && (norm_squared - 1.0).abs() <= 1.0e-5
+}
+
+#[cfg(test)]
+mod normal_tests {
+    use super::is_unit_normal;
+
+    #[test]
+    fn unit_normal_check_rejects_zero_and_nonunit_values() {
+        assert!(is_unit_normal([0.0, 0.0, 1.0]));
+        assert!(is_unit_normal([1.0, 0.0, 0.0]));
+        assert!(!is_unit_normal([0.0, 0.0, 0.0]));
+        assert!(!is_unit_normal([0.0, 0.0, 2.0]));
+        assert!(!is_unit_normal([f32::NAN, 0.0, 1.0]));
+    }
+}
+
 /// Names the frame evidence coordinates are expressed in.
 ///
 /// A reference, not a transform: resolving it into `World` happens at the
@@ -297,9 +323,9 @@ pub struct GeometryObs {
 /// declare a conservative prior in its manifest and say so, which makes
 /// this type the place that declaration lives —
 /// [`GeometryObs`] repeats it above — and there is nowhere here to put
-/// one. The gap is load-bearing rather than hypothetical: the seam's only
-/// implementor, `auga_bench::analytic::AnalyticDepthProvider`, holds a
-/// real `SigmaModel` in a private field and cannot state it through this
+/// one. The gap is load-bearing rather than hypothetical: for example,
+/// `auga_bench::analytic::AnalyticDepthProvider` holds a real `SigmaModel`
+/// in a private field and cannot state it through this
 /// type, so a consumer reading a manifest learns nothing about the σ of
 /// the evidence it is about to receive.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -326,9 +352,11 @@ impl ProviderManifest {
 ///
 /// **Stub, and still one.** The demand vocabulary is two fields: which
 /// sources, and at what cadence. Regions, change gating and batching
-/// windows have no expression here, and the seam's only implementor —
-/// `auga_bench::analytic::AnalyticDepthProvider` — states a bare
-/// `Demand::new(vec![source], None)`.
+/// windows have no expression here. The analytic implementor
+/// `auga_bench::analytic::AnalyticDepthProvider` states a bare
+/// `Demand::new(vec![source], None)`; `auga_fusion::rgbd::RgbdProvider` is
+/// another implementor, whose positive-geometry evidence is so far
+/// synthetic only.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct Demand {
@@ -447,4 +475,48 @@ pub trait GeometryProvider: Send {
     /// [`ProviderError`] on missing inputs or computation failure; the
     /// provider is then treated as degraded.
     fn produce(&mut self, batch: ProviderBatch) -> Result<Vec<GeometryObs>, ProviderError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Intrinsics, RaySegment, is_unit_normal};
+    use crate::support::PositiveFinite;
+
+    #[test]
+    fn unit_normal_checks_each_component_in_the_squared_norm() {
+        // Every component is nonzero, so dropping or negating any squared
+        // term moves the norm away from one.
+        assert!(is_unit_normal([2.0 / 3.0, 2.0 / 3.0, 1.0 / 3.0]));
+        assert!(is_unit_normal([0.6, 0.8, 0.0]));
+    }
+
+    #[test]
+    fn ray_segment_accessors_return_the_validated_endpoints() {
+        let origin = [2.5, -3.25, 4.75];
+        let end = [-5.5, 6.25, -7.75];
+        let ray = RaySegment::new(origin, end).expect("finite endpoints");
+
+        assert_eq!(ray.origin(), origin);
+        assert_eq!(ray.end(), end);
+    }
+
+    #[test]
+    fn intrinsics_accessors_return_the_validated_parameters() {
+        let intrinsics = Intrinsics::new(
+            640,
+            480,
+            PositiveFinite::new(523.5).expect("positive focal length"),
+            PositiveFinite::new(524.5).expect("positive focal length"),
+            319.25,
+            239.75,
+        )
+        .expect("valid dimensions and principal point");
+
+        assert_eq!(intrinsics.width(), 640);
+        assert_eq!(intrinsics.height(), 480);
+        assert_eq!(intrinsics.fx(), 523.5);
+        assert_eq!(intrinsics.fy(), 524.5);
+        assert_eq!(intrinsics.cx(), 319.25);
+        assert_eq!(intrinsics.cy(), 239.75);
+    }
 }

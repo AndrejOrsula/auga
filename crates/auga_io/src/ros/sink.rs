@@ -1,25 +1,27 @@
-//! Emission: independent per-sink rates, a non-blocking publisher seam, and
-//! drop accounting.
+//! Emission: independent per-sink rates, a publisher seam, and reported-drop
+//! accounting.
 //!
 //! # The contract
 //!
 //! > Sinks run at their own configured rates and never block the
 //! > integrator; a slow sink drops its own updates and reports the drop.
 //!
-//! [`RosSink`] implements exactly that, and nothing about it is
-//! transport-specific:
+//! [`RosSink`] implements the rate gate and one-call policy independently of
+//! transport. Publishers must return promptly without blocking:
 //!
 //! - **Own rate.** [`RateGate`] compares caller-supplied session
 //!   [`Timestamp`]s against the sink's [`Rate`]. Two sinks over the same
 //!   product stream decimate independently — neither can see or affect the
 //!   other's gate.
-//! - **Never blocks.** One offer performs **at most one**
-//!   [`RosPublisher::try_publish`] call and returns. There is no retry, no
-//!   sleep, no queue-drain loop and no wait anywhere on the path.
-//! - **Drops its own update, and counts it.** Backpressure from the
-//!   publisher becomes [`EmitOutcome::Dropped`] and increments
-//!   [`SinkStats::dropped`]. It is never propagated back to the caller as a
-//!   reason to wait.
+//! - **One call.** One due offer performs **at most one**
+//!   [`RosPublisher::try_publish`] call. There is no retry, sleep, or
+//!   queue-drain loop. The Zenoh implementation encodes then uses a bounded
+//!   queue's `try_send`. A dedicated publisher thread performs zenoh's
+//!   synchronous put waits; a full hand-off queue returns `WouldBlock`.
+//! - **Counts reported backpressure.** A publisher's
+//!   [`PublishError::WouldBlock`] becomes [`EmitOutcome::Dropped`] and
+//!   increments [`SinkStats::dropped`]. It is never propagated back to the
+//!   caller as a reason to wait.
 //!
 //! # Rate decimation is not a drop
 //!
@@ -39,13 +41,17 @@
 //! offered == due attempts + skipped_by_rate + skipped_non_monotonic
 //! ```
 //!
-//! and `dropped` is "updates this sink was due to publish at its own rate
-//! and lost" — commensurable with `emitted`, and independent of how fast the
-//! caller happens to offer. The alternative (leaving the gate un-recorded on
+//! These identities describe the counters before any `u64` counter saturates;
+//! increments use saturating arithmetic. `dropped` is "due updates this
+//! sink's publisher refused with [`PublishError::WouldBlock`]" — commensurable
+//! with successful hand-offs, and independent of how fast the caller happens
+//! to offer. A transport that silently loses an update is not counted. The
+//! alternative (leaving the gate un-recorded on
 //! a drop, so the sink retries at the *offer* rate) would report a number
 //! that grows with the integrator's speed rather than with the sink's loss,
 //! and would also turn a stalled sink into a busy one. Both are rejected
-//! here; [`SinkStats::accounts_for_every_offer`] is the identity in code.
+//! here; [`SinkStats::accounts_for_every_offer`] checks the identity in code
+//! until the counters saturate.
 //!
 //! # Product encoding and the core sink
 //!
@@ -220,9 +226,8 @@ impl RosMessage {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum PublishError {
-    /// The peer is not draining and taking this message would mean waiting.
-    /// The **sink** decides what to do about that; the publisher never
-    /// waits on the caller's behalf.
+    /// The peer is not draining and handing off this message would require
+    /// waiting. The sink treats this report as a dropped due update.
     #[error("publisher would block: the peer is not draining")]
     WouldBlock,
     /// The transport failed outright.
@@ -234,12 +239,14 @@ pub enum PublishError {
 ///
 /// # Contract
 ///
-/// `try_publish` **must return promptly and must never block**: no sleep, no
-/// blocking send, no wait on a peer. If the message cannot be handed off
-/// right now, return [`PublishError::WouldBlock`] and let the sink account
-/// for the loss.
+/// Implementations must return promptly and must not block: no sleep,
+/// blocking send, or wait on a peer. This synchronous trait cannot enforce
+/// that requirement; callers inherit the implementation's behavior. If the
+/// message cannot be handed off immediately, return
+/// [`PublishError::WouldBlock`] and let the sink account for that refusal.
 pub trait RosPublisher {
-    /// Hands one message to the transport without blocking.
+    /// Hands one message to the transport. Implementations must return
+    /// promptly without blocking; the trait cannot enforce this requirement.
     ///
     /// # Errors
     ///
@@ -324,9 +331,9 @@ impl RateGate {
             return GateDecision::NonMonotonic;
         }
         match t.checked_duration_since(last) {
-            // Unreachable for `t >= last` on any session timeline; treated
-            // as un-orderable rather than published.
-            None => GateDecision::NonMonotonic,
+            // `t >= last`, so an overflow means the forward span exceeds
+            // `i64::MAX` ns, and with it every period.
+            None => GateDecision::Due,
             Some(elapsed) if elapsed < self.period => GateDecision::NotYet,
             Some(_) => GateDecision::Due,
         }
@@ -368,7 +375,8 @@ fn period_nanos(hz: f64) -> i64 {
 pub struct SinkStats {
     /// Products offered to this sink.
     pub offered: u64,
-    /// Products published.
+    /// Due offers for which the publisher returned `Ok(())`; this does not
+    /// confirm delivery to a peer.
     pub emitted: u64,
     /// Offers the sink was not due to publish at its own rate.
     pub skipped_by_rate: u64,
@@ -385,7 +393,7 @@ pub struct SinkStats {
     /// disclosure is in that module's *"Non-blocking, and what this
     /// implementation can and cannot report"* section.
     /// [`BoundedQueuePublisher`] does report the refusal, and there this
-    /// count is exact.
+    /// count is exact until its saturating counter reaches `u64::MAX`.
     pub dropped: u64,
     /// Due updates lost to a hard transport failure.
     pub transport_failures: u64,
@@ -402,20 +410,19 @@ impl SinkStats {
     }
 
     /// Whether every offer is accounted for by exactly one outcome — the
-    /// identity the [module docs](self) state. False would mean a drop went
-    /// uncounted, which is the failure the contract forbids.
+    /// identity the [module docs](self) state, while the counters have not
+    /// saturated. A false result may indicate an uncounted outcome, but once
+    /// a counter saturates this check cannot establish an exact count.
     ///
     /// **Read what this closes over: offers, not deliveries.** It is
     /// arithmetic over the counters this sink incremented, so it is `true`
-    /// exactly when every offer produced one outcome *here*. A loss the
-    /// publisher never reported is invisible to it and does not make it
-    /// `false` — with
+    /// when every offer has one outcome *here*. With
     /// [`ZenohRosPublisher`](crate::ros::transport::ZenohRosPublisher) it is
     /// `true` unconditionally, because [`dropped`](Self::dropped) cannot
     /// move on that transport. A consumer of
     /// [`sink_status`](crate::ros::diagnostics::sink_status)'s
     /// `accounting_closed` key must read it as *"this sink's own accounting
-    /// is consistent"* and **not** as *"nothing was lost"*.
+    /// is consistent"*, not as confirmation of delivery.
     #[must_use]
     pub const fn accounts_for_every_offer(&self) -> bool {
         self.offered
@@ -429,8 +436,11 @@ impl SinkStats {
 /// What one [`RosSink::offer`] did.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EmitOutcome {
-    /// The publisher took the message.
+    /// The publisher returned `Ok(())`; delivery to a peer is not confirmed.
     Emitted,
+    /// The offered message represents a different product kind from this
+    /// sink. Rejected before rate accounting or any publisher call.
+    RejectedKind,
     /// Not due at this sink's own rate.
     SkippedByRate,
     /// The offer's timestamp preceded the last recorded attempt.
@@ -527,41 +537,62 @@ impl<P: RosPublisher> RosSink<P> {
 
     /// Offers one message stamped `t`.
     ///
-    /// Performs **at most one** [`RosPublisher::try_publish`] call and
-    /// returns. Never blocks, never retries, never waits — a stalled peer
-    /// costs the caller one refused hand-off and nothing else.
+    /// Performs **at most one** [`RosPublisher::try_publish`] call. Never
+    /// retries or drains a queue. The call is synchronous and may have the
+    /// behavior of its transport; a stalled peer is not necessarily reported
+    /// as a refused hand-off. A message whose [`RosMessage::product_kind`]
+    /// differs from this sink's kind is rejected before rate accounting or
+    /// any publisher call; it does not count as an offered message.
     pub fn offer(&mut self, message: &RosMessage, t: Timestamp) -> EmitOutcome {
+        if message.product_kind() != self.kind {
+            return EmitOutcome::RejectedKind;
+        }
+        if let Some(outcome) = self.prepare_offer(t) {
+            return outcome;
+        }
         self.stats.offered = self.stats.offered.saturating_add(1);
+        self.publish_due(message, t)
+    }
+
+    /// Returns a skipped outcome when the rate gate rejects this instant.
+    /// Skipped offers are counted here. A due offer is counted after its
+    /// message has been encoded, so an encoding refusal remains disjoint from
+    /// the publisher's offer accounting.
+    fn prepare_offer(&mut self, t: Timestamp) -> Option<EmitOutcome> {
         match self.gate.decide(t) {
             GateDecision::NonMonotonic => {
+                self.stats.offered = self.stats.offered.saturating_add(1);
                 self.stats.skipped_non_monotonic =
                     self.stats.skipped_non_monotonic.saturating_add(1);
-                EmitOutcome::SkippedNonMonotonic
+                Some(EmitOutcome::SkippedNonMonotonic)
             }
             GateDecision::NotYet => {
+                self.stats.offered = self.stats.offered.saturating_add(1);
                 self.stats.skipped_by_rate = self.stats.skipped_by_rate.saturating_add(1);
-                EmitOutcome::SkippedByRate
+                Some(EmitOutcome::SkippedByRate)
             }
-            GateDecision::Due => {
-                // The single hand-off attempt. Whatever it returns, the gate
-                // records the due instant (module docs).
-                let result = self.publisher.try_publish(message);
-                self.gate.record(t);
-                match result {
-                    Ok(()) => {
-                        self.stats.emitted = self.stats.emitted.saturating_add(1);
-                        EmitOutcome::Emitted
-                    }
-                    Err(PublishError::WouldBlock) => {
-                        self.stats.dropped = self.stats.dropped.saturating_add(1);
-                        EmitOutcome::Dropped
-                    }
-                    Err(PublishError::Failed(_)) => {
-                        self.stats.transport_failures =
-                            self.stats.transport_failures.saturating_add(1);
-                        EmitOutcome::TransportFailed
-                    }
-                }
+            GateDecision::Due => None,
+        }
+    }
+
+    /// Publishes one offer already admitted by `prepare_offer`.
+    fn publish_due(&mut self, message: &RosMessage, t: Timestamp) -> EmitOutcome {
+        // The single hand-off attempt. Whatever it returns, the gate records
+        // the due instant (module docs).
+        let result = self.publisher.try_publish(message);
+        self.gate.record(t);
+        match result {
+            Ok(()) => {
+                self.stats.emitted = self.stats.emitted.saturating_add(1);
+                EmitOutcome::Emitted
+            }
+            Err(PublishError::WouldBlock) => {
+                self.stats.dropped = self.stats.dropped.saturating_add(1);
+                EmitOutcome::Dropped
+            }
+            Err(PublishError::Failed(_)) => {
+                self.stats.transport_failures = self.stats.transport_failures.saturating_add(1);
+                EmitOutcome::TransportFailed
             }
         }
     }
@@ -573,12 +604,22 @@ impl<P: RosPublisher> RosSink<P> {
     ///
     /// [`SinkError::Dropped`] carrying the running drop count when a due
     /// update was shed under backpressure; [`SinkError::Transport`] on a
-    /// hard failure. Rate decimation is **not** an error.
+    /// hard failure or when the message kind does not match this sink. Rate
+    /// decimation is **not** an error. A kind mismatch is rejected before
+    /// rate accounting and publication; `Transport` is used because the
+    /// frozen [`SinkError`] seam has no invalid-message variant, and its
+    /// message identifies the mismatch and says nothing was published.
     pub fn emit_message(&mut self, message: &RosMessage, t: Timestamp) -> Result<(), SinkError> {
         match self.offer(message, t) {
             EmitOutcome::Emitted
             | EmitOutcome::SkippedByRate
             | EmitOutcome::SkippedNonMonotonic => Ok(()),
+            EmitOutcome::RejectedKind => Err(SinkError::Transport(format!(
+                "{}: sink accepts {:?}, offered {:?}; nothing published",
+                self.name,
+                self.kind,
+                message.product_kind()
+            ))),
             EmitOutcome::Dropped => Err(SinkError::Dropped {
                 dropped: self.stats.dropped,
             }),
@@ -706,32 +747,38 @@ impl RosPublisher for BoundedQueuePublisher {
 ///    as such rather than counted. It does **not** increment
 ///    [`refused`](Self::refused); see *Two counters* below for what that
 ///    counter does and does not cover.
-/// 2. **Encodes**, through [`super::header`] and
+/// 2. **Applies the sink's own rate** before any encoding. A non-monotonic
+///    or not-yet-due instant is counted in [`SinkStats`]
+///    (`skipped_non_monotonic` / `skipped_by_rate`) and returns `Ok(())`
+///    without encoding anything.
+/// 3. **Encodes** a due DEM, through [`super::header`] and
 ///    [`grid_map`](super::grid_map()). Either can refuse (a session instant
 ///    outside `builtin_interfaces/msg/Time`; a *measured* cell carrying a
 ///    non-finite height or variance). A refusal increments
-///    [`refused`](Self::refused), never reaches the publisher, and is
-///    reported — see *Reporting an encode refusal* below.
-/// 3. **Offers** the message to [`RosSink::emit_message`], which applies
-///    the sink's own rate, performs at most one non-blocking hand-off, and
-///    counts the outcome.
+///    [`refused`](Self::refused), never reaches the publisher, leaves the
+///    rate gate unrecorded and the [`SinkStats`] untouched, and is reported
+///    — see *Reporting an encode refusal* below.
+/// 4. **Offers** the encoded message: it is counted as offered, gets at
+///    most one hand-off with no retry or wait of its own, the gate records
+///    the due instant, and the outcome is counted, exactly as
+///    [`RosSink::offer`] does.
 ///
-/// # The encode happens before the rate gate
+/// # The rate gate runs before the encode
 ///
-/// A decimated offer therefore still pays for its encode. That is a real
-/// cost and it is deliberate: `RosSink`'s [`SinkStats`] identity is the
-/// single account of what happened to every offer, and short-circuiting
-/// ahead of [`RosSink::offer`] would leave offers uncounted. The work is
-/// **bounded** — the window is fixed at construction, so an encode is
-/// `size_x · size_y` writes and no wait — which is what the contract requires
-/// of `emit`. It is not *cheap*, and the cost is not only arithmetic:
-/// every offer **allocates**, on `emit`'s own thread, five fresh
-/// `size_x · size_y` buffers — the placement vector inside
-/// `DemWindow::place` and the four layer buffers built by
+/// A decimated offer costs one gate decision and a counter, not an encode.
+/// [`SinkStats`] accounts for every offer that reaches the wrapped
+/// `RosSink`: skipped offers are counted at the gate and due offers once
+/// encoded, so [`SinkStats::accounts_for_every_offer`] keeps holding. A due
+/// product refused during encoding never reaches it and is counted only by
+/// [`refused`](Self::refused). The encode itself is **bounded** — the
+/// window is fixed at construction, so it is `size_x · size_y` writes and
+/// no wait — which is what the contract requires of `emit`. It is not *cheap*: every due offer
+/// **allocates**, on
+/// `emit`'s own thread, five fresh `size_x · size_y` buffers — the placement
+/// vector inside `DemWindow::place` and the four layer buffers built by
 /// [`grid_map`](super::grid_map()) — plus the layer names and layouts of
 /// the message itself. Bounded and wait-free is what the frozen contract
-/// asks for; a transport-grade sink should nonetheless gate first, account
-/// for the skip explicitly, and reuse its buffers.
+/// asks for; a transport-grade sink should nonetheless reuse its buffers.
 ///
 /// # Reporting an encode refusal
 ///
@@ -884,6 +931,24 @@ impl<P: RosPublisher + Send> Sink for DemRosSink<P> {
                 product.kind(),
             )));
         };
+        if let Some(outcome) = self.inner.prepare_offer(t) {
+            return match outcome {
+                EmitOutcome::Emitted
+                | EmitOutcome::SkippedByRate
+                | EmitOutcome::SkippedNonMonotonic => Ok(()),
+                EmitOutcome::RejectedKind => Err(SinkError::Transport(format!(
+                    "{}: internal DEM encoding produced a mismatched message; nothing published",
+                    self.inner.name()
+                ))),
+                EmitOutcome::Dropped => Err(SinkError::Dropped {
+                    dropped: self.inner.stats.dropped,
+                }),
+                EmitOutcome::TransportFailed => Err(SinkError::Transport(format!(
+                    "{}: {} transport failure(s)",
+                    self.inner.name, self.inner.stats.transport_failures
+                ))),
+            };
+        }
         let message = match self.encode(dem, t) {
             Ok(message) => message,
             Err(why) => {
@@ -894,7 +959,23 @@ impl<P: RosPublisher + Send> Sink for DemRosSink<P> {
                 )));
             }
         };
-        self.inner.emit_message(&message, t)
+        self.inner.stats.offered = self.inner.stats.offered.saturating_add(1);
+        match self.inner.publish_due(&message, t) {
+            EmitOutcome::Emitted
+            | EmitOutcome::SkippedByRate
+            | EmitOutcome::SkippedNonMonotonic => Ok(()),
+            EmitOutcome::RejectedKind => Err(SinkError::Transport(format!(
+                "{}: internal DEM encoding produced a mismatched message; nothing published",
+                self.inner.name()
+            ))),
+            EmitOutcome::Dropped => Err(SinkError::Dropped {
+                dropped: self.inner.stats.dropped,
+            }),
+            EmitOutcome::TransportFailed => Err(SinkError::Transport(format!(
+                "{}: {} transport failure(s)",
+                self.inner.name, self.inner.stats.transport_failures
+            ))),
+        }
     }
 }
 
@@ -920,6 +1001,22 @@ mod tests {
             Rate::from_hz(hz).expect("positive"),
             BoundedQueuePublisher::new(capacity),
         )
+    }
+
+    #[test]
+    fn a_forward_span_beyond_i64_is_due_not_non_monotonic() {
+        let mut gate = RateGate::new(Rate::from_hz(1.0).expect("positive"));
+        gate.record(Timestamp::from_nanos(i64::MIN));
+        assert_eq!(
+            gate.decide(Timestamp::from_nanos(i64::MAX)),
+            GateDecision::Due,
+            "the span overflows i64 but is ordered forward and exceeds any period"
+        );
+        assert_eq!(
+            gate.decide(Timestamp::from_nanos(i64::MIN)),
+            GateDecision::NotYet,
+            "non-vacuity: the same instant is merely early"
+        );
     }
 
     #[test]
@@ -994,6 +1091,32 @@ mod tests {
     }
 
     #[test]
+    fn a_sink_rejects_a_message_for_another_product_kind() {
+        let mut s = RosSink::new(
+            "dem",
+            ProductKind::Dem,
+            Rate::from_hz(1.0).expect("positive"),
+            BoundedQueuePublisher::new(1),
+        );
+        let diagnostic = RosMessage::DiagnosticArray(DiagnosticArray {
+            header: Header {
+                stamp: super::super::msg::Time { sec: 0, nanosec: 0 },
+                frame_id: "map".to_owned(),
+            },
+            status: Vec::new(),
+        });
+
+        let err = s
+            .emit_message(&diagnostic, Timestamp::ORIGIN)
+            .expect_err("a DEM sink must reject a DiagnosticArray message");
+
+        assert!(err.to_string().contains("Health"));
+        assert!(err.to_string().contains("Dem"));
+        assert_eq!(s.publisher().attempts(), 0, "no publish attempt");
+        assert!(s.publisher().is_empty(), "no message was queued");
+    }
+
+    #[test]
     fn a_draining_peer_loses_nothing() {
         let mut s = sink(1.0, 1);
         for k in 0..4_i64 {
@@ -1003,5 +1126,34 @@ mod tests {
         }
         assert_eq!(s.stats().dropped, 0);
         assert_eq!(s.stats().emitted, 4);
+    }
+
+    #[test]
+    fn rate_skipped_dem_is_not_encoded() {
+        let window =
+            DemWindow::new(auga_core::DemColumn::new(0, 0), 1, 1, 0.05).expect("small window");
+        let mut s = DemRosSink::new(
+            "dem",
+            Rate::from_hz(1.0).expect("positive"),
+            window,
+            "map",
+            BoundedQueuePublisher::new(2),
+        )
+        .expect("valid sink");
+        let product =
+            Product::Dem(auga_core::DemProduct::new(Vec::new()).expect("empty DEM is valid"));
+        let last_valid = i64::from(i32::MAX) * 1_000_000_000 + 999_999_999;
+        assert!(s.emit(&product, Timestamp::from_nanos(last_valid)).is_ok());
+
+        // This instant cannot be represented by ROS Time. The rate gate
+        // skips it before header construction can refuse encoding.
+        assert!(
+            s.emit(&product, Timestamp::from_nanos(last_valid + 1))
+                .is_ok()
+        );
+        assert_eq!(s.refused(), 0, "the skipped offer never reached encoding");
+        assert_eq!(s.stats().offered, 2);
+        assert_eq!(s.stats().skipped_by_rate, 1);
+        assert_eq!(s.publisher().attempts(), 1);
     }
 }

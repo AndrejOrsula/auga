@@ -170,14 +170,16 @@ pub struct HullConfig {
     /// Sub-step bound, milliseconds.
     #[param(min = 1, max = 60000, unit = "ms", description = "hull sub-step")]
     pub max_substep_ms: u64,
-    /// Maximum sub-steps per plan.
+    /// Maximum sub-steps per plan. The maximum is
+    /// `auga_fusion::dynamics::HullPolicyParams::MAX_SUBSTEPS`, the bound the
+    /// hull policy enforces when it is built.
     #[param(min = 1, max = 1000000, description = "hull sub-step cap")]
     pub max_substeps: u32,
     /// Explicit gap stance; currently `drop_coverage`.
     #[param(description = "pose-gap policy")]
     pub gap_policy: String,
     /// Occupied weight in Q0.16.
-    #[param(max = 65535, description = "occupied suppression factor")]
+    #[param(max = 65536, description = "occupied suppression factor")]
     pub occupied_weight_q16: u32,
 }
 
@@ -453,6 +455,8 @@ impl DeploymentConfig {
 
     /// Config hash over the canonical TOML.
     pub fn config_hash(&self) -> Result<ConfigHash, ConfigError> {
+        self.validate_operational()
+            .map_err(|error| ConfigError::Parse(error.to_string()))?;
         ConfigHash::of(self)
     }
 
@@ -532,6 +536,17 @@ impl DeploymentConfig {
                 "hull_label and ros.frame_id must not be empty",
             ));
         }
+        #[cfg(feature = "ros")]
+        {
+            let cells = self.ros.size_x.checked_mul(self.ros.size_y).ok_or(
+                TransportError::InvalidConfig("ROS grid cell count overflows"),
+            )?;
+            if cells > auga_io::ros::grid_map::MAX_GRID_MAP_CELLS {
+                return Err(TransportError::InvalidConfig(
+                    "ROS grid cell count exceeds encoder limit",
+                ));
+            }
+        }
         if self.hull.gap_policy != "drop_coverage" {
             return Err(TransportError::InvalidConfig(
                 "hull.gap_policy must be drop_coverage",
@@ -548,12 +563,15 @@ impl DeploymentConfig {
                 "clock declarations must be finite, positive and bounded",
             ));
         }
-        if self
-            .hull
-            .half_extents
-            .iter()
-            .any(|v| !v.is_finite() || *v <= 0.0)
-            || !self.hull.margin_m.is_finite()
+        if !self.clock.observed_sigma_secs.is_finite() || self.clock.observed_sigma_secs < 0.0 {
+            return Err(TransportError::InvalidConfig(
+                "observed clock uncertainty must be finite and nonnegative",
+            ));
+        }
+        if self.hull.half_extents.iter().any(|v| {
+            let extent_f32 = *v as f32;
+            !v.is_finite() || *v <= 0.0 || !extent_f32.is_finite() || extent_f32 <= 0.0
+        }) || !self.hull.margin_m.is_finite()
             || !self.hull.hull_error_m.is_finite()
             || !self.hull.k_sigma.is_finite()
             || self.hull.k_sigma < 1.0
@@ -752,17 +770,20 @@ fn validate_clock_basis(tier: u8, basis: &str) -> Result<(), TransportError> {
         "fiducial_alignment" => tier == ClockTier::ArrivalOnly.number(),
         value if value.starts_with("unestimated:") => {
             let reason = value.trim_start_matches("unestimated:");
-            matches!(
-                reason,
-                "no_source_stamp"
-                    | "degenerate_scatter"
-                    | "insufficient_samples"
-                    | "zero_source_span"
-                    | "non_finite_stamp"
-                    | "mapping_out_of_range"
-                    | "fiducial_not_converged"
-            ) && (tier == ClockTier::SourceClock.number()
-                || tier == ClockTier::ArrivalOnly.number())
+            match tier {
+                tier if tier == ClockTier::SourceClock.number() => matches!(
+                    reason,
+                    "insufficient_samples"
+                        | "zero_source_span"
+                        | "non_finite_stamp"
+                        | "mapping_out_of_range"
+                ),
+                tier if tier == ClockTier::ArrivalOnly.number() => matches!(
+                    reason,
+                    "no_source_stamp" | "degenerate_scatter" | "fiducial_not_converged"
+                ),
+                _ => false,
+            }
         }
         _ => false,
     };
@@ -772,5 +793,289 @@ fn validate_clock_basis(tier: u8, basis: &str) -> Result<(), TransportError> {
         Err(TransportError::InvalidConfig(
             "recorded clock basis does not match its tier",
         ))
+    }
+}
+
+#[cfg(test)]
+mod clock_basis_tests {
+    use super::{DeploymentConfig, clock_basis_label, validate_clock_basis};
+    use auga_core::{ClockModel, Duration, PositiveFinite, Probability, SourceId, Timestamp};
+    use auga_io::clock::fiducial::FiducialEstimate;
+    use auga_io::clock::{ClockTier, EnvelopeFit, OffsetBasis, SourceClockReport, Unestimable};
+    use auga_io::{AlignmentFailure, NatNetIdentity, TransportError};
+    use std::net::{Ipv4Addr, SocketAddrV4};
+
+    fn report(tier: ClockTier, basis: OffsetBasis) -> SourceClockReport {
+        SourceClockReport {
+            source: SourceId::new(1),
+            tier,
+            basis,
+            stamp_std_dev: PositiveFinite::new(0.001).expect("positive sigma"),
+            model: ClockModel {
+                offset: Duration::ZERO,
+                drift_ppm: 0.0,
+                confidence: Probability::new(0.5).expect("valid probability"),
+                updated: Timestamp::ORIGIN,
+            },
+        }
+    }
+
+    fn recorded_config() -> DeploymentConfig {
+        let identity = NatNetIdentity {
+            application_name: "Motive".to_owned(),
+            server_version: "1.0".to_owned(),
+            protocol_version: "4.0".to_owned(),
+            high_res_clock_frequency: 1_000_000,
+            server: SocketAddrV4::new(Ipv4Addr::LOCALHOST, 1510),
+            modeldef_digest: [0; 32],
+            body_name: "fixture-body".to_owned(),
+            body_id: 1,
+        };
+        DeploymentConfig::example().with_identity(&identity)
+    }
+
+    #[test]
+    fn operational_config_rejects_invalid_observed_sigma_and_allows_zero() {
+        for sigma in [f64::NAN, f64::INFINITY, -0.001] {
+            let mut config = DeploymentConfig::example();
+            config.clock.observed_sigma_secs = sigma;
+            assert!(matches!(
+                config.validate_operational(),
+                Err(TransportError::InvalidConfig(_))
+            ));
+        }
+
+        let mut config = DeploymentConfig::example();
+        config.clock.observed_sigma_secs = 0.0;
+        assert!(config.validate_operational().is_ok());
+    }
+
+    #[test]
+    fn recorded_identity_rejects_zero_observed_sigma() {
+        let mut config = recorded_config();
+        config.clock.observed_tier = ClockTier::ArrivalOnly.number();
+        config.clock.observed_basis = "unestimated:no_source_stamp".to_owned();
+        config.clock.observed_sigma_secs = 0.0;
+        assert!(matches!(
+            config.validate_recorded_identity(),
+            Err(TransportError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn hull_half_extents_must_fit_finite_positive_f32() {
+        for extent in [f64::from(f32::MAX) * 2.0, 1.0e-50] {
+            let mut config = DeploymentConfig::example();
+            config.hull.half_extents[0] = extent;
+            assert!(matches!(
+                config.validate_operational(),
+                Err(TransportError::InvalidConfig(_))
+            ));
+        }
+
+        let mut config = DeploymentConfig::example();
+        config.hull.half_extents[0] = f64::from(f32::MAX);
+        assert!(config.validate_operational().is_ok());
+    }
+
+    #[cfg(feature = "ros")]
+    #[test]
+    fn ros_grid_dimensions_respect_the_public_encoder_cell_limit() {
+        let mut config = DeploymentConfig::example();
+        config.ros.size_x = 4096;
+        config.ros.size_y = auga_io::ros::grid_map::MAX_GRID_MAP_CELLS / 4096;
+        assert!(config.validate_operational().is_ok());
+
+        config.ros.size_y += 1;
+        assert!(matches!(
+            config.validate_operational(),
+            Err(TransportError::InvalidConfig(_))
+        ));
+
+        config.ros.size_x = usize::MAX;
+        config.ros.size_y = 2;
+        assert!(matches!(
+            config.validate_operational(),
+            Err(TransportError::InvalidConfig(_))
+        ));
+    }
+
+    #[test]
+    fn clock_reports_map_to_recorded_labels_and_validate() {
+        let fit = EnvelopeFit {
+            min_delay_secs: 0.0,
+            drift: 0.0,
+            reference_secs: 0.0,
+            samples: 2,
+            support: [0, 1],
+            support_sensitivity_secs: 0.0,
+            span_secs: 1.0,
+        };
+        let fiducial = FiducialEstimate {
+            offset_secs: 0.0,
+            sigma_secs: 0.001,
+            observations: 1,
+            reduced_chi_squared: 0.0,
+            curvature: 1.0,
+        };
+        let mappings = [
+            (
+                ClockTier::HardwareSync,
+                OffsetBasis::HardwareSync,
+                "hardware_sync",
+            ),
+            (
+                ClockTier::SourceClock,
+                OffsetBasis::MinDelayEnvelope(fit),
+                "min_delay_envelope",
+            ),
+            (
+                ClockTier::ArrivalOnly,
+                OffsetBasis::FiducialAlignment(fiducial),
+                "fiducial_alignment",
+            ),
+            (
+                ClockTier::ArrivalOnly,
+                OffsetBasis::Unestimated(Unestimable::NoSourceStamp),
+                "unestimated:no_source_stamp",
+            ),
+            (
+                ClockTier::ArrivalOnly,
+                OffsetBasis::Unestimated(Unestimable::DegenerateScatter),
+                "unestimated:degenerate_scatter",
+            ),
+            (
+                ClockTier::SourceClock,
+                OffsetBasis::Unestimated(Unestimable::InsufficientSamples { have: 1, need: 2 }),
+                "unestimated:insufficient_samples",
+            ),
+            (
+                ClockTier::SourceClock,
+                OffsetBasis::Unestimated(Unestimable::ZeroSourceSpan),
+                "unestimated:zero_source_span",
+            ),
+            (
+                ClockTier::SourceClock,
+                OffsetBasis::Unestimated(Unestimable::NonFiniteStamp),
+                "unestimated:non_finite_stamp",
+            ),
+            (
+                ClockTier::SourceClock,
+                OffsetBasis::Unestimated(Unestimable::MappingOutOfRange),
+                "unestimated:mapping_out_of_range",
+            ),
+            (
+                ClockTier::ArrivalOnly,
+                OffsetBasis::Unestimated(Unestimable::FiducialNotConverged(
+                    AlignmentFailure::ObjectiveFlat,
+                )),
+                "unestimated:fiducial_not_converged",
+            ),
+        ];
+
+        for (tier, basis, expected) in mappings {
+            let report = report(tier, basis);
+            assert_eq!(clock_basis_label(&report), expected);
+
+            let config = recorded_config().with_clock_report(&report);
+            assert_eq!(config.clock.observed_tier, tier.number());
+            assert_eq!(config.clock.observed_basis, expected);
+            config
+                .validate_recorded_identity()
+                .expect("clock report produces a valid recorded config");
+        }
+    }
+
+    #[test]
+    fn unestimated_clock_reasons_match_their_provenance_tier() {
+        for reason in [
+            "insufficient_samples",
+            "zero_source_span",
+            "non_finite_stamp",
+            "mapping_out_of_range",
+        ] {
+            assert!(validate_clock_basis(2, &format!("unestimated:{reason}")).is_ok());
+        }
+        for reason in [
+            "no_source_stamp",
+            "degenerate_scatter",
+            "fiducial_not_converged",
+        ] {
+            assert!(validate_clock_basis(3, &format!("unestimated:{reason}")).is_ok());
+        }
+    }
+
+    #[test]
+    fn unestimated_reasons_from_the_wrong_tier_are_rejected() {
+        for (tier, reason) in [
+            (2, "no_source_stamp"),
+            (2, "degenerate_scatter"),
+            (2, "fiducial_not_converged"),
+            (3, "insufficient_samples"),
+            (3, "zero_source_span"),
+            (3, "non_finite_stamp"),
+            (3, "mapping_out_of_range"),
+            (1, "no_source_stamp"),
+        ] {
+            assert!(matches!(
+                validate_clock_basis(tier, &format!("unestimated:{reason}")),
+                Err(TransportError::InvalidConfig(_))
+            ));
+        }
+    }
+}
+
+#[cfg(test)]
+mod hull_schema_tests {
+    use super::{DeploymentConfig, HullConfig};
+    use auga_core::config::{ConfigError, ConfigSchema};
+    use auga_fusion::dynamics::HullPolicyParams;
+
+    /// The schema bound and the fusion policy bound are one number: a value
+    /// the config accepts is never refused when the policy is built.
+    #[test]
+    fn max_substeps_schema_bound_is_the_hull_policy_bound() {
+        let schema = HullConfig::schema();
+        let spec = schema
+            .params
+            .iter()
+            .find(|param| param.name == "max_substeps")
+            .expect("hull.max_substeps is a schema parameter");
+        let max: u32 = spec
+            .max
+            .expect("hull.max_substeps declares a maximum")
+            .parse()
+            .expect("the maximum is a u32 literal");
+        assert_eq!(max, HullPolicyParams::MAX_SUBSTEPS);
+
+        let mut config = DeploymentConfig::example();
+        config.hull.max_substeps = HullPolicyParams::MAX_SUBSTEPS;
+        assert!(config.validate().is_ok());
+        config.hull.max_substeps = HullPolicyParams::MAX_SUBSTEPS + 1;
+        assert!(matches!(
+            config.validate(),
+            Err(ConfigError::OutOfRange { path, .. }) if path == "hull.max_substeps"
+        ));
+    }
+
+    #[test]
+    fn occupied_weight_accepts_exact_unity_response() {
+        let mut config = DeploymentConfig::example();
+        config.hull.occupied_weight_q16 = 65_536;
+        assert!(config.validate().is_ok());
+    }
+}
+
+#[cfg(test)]
+mod config_hash_tests {
+    use super::DeploymentConfig;
+
+    #[test]
+    fn config_hash_rejects_operationally_invalid_config() {
+        let mut config = DeploymentConfig::example();
+        config.source.interface = "not-an-ipv4-address".to_owned();
+
+        assert!(config.canonical_toml().is_err());
+        assert!(config.config_hash().is_err());
     }
 }

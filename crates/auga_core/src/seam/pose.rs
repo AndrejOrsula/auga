@@ -14,7 +14,7 @@ use std::collections::btree_map::Entry;
 use nalgebra::{Matrix3, UnitQuaternion, Vector4};
 
 use crate::error::Error;
-use crate::frame::{Body, Sensor, World};
+use crate::frame::{Body, Frame, Sensor, World};
 use crate::id::{BodyId, SourceId};
 use crate::pose::{Pose, Rotation};
 use crate::seam::geometry::FrameTransformUncertainty;
@@ -147,6 +147,9 @@ pub enum PoseError {
     /// The body is not tracked by this buffer.
     #[error("unknown body: {0}")]
     UnknownBody(BodyId),
+    /// The sample's declared body does not match its pose endpoint.
+    #[error("pose sample body does not match its pose endpoint")]
+    BodyMismatch,
     /// A core error (e.g. [`Error::NotImplemented`] from a stub).
     #[error(transparent)]
     Core(#[from] Error),
@@ -164,7 +167,12 @@ pub trait PoseSource: Send {
 
     /// Feeds one tracking-valid sample into the pose pipeline.
     /// Tracking-invalid frames are never ingested — they are gaps.
-    fn ingest(&mut self, sample: RigidBodySample);
+    ///
+    /// # Errors
+    ///
+    /// Returns [`PoseError::BodyMismatch`] when the sample's declared body
+    /// differs from the body named by its pose endpoint.
+    fn ingest(&mut self, sample: RigidBodySample) -> Result<(), PoseError>;
 }
 
 /// One stored pose sample, kept in the interpolation-friendly form
@@ -199,14 +207,24 @@ impl Stored {
 /// # What σ guarantees, exactly
 ///
 /// **Claim, with its preconditions, in one sentence.** For every trajectory
-/// that is twice differentiable and stays inside the caller-declared
+/// that is twice differentiable, passes through the stored samples and stays
+/// inside the caller-declared
 /// [motion envelope](Self::with_motion_envelope) — `|ṗ| ≤ max_speed`,
 /// `|ω| ≤ max_angular_rate`, `|p̈| ≤ max_acceleration`,
-/// `|ω̇| ≤ max_angular_acceleration` — the reported [`sigma_t`] and
-/// [`sigma_r`] bound the true translational and geodesic-rotational error of
-/// the reported pose, and the guarantee is conditional on that declaration
-/// and on **nothing else**: nothing is assumed about the shape of the path or
-/// about how it is traversed in time.
+/// `|ω̇| ≤ max_angular_acceleration` — the interpolation term folded into
+/// the reported [`sigma_t`] and [`sigma_r`] bounds the translational and
+/// geodesic-rotational distance from the reported pose to that trajectory,
+/// and the guarantee is conditional on that declaration and on **nothing
+/// else**: nothing is assumed about the shape of the path or about how it is
+/// traversed in time.
+///
+/// **What it does not bound.** The stored samples are tracker measurements,
+/// not the truth, and the bound treats them as exact, so it covers the
+/// interpolation miss only. The tracker's own error enters [`sigma_t`] as a
+/// 1-σ proxy — the sample's mean marker residual, added in quadrature — and
+/// enters [`sigma_r`] not at all beyond its floor. Neither σ therefore
+/// bounds the error against the true pose: a tracker that reports a wrong
+/// pose with a small marker residual yields a small σ.
 ///
 /// [`sigma_t`]: PoseSample::sigma_t
 /// [`sigma_r`]: PoseSample::sigma_r
@@ -232,8 +250,8 @@ impl Stored {
 /// `[t₀, t₁]` too, which is what makes the extrapolation side the same
 /// theorem rather than a second argument.)
 ///
-/// Applied with `d = truth − reported`, which vanishes at both bracketing
-/// samples because those samples *are* the truth there:
+/// Applied with `d = trajectory − reported`, where the trajectory passes
+/// through the stored samples, so `d` vanishes at both bracketing samples:
 ///
 /// 1. **Translation.** The lerp is linear, so `d̈ = p̈` and `K = a_max`. The
 ///    bound is `½·a_max·|t−t₀|·|t−t₁|`, i.e. `½·a_max·h²·α(1−α)` inside a
@@ -284,8 +302,8 @@ impl Stored {
 /// used this way can only *refuse*; it never enters σ, so it cannot make σ
 /// optimistic the way estimating it would.
 ///
-/// This is *not* a cached "current pose": it stores the whole
-/// time history and only ever answers the `at(t)` query.
+/// This is *not* a cached "current pose": it only ever
+/// answers the `at(t)` query.
 #[derive(Debug)]
 pub struct PoseBuffer {
     by_body: BTreeMap<u32, Vec<Stored>>,
@@ -414,7 +432,10 @@ impl PoseBuffer {
     /// time-sorted. A sample whose stamp coincides with an existing one
     /// replaces it (last write wins) rather than creating a zero-length
     /// interval.
-    fn store(&mut self, sample: RigidBodySample) {
+    fn store(&mut self, sample: RigidBodySample) -> Result<(), PoseError> {
+        if sample.pose.from_instance() != Body::instance(sample.body) {
+            return Err(PoseError::BodyMismatch);
+        }
         let translation = sample.pose.translation();
         let [w, x, y, z] = sample.pose.rotation().quaternion();
         let rotation = UnitQuaternion::from_quaternion(nalgebra::Quaternion::new(w, x, y, z));
@@ -436,6 +457,7 @@ impl PoseBuffer {
             Ok(idx) => series[idx] = stored,
             Err(idx) => series.insert(idx, stored),
         }
+        Ok(())
     }
 
     /// Interpolated pose of `body` at the instant `t` — the only way to a
@@ -761,8 +783,8 @@ impl PoseSource for PoseBuffer {
         &self.bodies
     }
 
-    fn ingest(&mut self, sample: RigidBodySample) {
-        self.store(sample);
+    fn ingest(&mut self, sample: RigidBodySample) -> Result<(), PoseError> {
+        self.store(sample)
     }
 }
 
@@ -1044,7 +1066,19 @@ fn sub(a: &[f64; 3], b: &[f64; 3]) -> [f64; 3] {
 }
 
 fn norm(a: &[f64; 3]) -> f64 {
-    (a[0] * a[0] + a[1] * a[1] + a[2] * a[2]).sqrt()
+    if a.iter().any(|value| value.is_nan()) {
+        return f64::NAN;
+    }
+    let scale = a
+        .iter()
+        .fold(0.0_f64, |largest, value| largest.max(value.abs()));
+    if !scale.is_finite() || scale == 0.0 {
+        return scale;
+    }
+    let x = a[0] / scale;
+    let y = a[1] / scale;
+    let z = a[2] / scale;
+    scale * (x * x + y * y + z * z).sqrt()
 }
 
 fn distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
@@ -1090,17 +1124,31 @@ pub struct SensorMount {
 ///
 /// # Errors
 ///
-/// Propagates the [`PoseBuffer::at`] failure for `mount.body` at `t`
-/// ([`PoseError::Extrapolation`], [`Gap`](PoseError::Gap),
-/// [`UnknownBody`](PoseError::UnknownBody)); [`PoseError::Core`] if the frame
-/// instances fail to compose (they cannot when the buffer answered for
-/// `mount.body`) or a covariance fails its invariant.
+/// - [`PoseError::Core`] with [`Error::FrameInstanceMismatch`] if
+///   `mount.body_from_sensor` does not start at `Sensor(mount.sensor)`. This
+///   is checked first, before the pose buffer is queried.
+/// - The [`PoseBuffer::at`] failure for `mount.body` at `t`
+///   ([`PoseError::Extrapolation`], [`Gap`](PoseError::Gap),
+///   [`UnknownBody`](PoseError::UnknownBody)).
+/// - [`PoseError::Core`] with [`Error::FrameInstanceMismatch`] if
+///   `mount.body_from_sensor` does not end at `Body(mount.body)`, the body
+///   the buffer answered for, so the two transforms do not compose.
+/// - [`PoseError::Core`] if a covariance fails its invariant.
 pub fn sensor_pose_at(
     mount: &SensorMount,
     poses: &PoseBuffer,
     t: Timestamp,
     clock_std_dev: PositiveFinite<f64>,
 ) -> Result<(Pose<Sensor, World>, FrameTransformUncertainty), PoseError> {
+    let expected_sensor = crate::frame::FrameInstance::Sensor(mount.sensor);
+    let found_sensor = mount.body_from_sensor.from_instance();
+    if found_sensor != expected_sensor {
+        return Err(PoseError::Core(Error::FrameInstanceMismatch {
+            expected: expected_sensor,
+            found: found_sensor,
+        }));
+    }
+
     let world_from_body = poses.at(mount.body, t)?;
 
     // Compose Sensor→Body then Body→World = Sensor→World.
@@ -1187,4 +1235,454 @@ fn covariance_core_err(_: crate::support::InvalidValue) -> PoseError {
     PoseError::Core(Error::NotImplemented(
         "covariance invariant violated (unreachable)",
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use nalgebra::Vector3;
+
+    fn body() -> BodyId {
+        BodyId::new(7)
+    }
+
+    fn stamp_ms(ms: i64) -> Timestamp {
+        Timestamp::from_nanos(ms * 1_000_000)
+    }
+
+    fn sample(ms: i64, translation: [f64; 3], angle: f64) -> RigidBodySample {
+        let body = body();
+        RigidBodySample {
+            body,
+            stamp: stamp_ms(ms),
+            pose: Pose::<Body, World>::from_parts(
+                body,
+                (),
+                translation,
+                Rotation::from_axis_angle([0.0, 0.0, 1.0], angle).expect("finite rotation"),
+            ),
+            mean_marker_error: 0.0,
+        }
+    }
+
+    fn stored(ms: i64, translation: [f64; 3], angle: f64) -> Stored {
+        Stored {
+            stamp: stamp_ms(ms),
+            translation,
+            rotation: UnitQuaternion::from_axis_angle(&Vector3::z_axis(), angle),
+            mean_marker_error: 0.0,
+        }
+    }
+
+    fn positive(value: f64) -> PositiveFinite<f64> {
+        PositiveFinite::new(value).expect("positive finite value")
+    }
+
+    #[test]
+    fn configured_bounds_are_returned_and_default_bounds_are_stable() {
+        let defaults = PoseBuffer::new();
+        assert_eq!(defaults.max_extrapolation(), Duration::from_millis(20));
+        assert_eq!(defaults.max_speed(), DEFAULT_MAX_SPEED_M_S);
+        assert_eq!(defaults.max_angular_rate(), DEFAULT_MAX_ANGULAR_RATE_RAD_S);
+        assert_eq!(defaults.max_acceleration(), DEFAULT_MAX_ACCELERATION_M_S2);
+        assert_eq!(
+            defaults.max_angular_acceleration(),
+            DEFAULT_MAX_ANGULAR_ACCELERATION_RAD_S2
+        );
+
+        let configured = PoseBuffer::new()
+            .with_max_extrapolation(Duration::from_millis(37))
+            .with_motion_envelope(positive(3.0), positive(4.0), positive(5.0), positive(6.0));
+        assert_eq!(configured.max_extrapolation(), Duration::from_millis(37));
+        assert_eq!(configured.max_speed(), 3.0);
+        assert_eq!(configured.max_angular_rate(), 4.0);
+        assert_eq!(configured.max_acceleration(), 5.0);
+        assert_eq!(configured.max_angular_acceleration(), 6.0);
+    }
+
+    #[test]
+    fn extrapolation_limit_is_inclusive_before_first_sample() {
+        let mut poses = PoseBuffer::new().with_max_extrapolation(Duration::from_millis(10));
+        poses
+            .ingest(sample(0, [0.0; 3], 0.0))
+            .expect("valid pose sample");
+        poses
+            .ingest(sample(10, [0.01, 0.0, 0.0], 0.01))
+            .expect("valid pose sample");
+
+        let at_limit = poses.at(body(), stamp_ms(-10));
+        assert!(at_limit.is_ok(), "the configured limit is inclusive");
+        assert!(matches!(
+            poses.at(body(), stamp_ms(-11)),
+            Err(PoseError::Extrapolation)
+        ));
+    }
+
+    #[test]
+    fn body_listing_tracks_each_body_once_in_first_seen_order() {
+        let mut poses = PoseBuffer::new();
+        let first = body();
+        let second = BodyId::new(2);
+        poses
+            .ingest(sample(0, [0.0; 3], 0.0))
+            .expect("valid pose sample");
+        poses
+            .ingest(RigidBodySample {
+                body: second,
+                stamp: stamp_ms(0),
+                pose: Pose::<Body, World>::identity(second, ()),
+                mean_marker_error: 0.0,
+            })
+            .expect("valid pose sample");
+        poses
+            .ingest(sample(1, [0.0; 3], 0.0))
+            .expect("valid pose sample");
+        assert_eq!(poses.tracked_bodies(), &[first, second]);
+        assert_eq!(PoseSource::bodies(&poses), &[first, second]);
+    }
+
+    #[test]
+    fn mismatched_sample_body_is_not_stored() {
+        let mut poses = PoseBuffer::new();
+        let declared = BodyId::new(1);
+        let identified = BodyId::new(2);
+        assert!(matches!(
+            poses.ingest(RigidBodySample {
+                body: declared,
+                stamp: stamp_ms(0),
+                pose: Pose::<Body, World>::identity(identified, ()),
+                mean_marker_error: 0.0,
+            }),
+            Err(PoseError::BodyMismatch)
+        ));
+        assert!(poses.tracked_bodies().is_empty());
+        assert!(matches!(
+            poses.at(declared, stamp_ms(0)),
+            Err(PoseError::UnknownBody(_))
+        ));
+    }
+
+    #[test]
+    fn envelope_refuses_rotation_and_acceleration_steps() {
+        let restrictive = || {
+            PoseBuffer::new()
+                .with_max_extrapolation(Duration::from_millis(20))
+                .with_motion_envelope(
+                    positive(10.0),
+                    positive(0.1),
+                    positive(10.0),
+                    positive(10.0),
+                )
+        };
+        let mut angular = restrictive();
+        angular
+            .ingest(sample(0, [0.0; 3], 0.0))
+            .expect("valid pose sample");
+        angular
+            .ingest(sample(10, [0.0; 3], 0.2))
+            .expect("valid pose sample");
+        assert!(matches!(
+            angular.at(body(), stamp_ms(5)),
+            Err(PoseError::Gap)
+        ));
+
+        let mut accelerating = PoseBuffer::new()
+            .with_max_extrapolation(Duration::from_millis(20))
+            .with_motion_envelope(
+                positive(10.0),
+                positive(10.0),
+                positive(1.0),
+                positive(10.0),
+            );
+        accelerating
+            .ingest(sample(0, [0.0, 0.0, 0.0], 0.0))
+            .expect("valid pose sample");
+        accelerating
+            .ingest(sample(10, [0.0, 0.0, 0.0], 0.0))
+            .expect("valid pose sample");
+        accelerating
+            .ingest(sample(20, [0.01, 0.0, 0.0], 0.0))
+            .expect("valid pose sample");
+        assert!(matches!(
+            accelerating.at(body(), stamp_ms(5)),
+            Err(PoseError::Gap)
+        ));
+        assert!(matches!(
+            accelerating.at(body(), stamp_ms(15)),
+            Err(PoseError::Gap)
+        ));
+    }
+
+    #[test]
+    fn triple_crossing_a_dropout_does_not_refuse_the_continuous_pair() {
+        let mut poses = PoseBuffer::new().with_max_extrapolation(Duration::from_millis(20));
+        poses
+            .ingest(sample(0, [0.0; 3], 0.0))
+            .expect("valid pose sample");
+        poses
+            .ingest(sample(5, [0.0; 3], 0.0))
+            .expect("valid pose sample");
+        poses
+            .ingest(sample(100, [1.0, 0.0, 0.0], 0.0))
+            .expect("valid pose sample");
+        assert!(poses.at(body(), stamp_ms(2)).is_ok());
+    }
+
+    // From 2^53 ns on, adjacent integer stamps share one `f64` second value.
+    // Such a triple has no usable spacing and is skipped, not divided by zero.
+    #[test]
+    fn triple_with_collapsed_float_spacing_is_skipped() {
+        let base = 1_i64 << 53;
+        let at = |nanos: i64, x: f64| Stored {
+            stamp: Timestamp::from_nanos(nanos),
+            translation: [x, 0.0, 0.0],
+            rotation: UnitQuaternion::identity(),
+            mean_marker_error: 0.0,
+        };
+        let series = [
+            at(base, 0.0),
+            at(base + 1, 1.0e-3),
+            at(base + 10_000_000, 2.0e-3),
+        ];
+        assert_eq!(series[0].secs(), series[1].secs());
+        assert!(PoseBuffer::new().triple_holds(&series, 0));
+    }
+
+    #[test]
+    fn triple_acceleration_slack_is_inclusive_and_scaled_by_declared_limit() {
+        let mut poses = PoseBuffer::new().with_max_extrapolation(Duration::from_millis(2000));
+        let exactly_at_slack = [
+            stored(0, [0.0; 3], 0.0),
+            stored(1000, [0.0; 3], 0.0),
+            stored(2000, [1.0e9 * ENVELOPE_SLACK, 0.0, 0.0], 0.0),
+        ];
+        poses.envelope.max_speed = 2.0e9;
+        poses.envelope.max_acceleration = 1.0e9;
+        assert!(poses.triple_holds(&exactly_at_slack, 0));
+        assert_eq!(
+            second_divided_difference(
+                &exactly_at_slack[0].translation,
+                &exactly_at_slack[1].translation,
+                &exactly_at_slack[2].translation,
+                1.0,
+                1.0,
+            )[0],
+            1.0e9 * ENVELOPE_SLACK
+        );
+
+        let just_inside_slack = [
+            stored(0, [0.0; 3], 0.0),
+            stored(1000, [0.0; 3], 0.0),
+            stored(2000, [2.0e9 + 1.5, 0.0, 0.0], 0.0),
+        ];
+        poses.envelope.max_speed = 3.0e9;
+        poses.envelope.max_acceleration = 2.0e9;
+        assert!(poses.triple_holds(&just_inside_slack, 0));
+    }
+
+    #[test]
+    fn rotational_triple_checks_curvature_at_its_declared_slack() {
+        let series = [
+            stored(0, [0.0; 3], 0.0),
+            stored(1000, [0.0; 3], 1.0),
+            stored(2000, [0.0; 3], 0.0),
+        ];
+        let mut poses = PoseBuffer::new().with_max_extrapolation(Duration::from_millis(2000));
+        poses.envelope = Envelope {
+            max_speed: 10.0,
+            max_angular_rate: 1.1,
+            max_acceleration: 10.0,
+            max_angular_acceleration: 0.01,
+        };
+        assert!(!poses.triple_holds(&series, 0));
+    }
+
+    // Rotating by θ about z and back, one second apart: q₀ = q₂ = 1 and
+    // q₁ = (cos θ/2, 0, 0, sin θ/2), so the divided difference has norm
+    // 2·|q₀ − q₁| = 4·sin(θ/4). A curvature bound equal to that holds.
+    #[test]
+    fn rotational_triple_at_its_declared_curvature_bound_holds() {
+        let theta: f64 = 1.0;
+        let series = [
+            stored(0, [0.0; 3], 0.0),
+            stored(1000, [0.0; 3], theta),
+            stored(2000, [0.0; 3], 0.0),
+        ];
+        let curvature = 4.0 * (theta / 4.0).sin();
+        let mut poses = PoseBuffer::new().with_max_extrapolation(Duration::from_millis(2000));
+        poses.envelope = Envelope {
+            max_speed: 10.0,
+            max_angular_rate: 1.1,
+            max_acceleration: 10.0,
+            max_angular_acceleration: 2.0 * (curvature - 0.25 * 1.1 * 1.1),
+        };
+        assert!(poses.triple_holds(&series, 0));
+    }
+
+    #[test]
+    fn rotational_triple_skips_curvature_when_one_half_can_wrap() {
+        let series = [
+            stored(0, [0.0; 3], 0.0),
+            stored(1000, [0.0; 3], PI),
+            stored(1010, [0.0; 3], PI - 0.032),
+        ];
+        let mut poses = PoseBuffer::new().with_max_extrapolation(Duration::from_millis(2000));
+        poses.envelope = Envelope {
+            max_speed: 10.0,
+            max_angular_rate: 3.2,
+            max_acceleration: 10.0,
+            max_angular_acceleration: 1.0,
+        };
+        let h1 = series[1].secs() - series[0].secs();
+        let h2 = series[2].secs() - series[1].secs();
+        let ab = Interval {
+            h: h1,
+            chord: 0.0,
+            angle: rotation_angle(&series[0], &series[1]),
+        };
+        let bc = Interval {
+            h: h2,
+            chord: 0.0,
+            angle: rotation_angle(&series[1], &series[2]),
+        };
+        assert!(!ab.rotation_unwrapped(poses.envelope));
+        assert!(bc.rotation_unwrapped(poses.envelope));
+        let q0 = series[0].rotation.coords;
+        let q1 = aligned(&q0, &series[1].rotation.coords);
+        let q2 = aligned(&q1, &series[2].rotation.coords);
+        let curvature = (2.0 / (h1 + h2)) * ((q2 - q1) / h2 - (q1 - q0) / h1).norm();
+        assert!(curvature > poses.envelope.max_quaternion_curvature());
+        assert!(poses.triple_holds(&series, 0));
+    }
+
+    #[test]
+    fn interval_and_vector_helpers_preserve_their_contracts() {
+        let env = Envelope {
+            max_speed: 2.0,
+            max_angular_rate: 2.0,
+            max_acceleration: 3.0,
+            max_angular_acceleration: 4.0,
+        };
+        let interval = Interval {
+            h: 0.5,
+            chord: 1.0,
+            angle: 0.5,
+        };
+        assert!(interval.within_envelope(env));
+        assert!(interval.rotation_unwrapped(env));
+
+        let boundary = Interval {
+            h: 1.0,
+            chord: 1.0 + 5e-10,
+            angle: 1.0 + 5e-10,
+        };
+        let unit_limits = Envelope {
+            max_speed: 1.0,
+            max_angular_rate: 1.0,
+            max_acceleration: 1.0,
+            max_angular_acceleration: 1.0,
+        };
+        assert!(boundary.within_envelope(unit_limits));
+        assert!(
+            !Interval {
+                angle: 1.0,
+                ..boundary
+            }
+            .rotation_unwrapped(Envelope {
+                max_angular_rate: TAU - 1.0,
+                ..unit_limits
+            })
+        );
+        assert!(
+            !Interval {
+                angle: 0.5,
+                ..boundary
+            }
+            .rotation_unwrapped(Envelope {
+                max_angular_rate: TAU - 0.5,
+                ..unit_limits
+            })
+        );
+        assert_eq!(sub(&[3.0, 2.0, 1.0], &[1.0, 0.5, -1.0]), [2.0, 1.5, 2.0]);
+        assert_eq!(norm(&[2.0, 3.0, 6.0]), 7.0);
+        assert_eq!(distance(&[0.0; 3], &[2.0, 3.0, 6.0]), 7.0);
+        assert_eq!(geodesic_from_chord(0.0), 0.0);
+        assert_eq!(geodesic_from_chord(core::f64::consts::SQRT_2), PI);
+
+        let q = Vector4::new(1.0, 0.0, 0.0, 0.0);
+        let opposite = -q;
+        assert_eq!(aligned(&q, &opposite), q);
+        assert_eq!(
+            aligned(&q, &Vector4::new(0.0, 1.0, 0.0, 0.0)),
+            Vector4::new(0.0, 1.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn vector_norm_and_chord_do_not_overflow_for_finite_large_values() {
+        let expected = core::f64::consts::SQRT_2 * 1.0e200;
+        assert_eq!(norm(&[1.0e200, 1.0e200, 0.0]), expected);
+        assert_eq!(distance(&[0.0; 3], &[1.0e200, 1.0e200, 0.0]), expected);
+    }
+
+    #[test]
+    fn mount_lever_arm_uses_all_translation_components() {
+        let mut poses = PoseBuffer::new();
+        poses
+            .ingest(RigidBodySample {
+                body: body(),
+                stamp: stamp_ms(0),
+                pose: Pose::<Body, World>::identity(body(), ()),
+                mean_marker_error: 0.0,
+            })
+            .expect("valid pose sample");
+        let sensor = SourceId::new(4);
+        let mount = SensorMount {
+            sensor,
+            body: body(),
+            body_from_sensor: Pose::<Sensor, Body>::from_parts(
+                sensor,
+                body(),
+                [1.0, 3.0, 0.0],
+                Rotation::identity(),
+            ),
+            covariance: diagonal6([0.0; 6]).expect("zero covariance is valid"),
+        };
+        let (_, uncertainty) = sensor_pose_at(&mount, &poses, stamp_ms(0), positive(0.001))
+            .expect("mount with a finite lever arm resolves");
+        let translation_variance = uncertainty.pose_covariance.as_row_major()[0];
+        assert!(
+            (10.9e-12..11.1e-12).contains(&translation_variance),
+            "expected sigma_t² + sigma_r²·(1²+3²), got {translation_variance:e}"
+        );
+    }
+
+    #[test]
+    fn sensor_mount_rejects_a_transform_from_another_sensor() {
+        let mut poses = PoseBuffer::new();
+        poses
+            .ingest(RigidBodySample {
+                body: body(),
+                stamp: stamp_ms(0),
+                pose: Pose::<Body, World>::identity(body(), ()),
+                mean_marker_error: 0.0,
+            })
+            .expect("valid pose sample");
+        let sensor = SourceId::new(4);
+        let other_sensor = SourceId::new(5);
+        let mount = SensorMount {
+            sensor,
+            body: body(),
+            body_from_sensor: Pose::<Sensor, Body>::identity(other_sensor, body()),
+            covariance: diagonal6([0.0; 6]).expect("zero covariance is valid"),
+        };
+
+        assert!(matches!(
+            sensor_pose_at(&mount, &poses, stamp_ms(0), positive(0.001)),
+            Err(PoseError::Core(Error::FrameInstanceMismatch {
+                expected: crate::frame::FrameInstance::Sensor(expected),
+                found: crate::frame::FrameInstance::Sensor(found),
+            })) if expected == sensor && found == other_sensor
+        ));
+    }
 }

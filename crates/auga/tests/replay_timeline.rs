@@ -35,7 +35,7 @@ fn fixture_config(rate_hz: f64) -> DeploymentConfig {
         server_endpoint: "127.0.0.1:1510".to_owned(),
     };
     config.clock.observed_tier = 2;
-    config.clock.observed_basis = "unestimated:insufficient_samples".to_owned();
+    "unestimated:insufficient_samples".clone_into(&mut config.clock.observed_basis);
     config.clock.observed_sigma_secs = 0.005;
     config
 }
@@ -100,6 +100,43 @@ fn record_other_body_observation(recorder: &mut SessionRecorder, seq: u64, stamp
                 ),
                 mean_marker_error: 0.001,
             }]),
+        }))
+        .unwrap();
+}
+
+fn record_mixed_body_observation(recorder: &mut SessionRecorder, seq: u64, stamp: i64) {
+    let stamp = Timestamp::from_nanos(stamp);
+    let selected = BodyId::new(BODY);
+    let other = BodyId::new(BODY + 1);
+    recorder
+        .record(&SessionEvent::Observation(Observation {
+            source: SourceId::new(1),
+            seq,
+            stamp,
+            payload: Payload::Poses(vec![
+                RigidBodySample {
+                    body: selected,
+                    stamp,
+                    pose: Pose::<Body, World>::from_parts(
+                        selected,
+                        (),
+                        [0.0, 0.0, 0.0],
+                        Rotation::identity(),
+                    ),
+                    mean_marker_error: 0.001,
+                },
+                RigidBodySample {
+                    body: other,
+                    stamp,
+                    pose: Pose::<Body, World>::from_parts(
+                        other,
+                        (),
+                        [0.0, 0.0, 0.0],
+                        Rotation::identity(),
+                    ),
+                    mean_marker_error: 0.001,
+                },
+            ]),
         }))
         .unwrap();
 }
@@ -275,7 +312,8 @@ fn gap_counter_includes_pose_observations_without_the_selected_body() {
     record_clock(&mut recorder, 0);
     record_observation(&mut recorder, 0, 0, true);
     record_other_body_observation(&mut recorder, 1, 1_000_000_000);
-    record_observation(&mut recorder, 2, 2_000_000_000, true);
+    record_mixed_body_observation(&mut recorder, 2, 2_000_000_000);
+    record_observation(&mut recorder, 3, 3_000_000_000, true);
     let timeline = replay_timeline(&recorder.finish().unwrap()).unwrap();
     assert_eq!(timeline.gap_observations, 1);
 }

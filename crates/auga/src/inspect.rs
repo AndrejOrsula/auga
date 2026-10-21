@@ -97,8 +97,9 @@ pub struct EventCounts {
     pub depth: u64,
     /// Illumination observations.
     pub illumination: u64,
-    /// Observations from a source other than the recorded one.
-    pub foreign_source: u64,
+    /// Observations from a source other than the recorded one; `None` when
+    /// the recorded config could not identify the expected source.
+    pub foreign_source: Option<u64>,
     /// Event or payload kinds this inspection does not know.
     pub other: u64,
 }
@@ -108,8 +109,8 @@ pub struct EventCounts {
 pub struct FrameSample {
     /// NatNet frame sequence number.
     pub seq: u64,
-    /// Seconds since the first recorded pose frame, on the corrected session
-    /// timeline.
+    /// Elapsed seconds from the first recorded pose frame, computed from
+    /// recorded observation stamps.
     pub t_secs: f64,
     /// `World` position (metres, right-handed, Z-up) when the body was
     /// tracked in this frame; `None` when it was not.
@@ -199,7 +200,7 @@ pub struct TrackStats {
     pub measured_rate_hz: Option<f64>,
     /// Shortest interval between consecutive pose frames, seconds.
     pub interval_min_secs: Option<f64>,
-    /// Median interval between consecutive stored pose frames, seconds.
+    /// Median of up to [`MAX_SERIES_FRAMES`] consecutive-pose intervals, seconds.
     pub interval_median_secs: Option<f64>,
     /// Longest interval between consecutive pose frames, seconds.
     pub interval_max_secs: Option<f64>,
@@ -303,7 +304,10 @@ pub fn inspect_session(bytes: &[u8]) -> Result<SessionInspection, InspectError> 
 
 fn count_events(events: &[SessionEvent], config: Option<&DeploymentConfig>) -> EventCounts {
     let source = config.map(|config| SourceId::new(config.source.source_id));
-    let mut counts = EventCounts::default();
+    let mut counts = EventCounts {
+        foreign_source: source.map(|_| 0),
+        ..EventCounts::default()
+    };
     for event in events {
         counts.total = counts.total.saturating_add(1);
         let observation = match event {
@@ -317,8 +321,10 @@ fn count_events(events: &[SessionEvent], config: Option<&DeploymentConfig>) -> E
                 continue;
             }
         };
-        if source.is_some_and(|source| observation.source != source) {
-            counts.foreign_source = counts.foreign_source.saturating_add(1);
+        if let Some(source) = source
+            && observation.source != source
+        {
+            counts.foreign_source = counts.foreign_source.map(|count| count.saturating_add(1));
         }
         let slot = match &observation.payload {
             Payload::Poses(_) => &mut counts.pose_observations,
@@ -418,6 +424,7 @@ fn fold_track_capped(
         let t_secs = (i128::from(stamp) - i128::from(origin)) as f64 * 1.0e-9;
         let present = samples
             .iter()
+            .rev()
             .find(|sample| sample.body.get() == body)
             .map(|sample| (sample.pose.translation(), sample.mean_marker_error));
         let sample = present.filter(|(position, _)| position.iter().all(|value| value.is_finite()));
@@ -602,7 +609,7 @@ mod tests {
     use super::*;
     use auga_core::config::ConfigHash;
     use auga_core::{
-        Body, BodyId, Duration, Observation, Pose, Probability, Recorder, RigidBodySample,
+        Body, BodyId, Duration, Observation, Payload, Pose, Probability, Recorder, RigidBodySample,
         Rotation, World,
     };
     use auga_io::session::{SessionHeader, SessionRecorder};
@@ -675,6 +682,23 @@ mod tests {
         recorder.finish().expect("session")
     }
 
+    fn session_with_config_toml(config_toml: String) -> Vec<u8> {
+        let hash = ConfigHash::of(&config()).expect("hash");
+        let header = SessionHeader::new(hash, config_toml).with_calibration(Vec::new());
+        let mut recorder = SessionRecorder::new(header).expect("recorder");
+        for source in [2, 3] {
+            recorder
+                .record(&SessionEvent::Observation(Observation {
+                    source: SourceId::new(source),
+                    seq: 0,
+                    stamp: Timestamp::ORIGIN,
+                    payload: Payload::Markers(Vec::new()),
+                }))
+                .expect("observation");
+        }
+        recorder.finish().expect("session")
+    }
+
     const WALK: [Option<f64>; 7] = [None, Some(0.01), Some(0.02), None, None, Some(0.05), None];
 
     #[test]
@@ -715,6 +739,34 @@ mod tests {
     }
 
     #[test]
+    fn last_duplicate_body_sample_in_a_frame_wins() {
+        let config = config();
+        let stamp = Timestamp::from_nanos(10_000_000);
+        let sample = |x| RigidBodySample {
+            body: BodyId::new(7),
+            stamp,
+            pose: Pose::<Body, World>::from_parts(
+                BodyId::new(7),
+                (),
+                [x, 0.0, 0.0],
+                Rotation::identity(),
+            ),
+            mean_marker_error: 0.001,
+        };
+        let events = [SessionEvent::Observation(Observation {
+            source: SourceId::new(1),
+            seq: 1,
+            stamp,
+            payload: Payload::Poses(vec![sample(1.0), sample(2.0)]),
+        })];
+
+        let track = fold_track(&events, &config);
+
+        assert_eq!(track.frames[0].position, Some([2.0, 0.0, 0.0]));
+        assert_eq!(track.stats.bounds_min, Some([2.0, 0.0, 0.0]));
+    }
+
+    #[test]
     fn counts_health_and_verdict_agree_with_replay() {
         let inspection = inspect_session(&session(&WALK, 7)).expect("inspect");
         assert!(inspection.config_hash_matches);
@@ -722,7 +774,7 @@ mod tests {
         assert_eq!(inspection.events.clock, 1);
         assert_eq!(inspection.events.pose_observations, 7);
         assert_eq!(inspection.events.marker_observations, 7);
-        assert_eq!(inspection.events.foreign_source, 0);
+        assert_eq!(inspection.events.foreign_source, Some(0));
         assert_eq!(inspection.terrain_payloads(), 0);
         let health = inspection
             .health
@@ -735,6 +787,7 @@ mod tests {
         assert_eq!(row.valid_frames, track.tracked_frames);
         assert_eq!(row.gap_frames, track.gap_frames);
         assert_eq!(row.longest_gap_frames, track.longest_gap_frames);
+        #[cfg(feature = "ros")]
         match &inspection.replay {
             ReplayVerdict::Accepted(digest) => {
                 assert_eq!(digest.poses, 3);
@@ -742,6 +795,54 @@ mod tests {
             }
             ReplayVerdict::Refused(reason) => panic!("replay refused: {reason}"),
         }
+        #[cfg(not(feature = "ros"))]
+        match &inspection.replay {
+            ReplayVerdict::Refused(reason) => {
+                assert!(
+                    reason.contains("ROS feature is required for export"),
+                    "{reason}"
+                );
+            }
+            ReplayVerdict::Accepted(digest) => {
+                panic!("replay accepted without ROS support: {digest:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn foreign_source_count_is_unknown_when_recorded_config_is_invalid() {
+        let inspection =
+            inspect_session(&session_with_config_toml("invalid = [".to_owned())).expect("inspect");
+        assert!(inspection.config.is_err());
+        assert_eq!(inspection.events.total, 2);
+        assert_eq!(inspection.events.marker_observations, 2);
+        assert_eq!(inspection.events.foreign_source, None);
+    }
+
+    #[test]
+    fn counts_foreign_source_observations_when_config_identifies_source() {
+        let events = [
+            SessionEvent::Observation(Observation {
+                source: SourceId::new(1),
+                seq: 0,
+                stamp: Timestamp::ORIGIN,
+                payload: Payload::Markers(Vec::new()),
+            }),
+            SessionEvent::Observation(Observation {
+                source: SourceId::new(2),
+                seq: 0,
+                stamp: Timestamp::ORIGIN,
+                payload: Payload::Markers(Vec::new()),
+            }),
+            SessionEvent::Observation(Observation {
+                source: SourceId::new(3),
+                seq: 0,
+                stamp: Timestamp::ORIGIN,
+                payload: Payload::Markers(Vec::new()),
+            }),
+        ];
+        let counts = count_events(&events, Some(&config()));
+        assert_eq!(counts.foreign_source, Some(2));
     }
 
     #[test]

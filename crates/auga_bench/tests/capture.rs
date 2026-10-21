@@ -133,8 +133,8 @@ fn multicast_loopback_capture_bounds_hashes_and_sanitizes() {
     assert_eq!(capture.telemetry.declared_size_mismatches, 1);
 
     // Container: deterministic encode given identical records → stable hash.
-    let image = encode_container(&capture.records);
-    let image2 = encode_container(&capture.records);
+    let image = encode_container(&capture.records).expect("encode captured records");
+    let image2 = encode_container(&capture.records).expect("encode captured records again");
     assert_eq!(sha256(&image), sha256(&image2));
     assert_eq!(decode_container(&image).expect("decode"), capture.records);
 
@@ -407,7 +407,7 @@ fn unicast_loopback_hello_then_capture() {
     );
 
     // The unicast capture sanitizes exactly like the multicast one.
-    let image = encode_container(&capture.records);
+    let image = encode_container(&capture.records).expect("encode captured records");
     let s = sanitize(
         &image,
         &SubsetRule {
@@ -448,6 +448,144 @@ fn refusal_without_explicit_iface_and_endpoint() {
 }
 
 #[test]
+fn unicast_socket_receives_positive_control_but_not_multicast_decoy() {
+    // The positive control, the multicast decoy and a closing unicast fence
+    // target the exact same local port, in that order, 100 ms apart. The
+    // capture stops on its second packet, so its outcome does not depend on
+    // a fixed window: a capture socket that excludes the decoy holds the
+    // control and the fence; one that receives the decoy holds the control
+    // and the decoy. The duration bound is only a safety cap.
+    const PORT: u16 = 42192;
+    let server = UdpSocket::bind(SocketAddrV4::new(LOOPBACK, 0)).expect("server bind");
+    let server_addr = match server.local_addr().expect("server addr") {
+        std::net::SocketAddr::V4(addr) => addr,
+        other => panic!("unexpected addr {other}"),
+    };
+    let positive = b"unicast-positive-control".to_vec();
+    let positive_payload = positive.clone();
+    let decoy = b"multicast-negative-control".to_vec();
+    let decoy_payload = decoy.clone();
+    let fence = b"unicast-closing-fence".to_vec();
+    let fence_payload = fence.clone();
+    let server_thread = std::thread::spawn(move || {
+        let mut buf = [0u8; 64];
+        server
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let (len, client) = server.recv_from(&mut buf).expect("hello");
+        assert_eq!(
+            &buf[..len],
+            &[0x00, 0x00, 0x05, 0x00, b'P', b'i', b'n', b'g', 0x00]
+        );
+        server
+            .send_to(&positive_payload, client)
+            .expect("positive control");
+
+        std::thread::sleep(Duration::from_millis(100));
+        let multicast = UdpSocket::bind(SocketAddrV4::new(LOOPBACK, 0)).expect("decoy bind");
+        multicast
+            .set_multicast_loop_v4(true)
+            .expect("multicast loop");
+        multicast
+            .send_to(&decoy_payload, SocketAddrV4::new(TEST_GROUP, PORT))
+            .expect("multicast decoy");
+
+        // The fence follows the decoy by 100 ms, so a decoy that reaches the
+        // capture socket arrives before it.
+        std::thread::sleep(Duration::from_millis(100));
+        server
+            .send_to(&fence_payload, client)
+            .expect("closing fence");
+    });
+
+    let cfg = CaptureConfig {
+        iface: LOOPBACK,
+        mode: Mode::Unicast {
+            server: server_addr,
+            data_port: PORT,
+        },
+        bounds: bounds(30_000, 2, 1 << 20),
+    };
+    let capture = run_capture(&cfg).expect("unicast capture");
+    server_thread.join().expect("sender thread");
+
+    assert_eq!(capture.stop, StopReason::PacketCount);
+    assert!(
+        capture.records.iter().all(|record| record.bytes != decoy),
+        "unicast socket must not receive the multicast decoy"
+    );
+    let received: Vec<&[u8]> = capture
+        .records
+        .iter()
+        .map(|record| record.bytes.as_slice())
+        .collect();
+    assert_eq!(
+        received,
+        [positive.as_slice(), fence.as_slice()],
+        "the capture holds the positive control, then the closing fence"
+    );
+}
+
+#[test]
+fn multicast_socket_receives_group_traffic_but_not_unicast_decoy() {
+    // A multicast socket bound to (group, port) rejects unicast datagrams sent
+    // to the same port on the capture interface.
+    // One sender thread sends a multicast positive control, a unicast decoy
+    // to 127.0.0.1 on the capture port and a closing multicast fence, 100 ms
+    // apart. The capture stops on its second packet: a socket bound to the
+    // group holds the control and the fence; one bound to the wildcard also
+    // receives the decoy, which arrives before the fence. The duration
+    // bound is only a safety cap.
+    const PORT: u16 = 42191;
+    let positive = b"multicast-positive-control".to_vec();
+    let decoy = b"unicast-negative-control".to_vec();
+    let fence = b"multicast-closing-fence".to_vec();
+    let (positive_payload, decoy_payload, fence_payload) =
+        (positive.clone(), decoy.clone(), fence.clone());
+    let sender = std::thread::spawn(move || {
+        let sock = UdpSocket::bind(SocketAddrV4::new(LOOPBACK, 0)).expect("sender bind");
+        sock.set_multicast_loop_v4(true).expect("mcast loop");
+        let group = SocketAddrV4::new(TEST_GROUP, PORT);
+        // Give the receiver time to join, as `spawn_multicast_sender` does.
+        std::thread::sleep(Duration::from_millis(200));
+        sock.send_to(&positive_payload, group)
+            .expect("multicast positive control");
+        std::thread::sleep(Duration::from_millis(100));
+        sock.send_to(&decoy_payload, SocketAddrV4::new(LOOPBACK, PORT))
+            .expect("unicast decoy");
+        std::thread::sleep(Duration::from_millis(100));
+        sock.send_to(&fence_payload, group)
+            .expect("multicast closing fence");
+    });
+    let cfg = CaptureConfig {
+        iface: LOOPBACK,
+        mode: Mode::Multicast {
+            group: TEST_GROUP,
+            port: PORT,
+        },
+        bounds: bounds(30_000, 2, 1 << 20),
+    };
+    let capture = run_capture(&cfg).expect("multicast capture");
+    sender.join().expect("sender thread");
+
+    assert_eq!(capture.stop, StopReason::PacketCount);
+    assert!(
+        capture.records.iter().all(|record| record.bytes != decoy),
+        "multicast socket must not receive the unicast decoy"
+    );
+    let received: Vec<&[u8]> = capture
+        .records
+        .iter()
+        .map(|record| record.bytes.as_slice())
+        .collect();
+    assert_eq!(
+        received,
+        [positive.as_slice(), fence.as_slice()],
+        "the capture holds the positive control, then the closing fence"
+    );
+}
+
+#[test]
 fn oversized_and_malformed_datagrams_are_stored_raw_without_panic() {
     // A 9000-byte "jumbo" datagram of garbage, a runt, and a size liar —
     // all must land in the container verbatim.
@@ -465,7 +603,7 @@ fn oversized_and_malformed_datagrams_are_stored_raw_without_panic() {
     // The peek treats the jumbo's first 4 bytes as an id it has never
     // heard of — that is fine; it is telemetry, not validation.
     assert!(frame::peek(&capture.records[0].bytes).is_some());
-    let image = encode_container(&capture.records);
+    let image = encode_container(&capture.records).expect("encode captured records");
     assert_eq!(decode_container(&image).expect("decode"), capture.records);
 }
 
@@ -493,7 +631,7 @@ fn committed_fixtures_match_their_generators_exactly() {
         ),
     ] {
         let committed = read_fixture(file);
-        let regenerated = encode_container(&records);
+        let regenerated = encode_container(&records).expect("encode fixture records");
         assert_eq!(committed, regenerated, "{file} drifted from its generator");
         // The committed sidecar hash matches the bytes.
         let sidecar = read_fixture(&format!("{file}.sha256"));
@@ -550,7 +688,7 @@ fn container_hash_is_a_pure_function_of_records() {
     // Same records serialized twice on different Vec allocations →
     // identical bytes and identical SHA-256 (the determinism claim).
     let records: Vec<PacketRecord> = synthetic::unicast_fixture_records();
-    let a = encode_container(&records);
-    let b = encode_container(&records.clone());
+    let a = encode_container(&records).expect("encode records");
+    let b = encode_container(&records.clone()).expect("encode cloned records");
     assert_eq!(hex(&sha256(&a)), hex(&sha256(&b)));
 }

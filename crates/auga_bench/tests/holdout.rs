@@ -212,6 +212,63 @@ fn missing_empty_and_fused_holdout_lineage_are_rejected() {
 }
 
 #[test]
+fn unsorted_multi_entry_lineage_still_rejects_holdout_contributions() {
+    let fused = holdout_manifest(
+        SessionRole::EvaluationHoldout,
+        vec![session("z-last"), session("holdout"), session("a-first")],
+        &["holdout#1", "other#0", "holdout#0"],
+    )
+    .unwrap();
+    let error = evaluate_holdout(
+        &fused,
+        &gt_file("holdout", vec![point(), point()]),
+        &view(),
+        0.1,
+    )
+    .unwrap_err();
+    assert!(matches!(error, ManifestError::HoldoutInFusedLineage { .. }));
+
+    let fed_points = holdout_manifest(
+        SessionRole::EvaluationHoldout,
+        vec![session("z-last"), session("a-first")],
+        &["holdout#1", "other#0", "holdout#0"],
+    )
+    .unwrap();
+    let error = evaluate_holdout(
+        &fed_points,
+        &gt_file("holdout", vec![point(), point()]),
+        &view(),
+        0.1,
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ManifestError::LeakedContactPoints { points }
+            if points.iter().map(|point| point.source_id.as_str()).collect::<Vec<_>>()
+                == ["holdout#0", "holdout#1"]
+    ));
+}
+
+#[test]
+fn duplicate_fused_sessions_are_rejected() {
+    let error = EvaluationManifest::new(
+        vec![SessionRoleEntry::new(
+            session("holdout"),
+            SessionRole::EvaluationHoldout,
+        )],
+        Some(lineage(
+            vec![session("fused"), session("fused")],
+            &["other#0"],
+        )),
+    )
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        ManifestError::DuplicateFusedSession { stream_hash } if stream_hash == "fused"
+    ));
+}
+
+#[test]
 fn clean_holdout_returns_the_unchanged_accuracy_and_manifest_identity() {
     let manifest = holdout_manifest(
         SessionRole::EvaluationHoldout,

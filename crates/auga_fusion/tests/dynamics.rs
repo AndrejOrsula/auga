@@ -173,12 +173,14 @@ fn fill(traj: &CircleTrajectory, t0_ms: f64, step_ms: f64, n: usize) -> PoseBuff
     for i in 0..n {
         #[allow(clippy::cast_precision_loss)]
         let stamp = ts(t0_ms + step_ms * i as f64);
-        poses.ingest(RigidBodySample {
-            body: ROVER,
-            stamp,
-            pose: traj.pose_at(stamp).unwrap(),
-            mean_marker_error: MEAN_MARKER_ERROR_M,
-        });
+        poses
+            .ingest(RigidBodySample {
+                body: ROVER,
+                stamp,
+                pose: traj.pose_at(stamp).unwrap(),
+                mean_marker_error: MEAN_MARKER_ERROR_M,
+            })
+            .expect("valid pose sample");
     }
     poses
 }
@@ -206,6 +208,9 @@ fn penetration(v: &Aabb, min: [f64; 3], max: [f64; 3]) -> f64 {
     worst
 }
 
+/// The sweep every "run it through the analytic scene" test shares:
+/// 120 Hz fixture samples from −25 ms to 325 ms,
+/// evaluated over `[0, 200] ms` in 10 ms sub-steps.
 fn analytic_sweep() -> (CircleTrajectory, PoseBuffer) {
     let traj = circle(OMEGA_RAD_S);
     let poses = fill(&traj, -25.0, 1000.0 / 120.0, 43);
@@ -259,12 +264,14 @@ fn the_fixture_stays_inside_its_declared_envelope() {
     );
     for i in 0..4_i64 {
         let stamp = ts(i as f64 * 8.0);
-        tight.ingest(RigidBodySample {
-            body: ROVER,
-            stamp,
-            pose: traj.pose_at(stamp).unwrap(),
-            mean_marker_error: MEAN_MARKER_ERROR_M,
-        });
+        tight
+            .ingest(RigidBodySample {
+                body: ROVER,
+                stamp,
+                pose: traj.pose_at(stamp).unwrap(),
+                mean_marker_error: MEAN_MARKER_ERROR_M,
+            })
+            .expect("valid pose sample");
     }
     assert_eq!(
         refusal(&tight, ts(4.0)),
@@ -287,17 +294,19 @@ fn inherited_sigma_figures_re_measured() {
             #[allow(clippy::cast_precision_loss)]
             let secs = i as f64 * 0.020;
             let stamp = ts(i as f64 * 20.0);
-            poses.ingest(RigidBodySample {
-                body: ROVER,
-                stamp,
-                pose: Pose::<Body, World>::from_parts(
-                    ROVER,
-                    (),
-                    [0.0; 3],
-                    Rotation::from_axis_angle([0.0, 0.0, 1.0], yaw_rate_rad_s * secs).unwrap(),
-                ),
-                mean_marker_error: 0.0,
-            });
+            poses
+                .ingest(RigidBodySample {
+                    body: ROVER,
+                    stamp,
+                    pose: Pose::<Body, World>::from_parts(
+                        ROVER,
+                        (),
+                        [0.0; 3],
+                        Rotation::from_axis_angle([0.0, 0.0, 1.0], yaw_rate_rad_s * secs).unwrap(),
+                    ),
+                    mean_marker_error: 0.0,
+                })
+                .expect("valid pose sample");
         }
         let s = poses.at(ROVER, ts(10.0)).unwrap();
         (s.sigma_t.get(), s.sigma_r.get())
@@ -474,12 +483,14 @@ fn the_substep_bridge_covers_what_the_endpoints_miss() {
     for i in 0..170 {
         #[allow(clippy::cast_precision_loss)]
         let stamp = ts(-25.0 + (1000.0 / 120.0) * i as f64);
-        poses.ingest(RigidBodySample {
-            body: ROVER,
-            stamp,
-            pose: traj.pose_at(stamp).unwrap(),
-            mean_marker_error: 0.0,
-        });
+        poses
+            .ingest(RigidBodySample {
+                body: ROVER,
+                stamp,
+                pose: traj.pose_at(stamp).unwrap(),
+                mean_marker_error: 0.0,
+            })
+            .expect("valid pose sample");
     }
     let hull = truth_hull();
     let hulls = [Hull::new(
@@ -752,6 +763,28 @@ fn the_seam_window_runs_from_the_previous_instant() {
     assert_eq!(policy.last_evaluated(), Some(ts(100.0)));
 }
 
+#[test]
+fn an_out_of_order_call_does_not_move_the_evaluation_cursor_backwards() {
+    let (_traj, poses) = analytic_sweep();
+    let hulls = [rover_hull()];
+    let mut policy = MocapHull::new(
+        &hulls,
+        &poses,
+        params(
+            SWEEP_SUBSTEP_MS,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::SUPPRESS,
+        ),
+    );
+    policy.mask_detailed(&DynCtx::new(ts(0.0)));
+    policy.mask_detailed(&DynCtx::new(ts(100.0)));
+    assert_eq!(policy.last_evaluated(), Some(ts(100.0)));
+
+    // An older context must not replace the maximum instant already seen.
+    policy.mask_detailed(&DynCtx::new(ts(50.0)));
+    assert_eq!(policy.last_evaluated(), Some(ts(100.0)));
+}
+
 // Tracking gaps
 
 /// Buffer with a **tracking dropout**: two clusters 60 ms apart, which is
@@ -763,12 +796,14 @@ fn dropout_buffer() -> (CircleTrajectory, PoseBuffer) {
         0.0, 10.0, 20.0, 30.0, 40.0, 100.0, 110.0, 120.0, 130.0, 140.0,
     ] {
         let stamp = ts(ms);
-        poses.ingest(RigidBodySample {
-            body: ROVER,
-            stamp,
-            pose: traj.pose_at(stamp).unwrap(),
-            mean_marker_error: MEAN_MARKER_ERROR_M,
-        });
+        poses
+            .ingest(RigidBodySample {
+                body: ROVER,
+                stamp,
+                pose: traj.pose_at(stamp).unwrap(),
+                mean_marker_error: MEAN_MARKER_ERROR_M,
+            })
+            .expect("valid pose sample");
     }
     (traj, poses)
 }
@@ -782,12 +817,19 @@ fn falsified_envelope_buffer() -> PoseBuffer {
     for (i, x) in [0.0_f64, 0.01, 1.01, 1.02].into_iter().enumerate() {
         #[allow(clippy::cast_precision_loss)]
         let stamp = ts(i as f64 * 10.0);
-        poses.ingest(RigidBodySample {
-            body: ROVER,
-            stamp,
-            pose: Pose::<Body, World>::from_parts(ROVER, (), [x, 0.0, 0.30], Rotation::identity()),
-            mean_marker_error: MEAN_MARKER_ERROR_M,
-        });
+        poses
+            .ingest(RigidBodySample {
+                body: ROVER,
+                stamp,
+                pose: Pose::<Body, World>::from_parts(
+                    ROVER,
+                    (),
+                    [x, 0.0, 0.30],
+                    Rotation::identity(),
+                ),
+                mean_marker_error: MEAN_MARKER_ERROR_M,
+            })
+            .expect("valid pose sample");
     }
     poses
 }
@@ -1187,12 +1229,14 @@ const EXCURSION_M: f64 = 5.0;
 
 /// One sample of a body sitting at `[x, 0, 0.30]` with identity rotation.
 fn ingest_at(poses: &mut PoseBuffer, ms: f64, x: f64) {
-    poses.ingest(RigidBodySample {
-        body: ROVER,
-        stamp: ts(ms),
-        pose: Pose::<Body, World>::from_parts(ROVER, (), [x, 0.0, 0.30], Rotation::identity()),
-        mean_marker_error: MEAN_MARKER_ERROR_M,
-    });
+    poses
+        .ingest(RigidBodySample {
+            body: ROVER,
+            stamp: ts(ms),
+            pose: Pose::<Body, World>::from_parts(ROVER, (), [x, 0.0, 0.30], Rotation::identity()),
+            mean_marker_error: MEAN_MARKER_ERROR_M,
+        })
+        .expect("valid pose sample");
 }
 
 /// A buffer over `[0, 20] ms` with a sample at 0 ms, at 20 ms and at every

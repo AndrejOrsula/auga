@@ -255,6 +255,15 @@ fn unobserved_elevation_is_nan_under_a_mandatory_state_layer() {
     )
     .expect("encodes");
 
+    assert_eq!(
+        grid.outer_start_index, 0,
+        "grid map has no outer buffer wrap"
+    );
+    assert_eq!(
+        grid.inner_start_index, 0,
+        "grid map has no inner buffer wrap"
+    );
+
     assert_eq!(grid.layers, LAYERS.map(String::from).to_vec());
     assert_eq!(grid.data.len(), LAYERS.len());
     assert_eq!(
@@ -344,22 +353,27 @@ fn an_unobserved_cell_contributes_no_point_to_the_cloud() {
         .expect("valid")
         .expect("non-empty patch");
     let c = census(&window, patch.cells());
-    assert!(c.measured() > 0, "the fixture must measure something");
+    let measured = c.measured().expect("fixture census total fits");
+    assert!(measured > 0, "the fixture must measure something");
     assert!(c.unobserved > 0, "and must leave something unmeasured");
 
-    let cloud = point_cloud2(
-        &window,
-        patch.cells(),
-        header(Timestamp::from_nanos(NEW_NS), "map").expect("valid header"),
-    )
-    .expect("encodes");
+    let supplied_header = header(Timestamp::from_nanos(NEW_NS), "map").expect("valid header");
+    let cloud = point_cloud2(&window, patch.cells(), supplied_header.clone()).expect("encodes");
 
     assert_eq!(
-        cloud.width as usize,
-        c.measured(),
+        cloud.header, supplied_header,
+        "the supplied header is preserved"
+    );
+    assert_eq!(
+        cloud.width as usize, measured,
         "exactly the measured cells become points"
     );
     assert_eq!(cloud.height, 1);
+    assert!(!cloud.is_bigendian, "point bytes are little-endian");
+    assert!(
+        cloud.fields.iter().all(|field| field.count == 1),
+        "every point field contains one value"
+    );
     assert_eq!(
         cloud.data.len(),
         cloud.width as usize * cloud.point_step as usize
@@ -423,7 +437,7 @@ fn an_unobserved_cell_contributes_no_point_to_the_cloud() {
          {} unmeasured column centres checked, none carries a point; the same test does find \
          the point at measured column {:?}",
         cloud.width,
-        c.measured(),
+        c.measured().expect("fixture census total fits"),
         c.cells,
         c.unobserved,
         c.not_extracted,
@@ -529,7 +543,8 @@ fn the_published_messages_are_deterministic_and_pinned() {
         let h = || header(Timestamp::from_nanos(NEW_NS), "map").expect("valid header");
         let grid = grid_map(&window, patch.cells(), h()).expect("encodes");
         let cloud = point_cloud2(&window, patch.cells(), h()).expect("encodes");
-        let status = auga_io::ros::dem_status("auga: dem window", census(&window, patch.cells()));
+        let status = auga_io::ros::dem_status("auga: dem window", census(&window, patch.cells()))
+            .expect("fixture census total fits");
         let array = auga_io::ros::diagnostic_array(h(), vec![status]);
 
         let mut out: Vec<u8> = Vec::new();

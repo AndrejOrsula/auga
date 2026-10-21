@@ -40,8 +40,8 @@ pub trait Frame: sealed::Sealed + Copy + core::fmt::Debug + 'static {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct World;
 
-/// The map's voxel-lattice origin frame. Fixed w.r.t. [`World`] at session
-/// start.
+/// The map's voxel-lattice origin frame: identical to [`World`] by
+/// construction (same origin and orientation; no offset is configurable).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Map;
 

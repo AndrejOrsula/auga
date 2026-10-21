@@ -107,6 +107,25 @@ fn below_minimum_is_rejected() {
 }
 
 #[test]
+fn above_maximum_is_rejected_with_field_path() {
+    let mut config = DemoConfig::example();
+    config.map.truncation = 17; // max is 16
+    let err = config.validate().unwrap_err();
+    match &err {
+        ConfigError::OutOfRange {
+            path,
+            value,
+            constraint,
+        } => {
+            assert_eq!(path, "map.truncation");
+            assert_eq!(value, "17");
+            assert_eq!(constraint, "max 16");
+        }
+        other => panic!("expected OutOfRange, got {other:?}"),
+    }
+}
+
+#[test]
 fn nan_never_validates_against_a_bound() {
     let mut config = DemoConfig::example();
     config.map.voxel = f64::NAN;

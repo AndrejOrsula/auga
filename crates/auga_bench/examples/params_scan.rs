@@ -19,6 +19,8 @@
 //!   cargo run --release -p auga_bench --example params_scan -- <file.aucap>
 //!   cargo run --release -p auga_bench --example params_scan -- --self-test
 
+#![forbid(unsafe_code)]
+
 use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddrV4};
 use std::process::ExitCode;
@@ -239,8 +241,13 @@ fn report(label: &str, frames: &[Frame], version: Version, version_measured: boo
 
     let mut transitions = Vec::new();
     let mut recording_transitions = Vec::new();
+    let mut sequence_gaps = 0;
     for pair in frames.windows(2) {
         let (previous, current) = (&pair[0], &pair[1]);
+        if previous.number.checked_add(1) != Some(current.number) {
+            sequence_gaps += 1;
+            continue;
+        }
         if previous.params != current.params {
             transitions.push((current.number, previous.params, current.params));
             if (previous.params ^ current.params) & RECORDING_BIT != 0 {
@@ -254,10 +261,19 @@ fn report(label: &str, frames: &[Frame], version: Version, version_measured: boo
         frames[0].number,
         frames[frames.len() - 1].number
     ));
+    out.push_str(&format!(
+        "frame sequence discontinuities: {sequence_gaps}\n"
+    ));
     out.push_str(&format!("params transitions: {}\n", transitions.len()));
     for (number, from, to) in transitions.iter().take(64) {
         out.push_str(&format!(
             "  at frame {number}: 0x{from:04x} -> 0x{to:04x}\n"
+        ));
+    }
+    if transitions.len() > 64 {
+        out.push_str(&format!(
+            "  ... {} additional transitions omitted\n",
+            transitions.len() - 64
         ));
     }
     out.push_str(&format!(
@@ -267,15 +283,25 @@ fn report(label: &str, frames: &[Frame], version: Version, version_measured: boo
     for (number, now_set) in recording_transitions.iter().take(64) {
         out.push_str(&format!("  at frame {number}: recording -> {now_set}\n"));
     }
-    if recording_transitions.is_empty() {
-        out.push_str(
-            "VERDICT: bit 0 never changed in this capture. If a Take was running \
-             inside it, that is a finding about Motive and not about the parser.\n",
-        );
-    } else {
+    if recording_transitions.len() > 64 {
+        out.push_str(&format!(
+            "  ... {} additional recording transitions omitted\n",
+            recording_transitions.len() - 64
+        ));
+    }
+    if !recording_transitions.is_empty() {
         out.push_str(
             "VERDICT: bit 0 changed. The documented meaning is exercised and the \
              doc comment is verified against a known-true case.\n",
+        );
+    } else if sequence_gaps > 0 {
+        out.push_str(
+            "VERDICT: indeterminate; frame sequence discontinuities could hide bit-0 transitions.\n",
+        );
+    } else {
+        out.push_str(
+            "VERDICT: bit 0 never changed in this capture. If a Take was running \
+             inside it, that is a finding about Motive and not about the parser.\n",
         );
     }
     out
@@ -302,7 +328,7 @@ fn synthetic_capture(params_by_frame: &[u16]) -> Result<Vec<u8>, String> {
             })
         })
         .collect::<Result<Vec<_>, String>>()?;
-    Ok(encode_container(&records))
+    encode_container(&records).map_err(|error| error.to_string())
 }
 
 /// The instrument's own ablation.
@@ -349,6 +375,57 @@ fn self_test() -> Result<(), String> {
     }
     if !clean_report.contains("VERDICT: bit 0 never changed") {
         return Err(format!("clean capture verdict wrong:\n{clean_report}"));
+    }
+
+    let many: Vec<Frame> = (0..140)
+        .map(|number| Frame {
+            number,
+            params: (number as u16) & RECORDING_BIT,
+            rigid_bodies: 0,
+            rigid_tracked: 0,
+            other_markers: 0,
+            labeled_markers: 0,
+            marker_sets: 0,
+        })
+        .collect();
+    let many_report = report("<many-transitions>", &many, FALLBACK_VERSION, false);
+    if !many_report.contains("params transitions: 139")
+        || !many_report.contains("75 additional transitions omitted")
+        || !many_report.contains("bit-0 (recording) transitions: 139")
+        || !many_report.contains("75 additional recording transitions omitted")
+    {
+        return Err(format!(
+            "large transition report hides the omitted count:\n{many_report}"
+        ));
+    }
+
+    // A missing frame can hide both edges of a recording interval. Frames 10
+    // and 12 look unchanged, but frame 11 may have had bit 0 set.
+    let gapped = [
+        Frame {
+            number: 10,
+            params: 0,
+            rigid_bodies: 0,
+            rigid_tracked: 0,
+            other_markers: 0,
+            labeled_markers: 0,
+            marker_sets: 0,
+        },
+        Frame {
+            number: 12,
+            params: 0,
+            rigid_bodies: 0,
+            rigid_tracked: 0,
+            other_markers: 0,
+            labeled_markers: 0,
+            marker_sets: 0,
+        },
+    ];
+    let gapped_report = report("<gap>", &gapped, FALLBACK_VERSION, false);
+    if !gapped_report.contains("frame sequence discontinuities: 1")
+        || !gapped_report.contains("VERDICT: indeterminate; frame sequence discontinuities")
+    {
+        return Err(format!("gapped capture verdict wrong:\n{gapped_report}"));
     }
 
     println!(

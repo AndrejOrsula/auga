@@ -63,11 +63,12 @@ pub enum RosEncodeError {
         /// The offending session time, nanoseconds.
         nanos: i64,
     },
-    /// The window is larger than a `Float32MultiArray` layout can describe
-    /// (`u32` dimension sizes and strides).
-    #[error("DEM window too large for a Float32MultiArray layout: {cells} cells")]
+    /// The window or point cloud is too large to encode: a
+    /// `Float32MultiArray` or `PointCloud2` size or stride would not fit
+    /// `u32`, or a `GridMap` layer would exceed `MAX_GRID_MAP_DATA_BYTES`.
+    #[error("too large for ROS message layout: {cells} grid cells or cloud points")]
     WindowTooLarge {
-        /// Number of cells requested.
+        /// Grid cells or cloud points requested.
         cells: usize,
     },
     /// A **measured** cell carried a non-finite height or variance. This
@@ -125,4 +126,21 @@ pub fn header(stamp: Timestamp, frame_id: &str) -> Result<msg::Header, RosEncode
         stamp: msg::Time { sec, nanosec },
         frame_id: frame_id.to_owned(),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn header_refuses_seconds_outside_i32_instead_of_truncating() {
+        for seconds in [i64::from(i32::MAX) + 1, i64::from(i32::MIN) - 1] {
+            let nanos = seconds * 1_000_000_000;
+            assert_eq!(
+                header(Timestamp::from_nanos(nanos), "map"),
+                Err(RosEncodeError::TimestampOutOfRange { nanos }),
+                "whole seconds {seconds} must not wrap when converted to i32"
+            );
+        }
+    }
 }

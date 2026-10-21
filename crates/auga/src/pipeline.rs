@@ -4,7 +4,7 @@
 //! `AUGASES` stream. It never reruns the live clock estimator and never trusts
 //! a derived result from the input bytes.
 
-use std::fmt;
+use std::{collections::BTreeMap, fmt};
 
 use auga_core::config::{ConfigHash, from_toml_str};
 use auga_core::hull::{BoxShape, GeometryProvenance, Hull, HullPart, InflationPolicy, Primitive};
@@ -505,36 +505,39 @@ impl<'a> FamilyCursor<'a> {
     }
 
     fn option_u64(&mut self) -> Result<(), ExportError> {
+        self.option_u64_value().map(|_| ())
+    }
+
+    fn option_u64_value(&mut self) -> Result<Option<u64>, ExportError> {
         match self.u8()? {
-            0 => Ok(()),
-            1 => {
-                self.u64()?;
-                Ok(())
-            }
+            0 => Ok(None),
+            1 => Ok(Some(self.u64()?)),
             found => Err(pipeline_error(format!("invalid optional u64 flag {found}"))),
         }
     }
 
     fn option_i64(&mut self) -> Result<(), ExportError> {
+        self.option_i64_value().map(|_| ())
+    }
+
+    fn option_i64_value(&mut self) -> Result<Option<i64>, ExportError> {
         match self.u8()? {
-            0 => Ok(()),
-            1 => {
-                self.i64()?;
-                Ok(())
-            }
+            0 => Ok(None),
+            1 => Ok(Some(self.i64()?)),
             found => Err(pipeline_error(format!("invalid optional i64 flag {found}"))),
         }
     }
 
-    fn marker_count(&mut self) -> Result<(), ExportError> {
+    fn marker_count(&mut self) -> Result<MarkerCountRecord, ExportError> {
         match self.u8()? {
-            0 => Ok(()),
-            1 => {
-                for _ in 0..5 {
-                    self.u64()?;
-                }
-                Ok(())
-            }
+            0 => Ok(MarkerCountRecord::NeverReported),
+            1 => Ok(MarkerCountRecord::Reported {
+                latest: self.u64()?,
+                min: self.u64()?,
+                max: self.u64()?,
+                frames: self.u64()?,
+                empty_frames: self.u64()?,
+            }),
             found => Err(pipeline_error(format!("invalid marker count flag {found}"))),
         }
     }
@@ -570,6 +573,89 @@ impl<'a> FamilyCursor<'a> {
             found => Err(pipeline_error(format!("invalid {field} flag {found}"))),
         }
     }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerCountRecord {
+    NeverReported,
+    Reported {
+        latest: u64,
+        min: u64,
+        max: u64,
+        frames: u64,
+        empty_frames: u64,
+    },
+}
+
+fn validate_marker_counts(
+    total: MarkerCountRecord,
+    labelled: MarkerCountRecord,
+    unlabelled: MarkerCountRecord,
+    distinct_labels_latest: Option<u64>,
+    latest_stamp: Option<i64>,
+) -> Result<(), ExportError> {
+    let records = [total, labelled, unlabelled];
+    if records
+        .iter()
+        .all(|record| *record == MarkerCountRecord::NeverReported)
+    {
+        if distinct_labels_latest.is_some() || latest_stamp.is_some() {
+            return Err(pipeline_error(
+                "unreported marker counts have marker metadata",
+            ));
+        }
+        return Ok(());
+    }
+    let parsed = records.map(|record| match record {
+        MarkerCountRecord::Reported {
+            latest,
+            min,
+            max,
+            frames,
+            empty_frames,
+        } => Some((latest, min, max, frames, empty_frames)),
+        MarkerCountRecord::NeverReported => None,
+    });
+    let [Some(total), Some(labelled), Some(unlabelled)] = parsed else {
+        return Err(pipeline_error(
+            "marker count categories were not reported together",
+        ));
+    };
+    for (latest, min, max, frames, empty_frames) in parsed.into_iter().flatten() {
+        if frames == 0
+            || min > latest
+            || latest > max
+            || empty_frames > frames
+            || (min == 0) != (empty_frames > 0)
+        {
+            return Err(pipeline_error(
+                "marker count statistics violate producer bounds",
+            ));
+        }
+        if frames != total.3 {
+            return Err(pipeline_error("marker count frame totals disagree"));
+        }
+    }
+    if labelled.0.checked_add(unlabelled.0) != Some(total.0)
+        || distinct_labels_latest.is_none_or(|count| count > labelled.0)
+        || latest_stamp.is_none()
+    {
+        return Err(pipeline_error("marker counts violate producer partition"));
+    }
+    Ok(())
+}
+
+/// The producer sets a body's validity stamp and `last_valid` together, so
+/// they agree. `first_valid` is not ordered against `last_valid`: the
+/// producer records both in sequence order, and a later sequence number may
+/// carry an earlier stamp.
+fn validate_body_stamps(validity_last_valid: i64, last_valid: i64) -> Result<(), ExportError> {
+    if validity_last_valid != last_valid {
+        return Err(pipeline_error(
+            "health body validity stamp differs from its last valid stamp",
+        ));
+    }
+    Ok(())
 }
 
 fn validate_health_family(
@@ -616,11 +702,18 @@ fn validate_health_family(
     cursor.option_u64()?;
     cursor.option_u64()?;
     cursor.option_i64()?;
-    cursor.marker_count()?;
-    cursor.marker_count()?;
-    cursor.marker_count()?;
-    cursor.option_u64()?;
-    cursor.option_i64()?;
+    let total_markers = cursor.marker_count()?;
+    let labelled_markers = cursor.marker_count()?;
+    let unlabelled_markers = cursor.marker_count()?;
+    let distinct_labels_latest = cursor.option_u64_value()?;
+    let latest_marker_stamp = cursor.option_i64_value()?;
+    validate_marker_counts(
+        total_markers,
+        labelled_markers,
+        unlabelled_markers,
+        distinct_labels_latest,
+        latest_marker_stamp,
+    )?;
     let body_count = cursor.u64()?;
     let max_body_count = u64::try_from(cursor.remaining() / MIN_HEALTH_BODY_LEN)
         .map_err(|_| pipeline_error("health body count bound overflow"))?;
@@ -640,16 +733,16 @@ fn validate_health_family(
         }
         previous_body = Some(body);
         selected_body_seen |= body == expected_body;
-        let current_gap_frames = match cursor.u8()? {
+        let (current_gap_frames, validity_last_valid) = match cursor.u8()? {
             1 => {
-                cursor.i64()?;
+                let stamp = cursor.i64()?;
                 cursor.u64()?;
-                0
+                (0, stamp)
             }
             2 => {
                 let frames = cursor.u64()?;
-                cursor.i64()?;
-                frames
+                let last_valid = cursor.i64()?;
+                (frames, last_valid)
             }
             found => {
                 return Err(pipeline_error(format!(
@@ -676,7 +769,8 @@ fn validate_health_family(
         cursor.residual("health residual")?;
         cursor.residual("health maximum residual")?;
         cursor.i64()?;
-        cursor.i64()?;
+        let last_valid = cursor.i64()?;
+        validate_body_stamps(validity_last_valid, last_valid)?;
     }
     if !selected_body_seen {
         return Err(pipeline_error(
@@ -853,13 +947,18 @@ impl<'a> CdrCursor<'a> {
     }
 }
 
-fn validate_cdr_header(cursor: &mut CdrCursor<'_>) -> Result<(), ExportError> {
+fn validate_cdr_header(
+    cursor: &mut CdrCursor<'_>,
+    expected_frame_id: &str,
+) -> Result<(), ExportError> {
     cursor.i32()?;
     let nanosecond = cursor.u32()?;
     if nanosecond >= 1_000_000_000 {
         return Err(pipeline_error("CDR header nanosecond is out of range"));
     }
-    cursor.string("header.frame_id")?;
+    if cursor.string("header.frame_id")? != expected_frame_id.as_bytes() {
+        return Err(pipeline_error("ROS header frame id differs from config"));
+    }
     Ok(())
 }
 
@@ -875,9 +974,9 @@ fn validate_cdr_unit_quaternion(values: [f64; 4], field: &str) -> Result<(), Exp
     Ok(())
 }
 
-fn validate_cdr_grid_map(payload: &[u8]) -> Result<(), ExportError> {
+fn validate_cdr_grid_map(payload: &[u8], expected_frame_id: &str) -> Result<(), ExportError> {
     let mut cursor = CdrCursor::new(payload)?;
-    validate_cdr_header(&mut cursor)?;
+    validate_cdr_header(&mut cursor, expected_frame_id)?;
     let resolution = cursor.f64()?;
     let length_x = cursor.f64()?;
     let length_y = cursor.f64()?;
@@ -1034,13 +1133,18 @@ fn validate_cdr_grid_map(payload: &[u8]) -> Result<(), ExportError> {
     cursor.finish()
 }
 
-fn validate_cdr_point_cloud(payload: &[u8]) -> Result<(), ExportError> {
+fn validate_cdr_point_cloud(payload: &[u8], expected_frame_id: &str) -> Result<(), ExportError> {
     let mut cursor = CdrCursor::new(payload)?;
-    validate_cdr_header(&mut cursor)?;
+    validate_cdr_header(&mut cursor, expected_frame_id)?;
     let height = cursor.u32()?;
     let width = cursor.u32()?;
     if height != 1 {
         return Err(pipeline_error("PointCloud2 height is not canonical"));
+    }
+    if width != 0 {
+        return Err(pipeline_error(
+            "mocap replay export cannot contain measured terrain points",
+        ));
     }
     let fields = cursor.sequence_len("PointCloud2 fields")?;
     let expected_fields = [
@@ -1115,9 +1219,9 @@ fn validate_cdr_point_cloud(payload: &[u8]) -> Result<(), ExportError> {
     cursor.finish()
 }
 
-fn validate_cdr_diagnostics(payload: &[u8]) -> Result<(), ExportError> {
+fn validate_cdr_diagnostics(payload: &[u8], expected_frame_id: &str) -> Result<(), ExportError> {
     let mut cursor = CdrCursor::new(payload)?;
-    validate_cdr_header(&mut cursor)?;
+    validate_cdr_header(&mut cursor, expected_frame_id)?;
     if cursor.sequence_len("DiagnosticArray status")? != 2 {
         return Err(pipeline_error(
             "DiagnosticArray does not contain two statuses",
@@ -1146,7 +1250,7 @@ fn validate_cdr_diagnostics(payload: &[u8]) -> Result<(), ExportError> {
     cursor.finish()
 }
 
-fn validate_ros_family(family: &ProductFamily) -> Result<(), ExportError> {
+fn validate_ros_family(family: &ProductFamily, expected_frame_id: &str) -> Result<(), ExportError> {
     if family.records.is_empty() || family.count != ROS_FAMILY_TYPES.len() as u64 {
         return Err(pipeline_error(
             "ROS family must contain three framed CDR envelopes",
@@ -1169,9 +1273,9 @@ fn validate_ros_family(family: &ProductFamily) -> Result<(), ExportError> {
             .map_err(|_| pipeline_error("ROS payload length overflow"))?;
         let payload = cursor.take(payload_len)?;
         match index {
-            0 => validate_cdr_grid_map(payload)?,
-            1 => validate_cdr_point_cloud(payload)?,
-            2 => validate_cdr_diagnostics(payload)?,
+            0 => validate_cdr_grid_map(payload, expected_frame_id)?,
+            1 => validate_cdr_point_cloud(payload, expected_frame_id)?,
+            2 => validate_cdr_diagnostics(payload, expected_frame_id)?,
             _ => unreachable!("ROS family type list is fixed at three entries"),
         }
     }
@@ -1204,7 +1308,7 @@ fn validate_product_family(
             &config.clock.observed_basis,
             config.clock.observed_sigma_secs,
         ),
-        4 => validate_ros_family(family),
+        4 => validate_ros_family(family, &config.ros.frame_id),
         _ => Err(pipeline_error("unknown export family tag")),
     }
 }
@@ -1510,11 +1614,17 @@ pub(crate) fn replay_health_monitor(
             config.calibration.reference.clone(),
         )),
     };
+    let down_after_ms = i64::try_from(config.health.down_after_ms)
+        .map_err(|_| pipeline_error("health.down_after_ms exceeds signed millisecond range"))?;
+    let max_frame_interval_ms =
+        i64::try_from(config.health.max_frame_interval_ms).map_err(|_| {
+            pipeline_error("health.max_frame_interval_ms exceeds signed millisecond range")
+        })?;
     let policy = auga_io::HealthPolicy::new(
         config.health.residual_spike_m,
         config.health.degraded_gap_frames,
-        Duration::from_millis(config.health.down_after_ms as i64),
-        Duration::from_millis(config.health.max_frame_interval_ms as i64),
+        Duration::from_millis(down_after_ms),
+        Duration::from_millis(max_frame_interval_ms),
     )
     .map_err(|e| ExportError::Pipeline(e.to_string()))?;
     MocapHealthMonitor::new(&descriptor, policy).map_err(|e| ExportError::Pipeline(e.to_string()))
@@ -1785,6 +1895,7 @@ fn replay_fold(
     let mut first_clock_model: Option<auga_core::ClockModel> = None;
     let mut selected_valid = 0_usize;
     let mut pose_observations = 0_usize;
+    let mut pose_record_indices = BTreeMap::new();
     #[cfg(feature = "ros")]
     let mut group_stamp: Option<Timestamp> = None;
     for event in replayer.events() {
@@ -1857,14 +1968,28 @@ fn replay_fold(
                             ));
                         }
                         if sample.body == body {
-                            poses.ingest(*sample);
+                            poses
+                                .ingest(*sample)
+                                .map_err(|error| ExportError::Pipeline(error.to_string()))?;
                             selected_valid = selected_valid.saturating_add(1);
-                            pose_values.push((
+                            let value = (
                                 sample.body,
                                 sample.stamp,
                                 sample.pose,
                                 sample.mean_marker_error,
-                            ));
+                            );
+                            // One record per body and stamp, the last one
+                            // ingested: the pose buffer above stores exactly
+                            // that (`PoseBuffer` replaces a sample at an
+                            // existing stamp), so the export holds the poses
+                            // replay used, not superseded ones.
+                            let key = (sample.body.get(), sample.stamp.as_nanos());
+                            if let Some(index) = pose_record_indices.get(&key).copied() {
+                                pose_values[index] = value;
+                            } else {
+                                pose_record_indices.insert(key, pose_values.len());
+                                pose_values.push(value);
+                            }
                         }
                         if pose_values.len() > config.limits.max_events {
                             return Err(ExportError::Evidence(
@@ -1878,7 +2003,7 @@ fn replay_fold(
         }
     }
     #[cfg(feature = "ros")]
-    if let Some(builder) = timeline.as_deref_mut()
+    if let Some(builder) = timeline
         && let Some(stamp) = group_stamp
     {
         builder.finish_group(&config, stamp, &health_monitor.report(), true)?;
@@ -2022,7 +2147,13 @@ fn finish_replay(
     stamp: Timestamp,
     report: &SourceMocapHealth,
 ) -> Result<ReplayProducts, ExportError> {
-    let (ros_products, ros_records) = build_ros_products(config, stamp, report)?;
+    let ros_records_estimate = estimate_ros_records_size(config)?;
+    let (ros_products, ros_records) = build_after_export_size_preflight(
+        config,
+        [&input.poses, &input.exclusions, &input.health],
+        ros_records_estimate,
+        || build_ros_products(config, stamp, report),
+    )?;
     let ros = ProductFamily::new(
         4,
         b"AUGAEXP/1/ros-cdr",
@@ -2056,6 +2187,70 @@ fn finish_replay(
         export,
         ros_products,
     })
+}
+
+/// Upper-bound the three fixed ROS products before allocating their messages.
+/// `GridMap` contains exactly four float32 arrays, so its variable data is
+/// 16 bytes per cell. The frame string occurs in each of the three headers;
+/// the remaining 1600 bytes cover all fixed CDR fields, string metadata and
+/// terminators, alignment, diagnostic counters (up to `usize::MAX`), and the
+/// three record type/length prefixes. For every legal ROS window the measured
+/// slack is at most 256 bytes; keep that limit exercised by the size test.
+#[cfg(feature = "ros")]
+fn estimate_ros_records_size(config: &DeploymentConfig) -> Result<usize, ExportError> {
+    let cells = config
+        .ros
+        .size_x
+        .checked_mul(config.ros.size_y)
+        .ok_or_else(|| pipeline_error("ROS grid cell count overflow"))?;
+    let cell_bytes = cells
+        .checked_mul(4 * std::mem::size_of::<f32>())
+        .ok_or_else(|| pipeline_error("ROS export size estimate overflow"))?;
+    let frame_bytes = config
+        .ros
+        .frame_id
+        .len()
+        .checked_mul(3)
+        .ok_or_else(|| pipeline_error("ROS export size estimate overflow"))?;
+    1600_usize
+        .checked_add(cell_bytes)
+        .and_then(|size| size.checked_add(frame_bytes))
+        .ok_or_else(|| pipeline_error("ROS export size estimate overflow"))
+}
+
+#[cfg(feature = "ros")]
+fn build_after_export_size_preflight<T>(
+    config: &DeploymentConfig,
+    existing_families: [&ProductFamily; 3],
+    ros_records_estimate: usize,
+    build: impl FnOnce() -> Result<T, ExportError>,
+) -> Result<T, ExportError> {
+    let identity = ExportIdentity::from_config(config);
+    let mut estimate = 9_usize + 4 + 3 * 32 + 4 + 4 + 8;
+    for value in [
+        &identity.body_name,
+        &identity.protocol_version,
+        &identity.application_name,
+        &identity.server_version,
+        &identity.modeldef_digest,
+        &identity.server_endpoint,
+    ] {
+        checked_add_export_size(&mut estimate, 4)?;
+        checked_add_export_size(&mut estimate, value.len())?;
+    }
+    checked_add_export_size(&mut estimate, 4)?;
+    for family in existing_families {
+        checked_add_export_size(&mut estimate, 1 + 8 + 32 + 8)?;
+        checked_add_export_size(&mut estimate, family.records.len())?;
+    }
+    checked_add_export_size(&mut estimate, 1 + 8 + 32 + 8)?;
+    checked_add_export_size(&mut estimate, ros_records_estimate)?;
+    if estimate > config.limits.max_export_bytes {
+        return Err(ExportError::ExportLimit {
+            limit: config.limits.max_export_bytes,
+        });
+    }
+    build()
 }
 
 #[cfg(not(feature = "ros"))]
@@ -2373,7 +2568,12 @@ fn build_ros_products(
     };
     let diagnostics = diagnostics::diagnostic_array(
         ros_header,
-        vec![diagnostics::dem_status("DEM window", census), health_status],
+        vec![
+            diagnostics::dem_status("DEM window", census).ok_or_else(|| {
+                ExportError::Ros("DEM window diagnostic count overflow".to_owned())
+            })?,
+            health_status,
+        ],
     );
     let grid_message = RosMessage::GridMap(grid);
     let cloud_message = RosMessage::PointCloud2(cloud);
@@ -2470,6 +2670,170 @@ mod tests {
         config.clock.observed_sigma_secs = 0.005;
         config.clock.stamp_provenance = crate::config::CORRECTED_STAMP_PROVENANCE.to_owned();
         config
+    }
+
+    #[test]
+    fn marker_count_validation_enforces_producer_partitions() {
+        let count = |latest, min, max, frames, empty_frames| MarkerCountRecord::Reported {
+            latest,
+            min,
+            max,
+            frames,
+            empty_frames,
+        };
+        assert!(
+            validate_marker_counts(
+                count(3, 0, 3, 2, 1),
+                count(2, 0, 2, 2, 1),
+                count(1, 0, 1, 2, 1),
+                Some(2),
+                Some(12),
+            )
+            .is_ok()
+        );
+        assert!(
+            validate_marker_counts(
+                count(4, 0, 4, 2, 1),
+                count(2, 0, 2, 2, 1),
+                count(1, 0, 1, 2, 1),
+                Some(2),
+                Some(12),
+            )
+            .is_err()
+        );
+        assert!(
+            validate_marker_counts(
+                count(3, 1, 3, 2, 1),
+                count(2, 0, 2, 2, 1),
+                count(1, 0, 1, 2, 1),
+                Some(2),
+                Some(12),
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn valid_and_gap_stamps_must_match_last_valid() {
+        assert!(validate_body_stamps(10, 10).is_ok());
+        assert!(validate_body_stamps(9, 10).is_err());
+    }
+
+    #[test]
+    fn replay_health_monitor_rejects_millisecond_values_outside_signed_range() {
+        let mut config = fixture_config();
+        config.health.down_after_ms = i64::MAX as u64 + 1;
+        let error = replay_health_monitor(&config).expect_err("down_after_ms overflow");
+        assert!(
+            error.to_string().contains("health.down_after_ms"),
+            "{error}"
+        );
+
+        let mut config = fixture_config();
+        config.health.max_frame_interval_ms = i64::MAX as u64 + 1;
+        let error = replay_health_monitor(&config).expect_err("max_frame_interval_ms overflow");
+        assert!(
+            error.to_string().contains("health.max_frame_interval_ms"),
+            "{error}"
+        );
+    }
+
+    #[cfg(feature = "ros")]
+    fn ros_size_fixture_report(config: &DeploymentConfig) -> SourceMocapHealth {
+        SourceMocapHealth {
+            source: SourceId::new(config.source.source_id),
+            capabilities: CapabilitySet::from_slice(&[Capability::Pose]),
+            continuity: FrameContinuity::default(),
+            markers: MarkerHealth::NONE,
+            bodies: Vec::new(),
+            state: None,
+            reasons: HealthReasons::default(),
+        }
+    }
+
+    #[cfg(feature = "ros")]
+    #[test]
+    fn ros_record_size_estimate_tracks_encoded_records_with_bounded_slack() {
+        for (size_x, size_y) in [(1, 1), (7, 3), (1024, 1024)] {
+            let mut config = fixture_config();
+            config.ros.size_x = size_x;
+            config.ros.size_y = size_y;
+            let mut report = ros_size_fixture_report(&config);
+            // The widest tracking-frame counter the diagnostics can print.
+            report.continuity.frames = u64::MAX;
+            let (_, records) =
+                build_ros_products(&config, Timestamp::ORIGIN, &report).expect("ROS products");
+            let estimate = estimate_ros_records_size(&config).expect("size estimate");
+            assert!(
+                estimate >= records.len(),
+                "estimate {estimate} must cover encoded records {} for {size_x}x{size_y}",
+                records.len()
+            );
+            assert!(
+                estimate - records.len() <= 256,
+                "estimate {estimate} exceeds encoded records {} by more than 256 bytes for {size_x}x{size_y}",
+                records.len()
+            );
+        }
+    }
+
+    #[cfg(feature = "ros")]
+    #[test]
+    fn tight_ros_size_estimate_allows_limit_between_actual_and_old_bound() {
+        let config = fixture_config();
+        let report = ros_size_fixture_report(&config);
+        let (_, records) =
+            build_ros_products(&config, Timestamp::ORIGIN, &report).expect("ROS products");
+        let actual_export_bytes = records.len() + 1024;
+        let mut limited = config.clone();
+        limited.limits.max_export_bytes = actual_export_bytes;
+        let existing = ProductFamily::new(1, b"existing-1", vec![0], 1).expect("family");
+        let exclusions = ProductFamily::new(2, b"existing-2", vec![0], 1).expect("family");
+        let health = ProductFamily::new(3, b"existing-3", vec![0], 1).expect("family");
+        let mut built = false;
+        let result = build_after_export_size_preflight(
+            &limited,
+            [&existing, &exclusions, &health],
+            estimate_ros_records_size(&limited).expect("size estimate"),
+            || {
+                built = true;
+                Ok(())
+            },
+        );
+        assert!(
+            result.is_ok(),
+            "actual-size limit should pass preflight: {result:?}"
+        );
+        assert!(built, "preflight must reach ROS product construction");
+        assert!(
+            actual_export_bytes
+                < records.len() + 4096 + 64 * limited.ros.size_x * limited.ros.size_y,
+            "limit must remain below the former 64-byte-per-cell estimate"
+        );
+    }
+
+    #[cfg(feature = "ros")]
+    #[test]
+    fn oversized_export_is_rejected_before_ros_product_construction() {
+        let mut config = fixture_config();
+        config.limits.max_export_bytes = 0;
+        let poses =
+            ProductFamily::new(1, b"AUGAEXP/1/poses", Vec::new(), 0).expect("pose family fixture");
+        let exclusions = ProductFamily::new(2, b"AUGAEXP/1/exclusions", Vec::new(), 0)
+            .expect("exclusion family fixture");
+        let health = ProductFamily::new(3, b"AUGAEXP/1/health", Vec::new(), 0)
+            .expect("health family fixture");
+        let mut constructed = false;
+
+        let error =
+            build_after_export_size_preflight(&config, [&poses, &exclusions, &health], 1, || {
+                constructed = true;
+                Ok(())
+            })
+            .expect_err("oversized export must fail its preflight");
+
+        assert!(matches!(error, ExportError::ExportLimit { limit: 0 }));
+        assert!(!constructed, "ROS construction closure must not run");
     }
 
     #[cfg(feature = "ros")]
@@ -2603,6 +2967,52 @@ mod tests {
         recorder.finish().expect("session")
     }
 
+    /// Body-7 pose observations `(seq, stamp ns, x)` under the affine
+    /// sentinel's clock configuration with an identity clock model.
+    #[cfg(feature = "ros")]
+    fn pose_fixture(samples: &[(u64, i64, f64)]) -> Vec<u8> {
+        let mut config = fixture_config();
+        config.clock.observed_basis = "min_delay_envelope".to_owned();
+        config.clock.observed_sigma_secs = 0.005;
+        let canonical = config.canonical_toml().expect("fixture config");
+        let hash = ConfigHash::of(&config).expect("fixture hash");
+        let header = SessionHeader::new(hash, canonical).with_calibration(Vec::new());
+        let mut recorder = SessionRecorder::new(header).expect("recorder");
+        recorder
+            .record(&SessionEvent::Clock {
+                source: SourceId::new(1),
+                model: auga_core::ClockModel {
+                    offset: Duration::ZERO,
+                    drift_ppm: 0.0,
+                    confidence: Probability::new(0.5).expect("confidence"),
+                    updated: Timestamp::ORIGIN,
+                },
+            })
+            .expect("clock");
+        for &(seq, nanos, x) in samples {
+            let stamp = Timestamp::from_nanos(nanos);
+            recorder
+                .record(&SessionEvent::Observation(Observation {
+                    source: SourceId::new(1),
+                    seq,
+                    stamp,
+                    payload: Payload::Poses(vec![auga_core::RigidBodySample {
+                        body: BodyId::new(7),
+                        stamp,
+                        pose: Pose::<Body, World>::from_parts(
+                            BodyId::new(7),
+                            (),
+                            [x, 0.0, 0.0],
+                            Rotation::identity(),
+                        ),
+                        mean_marker_error: 0.001,
+                    }]),
+                }))
+                .expect("pose observation");
+        }
+        recorder.finish().expect("session")
+    }
+
     #[cfg(feature = "ros")]
     fn fixture_with_duplicate_residuals() -> Vec<u8> {
         let config = fixture_config();
@@ -2630,17 +3040,20 @@ mod tests {
         {
             let samples = residuals
                 .into_iter()
-                .map(|mean_marker_error| auga_core::RigidBodySample {
-                    body: BodyId::new(7),
-                    stamp: Timestamp::from_nanos(nanos),
-                    pose: Pose::<Body, World>::from_parts(
-                        BodyId::new(7),
-                        (),
-                        [seq as f64 * 0.01, 0.0, 0.0],
-                        Rotation::identity(),
-                    ),
-                    mean_marker_error,
-                })
+                .enumerate()
+                .map(
+                    |(sample_index, mean_marker_error)| auga_core::RigidBodySample {
+                        body: BodyId::new(7),
+                        stamp: Timestamp::from_nanos(nanos),
+                        pose: Pose::<Body, World>::from_parts(
+                            BodyId::new(7),
+                            (),
+                            [seq as f64 * 0.01 + sample_index as f64, 0.0, 0.0],
+                            Rotation::identity(),
+                        ),
+                        mean_marker_error,
+                    },
+                )
                 .collect();
             recorder
                 .record(&SessionEvent::Observation(Observation {
@@ -2679,8 +3092,13 @@ mod tests {
         let policy = auga_io::HealthPolicy::new(
             config.health.residual_spike_m,
             config.health.degraded_gap_frames,
-            Duration::from_millis(config.health.down_after_ms as i64),
-            Duration::from_millis(config.health.max_frame_interval_ms as i64),
+            Duration::from_millis(
+                i64::try_from(config.health.down_after_ms).expect("down_after_ms range"),
+            ),
+            Duration::from_millis(
+                i64::try_from(config.health.max_frame_interval_ms)
+                    .expect("max_frame_interval_ms range"),
+            ),
         )
         .expect("health policy");
         MocapHealthMonitor::new(&descriptor, policy).expect("monitor")
@@ -2856,7 +3274,7 @@ mod tests {
     #[cfg(feature = "ros")]
     fn grid_layer_cell_offset(payload: &[u8], wanted_layer: usize, cell: usize) -> usize {
         let mut cursor = CdrCursor::new(payload).expect("CDR");
-        validate_cdr_header(&mut cursor).expect("header");
+        validate_cdr_header(&mut cursor, "map").expect("header");
         for _ in 0..3 {
             cursor.f64().expect("GridMap dimensions");
         }
@@ -2900,7 +3318,7 @@ mod tests {
     #[cfg(feature = "ros")]
     fn point_cloud_data_offset(payload: &[u8]) -> usize {
         let mut cursor = CdrCursor::new(payload).expect("CDR");
-        validate_cdr_header(&mut cursor).expect("header");
+        validate_cdr_header(&mut cursor, "map").expect("header");
         cursor.u32().expect("height");
         cursor.u32().expect("width");
         let fields = cursor.sequence_len("fields").expect("fields");
@@ -2934,6 +3352,28 @@ mod tests {
             rebuilt_fixture_export(&products, families).is_err(),
             "interior NUL must be refused"
         );
+    }
+
+    #[test]
+    #[cfg(feature = "ros")]
+    fn every_ros_product_header_must_match_configured_frame_id() {
+        let products = replay_session(&fixture(true)).expect("fixture");
+        for product_index in 0..3 {
+            let mut families = products.export.families.clone();
+            corrupt_ros_payload(&mut families[3].records, product_index, |payload| {
+                let mut cursor = 0_usize;
+                cdr_i32(payload, &mut cursor);
+                cdr_u32(payload, &mut cursor);
+                let span = cdr_string_span(payload, &mut cursor);
+                assert_eq!(&payload[span.clone()], b"map");
+                payload[span].copy_from_slice(b"bad");
+            });
+            families[3].hash = family_hash(4, &families[3].records);
+            assert!(
+                rebuilt_fixture_export(&products, families).is_err(),
+                "ROS product {product_index} must match config frame_id"
+            );
+        }
     }
 
     #[test]
@@ -3035,7 +3475,7 @@ mod tests {
 
     #[test]
     #[cfg(feature = "ros")]
-    fn accepts_signed_zero_from_ros_point_cloud_producer() {
+    fn public_constructor_rejects_measured_point_cloud_even_with_signed_zero() {
         let products = replay_session(&fixture(true)).expect("fixture");
         let mut families = products.export.families.clone();
         assert!(rebuilt_fixture_export(&products, families.clone()).is_ok());
@@ -3046,14 +3486,17 @@ mod tests {
         );
         families[3].hash = family_hash(4, &families[3].records);
         assert!(
-            rebuilt_fixture_export(&products, families).is_ok(),
-            "finite signed zero emitted by the ROS producer is valid"
+            rebuilt_fixture_export(&products, families)
+                .expect_err("mocap replay export must reject measured terrain points")
+                .to_string()
+                .contains("cannot contain measured terrain points"),
+            "finite signed zero does not establish terrain provenance"
         );
     }
 
     #[test]
     #[cfg(feature = "ros")]
-    fn rejects_negative_point_cloud_variance_from_public_constructor() {
+    fn public_constructor_rejects_measured_point_cloud_from_any_source() {
         let products = replay_session(&fixture(true)).expect("fixture");
         let mut positive = products.export.families.clone();
         let positive_payload = producer_cloud_payload(0.25, 0.1);
@@ -3067,8 +3510,8 @@ mod tests {
         assert_eq!(positive_variance.to_bits(), (0.1_f32 * 0.1).to_bits());
         positive[3].hash = family_hash(4, &positive[3].records);
         assert!(
-            rebuilt_fixture_export(&products, positive.clone()).is_ok(),
-            "positive producer variance must remain accepted"
+            rebuilt_fixture_export(&products, positive.clone()).is_err(),
+            "positive-looking measured points lack replay provenance"
         );
 
         let mut underflow = positive.clone();
@@ -3089,8 +3532,8 @@ mod tests {
         assert_eq!(underflow_bits, Some(0.0_f32.to_bits()));
         underflow[3].hash = family_hash(4, &underflow[3].records);
         assert!(
-            rebuilt_fixture_export(&products, underflow).is_ok(),
-            "positive f32 sigma whose square underflows to zero must remain accepted"
+            rebuilt_fixture_export(&products, underflow).is_err(),
+            "variance encoding cannot establish replay provenance"
         );
 
         let mut negative = positive;
@@ -3217,6 +3660,16 @@ mod tests {
     fn duplicate_monitor_readings_survive_health_encoder_and_public_constructor() {
         let bytes = fixture_with_duplicate_residuals();
         let products = replay_session(&bytes).expect("duplicate-residual fixture");
+        assert_eq!(products.poses.count, 2, "one record per body and frame");
+        assert_eq!(
+            f64::from_bits(u64::from_le_bytes(
+                products.poses.records[12..20]
+                    .try_into()
+                    .expect("first pose x framing")
+            )),
+            2.0,
+            "last duplicate sample in the frame wins"
+        );
         let config = fixture_config();
         let report = monitored_fixture_report(&bytes, &config);
         let body = report.body(BodyId::new(config.body.id)).expect("body row");
@@ -3999,6 +4452,33 @@ mod tests {
         );
         assert_eq!(first_stamp, 1_021_000_000);
         assert_eq!(products.poses.count, 2);
+    }
+
+    #[cfg(feature = "ros")]
+    #[test]
+    fn exported_poses_keep_the_last_sample_at_a_repeated_stamp() {
+        // Two observations carry body 7 at the same stamp with different
+        // poses; replay's pose buffer keeps the later one, and so must the
+        // export.
+        let products = replay_session(&pose_fixture(&[
+            (0, 1_000_000_000, 0.25),
+            (1, 1_000_000_000, 0.5),
+            (2, 1_010_000_000, 0.75),
+        ]))
+        .expect("pose fixture");
+        assert_eq!(products.poses.count, 2);
+        let records: Vec<(i64, f64)> = products
+            .poses
+            .records
+            .chunks_exact(POSE_RECORD_LEN)
+            .map(|record| {
+                (
+                    i64::from_le_bytes(record[4..12].try_into().expect("stamp framing")),
+                    f64::from_le_bytes(record[12..20].try_into().expect("x framing")),
+                )
+            })
+            .collect();
+        assert_eq!(records, [(1_000_000_000, 0.5), (1_010_000_000, 0.75)]);
     }
 
     #[cfg(not(feature = "ros"))]

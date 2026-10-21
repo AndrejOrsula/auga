@@ -80,6 +80,29 @@ mod tests {
         assert_eq!(h.finish(), 0xaf63_dc4c_8601_ec8c);
     }
 
+    /// These vectors were computed independently by feeding the explicitly
+    /// listed little-endian bytes through FNV-1a's XOR then wrapping-multiply
+    /// recurrence (offset `0xcbf29ce484222325`, prime `0x100000001b3`).
+    /// Reversing either byte array (as a big-endian writer would) gives a
+    /// different digest.
+    #[test]
+    fn signed_and_unsigned_integers_use_little_endian_bytes() {
+        let mut short_unsigned = Fnv::new();
+        short_unsigned.write_u32(0x0102_0304);
+        // 04 03 02 01
+        assert_eq!(short_unsigned.finish(), 0xb345_225e_3644_edb5);
+
+        let mut unsigned = Fnv::new();
+        unsigned.write_u64(0x0102_0304_0506_0708);
+        // 08 07 06 05 04 03 02 01
+        assert_eq!(unsigned.finish(), 0x0c6d_4496_e178_59d5);
+
+        let mut signed = Fnv::new();
+        signed.write_i64(-0x0102_0304_0506_0708);
+        // f8 f8 f9 fa fb fc fd fe
+        assert_eq!(signed.finish(), 0xc919_3133_d252_d772);
+    }
+
     #[test]
     fn negative_zero_hashes_as_positive_zero() {
         let mut a = Fnv::new();

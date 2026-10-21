@@ -41,7 +41,9 @@ pub struct DemoMapConfig {
     )]
     pub truncation: u32,
 
-    /// Saturation weight: derived from the sustained observation rate, never guessed.
+    /// Demo saturation weight. Deployment configuration derives this from
+    /// the sustained observation rate; this fixture's `32.0`
+    /// default is illustrative, not deployment-derived.
     #[param(
         min = 1.0,
         max = 1024.0,

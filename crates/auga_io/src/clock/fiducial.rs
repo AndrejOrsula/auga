@@ -13,8 +13,10 @@
 //! χ², σ above [`DEFAULT_MAX_SIGMA_SECS`], or bracket-edge minima (true minimum
 //! may lie outside); reports no offset and inflated σ.
 
+use super::ClockError;
 use auga_core::{
-    Body, BodyId, Duration, Pose, PoseBuffer, PositiveFinite, Rotation, Timestamp, World,
+    Body, BodyId, Duration, FrameInstance, Pose, PoseBuffer, PositiveFinite, Rotation, Timestamp,
+    World,
 };
 
 /// Default half-width of the offset search bracket, seconds.
@@ -58,6 +60,11 @@ pub const DEFAULT_MAX_SIGMA_SECS: f64 = 5e-3;
 /// ±100 ms bracket produces a crisp minimum at 95.9 ms with a reduced χ² of
 /// 2.6·10⁶.)
 pub const DEFAULT_MAX_REDUCED_CHI_SQUARED: f64 = 1.0;
+
+/// Largest supported number of coarse-grid intervals. This bounds the
+/// per-observation grid scan while allowing substantially finer searches
+/// than the default.
+pub const MAX_COARSE_STEPS: usize = 1_000_000;
 
 /// One pose observation from the source being timed.
 #[derive(Debug, Clone, Copy)]
@@ -112,6 +119,14 @@ pub enum AlignmentFailure {
         /// Observations required.
         need: usize,
     },
+    /// An observation belongs to a different tracked body than the one the
+    /// caller asked to align.
+    BodyMismatch {
+        /// Body requested by the caller.
+        expected: BodyId,
+        /// Runtime identity on the observation's pose.
+        found: FrameInstance,
+    },
     /// Too few observations are answerable by the reference buffer at *every*
     /// candidate offset. χ² values computed over different subsets are not
     /// comparable, so the support set is fixed up front — and if it is too
@@ -126,6 +141,10 @@ pub enum AlignmentFailure {
     /// optimum may lie outside it. Widening the bracket is the caller's
     /// decision, not this estimator's guess.
     MinimumAtBracketEdge,
+    /// The support set could not reserve bounded storage.
+    AllocationFailed,
+    /// An externally supplied estimate had an invalid offset or uncertainty.
+    InvalidEstimate,
     /// χ² has no positive curvature at the minimum — the classic case being a
     /// body that was not moving, where every offset explains the data equally
     /// well.
@@ -177,6 +196,14 @@ impl Default for FiducialAligner {
     }
 }
 
+fn reserve_support(count: usize) -> Result<Vec<usize>, AlignmentFailure> {
+    let mut support = Vec::new();
+    support
+        .try_reserve_exact(count)
+        .map_err(|_| AlignmentFailure::AllocationFailed)?;
+    Ok(support)
+}
+
 impl FiducialAligner {
     /// An aligner with the documented defaults.
     #[must_use]
@@ -192,15 +219,49 @@ impl FiducialAligner {
     }
 
     /// The same aligner searching `±bound_secs` on a grid of `steps`
-    /// intervals. Non-finite, non-positive or degenerate inputs are ignored,
-    /// leaving the current values.
-    #[must_use]
-    pub const fn with_bracket(mut self, bound_secs: f64, steps: usize) -> Self {
+    /// intervals. Non-finite or non-positive bounds, and fewer than two
+    /// steps, are ignored, leaving the current values. A bound that rounds to
+    /// zero nanoseconds, cannot be represented on the signed nanosecond
+    /// timeline, yields indistinguishable adjacent grid points, or makes the
+    /// curvature probe smaller than one nanosecond returns
+    /// [`ClockError::MappingOutOfRange`].
+    ///
+    /// # Errors
+    ///
+    /// [`ClockError::MappingOutOfRange`] if the bracket or one of its grid
+    /// points cannot be represented distinctly on the nanosecond timeline,
+    /// or if its curvature probe is below that timeline's resolution.
+    /// [`ClockError::SearchStepsOutOfRange`] if `steps` exceeds
+    /// [`MAX_COARSE_STEPS`].
+    pub fn with_bracket(mut self, bound_secs: f64, steps: usize) -> Result<Self, ClockError> {
         if bound_secs.is_finite() && bound_secs > 0.0 && steps >= 2 {
+            if steps > MAX_COARSE_STEPS {
+                return Err(ClockError::SearchStepsOutOfRange {
+                    steps,
+                    max: MAX_COARSE_STEPS,
+                });
+            }
+            if seconds_to_nanos(bound_secs).is_none_or(|nanos| nanos == 0) {
+                return Err(ClockError::MappingOutOfRange("fiducial search bracket"));
+            }
+            let step = 2.0 * bound_secs / steps as f64;
+            if seconds_to_nanos(step / 8.0).is_none_or(|nanos| nanos == 0) {
+                return Err(ClockError::MappingOutOfRange("fiducial curvature probe"));
+            }
+            let mut previous = None;
+            for j in 0..=steps {
+                let tau = j as f64 * step - bound_secs;
+                let nanos = seconds_to_nanos(tau)
+                    .ok_or(ClockError::MappingOutOfRange("fiducial search grid"))?;
+                if previous.is_some_and(|previous| nanos <= previous) {
+                    return Err(ClockError::MappingOutOfRange("fiducial search grid"));
+                }
+                previous = Some(nanos);
+            }
             self.search_bound_secs = bound_secs;
             self.coarse_steps = steps;
         }
-        self
+        Ok(self)
     }
 
     /// The same aligner with a different convergence limit on σ, seconds.
@@ -274,6 +335,15 @@ impl FiducialAligner {
         reference: &PoseBuffer,
         body: BodyId,
     ) -> Result<FiducialEstimate, AlignmentFailure> {
+        for observation in observations {
+            let found = observation.pose.from_instance();
+            if found != FrameInstance::Body(body) {
+                return Err(AlignmentFailure::BodyMismatch {
+                    expected: body,
+                    found,
+                });
+            }
+        }
         if observations.len() < self.min_observations {
             return Err(AlignmentFailure::TooFewObservations {
                 have: observations.len(),
@@ -291,10 +361,11 @@ impl FiducialAligner {
         // *every* grid offset. χ² over a varying subset is not a function of
         // τ at all, and minimising one would be a bug the search could not
         // see.
-        let mut support: Vec<usize> = Vec::with_capacity(observations.len());
+        let mut support = reserve_support(observations.len())?;
         for (k, o) in observations.iter().enumerate() {
-            let answerable =
-                (0..=steps).all(|j| reference.at(body, shift(o.stamp, tau_at(j))).is_ok());
+            let answerable = (0..=steps).all(|j| {
+                shift(o.stamp, tau_at(j)).is_some_and(|stamp| reference.at(body, stamp).is_ok())
+            });
             if answerable {
                 support.push(k);
             }
@@ -416,7 +487,7 @@ fn chi_squared(
     let mut acc = 0.0_f64;
     for &k in support {
         let o = observations.get(k)?;
-        let answer = reference.at(body, shift(o.stamp, tau)).ok()?;
+        let answer = reference.at(body, shift(o.stamp, tau)?).ok()?;
         let dp = distance(o.pose.translation(), answer.pose.translation());
         let dr = geodesic_angle(&o.pose.rotation(), &answer.pose.rotation())?;
         // Quadrature sum of the reference's uncertainty at this instant and
@@ -486,15 +557,25 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     (dx * dx + dy * dy + dz * dz).sqrt()
 }
 
-/// `t − τ` on the nanosecond timeline, saturating rather than panicking.
-fn shift(t: Timestamp, tau_secs: f64) -> Timestamp {
-    if !tau_secs.is_finite() {
-        return t;
+/// Convert seconds to rounded nanoseconds when the signed timeline can hold it.
+fn seconds_to_nanos(seconds: f64) -> Option<i64> {
+    if !seconds.is_finite() {
+        return None;
     }
-    // Rust's float → int casts saturate.
+    let nanos = (seconds * 1e9).round();
+    // `i64::MAX as f64` rounds up to 2^63, so the upper bound is exclusive.
+    if !nanos.is_finite() || nanos < i64::MIN as f64 || nanos >= -(i64::MIN as f64) {
+        return None;
+    }
     #[allow(clippy::cast_possible_truncation)]
-    let ns = (tau_secs * 1e9).round() as i64;
-    t - Duration::from_nanos(ns)
+    Some(nanos as i64)
+}
+
+/// `t − τ` on the nanosecond timeline, or `None` if the offset or result is
+/// unrepresentable.
+fn shift(t: Timestamp, tau_secs: f64) -> Option<Timestamp> {
+    let ns = seconds_to_nanos(tau_secs)?;
+    t.checked_sub(Duration::from_nanos(ns))
 }
 
 #[cfg(test)]
@@ -595,7 +676,8 @@ mod tests {
                 stamp: t,
                 pose: circle_pose(body, t),
                 mean_marker_error: 0.0,
-            });
+            })
+            .expect("valid pose sample");
         }
         (buf, body)
     }
@@ -653,6 +735,29 @@ mod tests {
     }
 
     #[test]
+    fn observations_from_a_different_body_are_rejected() {
+        let (buf, expected_body) = reference(360);
+        let observed_body = BodyId::new(9);
+        let observations: Vec<FiducialObservation> = (40..320)
+            .map(|i| {
+                let true_t = Timestamp::from_nanos((i as i64) * 8_333_333);
+                observation(
+                    true_t + Duration::from_millis(30),
+                    circle_pose(observed_body, true_t),
+                )
+            })
+            .collect();
+
+        assert!(matches!(
+            FiducialAligner::new().align(&observations, &buf, expected_body),
+            Err(AlignmentFailure::BodyMismatch {
+                expected,
+                found: auga_core::FrameInstance::Body(found),
+            }) if expected == expected_body && found == observed_body
+        ));
+    }
+
+    #[test]
     fn a_stationary_body_yields_no_offset() {
         let body = BodyId::new(4);
         let mut buf = PoseBuffer::new().with_motion_envelope(
@@ -668,7 +773,8 @@ mod tests {
                 stamp: Timestamp::from_nanos((i as i64) * 8_333_333),
                 pose: still,
                 mean_marker_error: 0.0,
-            });
+            })
+            .expect("valid pose sample");
         }
         let observations: Vec<FiducialObservation> = (40..320)
             .map(|i| {
@@ -702,6 +808,48 @@ mod tests {
         assert!(matches!(
             FiducialAligner::new().align(&one, &buf, body),
             Err(AlignmentFailure::TooFewObservations { have: 1, .. })
+        ));
+    }
+
+    #[test]
+    fn bracket_rejects_nanoseconds_outside_the_signed_timeline() {
+        let aligner = FiducialAligner::new();
+        assert!(matches!(
+            aligner.with_bracket(f64::MAX, 200),
+            Err(ClockError::MappingOutOfRange("fiducial search bracket"))
+        ));
+        assert_eq!(aligner.search_bound_secs(), DEFAULT_SEARCH_BOUND_SECS);
+        assert_eq!(seconds_to_nanos(i64::MIN as f64 / 1e9), Some(i64::MIN));
+        assert_eq!(seconds_to_nanos(-(i64::MIN as f64) / 1e9), None);
+        assert_eq!(shift(Timestamp::from_nanos(i64::MIN), 1e-9), None);
+    }
+
+    #[test]
+    fn bracket_rejects_zero_nanosecond_or_repeated_grid_steps() {
+        let aligner = FiducialAligner::new();
+        assert!(aligner.with_bracket(1e-12, 200).is_err());
+        assert!(aligner.with_bracket(0.4e-9, 200).is_err());
+        assert!(aligner.with_bracket(1e-6, 10_000).is_err());
+    }
+
+    #[test]
+    fn bracket_rejects_curvature_probes_below_nanosecond_resolution() {
+        // The two-nanosecond grid points are distinct, but the curvature
+        // probe is step / 8 = 0.25 ns and therefore collapses onto τ when
+        // shifted onto the timestamp timeline.
+        assert!(FiducialAligner::new().with_bracket(2e-9, 2).is_err());
+    }
+
+    #[test]
+    fn bracket_rejects_unreasonably_many_steps() {
+        assert!(FiducialAligner::new().with_bracket(1.0, 1_000_001).is_err());
+    }
+
+    #[test]
+    fn support_reservation_refuses_unallocatable_capacity() {
+        assert!(matches!(
+            reserve_support(usize::MAX),
+            Err(AlignmentFailure::AllocationFailed)
         ));
     }
 

@@ -1,5 +1,6 @@
-//! A **synthetic NatNet pose source**: closed-form `World`-frame
-//! trajectories → real NatNet 4.1 wire bytes → the strict negotiated decoder →
+//! A **synthetic NatNet pose source**: caller-supplied `World`-frame
+//! pose records → NatNet wire bytes at the requested protocol version → the
+//! strict negotiated decoder →
 //! [`RigidBodySample`](auga_core::RigidBodySample)s, for exercising the pose
 //! pipeline end to end with exact ground truth.
 //!
@@ -12,7 +13,8 @@
 //! NatNet source uses — no shortcut around the wire.
 //!
 //! Sans-io and deterministic: the source owns no socket and no clock; it
-//! turns a caller-supplied schedule into bytes and back.
+//! turns caller-supplied frames into bytes and back, using the protocol
+//! version and clock parameters supplied at construction.
 //!
 //! **No cached pose.** The source holds no "current pose"; it
 //! only converts and decodes. Poses live in a [`PoseBuffer`](auga_core::PoseBuffer),
@@ -69,13 +71,15 @@ pub fn motive_orientation_from_world(rotation: &Rotation) -> [f32; 4] {
 
 /// The [`BodyId`] → NatNet streaming-id mapping, the inverse of
 /// [`body_id_for`](crate::mocap::body_id_for) (the identity on the raw id).
-#[must_use]
-pub fn wire_id_for(body: BodyId) -> i32 {
-    // `body_id_for` maps a non-negative streaming id straight to `BodyId`;
-    // ids fit in `i32` for any realistic streaming id.
-    #[allow(clippy::cast_possible_wrap)]
-    let id = body.get() as i32;
-    id
+///
+/// NatNet streaming ids are signed `i32`; body ids above `i32::MAX` cannot be
+/// represented and return [`natnet::Error::LengthOverflow`].
+pub fn wire_id_for(body: BodyId) -> natnet::Result<i32> {
+    i32::try_from(body.get()).map_err(|_| natnet::Error::LengthOverflow {
+        field: "streaming id",
+        length: body.get() as usize,
+        max: i32::MAX as usize,
+    })
 }
 
 /// One body's planned state in a synthetic frame, **with** the residual the
@@ -146,6 +150,8 @@ pub struct SyntheticNatNetSource {
 }
 
 impl SyntheticNatNetSource {
+    const MAX_DATAGRAM_PAYLOAD: usize = 65_535;
+
     /// A source emitting `version` bytes with a `high_res_clock_frequency`
     /// camera clock and an injected software-clock `offset_secs`.
     #[must_use]
@@ -180,17 +186,21 @@ impl SyntheticNatNetSource {
         true_time_secs: f64,
         bodies: &[(BodyId, Option<Pose<Body, World>>)],
     ) -> natnet::Result<Vec<u8>> {
+        Self::preflight_payload_size(self.server.version, bodies.len(), &[])?;
         let planned: Vec<PlannedBody> = bodies
             .iter()
-            .map(|(body, pose)| match pose {
-                Some(p) => PlannedBody::tracked(
-                    wire_id_for(*body),
-                    motive_point_from_world(p.translation()),
-                    motive_orientation_from_world(&p.rotation()),
-                ),
-                None => PlannedBody::dropout(wire_id_for(*body)),
+            .map(|(body, pose)| {
+                let wire_id = wire_id_for(*body)?;
+                Ok(match pose {
+                    Some(p) => PlannedBody::tracked(
+                        wire_id,
+                        motive_point_from_world(p.translation()),
+                        motive_orientation_from_world(&p.rotation()),
+                    ),
+                    None => PlannedBody::dropout(wire_id),
+                })
             })
-            .collect();
+            .collect::<natnet::Result<_>>()?;
         self.server.datagram(frame_number, true_time_secs, &planned)
     }
 
@@ -209,24 +219,26 @@ impl SyntheticNatNetSource {
         bodies: &[PlannedTracking],
         marker_sets: &[PlannedMarkerSet<'_>],
     ) -> natnet::Result<Vec<u8>> {
+        Self::preflight_payload_size(self.server.version, bodies.len(), marker_sets)?;
         let planned: Vec<PlannedBody> = bodies
             .iter()
             .map(|b| {
+                let wire_id = wire_id_for(b.body)?;
                 let mut body = match &b.pose {
                     Some(p) => PlannedBody::tracked(
-                        wire_id_for(b.body),
+                        wire_id,
                         motive_point_from_world(p.translation()),
                         motive_orientation_from_world(&p.rotation()),
                     ),
-                    None => PlannedBody::dropout(wire_id_for(b.body)),
+                    None => PlannedBody::dropout(wire_id),
                 };
                 // `PlannedBody::tracked` hard-codes `mean_marker_error: 0.0`;
                 // the field is public, so the plan sets it directly and the
                 // published `natnet` API is unchanged.
                 body.mean_marker_error = b.mean_marker_error;
-                body
+                Ok(body)
             })
-            .collect();
+            .collect::<natnet::Result<_>>()?;
         let mut frame = self.server.frame(frame_number, true_time_secs, &planned);
         frame.marker_sets = marker_sets
             .iter()
@@ -241,6 +253,52 @@ impl SyntheticNatNetSource {
             })
             .collect();
         frame.to_datagram(self.server.version)
+    }
+
+    /// Rejects datagrams over NatNet's `u16` payload limit before materializing
+    /// caller-sized intermediate vectors or cloning marker-set names.
+    fn preflight_payload_size(
+        version: Version,
+        body_count: usize,
+        marker_sets: &[PlannedMarkerSet<'_>],
+    ) -> natnet::Result<()> {
+        version.validate()?;
+
+        let sized = version.major == 4 && version.minor == 1;
+        let section_count = if sized { 8 } else { 7 };
+        let mut length = 4_usize + section_count * if sized { 8 } else { 4 };
+        length += if sized { 54 } else { 46 };
+        length = length.saturating_add(body_count.saturating_mul(38));
+
+        for marker_set in marker_sets {
+            if let Some(offset) = marker_set
+                .name
+                .as_bytes()
+                .iter()
+                .position(|byte| *byte == 0)
+            {
+                return Err(natnet::Error::InteriorNul {
+                    field: "marker set name",
+                    offset,
+                });
+            }
+            let set_length = marker_set
+                .name
+                .len()
+                .saturating_add(1)
+                .saturating_add(4)
+                .saturating_add(marker_set.markers.len().saturating_mul(12));
+            length = length.saturating_add(set_length);
+        }
+
+        if length > Self::MAX_DATAGRAM_PAYLOAD {
+            return Err(natnet::Error::LengthOverflow {
+                field: "message payload size",
+                length,
+                max: Self::MAX_DATAGRAM_PAYLOAD,
+            });
+        }
+        Ok(())
     }
 
     /// Decodes an emitted datagram back into a tracking [`Observation`]
@@ -458,6 +516,114 @@ mod tests {
             src.planned_datagram(5, 0.5, &plan, &sets)
                 .expect("checked synthetic datagram")
         );
+    }
+
+    #[test]
+    fn oversized_planned_marker_payload_uses_the_encoder_error() {
+        let src = SyntheticNatNetSource::new(SourceId::new(1), Version::V4_1, 1_000_000, 0.0);
+        let name = "x".repeat(65_400);
+        let markers = [[0.0_f64; 3]];
+        let result = src.planned_datagram(
+            1,
+            0.0,
+            &[],
+            &[PlannedMarkerSet {
+                name: &name,
+                markers: &markers,
+            }],
+        );
+        assert!(
+            matches!(
+                result,
+                Err(natnet::Error::LengthOverflow {
+                    field: "message payload size",
+                    length: 65_539,
+                    max: 65_535,
+                })
+            ),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[test]
+    fn oversized_body_payload_uses_the_encoder_error() {
+        let src = SyntheticNatNetSource::new(SourceId::new(1), Version::V4_1, 1_000_000, 0.0);
+        let bodies: Vec<_> = (0..2_000)
+            .map(|id| PlannedTracking::dropout(BodyId::new(id)))
+            .collect();
+        let result = src.planned_datagram(1, 0.0, &bodies, &[]);
+        assert!(
+            matches!(
+                result,
+                Err(natnet::Error::LengthOverflow {
+                    field: "message payload size",
+                    length: 76_122,
+                    max: 65_535,
+                })
+            ),
+            "unexpected result: {result:?}"
+        );
+
+        let bodies: Vec<_> = (0..2_000).map(|id| (BodyId::new(id), None)).collect();
+        let result = src.datagram(1, 0.0, &bodies);
+        assert!(
+            matches!(
+                result,
+                Err(natnet::Error::LengthOverflow {
+                    field: "message payload size",
+                    length: 76_122,
+                    max: 65_535,
+                })
+            ),
+            "unexpected result: {result:?}"
+        );
+    }
+
+    #[test]
+    fn payload_preflight_rejects_unrepresentable_body_count_without_allocation() {
+        let result = SyntheticNatNetSource::preflight_payload_size(Version::V4_1, usize::MAX, &[]);
+        assert!(matches!(
+            result,
+            Err(natnet::Error::LengthOverflow {
+                field: "message payload size",
+                length: usize::MAX,
+                max: 65_535,
+            })
+        ));
+    }
+
+    #[test]
+    fn body_ids_outside_natnet_streaming_id_range_are_rejected() {
+        assert!(matches!(
+            wire_id_for(BodyId::new(i32::MAX as u32)),
+            Ok(i32::MAX)
+        ));
+        assert!(matches!(
+            wire_id_for(BodyId::new(i32::MAX as u32 + 1)),
+            Err(natnet::Error::LengthOverflow {
+                field: "streaming id",
+                length: 2_147_483_648,
+                max: 2_147_483_647,
+            })
+        ));
+
+        let src = SyntheticNatNetSource::new(SourceId::new(1), Version::V4_1, 1_000_000, 0.0);
+        let body = BodyId::new(i32::MAX as u32 + 1);
+        let pose = Pose::<Body, World>::identity(body, ());
+        assert!(matches!(
+            src.datagram(1, 0.0, &[(body, Some(pose))]),
+            Err(natnet::Error::LengthOverflow {
+                field: "streaming id",
+                ..
+            })
+        ));
+        assert!(matches!(
+            src.planned_datagram(1, 0.0, &[PlannedTracking::dropout(body)], &[]),
+            Err(natnet::Error::LengthOverflow {
+                field: "streaming id",
+                ..
+            })
+        ));
     }
 
     #[test]

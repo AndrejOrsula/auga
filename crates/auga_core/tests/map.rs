@@ -203,6 +203,30 @@ fn metadata_is_caller_clocked() {
 }
 
 #[test]
+fn reallocating_observed_block_preserves_metadata() {
+    let mut map = Map::new(params(None, 4)).expect("valid params");
+    let id = BlockId::new(1, 2, 3);
+    let allocated_at = Timestamp::from_nanos(1_000);
+    let observed_at = Timestamp::from_nanos(2_000);
+    let reallocated_at = Timestamp::from_nanos(3_000);
+
+    map.allocate(id, allocated_at).expect("first allocation");
+    assert!(map.record_observation(id, observed_at));
+    let before = *map.meta(id).expect("allocated metadata");
+    assert_eq!(before.last_update, observed_at);
+    assert_eq!(before.obs_count, 1);
+
+    map.allocate(id, reallocated_at)
+        .expect("existing block needs no new slot");
+    let after = map.meta(id).expect("still allocated metadata");
+    // Re-allocation finds the existing block. It is not an observation, so
+    // the caller-clocked update time and count remain at the values above.
+    assert_eq!(after.last_update, observed_at);
+    assert_eq!(after.obs_count, 1);
+    assert_eq!(*after, before);
+}
+
+#[test]
 fn voxel_write_read_through_the_map() {
     let mut map = Map::new(params(None, 4)).expect("valid params");
     let p = [1.23_f32, -0.07, 0.32];

@@ -34,8 +34,11 @@ pub const fn quad_first_linear(q: u32) -> usize {
 }
 
 /// Splits `cubes` over a 2-D grid `(x, y)` with `x·y ≥ cubes`,
-/// `x ≤ 65 535`, `y ≤ 65 535`, minimal `y`. `cubes = 0` maps to `(0, 0)`
-/// (callers never launch an empty grid).
+/// `x ≤ 65 535`, and minimal `y = ceil(cubes / x)`. `cubes = 0` maps to
+/// `(0, 0)` (callers never launch an empty grid). For `cubes > 0`, `x` is
+/// capped at 65 535; `y` is at most 65 535 only when
+/// `cubes ≤ 65 535²`. This helper accepts the full `u32` range, so larger
+/// inputs produce `y > 65 535` and exceed the device grid-axis limit.
 #[must_use]
 pub fn cube_grid(cubes: u32) -> (u32, u32) {
     if cubes == 0 {

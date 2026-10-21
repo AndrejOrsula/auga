@@ -44,6 +44,15 @@ pub struct HullPolicyParams {
 }
 
 impl HullPolicyParams {
+    /// Largest accepted sub-step count: the facade schema's `hull.max_substeps`
+    /// maximum. It bounds the per-hull placement collection and the mask work
+    /// one plan can request to a finite size while keeping every documented
+    /// sizing valid: the `auga` export plans a whole session window in
+    /// `max_substep` steps, so a 180 s take at the 10 ms default needs about
+    /// 18,000, and the `loopback_motive` example asks for
+    /// `seconds · 100 + 1024`.
+    pub const MAX_SUBSTEPS: u32 = 1_000_000;
+
     /// Full suppression of static evidence inside an occupied volume:
     /// weight factor `0`.
     ///
@@ -65,9 +74,9 @@ impl HullPolicyParams {
     /// # Errors
     ///
     /// [`DynamicsError::InvalidParams`] if `max_substep` is not strictly
-    /// positive, `max_substeps` is zero, or `occupied_weight_q16` exceeds
-    /// [`RESP_ONE`](crate::response::RESP_ONE) (attenuation never
-    /// amplifies).
+    /// positive, `max_substeps` is outside `1..=MAX_SUBSTEPS`, or
+    /// `occupied_weight_q16` exceeds [`RESP_ONE`](crate::response::RESP_ONE)
+    /// (attenuation never amplifies).
     pub fn new(
         max_substep: Duration,
         max_substeps: u32,
@@ -84,6 +93,12 @@ impl HullPolicyParams {
             return Err(DynamicsError::InvalidParams {
                 what: "max_substeps must be >= 1",
                 value: "0".to_string(),
+            });
+        }
+        if max_substeps > Self::MAX_SUBSTEPS {
+            return Err(DynamicsError::InvalidParams {
+                what: "max_substeps must be <= HullPolicyParams::MAX_SUBSTEPS",
+                value: max_substeps.to_string(),
             });
         }
         if occupied_weight_q16 > RESP_ONE {
@@ -124,6 +139,39 @@ impl HullPolicyParams {
     #[must_use]
     pub const fn occupied_weight_q16(&self) -> u32 {
         self.occupied_weight_q16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GapPolicy, HullPolicyParams};
+    use crate::dynamics::DynamicsError;
+    use auga_core::Duration;
+
+    #[test]
+    fn max_substeps_bounds_policy_planning_work() {
+        let accepted = HullPolicyParams::new(
+            Duration::from_millis(1),
+            HullPolicyParams::MAX_SUBSTEPS,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::SUPPRESS,
+        );
+        assert!(accepted.is_ok());
+
+        for max_substeps in [HullPolicyParams::MAX_SUBSTEPS + 1, u32::MAX] {
+            assert!(matches!(
+                HullPolicyParams::new(
+                    Duration::from_millis(1),
+                    max_substeps,
+                    GapPolicy::DropCoverage,
+                    HullPolicyParams::SUPPRESS,
+                ),
+                Err(DynamicsError::InvalidParams {
+                    what: "max_substeps must be <= HullPolicyParams::MAX_SUBSTEPS",
+                    ..
+                })
+            ));
+        }
     }
 }
 
@@ -168,7 +216,7 @@ impl HullPolicyParams {
 ///         stamp: Timestamp::from_nanos(i * 10_000_000),
 ///         pose: Pose::<Body, World>::from_parts(body, (), [x, 0.0, 0.0], Rotation::identity()),
 ///         mean_marker_error: 0.001,
-///     });
+///     }).expect("valid pose sample");
 /// }
 ///
 /// let hulls = [hull];

@@ -1,6 +1,12 @@
 //! The DEM derived view — per-column zero-crossing extraction over the
 //! dirty set.
 //!
+//! Candidate discovery currently traverses all allocated
+//! blocks; voxel-column scans are limited to dirty footprints. It produces
+//! [`DemCell`] values whose honesty is
+//! carried by the type system (an `Unobserved` cell has no height, σ or
+//! source field at all).
+//!
 //! # The zero-crossing rule, exactly
 //!
 //! One DEM cell per voxel column (global voxel (x, y) — [`DemColumn`]).
@@ -579,11 +585,15 @@ impl DemView {
         };
         // Age saturates at zero: a `now` earlier than the evidence stamp
         // is a caller inconsistency, reported as "fresh", never negative.
-        let age = self
-            .now
-            .checked_duration_since(raw.last_update)
-            .unwrap_or(Duration::ZERO)
-            .max(Duration::ZERO);
+        // A positive span wider than Duration's signed nanosecond range is
+        // older than every `stale_after`; its reported age saturates at the
+        // range's end. A negative span still means the caller's `now`
+        // predates the evidence stamp.
+        let (age, beyond_range) = match self.now.checked_duration_since(raw.last_update) {
+            Some(age) => (age.max(Duration::ZERO), false),
+            None if self.now > raw.last_update => (Duration::from_nanos(i64::MAX), true),
+            None => (Duration::ZERO, false),
+        };
         let sigma = &self.params.sigma;
         let sigma_age = sigma.age_std_m_per_s * age.as_secs_f64();
         // RSS of the five terms — see the module docs.
@@ -625,7 +635,7 @@ impl DemView {
                     sigma: sigma_pf,
                     sources: raw.sources,
                 };
-                if age <= self.params.stale_after {
+                if !beyond_range && age <= self.params.stale_after {
                     DemCell::Observed { estimate, age }
                 } else {
                     DemCell::Stale { estimate, age }
@@ -638,9 +648,12 @@ impl DemView {
     }
 
     /// Recomputes every column over the given block footprints and
-    /// returns their classified cells, sorted by column.
+    /// returns their classified cells, sorted by column. Candidate discovery
+    /// traverses all allocated map blocks because `Map` exposes only a full
+    /// sorted iterator; voxel scans remain limited to these footprints.
     fn recompute_footprints(&mut self, map: &Map, footprints: &BTreeSet<(i32, i32)>) -> DemPatch {
-        // One pass over the sorted map, keeping only blocks whose (x, y)
+        // `Map` exposes only a full sorted iterator, so candidate discovery
+        // visits every allocated block. Keep only blocks whose (x, y)
         // footprint is dirty. `Map::iter_sorted` is lexicographic over
         // (x, y, z), so each footprint's blocks form one contiguous,
         // z-ascending run.
@@ -709,7 +722,8 @@ impl DerivedView for DemView {
     /// Incrementally re-extracts the columns over the dirty blocks'
     /// (x, y) footprints (a dirty block anywhere in a column's stack
     /// invalidates the whole column) and returns exactly those columns'
-    /// cells, sorted. Clean footprints are never rescanned. Never mutates
+    /// cells, sorted. Candidate discovery traverses the map's allocated
+    /// blocks; clean footprints' voxels are never rescanned. Never mutates
     /// the map; reads no clock.
     fn update(&mut self, map: &Map, dirty: &DirtySet) -> DemPatch {
         let footprints: BTreeSet<(i32, i32)> = dirty.iter().map(|id| (id.x, id.y)).collect();
@@ -864,6 +878,40 @@ mod tests {
             sigma: DemSigmaInputs::new(0.0, 0.0, 0.0).expect("valid"),
         };
         assert!(DemView::new(params, Timestamp::ORIGIN).is_err());
+    }
+
+    #[test]
+    fn overflowing_positive_age_saturates_to_oldest_duration() {
+        // `stale_after` at its maximum: the true age, 2^64 - 1 ns, still
+        // exceeds it, so the saturated report must not read as fresh.
+        for stale_after in [Duration::ZERO, Duration::from_nanos(i64::MAX)] {
+            let view = DemView::new(
+                DemViewParams {
+                    stale_after,
+                    sigma: DemSigmaInputs::new(0.0, 0.0, 0.0).expect("valid"),
+                },
+                Timestamp::from_nanos(i64::MAX),
+            )
+            .expect("valid params");
+            assert_overflowing_age_is_stale(&view);
+        }
+    }
+
+    fn assert_overflowing_age_is_stale(view: &DemView) {
+        let record = ColumnRecord {
+            surface: Some(RawSurface {
+                height: 0.0,
+                var_voxel: 0.0,
+                var_interp: 1e-6,
+                sources: NonEmptySourceMask::new(1).expect("nonempty"),
+                last_update: Timestamp::from_nanos(i64::MIN),
+            }),
+            saw_observed: true,
+        };
+        assert!(matches!(
+            view.classify(&record),
+            DemCell::Stale { age, .. } if age == Duration::from_nanos(i64::MAX)
+        ));
     }
 
     #[test]

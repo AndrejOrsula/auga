@@ -533,4 +533,16 @@ mod tests {
         assert!(round_up(1.0e40).is_infinite());
         assert!(round_down(-1.0e40).is_infinite());
     }
+
+    #[test]
+    fn placed_hull_preserves_its_label() {
+        let placed = super::PlacedHull::new(
+            crate::BodyId::new(1),
+            std::sync::Arc::from("SyntheticBody"),
+            vec![],
+            0.0,
+            0.0,
+        );
+        assert_eq!(placed.label(), "SyntheticBody");
+    }
 }

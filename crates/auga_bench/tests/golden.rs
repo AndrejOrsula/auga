@@ -131,7 +131,7 @@ fn mini_session() -> (auga_core::map::Map, DemAccuracy) {
     )
     .expect("view constructs");
     let eval = EvalRegion::from_metres(-0.17, 0.17, -0.17, 0.17, 0.01).expect("valid region");
-    let accuracy = evaluate_dem(&view, &scene, &eval, 0.01);
+    let accuracy = evaluate_dem(&view, &scene, &eval, 0.01).expect("evaluation succeeds");
     (output.map, accuracy)
 }
 

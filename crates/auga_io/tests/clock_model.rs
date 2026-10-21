@@ -19,8 +19,8 @@
 
 use auga_bench::analytic::{CircleTrajectory, SplitMix64, SyntheticPoseSession};
 use auga_core::{
-    BodyId, Duration, PoseBuffer, PoseSource, PositiveFinite, RigidBodySample, SessionEvent,
-    SourceId, Timestamp, seed_for,
+    Body, BodyId, Duration, Pose, PoseBuffer, PoseSource, PositiveFinite, RigidBodySample,
+    Rotation, SessionEvent, SourceId, Timestamp, World, seed_for,
 };
 use auga_io::{
     ClockDeclaration, ClockEstimator, ClockRegistry, ClockTier, DelaySample, FiducialAligner,
@@ -33,7 +33,7 @@ use natnet::{Decoder, FrameOfData, Message, Version};
 const INJECTED_OFFSET_SECS: f64 = 0.030;
 /// Camera high-resolution clock: 1 MHz ⇒ a 1 µs tick.
 const CLOCK_HZ: u64 = 1_000_000;
-/// Live-verified Motive cadence: 120 Hz. Deliberately **not** a whole number
+/// Fixture cadence: 120 Hz. Deliberately **not** a whole number
 /// of camera ticks, so the mid-exposure quantisation residual varies frame to
 /// frame instead of cancelling — the fit has to cope with real sub-tick
 /// scatter, not a constant.
@@ -743,7 +743,8 @@ fn reference_buffer() -> (PoseBuffer, BodyId) {
             stamp: t,
             pose: traj.pose_at(t).unwrap(),
             mean_marker_error: 0.0,
-        });
+        })
+        .expect("valid pose sample");
     }
     (buf, traj.body())
 }
@@ -790,6 +791,110 @@ fn continuous_fiducial_alignment_times_a_tier_three_source() {
         estimate.observations,
         before.stamp_std_dev.get(),
         after.stamp_std_dev.get(),
+    );
+}
+
+/// Translation-only motion pins the translational part of χ² independently
+/// of any orientation signal. Constant velocity gives `Δp = v·(τ−τ₀)`;
+/// every observation therefore has its unique minimum at the injected 30 ms.
+#[test]
+fn fiducial_alignment_recovers_offset_from_translation_only() {
+    let body = BodyId::new(31);
+    let mut buf = PoseBuffer::new().with_motion_envelope(
+        PositiveFinite::new(1.0).unwrap(),
+        PositiveFinite::new(2.0).unwrap(),
+        PositiveFinite::new(2.0).unwrap(),
+        PositiveFinite::new(2.0).unwrap(),
+    );
+    let pose_at = |t: Timestamp| {
+        Pose::<Body, World>::from_parts(
+            body,
+            (),
+            [0.3 * t.as_secs_f64(), 0.0, 0.0],
+            Rotation::identity(),
+        )
+    };
+    for i in 0..N_FRAMES {
+        let t = Timestamp::from_nanos(i as i64 * DT_NS);
+        buf.ingest(RigidBodySample {
+            body,
+            stamp: t,
+            pose: pose_at(t),
+            mean_marker_error: 0.0,
+        })
+        .expect("valid pose sample");
+    }
+    let observations: Vec<_> = (20..(N_FRAMES - 20))
+        .map(|i| {
+            let t = Timestamp::from_nanos(i as i64 * DT_NS);
+            FiducialObservation {
+                stamp: t + Duration::from_millis(30),
+                pose: pose_at(t),
+                sigma_t: PositiveFinite::new(1e-6).unwrap(),
+                sigma_r: PositiveFinite::new(1e-6).unwrap(),
+            }
+        })
+        .collect();
+
+    let estimate = FiducialAligner::new()
+        .align(&observations, &buf, body)
+        .unwrap();
+    assert!(
+        (estimate.offset_secs - 0.030).abs() < 1e-4,
+        "offset {} s",
+        estimate.offset_secs
+    );
+}
+
+/// Rotation-only motion pins the rotational part of χ² independently of
+/// translation. At constant angular velocity, the relative rotation angle
+/// is `ω·|τ−τ₀|`, so the unique minimum is again the injected 30 ms.
+#[test]
+fn fiducial_alignment_recovers_offset_from_rotation_only() {
+    let body = BodyId::new(32);
+    let mut buf = PoseBuffer::new().with_motion_envelope(
+        PositiveFinite::new(1.0).unwrap(),
+        PositiveFinite::new(2.0).unwrap(),
+        PositiveFinite::new(2.0).unwrap(),
+        PositiveFinite::new(2.0).unwrap(),
+    );
+    let pose_at = |t: Timestamp| {
+        Pose::<Body, World>::from_parts(
+            body,
+            (),
+            [0.0; 3],
+            Rotation::from_axis_angle([0.0, 0.0, 1.0], 0.5 * t.as_secs_f64()).unwrap(),
+        )
+    };
+    for i in 0..N_FRAMES {
+        let t = Timestamp::from_nanos(i as i64 * DT_NS);
+        buf.ingest(RigidBodySample {
+            body,
+            stamp: t,
+            pose: pose_at(t),
+            mean_marker_error: 0.0,
+        })
+        .expect("valid pose sample");
+    }
+    let observations: Vec<_> = (20..(N_FRAMES - 20))
+        .map(|i| {
+            let t = Timestamp::from_nanos(i as i64 * DT_NS);
+            FiducialObservation {
+                stamp: t + Duration::from_millis(30),
+                pose: pose_at(t),
+                sigma_t: PositiveFinite::new(1e-6).unwrap(),
+                sigma_r: PositiveFinite::new(1e-6).unwrap(),
+            }
+        })
+        .collect();
+
+    let estimate = FiducialAligner::new()
+        .align(&observations, &buf, body)
+        .unwrap();
+    assert!(
+        (estimate.offset_secs - 0.030).abs() < 1e-4,
+        "offset {} s",
+        estimate.offset_secs
     );
 }
 

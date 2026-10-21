@@ -35,6 +35,39 @@ fn composition_with_matching_instances_succeeds() {
 }
 
 #[test]
+fn composition_applies_noncommuting_rotations_and_translations_in_order() {
+    let rover = BodyId::new(7);
+    let cam = SourceId::new(2);
+    let quarter_turn = core::f64::consts::FRAC_PI_2;
+
+    // Sensor→Body rotates +X to +Y, then offsets by +X.
+    let body_from_sensor = Pose::<Sensor, Body>::from_parts(
+        cam,
+        rover,
+        [1.0, 0.0, 0.0],
+        Rotation::from_axis_angle([0.0, 0.0, 1.0], quarter_turn).expect("unit Z axis is valid"),
+    );
+    // Body→World rotates around a different axis, then offsets by +Y.
+    let world_from_body = Pose::<Body, World>::from_parts(
+        rover,
+        (),
+        [0.0, 2.0, 0.0],
+        Rotation::from_axis_angle([1.0, 0.0, 0.0], quarter_turn).expect("unit X axis is valid"),
+    );
+
+    let world_from_sensor = body_from_sensor
+        .then(&world_from_body)
+        .expect("matching Body instances must compose");
+
+    // Independently evaluate p=[1,0,0]: Rz sends it to +Y; the first offset
+    // gives [1,1,0]; Rx sends that to [1,0,1]; the second offset gives [1,2,1].
+    assert_close(
+        world_from_sensor.transform_point([1.0, 0.0, 0.0]),
+        [1.0, 2.0, 1.0],
+    );
+}
+
+#[test]
 fn composition_with_mismatched_instances_is_an_error() {
     let cam = SourceId::new(2);
     let body_from_sensor = Pose::<Sensor, Body>::identity(cam, BodyId::new(7));

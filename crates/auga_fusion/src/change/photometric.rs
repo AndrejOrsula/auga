@@ -1,12 +1,13 @@
-//! Global affine photometric normalisation, fitted exactly and
+//! Global affine photometric normalisation, fitted deterministically and
 //! order-independently from a 256×256 joint intensity histogram.
 //!
 //! The whole illumination-robustness claim of this module rests here: the
 //! fitted transform `cur ≈ a·ref + b` is *removed* before anything is
 //! thresholded, so an illumination change that acts on the image as a global
-//! gain and/or offset leaves only the round-off of the two 8-bit encodings —
-//! bounded by `½·(1 + 1/a)`, which is where the caller's threshold floor comes
-//! from. Not zero, but bounded a priori, and small. See the [module
+//! gain and/or offset leaves encoding round-off plus the affine fit's
+//! estimation error. With the true transform known, the former is bounded by
+//! `½·(1 + 1/a)`; the caller uses this as a threshold floor, but it does not
+//! bound error in the estimated transform. See the [module
 //! docs](super) for what falls *outside* that family (a light that moves,
 //! specular scene content, clipped pixels) with the measured numbers.
 
@@ -51,8 +52,14 @@ pub struct AffineFit {
 /// decomposition — there is no floating-point accumulation
 /// whose order could change a number.
 pub(super) struct JointHistogram {
-    counts: Vec<u32>,
+    counts: Vec<u64>,
     total: u64,
+}
+
+fn increment_bin_count(count: &mut u64) {
+    // A slice cannot contain more than `usize::MAX` pairs, so u64 holds any
+    // bin population on supported 32-bit and 64-bit targets.
+    *count += 1;
 }
 
 impl JointHistogram {
@@ -61,7 +68,7 @@ impl JointHistogram {
     /// `reference` and `current` must be the same length; extra samples in
     /// either are ignored (the caller has already checked the dimensions).
     pub(super) fn build(reference: &[u8], current: &[u8]) -> Self {
-        let mut counts = vec![0_u32; LEVELS * LEVELS];
+        let mut counts = vec![0_u64; LEVELS * LEVELS];
         let mut total = 0_u64;
         for (&r, &c) in reference.iter().zip(current.iter()) {
             if saturated(r, c) {
@@ -69,7 +76,7 @@ impl JointHistogram {
             }
             let idx = usize::from(r) * LEVELS + usize::from(c);
             if let Some(slot) = counts.get_mut(idx) {
-                *slot += 1;
+                increment_bin_count(slot);
                 total += 1;
             }
         }
@@ -91,7 +98,7 @@ impl JointHistogram {
             .map(|(idx, &n)| {
                 let p = u32::try_from(idx / LEVELS).unwrap_or(0);
                 let q = u32::try_from(idx % LEVELS).unwrap_or(0);
-                (p, q, u64::from(n))
+                (p, q, n)
             })
     }
 
@@ -294,6 +301,14 @@ mod tests {
         c.push(3);
         let hist = JointHistogram::build(&r, &c);
         assert_eq!(hist.total(), 200);
+    }
+
+    #[test]
+    fn histogram_bin_count_does_not_wrap_at_u32_max() {
+        let mut histogram = JointHistogram::build(&[1], &[1]);
+        histogram.counts[0] = u64::from(u32::MAX);
+        increment_bin_count(&mut histogram.counts[0]);
+        assert_eq!(histogram.counts[0], u64::from(u32::MAX) + 1);
     }
 
     /// The fit does not depend on the order pixels are visited in.

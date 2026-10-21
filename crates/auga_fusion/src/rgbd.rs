@@ -87,6 +87,63 @@ pub struct RgbdProvider {
     calibration: RgbdCalibration,
 }
 
+/// Stereo depth σ, `z² · noise / (fx · baseline)`, evaluated as
+/// `(z / baseline) · (noise / fx) · z` on the operands' significands with
+/// their binary exponents summed separately.
+///
+/// Scaling every operand by an exact power of two leaves each IEEE rounding
+/// unchanged while results stay normal, so the value is bit-identical to the
+/// direct product wherever none of its intermediates leaves `f64`'s normal
+/// range, and still correct where one would underflow or overflow (a tiny
+/// `z / baseline` times a huge `noise / fx`). `None` when the result is far
+/// outside `f32`'s range, which the caller refuses either way.
+fn depth_sigma(z: f64, baseline: f64, noise: f64, fx: f64) -> Option<f64> {
+    let (mz, ez) = split_exponent(z)?;
+    let (mb, eb) = split_exponent(baseline)?;
+    let (mn, en) = split_exponent(noise)?;
+    let (mf, ef) = split_exponent(fx)?;
+    // Each significand is in [1, 2), so the product is in (1/4, 8).
+    let significand = (mz / mb) * (mn / mf) * mz;
+    let exponent = ez
+        .checked_sub(eb)?
+        .checked_add(en)?
+        .checked_sub(ef)?
+        .checked_add(ez)?;
+    // f32 spans 2^-149 ..= 2^128; anything further out is refused by the
+    // caller's range check, so it need not be represented here.
+    if !(-200..=200).contains(&exponent) {
+        return None;
+    }
+    Some(significand * power_of_two(exponent)?)
+}
+
+/// `x = m · 2^e` with `m` in `[1, 2)`, exactly; `None` unless `x` is
+/// positive and finite.
+fn split_exponent(x: f64) -> Option<(f64, i32)> {
+    const SUBNORMAL_SHIFT: i32 = 64;
+    if !(x.is_finite() && x > 0.0) {
+        return None;
+    }
+    let (normal, shift) = if x < f64::MIN_POSITIVE {
+        (x * power_of_two(SUBNORMAL_SHIFT)?, SUBNORMAL_SHIFT)
+    } else {
+        (x, 0)
+    };
+    let bits = normal.to_bits();
+    let biased = i32::try_from((bits >> 52) & 0x7ff).ok()?;
+    let significand = f64::from_bits((bits & 0x000f_ffff_ffff_ffff) | (1023_u64 << 52));
+    Some((significand, biased - 1023 - shift))
+}
+
+/// `2^e` for a normal-range exponent, built from its bit pattern.
+fn power_of_two(e: i32) -> Option<f64> {
+    if !(-1022..=1023).contains(&e) {
+        return None;
+    }
+    let biased = u64::try_from(e + 1023).ok()?;
+    Some(f64::from_bits(biased << 52))
+}
+
 impl RgbdProvider {
     /// Creates a provider for one source and its required stereo calibration.
     #[must_use]
@@ -149,8 +206,14 @@ impl RgbdProvider {
             let valid_z = sample.filter(|z| z.is_finite() && *z > 0.0);
             if let Some(z) = valid_z {
                 valid_count += 1;
-                let sigma = f64::from(z).powi(2) * self.calibration.disparity_noise_px.get()
-                    / (intrinsics.fx() * self.calibration.baseline_m.get());
+                let depth_z = z;
+                let sigma = depth_sigma(
+                    f64::from(depth_z),
+                    self.calibration.baseline_m.get(),
+                    self.calibration.disparity_noise_px.get(),
+                    intrinsics.fx(),
+                )
+                .unwrap_or(f64::NAN);
                 if !sigma.is_finite()
                     || sigma < f64::from(f32::from_bits(1))
                     || sigma > f64::from(f32::MAX)
@@ -164,7 +227,7 @@ impl RgbdProvider {
                 let positive = PositiveFinite::new(sigma).map_err(|error| {
                     ProviderError::Failed(format!("invalid computed depth uncertainty: {error}"))
                 })?;
-                output_depth.push(z);
+                output_depth.push(depth_z);
                 output_sigma.push(positive);
             } else {
                 output_depth.push(f32::NAN);

@@ -77,7 +77,15 @@ impl SplitMix64 {
     /// on `hi` for a `u` near 1 — treat the interval as effectively
     /// `[lo, hi]` if that endpoint would matter.
     pub const fn next_f64_in(&mut self, lo: f64, hi: f64) -> f64 {
-        lo + self.next_f64_unit() * (hi - lo)
+        let u = self.next_f64_unit();
+        let span = hi - lo;
+        if span.is_finite() {
+            lo + u * span
+        } else {
+            // Opposite-sign finite endpoints can have an unrepresentable
+            // difference even though every point in the interval is finite.
+            lo * (1.0 - u) + hi * u
+        }
     }
 }
 
@@ -136,5 +144,15 @@ mod tests {
         }
         assert!(min < lo + 0.1 && max > hi - 0.1, "draws span the interval");
         assert_eq!(SplitMix64::new(9).next_f64_in(3.0, 3.0), 3.0);
+    }
+
+    #[test]
+    fn ranged_draw_with_overflowing_span_stays_finite_and_bounded() {
+        let mut rng = SplitMix64::new(19);
+        for _ in 0..1000 {
+            let value = rng.next_f64_in(-f64::MAX, f64::MAX);
+            assert!(value.is_finite());
+            assert!((-f64::MAX..=f64::MAX).contains(&value));
+        }
     }
 }

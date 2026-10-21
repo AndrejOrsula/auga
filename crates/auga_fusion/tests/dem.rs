@@ -1,6 +1,6 @@
 #![allow(
     clippy::unwrap_used,
-    reason = "the integration oracle unwraps only values whose shape it has already asserted"
+    reason = "tests may panic on violated preconditions"
 )]
 
 use auga_bench::analytic::{AnalyticScene, InclinedPlane, SphereOnPlane};
@@ -220,9 +220,13 @@ fn sphere_heights_match_truth_within_derived_tolerance() {
 /// One hand-built column: crossing midway between voxel centres at
 /// z = 0.075 and z = 0.125 (sdf ±0.025), plus a padding pair.
 fn single_crossing_map(stamp: Timestamp, m2: u16) -> Map {
+    single_crossing_map_weighted(stamp, m2, 1)
+}
+
+fn single_crossing_map_weighted(stamp: Timestamp, m2: u16, weight: u16) -> Map {
     let mut map = new_map();
     for (gz, d) in [(3_i64, 0.075_f32), (2, 0.025), (1, -0.025), (0, -0.075)] {
-        set_voxel_full(&mut map, 4, 4, gz, d, 1, m2, 0b1, stamp);
+        set_voxel_full(&mut map, 4, 4, gz, d, weight, m2, 0b1, stamp);
     }
     map
 }
@@ -231,7 +235,7 @@ const COLUMN: DemColumn = DemColumn::new(4, 4);
 
 /// Independent recomputation of σ_interp² and σ_voxel² for the
 /// `single_crossing_map` bracketing pair (sdf ±0.025 m, trunc 0.2 m).
-fn expected_map_variances(map: &Map, m2: u16) -> (f64, f64) {
+fn expected_map_variances(map: &Map, m2: u16, weight: u16) -> (f64, f64) {
     let trunc = f64::from(map.truncation_distance());
     let v = f64::from(VOXEL_SIZE);
     // Decoded endpoints (encode rounds to the nearest of 32767 steps).
@@ -242,7 +246,8 @@ fn expected_map_variances(map: &Map, m2: u16) -> (f64, f64) {
     let j_l = v * s_u / (span * span);
     let lsb = trunc / 32767.0;
     let var_interp = (j_u * j_u + j_l * j_l) * lsb * lsb / 12.0;
-    let var_per_voxel = f64::from(m2) / 256.0 * trunc * trunc; // W = 1
+    let weight_f64 = f64::from(weight);
+    let var_per_voxel = f64::from(m2) / 256.0 / (weight_f64 * weight_f64) * trunc * trunc;
     let var_voxel = (j_u * j_u + j_l * j_l) * var_per_voxel;
     (var_interp, var_voxel)
 }
@@ -256,7 +261,7 @@ fn zero_inputs_sigma_is_exactly_voxel_plus_interp() {
     let patch = view.update(&map, &all_dirty(&map));
     let estimate = observed_estimate(patch.get(COLUMN).expect("column extracted"));
 
-    let (var_interp, var_voxel) = expected_map_variances(&map, 64);
+    let (var_interp, var_voxel) = expected_map_variances(&map, 64, 1);
     let expected = (var_interp + var_voxel).sqrt();
     let got = f64::from(estimate.sigma.get());
     assert!(
@@ -266,6 +271,22 @@ fn zero_inputs_sigma_is_exactly_voxel_plus_interp() {
     // And the crossing itself: exact midpoint of the centre pair (up to
     // the f32 report precision of the height field).
     assert!((f64::from(estimate.height) - 0.1).abs() < 1e-6);
+}
+
+#[test]
+fn voxel_variance_is_divided_by_squared_accumulated_weight() {
+    let stamp = Timestamp::from_nanos(1_000);
+    let map = single_crossing_map_weighted(stamp, 64, 4);
+    let mut view = new_view(zero_sigma(), Duration::from_secs(60), stamp);
+    let patch = view.update(&map, &all_dirty(&map));
+    let estimate = observed_estimate(patch.get(COLUMN).expect("column extracted"));
+    let (var_interp, var_voxel) = expected_map_variances(&map, 64, 4);
+    let expected = (var_interp + var_voxel).sqrt();
+    let got = f64::from(estimate.sigma.get());
+    assert!(
+        (got - expected).abs() <= expected * 1e-6,
+        "weighted sigma {got} != independent expectation {expected}"
+    );
 }
 
 #[test]
@@ -399,6 +420,64 @@ fn age_uses_the_older_block_and_saturates_at_zero() {
     view.set_now(Timestamp::ORIGIN);
     let cell = view.cell(COLUMN).unwrap();
     assert_eq!(cell.age(), Some(Duration::ZERO));
+}
+
+#[test]
+fn removing_last_block_replaces_stale_dem_cells_after_dirty_extraction() {
+    let stamp = Timestamp::from_nanos(1_000);
+    let mut map = single_crossing_map(stamp, 0);
+    let block_id = BlockId::new(0, 0, 0);
+    let mut view = new_view(zero_sigma(), Duration::from_secs(60), stamp);
+    assert!(matches!(
+        view.update(&map, &all_dirty(&map)).get(COLUMN),
+        Some(DemCell::Observed { .. })
+    ));
+    assert!(map.remove(block_id), "test block is allocated");
+    let patch = view.update(&map, &DirtySet::from_blocks(vec![block_id]));
+    assert_eq!(
+        patch.get(COLUMN),
+        Some(&DemCell::Unobserved {
+            reason: UnobservedReason::NeverObserved
+        })
+    );
+}
+
+#[test]
+fn zero_sdf_is_included_as_the_lower_crossing_endpoint() {
+    let stamp = Timestamp::from_nanos(1_000);
+    let mut map = new_map();
+    set_voxel_at(&mut map, 4, 4, 3, 0.075, 0b1, stamp);
+    set_voxel_at(&mut map, 4, 4, 2, 0.0, 0b1, stamp);
+    let mut view = new_view(zero_sigma(), Duration::from_secs(60), stamp);
+
+    let patch = view.update(&map, &all_dirty(&map));
+
+    assert!(
+        matches!(
+            patch.get(COLUMN),
+            Some(DemCell::Observed { estimate, .. }) if (f64::from(estimate.height) - 0.125).abs() < 1e-6
+        ),
+        "zero lower endpoint should produce a measured crossing: {:?}",
+        patch.get(COLUMN)
+    );
+}
+
+#[test]
+fn zero_sdf_on_free_side_does_not_form_a_crossing() {
+    let stamp = Timestamp::from_nanos(1_000);
+    let mut map = new_map();
+    set_voxel_at(&mut map, 4, 4, 3, 0.0, 0b1, stamp);
+    set_voxel_at(&mut map, 4, 4, 2, -0.025, 0b1, stamp);
+    let mut view = new_view(zero_sigma(), Duration::from_secs(60), stamp);
+
+    let patch = view.update(&map, &all_dirty(&map));
+
+    assert_eq!(
+        patch.get(COLUMN),
+        Some(&DemCell::Unobserved {
+            reason: UnobservedReason::NoCrossing
+        })
+    );
 }
 
 // Crossing rule: topmost, adjacency, no gap filling

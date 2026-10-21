@@ -345,3 +345,43 @@ pub trait StreamSource: Send {
     /// Current health, with the instant the state was entered.
     fn health(&self) -> SourceHealth;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{DepthBuf, ImageBuf, PixelFormat};
+    use crate::support::{Buf, ValidityMask};
+
+    #[test]
+    fn pixel_formats_report_their_bytes_per_pixel() {
+        assert_eq!(PixelFormat::Mono8.bytes_per_pixel(), 1);
+        assert_eq!(PixelFormat::Rgb8.bytes_per_pixel(), 3);
+    }
+
+    #[test]
+    fn image_buffer_preserves_declared_shape_format_and_pixels() {
+        let pixels = vec![10, 20, 30, 40, 50, 60, 70, 80, 90, 100, 110, 120];
+        let image = ImageBuf::new(2, 2, PixelFormat::Rgb8, Buf::from_vec(pixels.clone()))
+            .expect("valid RGB image");
+
+        assert_eq!(image.width(), 2);
+        assert_eq!(image.height(), 2);
+        assert_eq!(image.format(), PixelFormat::Rgb8);
+        assert_eq!(image.data(), pixels);
+    }
+
+    #[test]
+    fn depth_buffer_preserves_shape_ranges_and_validity() {
+        let ranges = vec![0.25, 1.5, 2.75, 4.0];
+        let validity = ValidityMask::from_bools(&[true, false, true, true]);
+        let depth = DepthBuf::new(2, 2, Buf::from_vec(ranges.clone()), validity)
+            .expect("valid depth buffer");
+
+        assert_eq!(depth.width(), 2);
+        assert_eq!(depth.height(), 2);
+        assert_eq!(depth.depth(), ranges);
+        assert_eq!(depth.validity().get(0), Some(true));
+        assert_eq!(depth.validity().get(1), Some(false));
+        assert_eq!(depth.validity().get(2), Some(true));
+        assert_eq!(depth.validity().get(3), Some(true));
+    }
+}

@@ -364,6 +364,95 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// Doubles the four `f64` quaternion components that follow the 24
+/// translation bytes at `translation_at`. The reader normalises, so the
+/// doubled components decode to the very same rotation, which the writer
+/// would encode as the original bytes: a noncanonical encoding.
+fn double_quaternion_after(bytes: &mut [u8], translation_at: usize) {
+    for k in 0..4 {
+        let at = translation_at + 24 + 8 * k;
+        let v = f64::from_le_bytes(bytes[at..at + 8].try_into().expect("8 bytes"));
+        bytes[at..at + 8].copy_from_slice(&(2.0 * v).to_le_bytes());
+    }
+}
+
+fn find(haystack: &[u8], needle: &[u8]) -> usize {
+    let hits: Vec<usize> = haystack
+        .windows(needle.len())
+        .enumerate()
+        .filter(|(_, w)| *w == needle)
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(hits.len(), 1, "the needle must be unique in the container");
+    hits[0]
+}
+
+fn reseal(container: &mut [u8]) {
+    let body_len = container.len() - 32;
+    let checksum = *blake3::hash(&container[..body_len]).as_bytes();
+    container[body_len..].copy_from_slice(&checksum);
+}
+
+#[test]
+fn a_noncanonical_event_encoding_is_refused() {
+    let container = record(&[diagnostic_pose_observation()]);
+    let translation: Vec<u8> = [0.1_f64, 0.2, 0.3]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let at = find(&container, &translation);
+    let mut broken = container.clone();
+    double_quaternion_after(&mut broken, at);
+    reseal(&mut broken);
+    assert!(
+        matches!(
+            SessionReplayer::open(&broken),
+            Err(SessionFormatError::NonCanonicalRecord {
+                what: "event record",
+                index: 0
+            })
+        ),
+        "{:?}",
+        SessionReplayer::open(&broken).err()
+    );
+    assert!(
+        SessionReplayer::open(&container).is_ok(),
+        "the canonical original opens"
+    );
+}
+
+#[test]
+fn a_noncanonical_calibration_encoding_is_refused() {
+    // One mount: sensor and body ids (8 bytes), translation, quaternion and
+    // covariance, 352 bytes; its translation is unique in the container.
+    const RECORD_LEN: usize = 4 + 4 + 24 + 32 + 288;
+    let container = record(&[]);
+    let translation: Vec<u8> = [0.125_f64, 0.0, 0.375]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let at = find(&container, &translation);
+    let start = at - 8;
+    let old_hash = *blake3::hash(&container[start..start + RECORD_LEN]).as_bytes();
+    let mut broken = container.clone();
+    double_quaternion_after(&mut broken, at);
+    let new_hash = *blake3::hash(&broken[start..start + RECORD_LEN]).as_bytes();
+    let hash_at = find(&broken, &old_hash);
+    broken[hash_at..hash_at + 32].copy_from_slice(&new_hash);
+    reseal(&mut broken);
+    assert!(
+        matches!(
+            SessionReplayer::open(&broken),
+            Err(SessionFormatError::NonCanonicalRecord {
+                what: "calibration record",
+                index: 0
+            })
+        ),
+        "{:?}",
+        SessionReplayer::open(&broken).err()
+    );
+}
+
 // Regression: a recorded session replays to a bit-identical stream
 
 /// The acceptance criterion, and the pinned artifact that makes it evidence
@@ -756,7 +845,7 @@ fn pose_at(events: &[SessionEvent], query: Timestamp) -> Result<auga_core::PoseS
         {
             for sample in samples {
                 if sample.body == BodyId::new(ROVER) {
-                    buffer.ingest(*sample);
+                    buffer.ingest(*sample).expect("valid pose sample");
                 }
             }
         }

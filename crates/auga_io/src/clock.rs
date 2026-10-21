@@ -71,14 +71,22 @@ pub enum ClockError {
     /// non-positive where positivity is required.
     #[error("invalid clock input: {0}")]
     Invalid(#[from] InvalidValue),
-    /// The requested window length is zero — a bounded window of nothing.
-    #[error("clock window must hold at least one sample")]
+    /// The requested window is zero or its bounded storage cannot be reserved.
+    #[error("clock window must be non-empty and reservable")]
     EmptyWindow,
     /// The checked affine mapping or timestamp conversion cannot be
     /// represented on the signed nanosecond session timeline, or the mapped
     /// rate is not positive.
     #[error("clock mapping is out of range: {0}")]
     MappingOutOfRange(&'static str),
+    /// A requested fiducial grid exceeds its documented bounded work limit.
+    #[error("fiducial search has {steps} steps; maximum is {max}")]
+    SearchStepsOutOfRange {
+        /// Requested grid interval count.
+        steps: usize,
+        /// Largest supported grid interval count.
+        max: usize,
+    },
 }
 
 // Tier classification
@@ -469,6 +477,9 @@ pub struct ClockEstimator {
     declaration: ClockDeclaration,
     window: usize,
     samples: VecDeque<DelaySample>,
+    /// Origin tick for NatNet samples. Keeping the origin in integer form
+    /// preserves adjacent camera ticks that an absolute `f64` cannot hold.
+    natnet_tick_origin: Option<(u64, u64)>,
     fiducial: Option<Result<FiducialEstimate, AlignmentFailure>>,
 }
 
@@ -482,7 +493,8 @@ impl ClockEstimator {
             evidence,
             declaration,
             window: DEFAULT_WINDOW,
-            samples: VecDeque::new(),
+            samples: VecDeque::with_capacity(DEFAULT_WINDOW),
+            natnet_tick_origin: None,
             fiducial: None,
         }
     }
@@ -491,15 +503,22 @@ impl ClockEstimator {
     ///
     /// # Errors
     ///
-    /// [`ClockError::EmptyWindow`] for a window of zero.
+    /// [`ClockError::EmptyWindow`] for a zero window or storage that cannot
+    /// be reserved.
     pub fn with_window(mut self, window: usize) -> Result<Self, ClockError> {
         if window == 0 {
             return Err(ClockError::EmptyWindow);
         }
-        self.window = window;
+        let mut samples = VecDeque::new();
+        samples
+            .try_reserve_exact(window)
+            .map_err(|_| ClockError::EmptyWindow)?;
         while self.samples.len() > window {
             self.samples.pop_front();
         }
+        samples.append(&mut self.samples);
+        self.window = window;
+        self.samples = samples;
         Ok(self)
     }
 
@@ -554,23 +573,64 @@ impl ClockEstimator {
     ///
     /// `local_receive` is the session instant auga took delivery of the
     /// datagram; `high_res_clock_frequency` is the SERVERINFO camera-clock
-    /// rate in ticks per second.
+    /// rate in ticks per second. The estimator rebases the source stamp to
+    /// its first camera tick before conversion, retaining nanosecond spacing
+    /// at large absolute counter values. The report restores that origin in
+    /// its serialized affine offset.
     pub fn observe_natnet(
         &mut self,
         frame: &FrameOfData,
         local_receive: Timestamp,
         high_res_clock_frequency: u64,
     ) -> Option<DelaySample> {
-        let sample = natnet_delay_sample(frame, local_receive, high_res_clock_frequency)?;
+        if high_res_clock_frequency == 0 {
+            return None;
+        }
+        let ticks = frame.timing.camera_mid_exposure;
+        let (origin, frequency) = match self.natnet_tick_origin {
+            Some(origin) => origin,
+            None => {
+                self.samples.clear();
+                self.natnet_tick_origin = Some((ticks, high_res_clock_frequency));
+                (ticks, high_res_clock_frequency)
+            }
+        };
+        // A frequency change means the old origin has different units. Reset
+        // it before taking the difference; SERVERINFO supplies this rate.
+        let origin = if frequency == high_res_clock_frequency {
+            origin
+        } else {
+            self.samples.clear();
+            self.natnet_tick_origin = Some((ticks, high_res_clock_frequency));
+            ticks
+        };
+        let source_stamp_secs = natnet_relative_secs(ticks, origin, high_res_clock_frequency);
+        let sample = DelaySample {
+            local_receive,
+            source_stamp_secs,
+        };
         self.observe(sample);
         Some(sample)
     }
 
     /// Records the outcome of a continuous fiducial alignment for this
     /// source (tier 3 only). Both outcomes are recorded: a failure is an
-    /// honest report, not an absence.
+    /// honest report, not an absence. A manually supplied estimate with an
+    /// invalid offset or σ is recorded as
+    /// [`AlignmentFailure::InvalidEstimate`].
     pub fn set_fiducial(&mut self, outcome: Result<FiducialEstimate, AlignmentFailure>) {
-        self.fiducial = Some(outcome);
+        self.fiducial = Some(match outcome {
+            Ok(estimate)
+                if estimate.offset_secs.is_finite()
+                    && estimate.sigma_secs.is_finite()
+                    && estimate.sigma_secs > 0.0
+                    && duration_from_secs_checked(-estimate.offset_secs).is_ok() =>
+            {
+                Ok(estimate)
+            }
+            Ok(_) => Err(AlignmentFailure::InvalidEstimate),
+            Err(failure) => Err(failure),
+        });
     }
 
     /// The current per-source report: tier, basis, σ and the frozen
@@ -695,8 +755,39 @@ impl ClockEstimator {
         {
             return Err(Unestimable::MappingOutOfRange);
         }
-        let offset =
-            duration_from_secs_checked(offset_secs).map_err(|_| Unestimable::MappingOutOfRange)?;
+        let mut offset_ns = i128::from(
+            duration_from_secs_checked(offset_secs)
+                .map_err(|_| Unestimable::MappingOutOfRange)?
+                .as_nanos(),
+        );
+        if let Some((origin_ticks, frequency)) = self.natnet_tick_origin {
+            let origin_ns = i128::from(origin_ticks) * 1_000_000_000_i128;
+            let frequency = i128::from(frequency);
+            // Round the tick origin to the nearest nanosecond, ties away
+            // from zero, using integer arithmetic.
+            let quotient = origin_ns / frequency;
+            let remainder = origin_ns % frequency;
+            let rounded_origin_ns = quotient + i128::from(remainder.saturating_mul(2) >= frequency);
+            #[allow(clippy::cast_precision_loss)]
+            let drift_correction_ns = (origin_ns as f64 * fit.drift).round();
+            if !drift_correction_ns.is_finite()
+                || drift_correction_ns < i128::MIN as f64
+                || drift_correction_ns >= i128::MAX as f64
+            {
+                return Err(Unestimable::MappingOutOfRange);
+            }
+            #[allow(clippy::cast_possible_truncation)]
+            let drift_correction_ns = drift_correction_ns as i128;
+            let origin_correction_ns = rounded_origin_ns
+                .checked_add(drift_correction_ns)
+                .ok_or(Unestimable::MappingOutOfRange)?;
+            offset_ns = offset_ns
+                .checked_sub(origin_correction_ns)
+                .ok_or(Unestimable::MappingOutOfRange)?;
+        }
+        let offset = Duration::from_nanos(
+            i64::try_from(offset_ns).map_err(|_| Unestimable::MappingOutOfRange)?,
+        );
         // Check the affine map at the source origin and the actual observed
         // extrema. The newest sample is only a reference for the serialized
         // fit; source samples may arrive out of order, so `reference ± span`
@@ -842,6 +933,15 @@ pub fn natnet_delay_sample(
         local_receive,
         source_stamp_secs,
     })
+}
+
+/// Converts a NatNet tick displacement, rather than an absolute counter, to
+/// seconds. The integer subtraction is exact across the full `u64` range.
+fn natnet_relative_secs(ticks: u64, reference_ticks: u64, frequency: u64) -> f64 {
+    let delta_ticks = i128::from(ticks) - i128::from(reference_ticks);
+    #[allow(clippy::cast_precision_loss)]
+    let seconds = delta_ticks as f64 / frequency as f64;
+    seconds
 }
 
 // Registry
@@ -1484,6 +1584,69 @@ mod tests {
     }
 
     #[test]
+    fn invalid_fiducial_estimates_are_not_used_as_clock_models() {
+        for estimate in [
+            FiducialEstimate {
+                offset_secs: f64::NAN,
+                sigma_secs: 1e-3,
+                observations: 8,
+                reduced_chi_squared: 0.0,
+                curvature: 1.0,
+            },
+            FiducialEstimate {
+                offset_secs: f64::INFINITY,
+                sigma_secs: 1e-3,
+                observations: 8,
+                reduced_chi_squared: 0.0,
+                curvature: 1.0,
+            },
+            FiducialEstimate {
+                offset_secs: f64::MAX,
+                sigma_secs: 1e-3,
+                observations: 8,
+                reduced_chi_squared: 0.0,
+                curvature: 1.0,
+            },
+            FiducialEstimate {
+                offset_secs: 0.1,
+                sigma_secs: f64::INFINITY,
+                observations: 8,
+                reduced_chi_squared: 0.0,
+                curvature: 1.0,
+            },
+            FiducialEstimate {
+                offset_secs: 0.1,
+                sigma_secs: 0.0,
+                observations: 8,
+                reduced_chi_squared: 0.0,
+                curvature: 1.0,
+            },
+            FiducialEstimate {
+                offset_secs: 0.1,
+                sigma_secs: -1e-3,
+                observations: 8,
+                reduced_chi_squared: 0.0,
+                curvature: 1.0,
+            },
+        ] {
+            let mut est =
+                ClockEstimator::new(SourceId::new(99), StampEvidence::default(), declaration());
+            est.set_fiducial(Ok(estimate));
+            let report = est.report();
+            assert_eq!(report.estimated_offset(), None);
+            assert!(matches!(report.basis, OffsetBasis::Unestimated(_)));
+            assert!(matches!(
+                report.unestimable(),
+                Some(Unestimable::FiducialNotConverged(
+                    AlignmentFailure::InvalidEstimate
+                ))
+            ));
+            let expected = declaration().latency_bound_secs.get() / 3.0_f64.sqrt();
+            assert!((report.stamp_std_dev.get() - expected).abs() < f64::EPSILON);
+        }
+    }
+
+    #[test]
     fn confidence_follows_the_documented_convention() {
         assert!((confidence_from_sigma(CONFIDENCE_REFERENCE_SECS).get() - 0.5).abs() < 1e-15);
         assert!(confidence_from_sigma(0.0).get() <= 1.0);
@@ -1512,6 +1675,30 @@ mod tests {
                 .unwrap_err(),
             ClockError::EmptyWindow
         );
+    }
+
+    #[test]
+    fn observation_never_grows_window_storage() {
+        let mut default =
+            ClockEstimator::new(SourceId::new(4), source_clock_evidence(), declaration());
+        let default_capacity = default.samples.capacity();
+        assert!(default_capacity >= default.window());
+        for sample in constant_delay(10_000, 10e-3, 7e-3) {
+            default.observe(sample);
+            assert_eq!(default.samples.capacity(), default_capacity);
+        }
+
+        let mut est = ClockEstimator::new(SourceId::new(4), source_clock_evidence(), declaration())
+            .with_window(16)
+            .expect("non-zero window");
+        let capacity = est.samples.capacity();
+        assert!(capacity >= est.window());
+
+        for sample in constant_delay(10_000, 10e-3, 7e-3) {
+            est.observe(sample);
+            assert_eq!(est.samples.capacity(), capacity);
+        }
+        assert_eq!(est.len(), est.window());
     }
 
     #[test]
@@ -1623,6 +1810,23 @@ mod tests {
                 Err(ClockError::MappingOutOfRange(_))
             ));
         }
+    }
+
+    #[test]
+    fn natnet_tick_differences_survive_large_absolute_counters() {
+        const ORIGIN: u64 = 1_u64 << 53;
+        let frequency = 1_000_000_000;
+        let samples: Vec<_> = (0..MIN_ENVELOPE_SAMPLES)
+            .map(|i| DelaySample {
+                local_receive: Timestamp::from_nanos(10_000_000_000 + i as i64),
+                source_stamp_secs: natnet_relative_secs(ORIGIN + i as u64, ORIGIN, frequency),
+            })
+            .collect();
+        let fit = fit_min_delay_envelope(&samples).expect("consecutive ticks span the source");
+        assert_eq!(fit.samples, MIN_ENVELOPE_SAMPLES);
+        assert!(fit.span_secs > 0.0);
+        assert!(fit.drift.abs() < 1e-6, "unexpected drift {}", fit.drift);
+        assert!((fit.min_delay_secs - 10.0).abs() < 1e-9);
     }
 
     #[test]

@@ -10,8 +10,19 @@
 //!
 //! The extraction that produces the DEM heights is `auga_fusion::dem`.
 //!
-//! The pose buffer also implements
-//!   [`PoseSource`] (append-only history, never a cached pose).
+//! The pose buffer uses
+//!   translational lerp + quaternion SLERP between
+//!   bracketing samples, `max_extrapolation`-bounded extrapolation and
+//!   dropout ([`PoseError::Gap`]) refusal, with the interpolation miss folded
+//!   into [`PoseSample`]'s `sigma_t`/`sigma_r` as an upper bound on the true
+//!   error that holds for **every twice-differentiable trajectory obeying the
+//!   caller-declared motion envelope** (speed, angular rate, acceleration and
+//!   angular acceleration) — conditional on that declaration and on nothing
+//!   else, assuming in particular nothing about the path's shape or about how
+//!   it is traversed in time, and derived from the declaration rather than
+//!   from the samples the interpolation is checked against. It also implements
+//!   [`PoseSource`] (timestamp-ordered history with duplicate-timestamp
+//!   replacement, never a cached pose).
 //! - [`SensorMount`] + [`sensor_pose_at`] — the one model-neutral mount
 //!   contract and acquisition-time resolver composing
 //!   `T_world←sensor(t) = T_world←body(t) · T_body←sensor`, propagating pose,

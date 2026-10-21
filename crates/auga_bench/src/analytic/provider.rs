@@ -9,7 +9,7 @@
 //! not absorbed.
 
 use auga_core::{
-    Demand, GeometryObs, GeometryProvider, ProviderBatch, ProviderError, ProviderId,
+    Demand, FrameInstance, GeometryObs, GeometryProvider, ProviderBatch, ProviderError, ProviderId,
     ProviderManifest, SourceId,
 };
 
@@ -78,6 +78,11 @@ impl<S: AnalyticScene + Send> GeometryProvider for AnalyticDepthProvider<S> {
             if view.source != self.source {
                 continue;
             }
+            if view.view.from_instance() != FrameInstance::Sensor(self.source) {
+                return Err(ProviderError::MissingInput(
+                    "resolved view pose belongs to a different sensor than its source",
+                ));
+            }
             let Some(intrinsics) = view.intrinsics else {
                 return Err(ProviderError::MissingInput(
                     "resolved view carries no intrinsics for a camera-model render",
@@ -102,5 +107,50 @@ impl<S: AnalyticScene + Send> GeometryProvider for AnalyticDepthProvider<S> {
             ));
         }
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::AnalyticDepthProvider;
+    use crate::analytic::{InclinedPlane, SigmaModel};
+    use auga_core::{
+        GeometryProvider, Intrinsics, Pose, PositiveFinite, ProviderBatch, ProviderError,
+        ProviderId, ResolvedView, Sensor, SourceId, Timestamp, World,
+    };
+
+    #[test]
+    fn provider_rejects_view_whose_pose_sensor_differs_from_source() {
+        let source = SourceId::new(3);
+        let pose_sensor = SourceId::new(4);
+        let sigma = SigmaModel::truth().expect("truth sigma");
+        let intrinsics = Intrinsics::new(
+            1,
+            1,
+            PositiveFinite::new(1.0).expect("positive focal length"),
+            PositiveFinite::new(1.0).expect("positive focal length"),
+            0.5,
+            0.5,
+        )
+        .expect("valid intrinsics");
+        let view = ResolvedView {
+            source,
+            stamp: Timestamp::ORIGIN,
+            view: Pose::<Sensor, World>::identity(pose_sensor, ()),
+            uncertainty: sigma.frame_uncertainty().expect("truth uncertainty"),
+            intrinsics: Some(intrinsics),
+        };
+        let mut provider = AnalyticDepthProvider::new(
+            ProviderId::new(9),
+            source,
+            InclinedPlane::new(1.0, 0.0, 1.0).expect("valid plane"),
+            sigma,
+            10.0,
+        );
+
+        assert!(matches!(
+            provider.produce(ProviderBatch::new(vec![], vec![view])),
+            Err(ProviderError::MissingInput(_))
+        ));
     }
 }

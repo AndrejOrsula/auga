@@ -19,8 +19,8 @@ use auga_fusion::cpu::{CpuIntegrator, IntegratorParams};
 use auga_fusion::dem::{DemSigmaInputs, DemView, DemViewParams};
 use auga_io::ros::msg::DIAGNOSTIC_WARN;
 use auga_io::ros::{
-    BoundedQueuePublisher, DemWindow, EmitOutcome, RosMessage, RosSink, grid_map, header,
-    point_cloud2, sink_status,
+    BoundedQueuePublisher, DemWindow, EmitOutcome, PublishError, RosMessage, RosPublisher, RosSink,
+    grid_map, header, point_cloud2, sink_status,
 };
 
 const VOXEL_SIZE: f32 = 0.05;
@@ -299,10 +299,55 @@ fn drive(sinks: &mut [RosSink<BoundedQueuePublisher>]) -> Vec<u64> {
 fn sink_at(hz: f64) -> RosSink<BoundedQueuePublisher> {
     RosSink::new(
         format!("sink@{hz}Hz"),
-        ProductKind::Dem,
+        ProductKind::Health,
         Rate::from_hz(hz).expect("positive"),
         BoundedQueuePublisher::new(8),
     )
+}
+
+#[derive(Debug, Default)]
+struct FailedPublisher {
+    attempts: u64,
+}
+
+impl RosPublisher for FailedPublisher {
+    fn try_publish(&mut self, _message: &RosMessage) -> Result<(), PublishError> {
+        self.attempts += 1;
+        Err(PublishError::Failed(
+            "injected transport failure".to_owned(),
+        ))
+    }
+}
+
+#[test]
+fn hard_transport_failure_is_reported_and_counted_separately_from_a_drop() {
+    let mut sink = RosSink::new(
+        "failing transport",
+        ProductKind::Health,
+        Rate::from_hz(1.0).expect("positive"),
+        FailedPublisher::default(),
+    );
+    let message = RosMessage::DiagnosticArray(auga_io::ros::diagnostic_array(
+        header(Timestamp::ORIGIN, "map").expect("valid header"),
+        Vec::new(),
+    ));
+
+    assert_eq!(
+        sink.offer(&message, Timestamp::ORIGIN),
+        EmitOutcome::TransportFailed
+    );
+
+    let stats = sink.stats();
+    assert_eq!(stats.offered, 1);
+    assert_eq!(stats.emitted, 0);
+    assert_eq!(stats.dropped, 0, "hard failure is not backpressure");
+    assert_eq!(stats.transport_failures, 1);
+    assert_eq!(
+        sink.publisher().attempts,
+        1,
+        "one attempt for one due offer"
+    );
+    assert!(stats.accounts_for_every_offer());
 }
 
 #[test]
@@ -346,7 +391,7 @@ fn two_sinks_over_one_stream_emit_at_their_own_rates() {
         sink_at(10.0),
         RosSink::new(
             "stalled@10Hz",
-            ProductKind::Dem,
+            ProductKind::Health,
             Rate::from_hz(10.0).expect("positive"),
             BoundedQueuePublisher::new(0),
         ),

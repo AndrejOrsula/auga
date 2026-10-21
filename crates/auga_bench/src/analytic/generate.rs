@@ -63,7 +63,8 @@ impl SampleRegion {
     ///
     /// # Errors
     ///
-    /// [`AnalyticError::Invalid`] on non-finite bounds or `min > max`.
+    /// [`AnalyticError::Invalid`] on non-finite bounds, an unrepresentable
+    /// interval span, or `min > max`.
     pub fn new(x_min: f64, x_max: f64, y_min: f64, y_max: f64) -> Result<Self, AnalyticError> {
         if ![x_min, x_max, y_min, y_max].iter().all(|v| v.is_finite()) {
             return Err(AnalyticError::Invalid(auga_core::InvalidValue::NonFinite));
@@ -81,6 +82,9 @@ impl SampleRegion {
                     found: 0,
                 },
             ));
+        }
+        if !(x_max - x_min).is_finite() || !(y_max - y_min).is_finite() {
+            return Err(AnalyticError::Invalid(auga_core::InvalidValue::NonFinite));
         }
         Ok(Self {
             x_min,
@@ -113,11 +117,18 @@ pub fn depth_map(
     if !max_range.is_finite() || max_range <= 0.0 {
         return Err(AnalyticError::Invalid(auga_core::InvalidValue::NonPositive));
     }
-    let (w, h) = (intrinsics.width() as usize, intrinsics.height() as usize);
-    let n = w * h;
+    let w = usize::try_from(intrinsics.width())
+        .map_err(|_| AnalyticError::Invalid(auga_core::InvalidValue::AllocationFailed))?;
+    let h = usize::try_from(intrinsics.height())
+        .map_err(|_| AnalyticError::Invalid(auga_core::InvalidValue::AllocationFailed))?;
+    let n = w.checked_mul(h).ok_or(AnalyticError::Invalid(
+        auga_core::InvalidValue::AllocationFailed,
+    ))?;
     let origin = view.transform_point([0.0, 0.0, 0.0]);
-    let mut depth = Vec::with_capacity(n);
-    let mut valid = Vec::with_capacity(n);
+    let mut depth = reserve_exact(n)?;
+    let mut valid = reserve_exact(n)?;
+    let mut range_std_dev = reserve_exact(n)?;
+    range_std_dev.resize(n, ctx.sigma.range_std_m);
     for v in 0..h {
         for u in 0..w {
             let dir_sensor = [
@@ -126,10 +137,15 @@ pub fn depth_map(
                 1.0,
             ];
             let dir_world = view.transform_vector(dir_sensor);
-            match scene.raycast(origin, dir_world) {
-                Some(t) if t <= max_range => {
+            match scene
+                .raycast(origin, dir_world)
+                .and_then(|t| valid_depth_f32(t, max_range))
+            {
+                Some(depth_f32) => {
                     // `t` is metric z-depth because `dir_sensor.z == 1`.
-                    depth.push(t as f32);
+                    // Keep the representability check paired with the mask:
+                    // finite f64 values can overflow (or underflow) f32.
+                    depth.push(depth_f32);
                     valid.push(true);
                 }
                 _ => {
@@ -139,7 +155,7 @@ pub fn depth_map(
             }
         }
     }
-    let range_std_dev = Buf::from_vec(vec![ctx.sigma.range_std_m; n]);
+    let range_std_dev = Buf::from_vec(range_std_dev);
     Ok(GeometryObs {
         provider: ctx.provider,
         stamp: ctx.stamp,
@@ -152,8 +168,16 @@ pub fn depth_map(
                 view: ctx.frame,
             },
         },
-        validity: ValidityMask::from_bools(&valid),
+        validity: ValidityMask::try_from_fn(n, |index| valid[index])?,
     })
+}
+
+fn valid_depth_f32(depth_m: f64, max_range: f64) -> Option<f32> {
+    if !depth_m.is_finite() || depth_m <= 0.0 || depth_m > max_range {
+        return None;
+    }
+    let depth_f32 = depth_m as f32;
+    (depth_f32.is_finite() && depth_f32 > 0.0).then_some(depth_f32)
 }
 
 /// Samples `count` exact surface points with their true free-side normals
@@ -167,7 +191,7 @@ pub fn depth_map(
 /// # Errors
 ///
 /// [`AnalyticError::Invalid`] if a support-type constructor rejects its
-/// input (not expected for any valid region).
+/// input or a sampled surface point is not representable in `f32`.
 pub fn oriented_points(
     scene: &impl AnalyticScene,
     ctx: &EvidenceCtx,
@@ -176,16 +200,23 @@ pub fn oriented_points(
     seed: u64,
 ) -> Result<GeometryObs, AnalyticError> {
     let mut rng = SplitMix64::new(seed);
-    let mut xyz = Vec::with_capacity(count);
-    let mut normals = Vec::with_capacity(count);
+    let mut xyz = reserve_exact(count)?;
+    let mut normals = reserve_exact(count)?;
+    let mut position_covariance = reserve_exact(count)?;
+    let mut normal_angular_std_dev = reserve_exact(count)?;
+    position_covariance.resize(count, ctx.sigma.position_covariance()?);
+    normal_angular_std_dev.resize(count, ctx.sigma.normal_angle_std_rad);
     for _ in 0..count {
         let (x, y) = region.sample(&mut rng);
         let (p, n) = scene.surface_point_and_normal(x, y);
-        xyz.push([p[0] as f32, p[1] as f32, p[2] as f32]);
+        let point = [p[0] as f32, p[1] as f32, p[2] as f32];
+        if !point.iter().all(|coordinate| coordinate.is_finite()) {
+            return Err(AnalyticError::Invalid(auga_core::InvalidValue::NonFinite));
+        }
+        xyz.push(point);
         normals.push([n[0] as f32, n[1] as f32, n[2] as f32]);
     }
-    let position_covariance = Buf::from_vec(vec![ctx.sigma.position_covariance()?; count]);
-    let normal_angular_std_dev = Buf::from_vec(vec![ctx.sigma.normal_angle_std_rad; count]);
+    let validity = ValidityMask::try_from_fn(count, |_| true)?;
     Ok(GeometryObs {
         provider: ctx.provider,
         stamp: ctx.stamp,
@@ -196,12 +227,12 @@ pub fn oriented_points(
                 instance: FrameInstance::World,
             },
             uncertainty: auga_core::OrientedPointUncertainty {
-                position_covariance,
-                normal_angular_std_dev,
+                position_covariance: Buf::from_vec(position_covariance),
+                normal_angular_std_dev: Buf::from_vec(normal_angular_std_dev),
                 frame: ctx.frame,
             },
         },
-        validity: ValidityMask::from_bools(&vec![true; count]),
+        validity,
     })
 }
 
@@ -233,7 +264,7 @@ pub fn free_space_rays(
         return Err(AnalyticError::ViewpointInsideSurface);
     }
     let mut rng = SplitMix64::new(seed);
-    let mut rays = Vec::with_capacity(count);
+    let mut rays = reserve_exact(count)?;
     for _ in 0..count {
         let (x, y) = region.sample(&mut rng);
         let (target, _) = scene.surface_point_and_normal(x, y);
@@ -256,7 +287,9 @@ pub fn free_space_rays(
         )?);
     }
     let n = rays.len();
-    let confidence = Buf::from_vec(vec![ctx.sigma.ray_confidence; n]);
+    let mut confidence = reserve_exact(n)?;
+    confidence.resize(n, ctx.sigma.ray_confidence);
+    let validity = ValidityMask::try_from_fn(n, |_| true)?;
     Ok(GeometryObs {
         provider: ctx.provider,
         stamp: ctx.stamp,
@@ -266,10 +299,120 @@ pub fn free_space_rays(
                 instance: FrameInstance::World,
             },
             uncertainty: auga_core::RayUncertainty {
-                confidence,
+                confidence: Buf::from_vec(confidence),
                 frame: ctx.frame,
             },
         },
-        validity: ValidityMask::from_bools(&vec![true; n]),
+        validity,
     })
+}
+
+fn reserve_exact<T>(count: usize) -> Result<Vec<T>, AnalyticError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| AnalyticError::Invalid(auga_core::InvalidValue::AllocationFailed))?;
+    Ok(values)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EvidenceCtx, SampleRegion, oriented_points, reserve_exact, valid_depth_f32};
+    use crate::analytic::{AnalyticError, AnalyticScene, SigmaModel};
+    use auga_core::{ProviderId, Timestamp};
+
+    struct UnrepresentablePoint;
+
+    impl AnalyticScene for UnrepresentablePoint {
+        fn sdf(&self, _p: [f64; 3]) -> f64 {
+            1.0
+        }
+
+        fn dem_height(&self, _x: f64, _y: f64) -> f64 {
+            0.0
+        }
+
+        fn surface_point_and_normal(&self, _x: f64, _y: f64) -> ([f64; 3], [f64; 3]) {
+            ([f64::from(f32::MAX) * 2.0, 0.0, 0.0], [0.0, 0.0, 1.0])
+        }
+
+        fn raycast(&self, _origin: [f64; 3], _dir: [f64; 3]) -> Option<f64> {
+            None
+        }
+    }
+
+    #[test]
+    fn oriented_points_reject_coordinates_that_overflow_f32() {
+        let sigma = SigmaModel::truth().expect("truth sigma is valid");
+        let ctx = EvidenceCtx {
+            provider: ProviderId::new(1),
+            stamp: Timestamp::from_nanos(0),
+            frame: sigma.frame_uncertainty().expect("truth frame is valid"),
+            sigma,
+        };
+        let region = SampleRegion::new(0.0, 0.0, 0.0, 0.0).expect("point region is valid");
+
+        assert!(matches!(
+            oriented_points(&UnrepresentablePoint, &ctx, &region, 1, 0),
+            Err(AnalyticError::Invalid(auga_core::InvalidValue::NonFinite))
+        ));
+    }
+
+    #[test]
+    fn depth_conversion_rejects_nonrepresentable_measurements() {
+        assert!(valid_depth_f32(1.0, 2.0).is_some());
+        assert!(valid_depth_f32(f64::from(f32::MAX) * 2.0, f64::MAX).is_none());
+        assert!(valid_depth_f32(f64::from(f32::MIN_POSITIVE) / 2.0, 1.0).is_some());
+        assert!(valid_depth_f32(f64::from(f32::from_bits(1)) / 2.0, 1.0).is_none());
+        assert!(valid_depth_f32(f64::INFINITY, f64::MAX).is_none());
+    }
+
+    #[test]
+    fn sample_region_rejects_unrepresentable_spans() {
+        assert!(SampleRegion::new(-f64::MAX, f64::MAX, 0.0, 1.0).is_err());
+        assert!(SampleRegion::new(0.0, 1.0, -f64::MAX, f64::MAX).is_err());
+    }
+
+    #[test]
+    fn sample_count_capacity_failure_is_returned() {
+        assert!(matches!(
+            reserve_exact::<u8>(usize::MAX),
+            Err(super::AnalyticError::Invalid(
+                auga_core::InvalidValue::AllocationFailed
+            ))
+        ));
+    }
+
+    #[test]
+    fn depth_map_rejects_unallocatable_pixel_count_without_panicking() {
+        use auga_core::{Intrinsics, Pose, PositiveFinite, Sensor, SourceId, World};
+
+        let sigma = SigmaModel::truth().expect("truth sigma is valid");
+        let ctx = EvidenceCtx {
+            provider: ProviderId::new(1),
+            stamp: Timestamp::from_nanos(0),
+            frame: sigma.frame_uncertainty().expect("truth frame is valid"),
+            sigma,
+        };
+        let intrinsics = Intrinsics::new(
+            u32::MAX,
+            u32::MAX,
+            PositiveFinite::new(1.0).expect("positive focal length"),
+            PositiveFinite::new(1.0).expect("positive focal length"),
+            0.0,
+            0.0,
+        )
+        .expect("dimensions are nonzero");
+        let view = Pose::<Sensor, World>::identity(SourceId::new(1), ());
+
+        let result = std::panic::catch_unwind(|| {
+            super::depth_map(&UnrepresentablePoint, &ctx, &intrinsics, &view, 1.0)
+        });
+        assert!(matches!(
+            result,
+            Ok(Err(AnalyticError::Invalid(
+                auga_core::InvalidValue::AllocationFailed
+            )))
+        ));
+    }
 }

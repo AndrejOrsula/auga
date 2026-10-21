@@ -97,6 +97,7 @@ pub struct BlockAllocator {
     marks: Vec<BlockId>,
     rejected_out_of_bounds: u64,
     rejected_unmappable: u64,
+    discarded_pool_exhausted: u64,
 }
 
 impl BlockAllocator {
@@ -121,6 +122,7 @@ impl BlockAllocator {
             marks: Vec::with_capacity(capacity),
             rejected_out_of_bounds: 0,
             rejected_unmappable: 0,
+            discarded_pool_exhausted: 0,
         }
     }
 
@@ -181,9 +183,10 @@ impl BlockAllocator {
 
     /// Total observations rejected because they lie outside the map's
     /// bounds, cumulative over the allocator's lifetime (mark-time point
-    /// rejections plus compact-time block-id rejections). Feeds the
-    /// honesty/health reporting: a rejection is a counted event,
-    /// never a silent drop.
+    /// rejections plus compact-time block-id rejections, including ids in a
+    /// batch discarded on pool exhaustion). Each distinct compact-time id
+    /// is counted once. Feeds the honesty/health reporting: a
+    /// rejection is a counted event, never a silent drop.
     #[must_use]
     pub fn rejected_out_of_bounds(&self) -> u64 {
         self.rejected_out_of_bounds
@@ -196,10 +199,22 @@ impl BlockAllocator {
         self.rejected_unmappable
     }
 
+    /// Distinct in-bounds new blocks discarded from batches rejected because
+    /// the map pool was exhausted, cumulative over the allocator's lifetime.
+    #[must_use]
+    pub fn discarded_pool_exhausted(&self) -> u64 {
+        self.discarded_pool_exhausted
+    }
+
     /// Phase 2: sorts the marks by [`BlockId`], deduplicates, and allocates
     /// every in-bounds not-yet-allocated block in sorted order at session
-    /// time `t`. Out-of-bounds ids are rejected and counted. On success the
-    /// mark buffer is drained (capacity kept).
+    /// time `t`. Out-of-bounds ids are rejected and counted, including when
+    /// pool exhaustion discards the batch. On success the mark buffer is
+    /// drained (capacity kept). If the pool is exhausted, the map is
+    /// unchanged, the failed batch is discarded, its distinct new blocks are
+    /// counted by [`Self::discarded_pool_exhausted`], and its distinct
+    /// out-of-bounds ids are counted by [`Self::rejected_out_of_bounds`].
+    /// This leaves the allocator ready to accept a smaller subsequent batch.
     ///
     /// Runs entirely in place — no allocation on this path (sort and dedup
     /// of the existing buffer; `Map` inserts into pre-sized storage).
@@ -207,8 +222,9 @@ impl BlockAllocator {
     /// # Errors
     ///
     /// [`MapError::PoolExhausted`] when the surviving new blocks would
-    /// exceed the map's capacity. Checked **before** any mutation: the map
-    /// is untouched, the marks are kept, and no partial batch exists. A
+    /// exceed the map's capacity. Checked **before** any map mutation: the
+    /// map is untouched, the failed marks are discarded and counted, and no
+    /// partial batch exists. A
     /// pool sized with
     /// [`Aabb::worst_case_block_count`](auga_core::map::Aabb::worst_case_block_count)
     /// can never hit this.
@@ -230,6 +246,13 @@ impl BlockAllocator {
             }
         }
         if map.len().saturating_add(stats.newly_allocated) > map.block_capacity() {
+            self.discarded_pool_exhausted = self
+                .discarded_pool_exhausted
+                .saturating_add(stats.newly_allocated as u64);
+            self.rejected_out_of_bounds = self
+                .rejected_out_of_bounds
+                .saturating_add(stats.rejected_out_of_bounds as u64);
+            self.marks.clear();
             return Err(MapError::PoolExhausted {
                 capacity: map.block_capacity(),
             });
@@ -312,6 +335,25 @@ mod tests {
     }
 
     #[test]
+    fn compact_succeeds_at_exact_map_capacity() {
+        let mut map = unbounded_map(3);
+        let mut alloc = BlockAllocator::new();
+        alloc.mark_ids(&[
+            BlockId::new(0, 0, 0),
+            BlockId::new(1, 0, 0),
+            BlockId::new(2, 0, 0),
+        ]);
+
+        let stats = alloc
+            .compact(&mut map, Timestamp::ORIGIN)
+            .expect("exact capacity");
+
+        assert_eq!(stats.newly_allocated, 3);
+        assert_eq!(map.len(), map.block_capacity());
+        assert!(alloc.marks().is_empty(), "compact drains the marks");
+    }
+
+    #[test]
     fn exhaustion_is_checked_before_any_mutation() {
         let mut map = unbounded_map(2);
         let mut alloc = BlockAllocator::new();
@@ -323,7 +365,43 @@ mod tests {
         let err = alloc.compact(&mut map, Timestamp::ORIGIN);
         assert_eq!(err, Err(MapError::PoolExhausted { capacity: 2 }));
         assert!(map.is_empty(), "no partial batch");
-        assert_eq!(alloc.marks().len(), 3, "marks kept for the caller");
+        assert!(alloc.marks().is_empty(), "failed batch is discarded");
+        assert_eq!(alloc.discarded_pool_exhausted(), 3);
+
+        // A subsequent smaller batch can use the same allocator and map.
+        alloc.mark_id(BlockId::new(0, 0, 0));
+        let stats = alloc
+            .compact(&mut map, Timestamp::ORIGIN)
+            .expect("smaller retry succeeds");
+        assert_eq!(stats.newly_allocated, 1);
+        assert_eq!(map.len(), 1);
+        assert!(alloc.marks().is_empty());
+    }
+
+    #[test]
+    fn pool_exhaustion_counts_out_of_bounds_marks_once() {
+        let bounds =
+            auga_core::map::Aabb::new([-1.0, -1.0, 0.0], [1.0, 1.0, 0.5]).expect("valid bounds");
+        let mut map = Map::new(MapParams {
+            voxel_size: 0.05,
+            truncation_voxels: 4.0,
+            block_capacity: 1,
+            bounds: Some(bounds),
+        })
+        .expect("valid params");
+        let mut alloc = BlockAllocator::new();
+        alloc.mark_ids(&[
+            BlockId::new(0, 0, 0),
+            BlockId::new(1, 0, 0),
+            BlockId::new(99, 0, 0),
+        ]);
+
+        assert_eq!(
+            alloc.compact(&mut map, Timestamp::ORIGIN),
+            Err(MapError::PoolExhausted { capacity: 1 })
+        );
+        assert_eq!(alloc.rejected_out_of_bounds(), 1);
+        assert_eq!(alloc.discarded_pool_exhausted(), 2);
     }
 
     #[test]

@@ -244,6 +244,42 @@ mod tests {
     }
 
     #[test]
+    fn multiple_points_follow_x_outer_y_inner_order() {
+        let window = DemWindow::new(DemColumn::new(0, 0), 2, 2, 0.5).expect("valid");
+        // Deliberately supply cells out of order. The cloud order comes from
+        // the window traversal: x outer, y inner.
+        let cells = [
+            (DemColumn::new(1, 1), measured(4.0, 0.1, 0, false)),
+            (DemColumn::new(0, 1), measured(2.0, 0.1, 0, false)),
+            (DemColumn::new(1, 0), measured(3.0, 0.1, 0, false)),
+            (DemColumn::new(0, 0), measured(1.0, 0.1, 0, false)),
+        ];
+        let cloud = point_cloud2(&window, &cells, header()).expect("encodes");
+        let read = |point: usize, offset: usize| {
+            let start = point * CLOUD_POINT_STEP as usize + offset;
+            f32::from_le_bytes(
+                cloud.data[start..start + 4]
+                    .try_into()
+                    .expect("field is four bytes"),
+            )
+        };
+
+        assert_eq!(cloud.width, 4);
+        assert_eq!(
+            (0..cloud.width as usize)
+                .map(|i| (read(i, 0), read(i, 4), read(i, 8)))
+                .collect::<Vec<_>>(),
+            [
+                (0.25, 0.25, 1.0),
+                (0.25, 0.75, 2.0),
+                (0.75, 0.25, 3.0),
+                (0.75, 0.75, 4.0),
+            ],
+            "x ascends outside y, independent of input cell order"
+        );
+    }
+
+    #[test]
     fn a_dem_with_no_measurement_yields_an_empty_but_well_formed_cloud() {
         let window = DemWindow::new(DemColumn::new(0, 0), 2, 2, 0.5).expect("valid");
         let cells = [(
@@ -290,6 +326,15 @@ mod tests {
             Err(RosEncodeError::WindowTooLarge {
                 cells: usize::try_from(largest + 1).expect("fits usize")
             })
+        );
+        assert_eq!(
+            row_step(largest + 1)
+                .expect_err("row_step overflow")
+                .to_string(),
+            format!(
+                "too large for ROS message layout: {} grid cells or cloud points",
+                largest + 1
+            )
         );
         assert!(row_step(u32::MAX).is_err());
     }

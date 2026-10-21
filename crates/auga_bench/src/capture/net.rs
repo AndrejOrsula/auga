@@ -159,6 +159,28 @@ fn io_ctx(context: &'static str) -> impl FnOnce(io::Error) -> CaptureError {
     move |source| CaptureError::Io { context, source }
 }
 
+/// Decide whether a received packet fits the capture bounds, using the
+/// elapsed time sampled immediately after `recv_from`.
+fn accept_packet(
+    elapsed: Duration,
+    bounds: Bounds,
+    packet_count: usize,
+    total_bytes: usize,
+    packet_bytes: usize,
+) -> Result<(usize, usize), StopReason> {
+    if elapsed >= bounds.duration {
+        return Err(StopReason::Duration);
+    }
+    if packet_count >= bounds.max_packets {
+        return Err(StopReason::PacketCount);
+    }
+    let prospective_total = match total_bytes.checked_add(packet_bytes) {
+        Some(total) if total <= bounds.max_bytes => total,
+        Some(_) | None => return Err(StopReason::ByteBudget),
+    };
+    Ok((packet_count + 1, prospective_total))
+}
+
 /// Per-message-id telemetry over a record set, via the framing peek only.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Telemetry {
@@ -292,14 +314,19 @@ pub fn run_capture(cfg: &CaptureConfig) -> Result<Capture, CaptureError> {
         }
         match sock.recv_from(&mut buf) {
             Ok((len, src)) => {
+                // `recv_from` may finish after its poll timeout and after the
+                // overall capture deadline. Such a packet is outside the
+                // requested capture interval and must not enter the record.
+                let elapsed = start.elapsed();
                 // Check the prospective total before copying the received
                 // payload out of the reusable buffer or appending a record.
                 // A checked sum keeps the bound hard even at usize limits.
-                let prospective_total = match total_bytes.checked_add(len) {
-                    Some(total) if total <= cfg.bounds.max_bytes => total,
-                    Some(_) | None => break StopReason::ByteBudget,
-                };
-                let recv_mono_ns = u64::try_from(start.elapsed().as_nanos()).unwrap_or(u64::MAX);
+                let (prospective_count, prospective_total) =
+                    match accept_packet(elapsed, cfg.bounds, records.len(), total_bytes, len) {
+                        Ok(totals) => totals,
+                        Err(reason) => break reason,
+                    };
+                let recv_mono_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
                 let source = match src {
                     std::net::SocketAddr::V4(v4) => v4,
                     // Cannot occur on an IPv4-bound socket — but never
@@ -316,7 +343,7 @@ pub fn run_capture(cfg: &CaptureConfig) -> Result<Capture, CaptureError> {
                     source,
                     bytes,
                 });
-                if records.len() >= cfg.bounds.max_packets {
+                if prospective_count >= cfg.bounds.max_packets {
                     break StopReason::PacketCount;
                 }
                 if total_bytes >= cfg.bounds.max_bytes {
@@ -407,5 +434,60 @@ mod tests {
         assert_eq!(t.declared_size_mismatches, 1);
         // 12 honest frames + 1 size liar all peek as id 7.
         assert_eq!(t.per_message_id, vec![(7, 13)]);
+    }
+
+    #[test]
+    fn packet_received_after_deadline_is_not_recorded() {
+        let server = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+            .expect("bind command endpoint");
+        let server_addr = match server.local_addr().expect("server addr") {
+            std::net::SocketAddr::V4(addr) => addr,
+            std::net::SocketAddr::V6(_) => unreachable!("IPv4 bind returned IPv6"),
+        };
+        let sender = std::thread::spawn(move || {
+            let mut hello = [0u8; 16];
+            let (_, client) = server.recv_from(&mut hello).expect("receive hello");
+            std::thread::sleep(Duration::from_millis(20));
+            server.send_to(b"late", client).expect("send late packet");
+        });
+
+        let cfg = CaptureConfig {
+            iface: Ipv4Addr::LOCALHOST,
+            mode: Mode::Unicast {
+                server: server_addr,
+                data_port: 0,
+            },
+            bounds: Bounds {
+                duration: Duration::from_millis(5),
+                max_packets: 1,
+                max_bytes: 100,
+            },
+        };
+        let capture = run_capture(&cfg).expect("capture");
+        sender.join().expect("sender thread");
+        assert!(capture.records.is_empty());
+        assert_eq!(capture.stop, StopReason::Duration);
+    }
+
+    #[test]
+    fn packet_at_deadline_is_rejected() {
+        let limits = bounds();
+        assert_eq!(
+            accept_packet(limits.duration, limits, 0, 0, 4),
+            Err(StopReason::Duration)
+        );
+    }
+
+    #[test]
+    fn byte_budget_accepts_exact_fit_and_rejects_one_byte_over() {
+        let limits = Bounds {
+            max_bytes: 5,
+            ..bounds()
+        };
+        assert_eq!(accept_packet(Duration::ZERO, limits, 0, 0, 5), Ok((1, 5)));
+        assert_eq!(
+            accept_packet(Duration::ZERO, limits, 0, 0, 6),
+            Err(StopReason::ByteBudget)
+        );
     }
 }

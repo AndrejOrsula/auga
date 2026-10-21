@@ -18,7 +18,11 @@
 //! RELIABLE / VOLATILE / KEEP_LAST 10. Other versions need their token format
 //! measured again.
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use zenoh::Wait;
 use zenoh::qos::CongestionControl;
@@ -31,6 +35,57 @@ use super::sink::{PublishError, RosMessage, RosPublisher};
 /// Use this constant for fixed-size buffers receiving [`rmw_attachment`];
 /// its return type changed from 77 to 33 bytes with the current format.
 pub const ATTACHMENT_LEN: usize = 8 + 8 + 1 + 16;
+
+/// Two queued samples bound hand-off memory; one additional put may be in flight.
+const HANDOFF_DEPTH: usize = 2;
+
+#[derive(Debug)]
+struct Sample {
+    payload: Vec<u8>,
+    attachment: [u8; ATTACHMENT_LEN],
+}
+
+#[derive(Debug, Default)]
+struct HandoffState {
+    accepted: AtomicU64,
+    first_error: Mutex<Option<String>>,
+    failed: AtomicBool,
+}
+
+impl HandoffState {
+    fn first_error(&self) -> Option<String> {
+        self.first_error
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+}
+
+fn run_handoff(
+    rx: Receiver<Sample>,
+    shared: &HandoffState,
+    mut put: impl FnMut(Sample) -> Result<(), String>,
+) {
+    while let Ok(sample) = rx.recv() {
+        if let Err(error) = put(sample) {
+            let mut first_error = shared
+                .first_error
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if first_error.is_none() {
+                *first_error = Some(error);
+            }
+            drop(first_error);
+            shared.failed.store(true, Ordering::Release);
+            break;
+        }
+        let _ = shared
+            .accepted
+            .fetch_update(Ordering::Release, Ordering::Relaxed, |count| {
+                Some(count.saturating_add(1))
+            });
+    }
+}
 
 /// The type-support identity `rmw_zenoh_cpp` puts in a key expression.
 ///
@@ -286,13 +341,13 @@ pub fn rmw_attachment(
 pub struct RosSession {
     session: zenoh::Session,
     domain_id: u32,
+    declaration_counter: Arc<AtomicU64>,
 }
 
 impl RosSession {
     /// Opens a session on `domain_id` with `config`.
     ///
-    /// Opening is the one operation here that waits on the network; it is not
-    /// on [`RosPublisher::try_publish`]'s path.
+    /// Opening waits on the network, outside [`RosPublisher::try_publish`].
     ///
     /// # Errors
     ///
@@ -302,14 +357,18 @@ impl RosSession {
         let session = zenoh::open(config)
             .wait()
             .map_err(|e| TransportError::Session(e.to_string()))?;
-        Ok(Self { session, domain_id })
+        Ok(Self {
+            session,
+            domain_id,
+            declaration_counter: Arc::new(AtomicU64::new(0)),
+        })
     }
 
     /// Opens a session configured from the environment.
     ///
-    /// zenoh reads `ZENOH_CONFIG` (a path to a JSON5 configuration file) and
-    /// the `ZENOH_*` override variables; see [`zenoh::Config::from_env`]. Use
-    /// this when the endpoints are deployment configuration rather than code.
+    /// Reads the JSON, JSON5 or YAML file named by `ZENOH_CONFIG`; see
+    /// [`zenoh::Config::from_env`]. Use this when endpoints belong in deployment
+    /// configuration rather than code.
     ///
     /// # Errors
     ///
@@ -328,12 +387,12 @@ impl RosSession {
         self.domain_id
     }
 
-    /// The session's zenoh id, zero-padded to the 16 bytes the attachment's
-    /// `source_gid` field wants.
+    /// The session's zenoh id, zero-padded to 16 bytes.
     ///
-    /// A zenoh id is 1–16 bytes and unique per session, so using it as the
-    /// gid gives a per-session identity that is measured rather than
-    /// invented, and does not read a clock or an RNG here.
+    /// Publishers derive their own attachment GID from this identity and a
+    /// declaration counter shared by clones of this session. The derivation
+    /// hashes `b"auga ros publisher gid\0"`, these 16 bytes, and the counter's
+    /// little-endian bytes with blake3, taking the first 16 digest bytes.
     #[must_use]
     pub fn source_gid(&self) -> [u8; 16] {
         let mut gid = [0_u8; 16];
@@ -354,7 +413,7 @@ impl RosSession {
     /// # Errors
     ///
     /// [`TransportError::Declare`] when zenoh refuses the key expression or
-    /// the declaration.
+    /// the declaration, or when the publisher thread cannot be spawned.
     pub fn declare(&self, topic: &RosTopic) -> Result<ZenohRosPublisher, TransportError> {
         let key = topic.key_expr();
         let publisher = self
@@ -366,14 +425,21 @@ impl RosSession {
                 key: key.clone(),
                 source_text: e.to_string(),
             })?;
-        Ok(ZenohRosPublisher {
-            publisher,
-            key,
-            support: topic.type_support(),
-            source_gid: self.source_gid(),
-            source_timestamp: SourceTimestamp::HostClock,
-            sequence_number: 0,
-            published: 0,
+        let n = self.declaration_counter.fetch_add(1, Ordering::Relaxed);
+        let mut hash = blake3::Hasher::new();
+        hash.update(b"auga ros publisher gid\0");
+        hash.update(&self.source_gid());
+        hash.update(&n.to_le_bytes());
+        let mut source_gid = [0_u8; 16];
+        for (slot, byte) in source_gid.iter_mut().zip(hash.finalize().as_bytes()) {
+            *slot = *byte;
+        }
+        ZenohRosPublisher::spawn_handoff(key, topic.type_support(), source_gid, move |sample| {
+            publisher
+                .put(sample.payload)
+                .attachment(sample.attachment.to_vec())
+                .wait()
+                .map_err(|error| error.to_string())
         })
     }
 
@@ -411,16 +477,47 @@ impl RosSession {
 /// the wrong type hash.
 #[derive(Debug)]
 pub struct ZenohRosPublisher {
-    publisher: zenoh::pubsub::Publisher<'static>,
+    sender: Option<SyncSender<Sample>>,
+    worker: Option<JoinHandle<()>>,
+    shared: Arc<HandoffState>,
+    handed_off: u64,
     key: String,
     support: RosTypeSupport,
     source_gid: [u8; 16],
     source_timestamp: SourceTimestamp,
     sequence_number: i64,
-    published: u64,
 }
 
 impl ZenohRosPublisher {
+    fn spawn_handoff(
+        key: String,
+        support: RosTypeSupport,
+        source_gid: [u8; 16],
+        put: impl FnMut(Sample) -> Result<(), String> + Send + 'static,
+    ) -> Result<Self, TransportError> {
+        let (sender, rx) = mpsc::sync_channel(HANDOFF_DEPTH);
+        let shared = Arc::new(HandoffState::default());
+        let worker_shared = Arc::clone(&shared);
+        let worker = thread::Builder::new()
+            .name("auga-ros-pub".to_owned())
+            .spawn(move || run_handoff(rx, &worker_shared, put))
+            .map_err(|error| TransportError::Declare {
+                key: key.clone(),
+                source_text: error.to_string(),
+            })?;
+        Ok(Self {
+            sender: Some(sender),
+            worker: Some(worker),
+            shared,
+            handed_off: 0,
+            key,
+            support,
+            source_gid,
+            source_timestamp: SourceTimestamp::HostClock,
+            sequence_number: 0,
+        })
+    }
+
     /// The key expression samples are published on.
     #[must_use]
     pub fn key_expr(&self) -> &str {
@@ -433,28 +530,26 @@ impl ZenohRosPublisher {
         self.support
     }
 
-    /// Samples handed to zenoh without error since declaration.
+    /// Puts accepted by zenoh without error since declaration.
+    ///
+    /// Counted by the publisher thread; may lag successful hand-offs.
     ///
     /// This counts **accepted** puts, not deliveries: see the module docs on
     /// what `CongestionControl::Drop` does and does not report.
     #[must_use]
-    pub const fn published(&self) -> u64 {
-        self.published
+    pub fn published(&self) -> u64 {
+        self.shared.accepted.load(Ordering::Acquire)
     }
 
     /// Whether this publisher can report a congestion drop — **`false`**,
     /// always, and that is the point of the method.
     ///
-    /// A [`SinkStats::dropped`](crate::ros::sink::SinkStats::dropped) of `0`
-    /// means *"no refusal was reported"*, which is only *"nothing was lost"*
-    /// on a publisher that reports refusals. This one does not: zenoh 1.10
-    /// exposes no `try_put`, so [`CongestionControl::Drop`] is the only total
-    /// form and it returns no signal when the transmission queue discards a
-    /// sample. A caller assembling
-    /// [`sink_status`](crate::ros::diagnostics::sink_status) for a health
-    /// topic can read this and say so **on the wire** — `examples/ros_publish.rs`
-    /// does exactly that, and it is why that example's `auga_ros_sink` status
-    /// carries a `congestion_drops_uncounted` key.
+    /// Queue-full hand-off refusals return [`PublishError::WouldBlock`] and
+    /// increment [`SinkStats::dropped`](crate::ros::sink::SinkStats::dropped).
+    /// Zenoh's own [`CongestionControl::Drop`] discards inside the transport
+    /// still carry no signal, so this method remains false. A caller building
+    /// [`sink_status`](crate::ros::diagnostics::sink_status) can expose that
+    /// caveat on the health topic as `congestion_drops_uncounted`.
     ///
     /// It is deliberately an inherent method and **not** a
     /// [`RosPublisher`] method: lifting it to the seam is what would let a
@@ -522,18 +617,119 @@ impl ZenohRosPublisher {
     ///
     /// # Errors
     ///
-    /// [`PublishError::Failed`] on a clock failure or a zenoh `put` error;
-    /// see the module docs' table.
+    /// [`PublishError::WouldBlock`] when the hand-off queue is full; the
+    /// sequence number is not consumed. [`PublishError::Failed`] on a clock
+    /// failure or a prior zenoh put error. Put errors are reported one call
+    /// late, after the thread records them; later calls keep failing.
     pub fn publish_encoded(&mut self, payload: Vec<u8>) -> Result<(), PublishError> {
-        let attachment = self.next_attachment()?;
-        self.publisher
-            .put(payload)
-            .attachment(attachment.to_vec())
-            .wait()
-            .map_err(|e| PublishError::Failed(format!("zenoh put on {}: {e}", self.key)))?;
+        self.handoff(payload, false)
+    }
+
+    /// Hands already-encoded CDR to the publisher thread, waiting for queue space.
+    ///
+    /// For offline replay, outside the integrator path. Payload is unvalidated,
+    /// as in [`publish_encoded`](Self::publish_encoded). Success means hand-off,
+    /// not an accepted put or subscriber delivery.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError::Failed`] for a clock failure, a prior put error, or a
+    /// stopped publisher thread. Put errors remain sticky.
+    pub fn publish_encoded_blocking(&mut self, payload: Vec<u8>) -> Result<(), PublishError> {
+        self.handoff(payload, true)
+    }
+
+    fn thread_error(&self) -> PublishError {
+        self.shared.first_error().map_or_else(
+            || PublishError::Failed("publisher thread ended".to_owned()),
+            |error| {
+                PublishError::Failed(format!("zenoh put on {} failed earlier: {error}", self.key))
+            },
+        )
+    }
+
+    fn handoff(&mut self, payload: Vec<u8>, blocking: bool) -> Result<(), PublishError> {
+        if self.shared.failed.load(Ordering::Acquire) {
+            return Err(self.thread_error());
+        }
+        let sample = Sample {
+            payload,
+            attachment: self.next_attachment()?,
+        };
+        let Some(sender) = &self.sender else {
+            return Err(self.thread_error());
+        };
+        if blocking {
+            sender.send(sample).map_err(|_| self.thread_error())?;
+        } else {
+            match sender.try_send(sample) {
+                Ok(()) => {}
+                Err(TrySendError::Full(_)) => return Err(PublishError::WouldBlock),
+                Err(TrySendError::Disconnected(_)) => return Err(self.thread_error()),
+            }
+        }
         self.sequence_number = self.sequence_number.wrapping_add(1);
-        self.published = self.published.saturating_add(1);
+        self.handed_off = self.handed_off.saturating_add(1);
         Ok(())
+    }
+
+    /// Waits until all hand-offs have completed, the thread stops, or a sleep
+    /// budget of `timeout` is spent.
+    ///
+    /// Returns true only if every handed-off sample was accepted by zenoh.
+    /// Returns false once the budget is spent or if the thread stops with
+    /// unaccepted samples. The budget counts requested sleeps of at most 1 ms
+    /// and reads no clock, so the real wait can exceed `timeout` by scheduler
+    /// overshoot and the time spent checking.
+    #[must_use]
+    pub fn drain(&self, timeout: Duration) -> bool {
+        let mut remaining = timeout;
+        loop {
+            if self.published() == self.handed_off {
+                return true;
+            }
+            if self.worker.as_ref().is_none_or(JoinHandle::is_finished) {
+                return self.published() == self.handed_off;
+            }
+            if remaining.is_zero() {
+                return false;
+            }
+            let pause = remaining.min(Duration::from_millis(1));
+            thread::sleep(pause);
+            remaining = remaining.saturating_sub(pause);
+        }
+    }
+
+    /// Closes the hand-off queue, joins its thread, and returns accepted puts.
+    ///
+    /// # Errors
+    ///
+    /// [`PublishError::Failed`] with the first put error, or
+    /// `"publisher thread panicked"` if the thread panicked.
+    pub fn finish(mut self) -> Result<u64, PublishError> {
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            worker
+                .join()
+                .map_err(|_| PublishError::Failed("publisher thread panicked".to_owned()))?;
+        }
+        if let Some(error) = self.shared.first_error() {
+            return Err(PublishError::Failed(error));
+        }
+        Ok(self.published())
+    }
+}
+
+/// Closes the queue before joining the publisher thread, ignoring join errors.
+///
+/// At most `HANDOFF_DEPTH + 1` puts remain. Each has zenoh's drop-wait bounds,
+/// except for the existing unbounded pipeline mutex; see the module docs.
+impl Drop for ZenohRosPublisher {
+    fn drop(&mut self) {
+        self.sender.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
     }
 }
 
@@ -555,7 +751,228 @@ impl RosPublisher for ZenohRosPublisher {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::ros::msg::{DiagnosticArray, Header, Time};
+    use crate::ros::msg::{
+        DiagnosticArray, Float32MultiArray, GridMap, GridMapInfo, Header, MultiArrayLayout, Point,
+        PointCloud2, Pose, Quaternion, Time,
+    };
+
+    fn test_publisher(
+        put: impl FnMut(Sample) -> Result<(), String> + Send + 'static,
+    ) -> ZenohRosPublisher {
+        let mut publisher = ZenohRosPublisher::spawn_handoff(
+            "test/health".to_owned(),
+            DIAGNOSTIC_ARRAY,
+            [42; 16],
+            put,
+        )
+        .unwrap();
+        publisher.set_source_timestamp(SourceTimestamp::Fixed(123));
+        publisher
+    }
+
+    fn stalled_publisher() -> (ZenohRosPublisher, mpsc::Sender<()>) {
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let mut first = Some((entered_tx, release_rx));
+        let mut publisher = test_publisher(move |_| {
+            if let Some((entered, release)) = first.take() {
+                entered.send(()).unwrap();
+                // A failed assertion must not strand Drop's join indefinitely.
+                release
+                    .recv_timeout(Duration::from_secs(5))
+                    .map_err(|error| error.to_string())?;
+            }
+            Ok(())
+        });
+        publisher.publish_encoded(vec![0]).unwrap();
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        (publisher, release_tx)
+    }
+
+    #[test]
+    fn publisher_gids_derive_from_session_and_declaration_including_session_clones() {
+        let mut config = zenoh::Config::default();
+        for (path, value) in [
+            ("listen/endpoints", "[]"),
+            ("connect/endpoints", "[]"),
+            ("scouting/multicast/enabled", "false"),
+            ("scouting/gossip/enabled", "false"),
+        ] {
+            config.insert_json5(path, value).unwrap();
+        }
+        let session = RosSession::open(config, 0).unwrap();
+        let topic = RosTopic::new(0, "/health", DIAGNOSTIC_ARRAY).unwrap();
+        let first = session.declare(&topic).unwrap();
+        let second = session.clone().declare(&topic).unwrap();
+        assert_ne!(first.source_gid(), second.source_gid());
+        for (n, mut publisher) in [(0_u64, first), (1_u64, second)] {
+            let input = [
+                b"auga ros publisher gid\0".as_slice(),
+                &session.source_gid(),
+                &n.to_le_bytes(),
+            ]
+            .concat();
+            let hash = blake3::hash(&input);
+            assert_eq!(publisher.source_gid().as_slice(), &hash.as_bytes()[..16]);
+            assert_eq!(
+                &publisher.next_attachment().unwrap()[17..],
+                &publisher.source_gid()
+            );
+            publisher.publish_encoded_blocking(vec![0]).unwrap();
+            assert_eq!(publisher.finish().unwrap(), 1);
+        }
+        session.close().unwrap();
+    }
+
+    #[test]
+    fn full_handoff_refuses_without_consuming_sequence_and_recovers_after_drain() {
+        let (mut publisher, release) = stalled_publisher();
+        for _ in 0..HANDOFF_DEPTH {
+            publisher.publish_encoded(vec![1]).unwrap();
+        }
+        let next = publisher.next_attachment().unwrap();
+        assert_eq!(publisher.sequence_number, 3);
+        assert_eq!(publisher.published(), 0);
+        assert_eq!(
+            publisher.publish_encoded(vec![2]),
+            Err(PublishError::WouldBlock)
+        );
+        assert_eq!(publisher.next_attachment().unwrap(), next);
+        assert!(!publisher.drain(Duration::ZERO));
+        release.send(()).unwrap();
+        assert!(publisher.drain(Duration::from_secs(5)));
+        publisher.publish_encoded(vec![3]).unwrap();
+        assert_eq!(publisher.finish().unwrap(), 4);
+    }
+
+    #[test]
+    fn put_error_is_reported_by_next_call_and_stays_failed() {
+        let mut publisher = test_publisher(|_| Err("injected put error".to_owned()));
+        publisher.publish_encoded(vec![]).unwrap();
+        assert!(!publisher.drain(Duration::from_secs(5)));
+        for _ in 0..3 {
+            assert_eq!(
+                publisher.publish_encoded(vec![]),
+                Err(PublishError::Failed(
+                    "zenoh put on test/health failed earlier: injected put error".to_owned()
+                ))
+            );
+        }
+        assert!(matches!(
+            publisher.publish_encoded_blocking(vec![]),
+            Err(PublishError::Failed(error)) if error.contains("injected put error")
+        ));
+        assert_eq!(publisher.sequence_number, 1);
+        assert_eq!(publisher.published(), 0);
+        assert_eq!(
+            publisher.finish(),
+            Err(PublishError::Failed("injected put error".to_owned()))
+        );
+    }
+
+    #[test]
+    fn finish_counts_successful_handoffs_and_preserves_sample_order() {
+        let mut expected = 0_i64;
+        let mut publisher = test_publisher(move |sample| {
+            assert_eq!(sample.payload, vec![u8::try_from(expected).unwrap()]);
+            assert_eq!(sample.attachment, rmw_attachment(expected, 123, &[42; 16]));
+            expected += 1;
+            Ok(())
+        });
+        for n in 0..9 {
+            publisher.publish_encoded_blocking(vec![n]).unwrap();
+        }
+        assert_eq!(publisher.finish().unwrap(), 9);
+    }
+
+    #[test]
+    fn sink_counts_this_publishers_full_handoff_as_dropped() {
+        use crate::ros::sink::{EmitOutcome, RosSink};
+        use auga_core::{ProductKind, Rate, Timestamp};
+
+        let (mut publisher, release) = stalled_publisher();
+        for _ in 0..HANDOFF_DEPTH {
+            publisher.publish_encoded(vec![]).unwrap();
+        }
+        let mut sink = RosSink::new(
+            "health",
+            ProductKind::Health,
+            Rate::from_hz(2.0).unwrap(),
+            publisher,
+        );
+        let message = RosMessage::DiagnosticArray(DiagnosticArray {
+            header: Header {
+                stamp: Time { sec: 0, nanosec: 0 },
+                frame_id: "map".to_owned(),
+            },
+            status: vec![],
+        });
+        assert_eq!(
+            sink.offer(&message, Timestamp::ORIGIN),
+            EmitOutcome::Dropped
+        );
+        assert_eq!(sink.stats().dropped, 1);
+        assert_eq!(sink.stats().transport_failures, 0);
+        assert!(sink.stats().accounts_for_every_offer());
+        assert_eq!(sink.publisher().sequence_number, 3);
+        release.send(()).unwrap();
+        assert!(sink.publisher().drain(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn type_and_cdr_checks_precede_sticky_put_error() {
+        let mut publisher = test_publisher(|_| Err("put failed".to_owned()));
+        publisher.publish_encoded(vec![]).unwrap();
+        assert!(!publisher.drain(Duration::from_secs(5)));
+        let invalid = RosMessage::DiagnosticArray(DiagnosticArray {
+            header: Header {
+                stamp: Time { sec: 0, nanosec: 0 },
+                frame_id: "bad\0frame".to_owned(),
+            },
+            status: vec![],
+        });
+        publisher.support = POINT_CLOUD2;
+        assert!(matches!(
+            publisher.try_publish(&invalid),
+            Err(PublishError::Failed(error)) if error.contains("refusing a diagnostic_msgs")
+        ));
+        publisher.support = DIAGNOSTIC_ARRAY;
+        assert!(matches!(
+            publisher.try_publish(&invalid),
+            Err(PublishError::Failed(error)) if error.starts_with("CDR encode for test/health:")
+        ));
+        assert_eq!(publisher.sequence_number, 1);
+    }
+
+    #[test]
+    fn finish_reports_thread_panic() {
+        let mut publisher = test_publisher(|_| panic!("injected worker panic"));
+        publisher.publish_encoded(vec![]).unwrap();
+        assert!(!publisher.drain(Duration::from_secs(5)));
+        assert_eq!(
+            publisher.publish_encoded(vec![]),
+            Err(PublishError::Failed("publisher thread ended".to_owned()))
+        );
+        assert_eq!(
+            publisher.finish(),
+            Err(PublishError::Failed("publisher thread panicked".to_owned()))
+        );
+    }
+
+    #[test]
+    fn drop_closes_queue_and_joins_after_queued_puts() {
+        let accepted = Arc::new(AtomicU64::new(0));
+        let worker_accepted = Arc::clone(&accepted);
+        let mut publisher = test_publisher(move |_| {
+            worker_accepted.fetch_add(1, Ordering::Relaxed);
+            Ok(())
+        });
+        for _ in 0..7 {
+            publisher.publish_encoded_blocking(vec![]).unwrap();
+        }
+        drop(publisher);
+        assert_eq!(accepted.load(Ordering::Relaxed), 7);
+    }
 
     /// The independent current-format fixture follows the pinned
     /// `rmw_zenoh_cpp` 0.2.11 attachment helper: two little-endian `i64`
@@ -659,12 +1076,10 @@ mod tests {
     }
 
     /// Each refusal branch this constructor has, with accepted controls
-    /// beside them. **A case not listed here has no verdict from this
-    /// test** — `$`, `@` and a control character take the same two branches
-    /// as the cases below but are not measured here.
+    /// beside them. **A case not listed here has no verdict from this test.**
     #[test]
     fn topic_refusals_measured_case_by_case() {
-        let cases: [(&str, bool); 12] = [
+        let cases: [(&str, bool); 14] = [
             ("/health", true),
             ("health", true),
             ("/auga/dem", true),
@@ -676,7 +1091,9 @@ mod tests {
             ("/a*b", false),
             ("/a?b", false),
             ("/a#b", false),
+            ("/a@b", false),
             ("/a b", false),
+            ("/a\nb", false),
         ];
         for (name, ok) in cases {
             assert_eq!(
@@ -712,16 +1129,68 @@ mod tests {
     }
 
     #[test]
-    fn type_support_for_selects_by_variant() {
-        let m = RosMessage::DiagnosticArray(DiagnosticArray {
-            header: Header {
-                stamp: Time { sec: 0, nanosec: 0 },
-                frame_id: String::new(),
-            },
-            status: Vec::new(),
-        });
-        assert_eq!(type_support_for(&m), DIAGNOSTIC_ARRAY);
-        assert_eq!(type_support_for(&m).type_name, m.type_name());
+    fn type_support_for_selects_all_three_variants() {
+        let header = Header {
+            stamp: Time { sec: 0, nanosec: 0 },
+            frame_id: String::new(),
+        };
+        let messages = [
+            (
+                RosMessage::GridMap(GridMap {
+                    header: header.clone(),
+                    info: GridMapInfo {
+                        resolution: 1.0,
+                        length_x: 0.0,
+                        length_y: 0.0,
+                        pose: Pose {
+                            position: Point {
+                                x: 0.0,
+                                y: 0.0,
+                                z: 0.0,
+                            },
+                            orientation: Quaternion::identity(),
+                        },
+                    },
+                    layers: Vec::new(),
+                    basic_layers: Vec::new(),
+                    data: vec![Float32MultiArray {
+                        layout: MultiArrayLayout {
+                            dim: Vec::new(),
+                            data_offset: 0,
+                        },
+                        data: Vec::new(),
+                    }],
+                    outer_start_index: 0,
+                    inner_start_index: 0,
+                }),
+                GRID_MAP,
+            ),
+            (
+                RosMessage::PointCloud2(PointCloud2 {
+                    header: header.clone(),
+                    height: 0,
+                    width: 0,
+                    fields: Vec::new(),
+                    is_bigendian: false,
+                    point_step: 0,
+                    row_step: 0,
+                    data: Vec::new(),
+                    is_dense: true,
+                }),
+                POINT_CLOUD2,
+            ),
+            (
+                RosMessage::DiagnosticArray(DiagnosticArray {
+                    header,
+                    status: Vec::new(),
+                }),
+                DIAGNOSTIC_ARRAY,
+            ),
+        ];
+        for (message, expected) in messages {
+            assert_eq!(type_support_for(&message), expected);
+            assert_eq!(type_support_for(&message).type_name, message.type_name());
+        }
     }
 
     #[test]

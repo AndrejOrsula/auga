@@ -10,6 +10,9 @@ use super::camera::FixedCameraModel;
 use super::photometric::{self, AffineFit, saturated};
 use super::regions::{self, ImageBox};
 
+/// Largest accepted radius for the square residual-averaging window.
+pub const MAX_WINDOW_RADIUS: u32 = 16;
+
 /// Tuning of the detector, with the number that justifies each value.
 ///
 /// No default in [`ChangeConfig::spike_defaults`] is fitted against the
@@ -24,14 +27,17 @@ use super::regions::{self, ImageBox};
 /// named after what it is.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChangeConfig {
-    /// Radius of the square averaging window, in pixels (`2` ⇒ 5 × 5).
-    /// Averaging trades localisation for noise: the window must be much
-    /// smaller than the smallest deformation worth gating on.
+    /// Radius of the square averaging window, in pixels (`2` ⇒ 5 × 5), at
+    /// most 16.
+    /// Box-averaging residuals trades localisation for spatial smoothing: the
+    /// window must be much smaller than the smallest deformation worth gating
+    /// on.
     pub window_radius: u32,
     /// Residual threshold in **reference** grey levels. The effective
-    /// threshold is `max(this, ½·(1 + 1/gain))`, the worst-case round-off of
-    /// the two 8-bit encodings, so a dimmed frame automatically raises its
-    /// own floor instead of producing false regions.
+    /// threshold is `max(this, ½·(1 + 1/gain))`. The second term is the
+    /// worst-case round-off from the two 8-bit encodings when the true affine
+    /// transform is known; it does not bound error in the estimated fit. A
+    /// dimmed frame automatically raises this encoding floor.
     pub residual_threshold: f64,
     /// Components smaller than this are speckle and are dropped.
     pub min_region_pixels: u32,
@@ -73,10 +79,15 @@ impl ChangeConfig {
     ///
     /// # Errors
     ///
-    /// [`ChangeError::InvalidParams`] for a non-finite or non-positive
-    /// threshold, a fraction outside `(0, 1]`, or a non-finite/negative
-    /// reference-spread floor.
+    /// [`ChangeError::InvalidParams`] when `window_radius` exceeds 16, for a
+    /// non-finite or non-positive threshold, a fraction outside `(0, 1]`, or
+    /// a non-finite/negative reference-spread floor.
     pub fn validate(&self) -> Result<(), ChangeError> {
+        if self.window_radius > MAX_WINDOW_RADIUS {
+            return Err(ChangeError::InvalidParams {
+                what: "window_radius must be at most 16",
+            });
+        }
         if !self.residual_threshold.is_finite() || self.residual_threshold <= 0.0 {
             return Err(ChangeError::InvalidParams {
                 what: "residual_threshold must be finite and positive",
@@ -127,11 +138,13 @@ pub enum DegradeReason {
     NoPhotometricFit,
     /// The reference has too little intensity spread to witness a change.
     ReferenceTooFlat,
-    /// More than [`ChangeConfig::all_fraction`] of the image is flagged: the
+    /// At least [`ChangeConfig::all_fraction`] of the image is flagged: the
     /// camera or the illumination geometry moved.
     ScenewideChange,
     /// More surviving components than [`ChangeConfig::max_regions`].
     TooManyRegions,
+    /// The image mask exceeds the region index type's capacity.
+    MaskTooLarge,
     /// A region's rays do not meet the configured ground band, so it cannot
     /// be localised in world space.
     UnprojectableRegion,
@@ -189,7 +202,11 @@ impl ChangeReport {
             return 0.0;
         }
         let (w, h) = (width as usize, height as usize);
-        let mut covered = vec![false; w.saturating_mul(h)];
+        let mut covered = Vec::new();
+        if covered.try_reserve_exact(w.saturating_mul(h)).is_err() {
+            return 1.0;
+        }
+        covered.resize(w.saturating_mul(h), false);
         for b in &self.image_regions {
             for v in b.min_v..=b.max_v {
                 for u in b.min_u..=b.max_u {
@@ -233,13 +250,19 @@ impl RefDiffChangeDetector {
     /// # Errors
     ///
     /// [`ChangeError::InvalidParams`] when `config` fails
-    /// [`ChangeConfig::validate`].
+    /// [`ChangeConfig::validate`] or when `source` differs from the camera
+    /// pose's tagged sensor source.
     pub fn new(
         source: SourceId,
         camera: FixedCameraModel,
         config: ChangeConfig,
     ) -> Result<Self, ChangeError> {
         config.validate()?;
+        if camera.source() != source {
+            return Err(ChangeError::InvalidParams {
+                what: "detector source must match camera pose source",
+            });
+        }
         Ok(Self {
             source,
             camera,
@@ -304,7 +327,11 @@ impl RefDiffChangeDetector {
 
         // Residual in REFERENCE grey levels: dividing by the gain makes one
         // threshold mean the same thing under any illumination level.
-        let mut residual = vec![0.0_f64; reference.pixels.len()];
+        let mut residual = Vec::new();
+        residual
+            .try_reserve_exact(reference.pixels.len())
+            .map_err(|_| DegradeReason::MaskTooLarge)?;
+        residual.resize(reference.pixels.len(), 0.0_f64);
         for (slot, (&r, &c)) in residual
             .iter_mut()
             .zip(reference.pixels.iter().zip(current.pixels.iter()))
@@ -327,7 +354,7 @@ impl RefDiffChangeDetector {
             effective_threshold,
             &reference.pixels,
             &current.pixels,
-        );
+        )?;
         let flagged_pixels = flagged.iter().filter(|&&f| f).count() as u64;
         if (flagged_pixels as f64) >= self.config.all_fraction * (total as f64) {
             return Err(DegradeReason::ScenewideChange);
@@ -338,12 +365,16 @@ impl RefDiffChangeDetector {
             current.width,
             current.height,
             self.config.min_region_pixels,
-        );
+        )
+        .map_err(|_| DegradeReason::MaskTooLarge)?;
         if image_regions.len() > self.config.max_regions {
             return Err(DegradeReason::TooManyRegions);
         }
 
-        let mut world = Vec::with_capacity(image_regions.len());
+        let mut world = Vec::new();
+        world
+            .try_reserve_exact(image_regions.len())
+            .map_err(|_| DegradeReason::MaskTooLarge)?;
         for &region in &image_regions {
             world.push(
                 self.camera
@@ -379,8 +410,9 @@ impl ChangeDetector for RefDiffChangeDetector {
             // answer for an observation carrying no scene imagery is `All`.
             return self.degrade(DegradeReason::NotAnImage);
         };
-        let Some(current) = to_mono(image) else {
-            return self.degrade(DegradeReason::GeometryMismatch);
+        let current = match to_mono(image) {
+            Ok(current) => current,
+            Err(reason) => return self.degrade(reason),
         };
         if current.width != self.camera.width() || current.height != self.camera.height() {
             return self.degrade(DegradeReason::GeometryMismatch);
@@ -430,36 +462,44 @@ const LUMA_B: u32 = 18;
 /// test below, not by any end-to-end measurement. No fixture was added for it
 /// — the prototype evaluates temporal differencing, not colour
 /// conversion — but nothing here should be read as measured for `Rgb8` input.
-fn to_mono(image: &ImageBuf) -> Option<MonoFrame> {
+fn to_mono(image: &ImageBuf) -> Result<MonoFrame, DegradeReason> {
     let (w, h) = (image.width(), image.height());
-    let expected = (w as usize).checked_mul(h as usize)?;
+    let expected = (w as usize)
+        .checked_mul(h as usize)
+        .ok_or(DegradeReason::GeometryMismatch)?;
     let data = image.data();
-    let pixels = match image.format() {
+    let mut pixels = Vec::new();
+    pixels
+        .try_reserve_exact(expected)
+        .map_err(|_| DegradeReason::MaskTooLarge)?;
+    match image.format() {
         PixelFormat::Mono8 => {
             if data.len() != expected {
-                return None;
+                return Err(DegradeReason::GeometryMismatch);
             }
-            data.to_vec()
+            pixels.extend_from_slice(data);
         }
         PixelFormat::Rgb8 => {
-            if data.len() != expected.checked_mul(3)? {
-                return None;
+            if data.len()
+                != expected
+                    .checked_mul(3)
+                    .ok_or(DegradeReason::GeometryMismatch)?
+            {
+                return Err(DegradeReason::GeometryMismatch);
             }
-            data.chunks_exact(3)
-                .map(|px| {
-                    let r = u32::from(px.first().copied().unwrap_or(0));
-                    let g = u32::from(px.get(1).copied().unwrap_or(0));
-                    let b = u32::from(px.get(2).copied().unwrap_or(0));
-                    let y = (LUMA_R * r + LUMA_G * g + LUMA_B * b + 127) / 255;
-                    u8::try_from(y.min(255)).unwrap_or(255)
-                })
-                .collect()
+            pixels.extend(data.chunks_exact(3).map(|px| {
+                let r = u32::from(px.first().copied().unwrap_or(0));
+                let g = u32::from(px.get(1).copied().unwrap_or(0));
+                let b = u32::from(px.get(2).copied().unwrap_or(0));
+                let y = (LUMA_R * r + LUMA_G * g + LUMA_B * b + 127) / 255;
+                u8::try_from(y.min(255)).unwrap_or(255)
+            }));
         }
         // `PixelFormat` is `#[non_exhaustive]`: an unknown format is not
         // silently reinterpreted.
-        _ => return None,
-    };
-    Some(MonoFrame {
+        _ => return Err(DegradeReason::GeometryMismatch),
+    }
+    Ok(MonoFrame {
         width: w,
         height: h,
         pixels,
@@ -480,12 +520,15 @@ fn box_mean_over_threshold(
     threshold: f64,
     reference: &[u8],
     current: &[u8],
-) -> Vec<bool> {
+) -> Result<Vec<bool>, DegradeReason> {
     let (w, h) = (width as usize, height as usize);
     let r = radius as usize;
     let side = 2 * r + 1;
     let count = (side * side) as f64;
-    let mut out = vec![false; residual.len()];
+    let mut out = Vec::new();
+    out.try_reserve_exact(residual.len())
+        .map_err(|_| DegradeReason::MaskTooLarge)?;
+    out.resize(residual.len(), false);
     for v in 0..h {
         for u in 0..w {
             let i = v * w + u;
@@ -508,9 +551,9 @@ fn box_mean_over_threshold(
             }
             let mut sum = 0.0_f64;
             for dv in 0..side {
-                let vv = (v + dv).saturating_sub(r).min(h - 1);
+                let vv = v.saturating_add(dv).saturating_sub(r).min(h - 1);
                 for du in 0..side {
-                    let uu = (u + du).saturating_sub(r).min(w - 1);
+                    let uu = u.saturating_add(du).saturating_sub(r).min(w - 1);
                     sum += residual.get(vv * w + uu).copied().unwrap_or(0.0);
                 }
             }
@@ -521,7 +564,7 @@ fn box_mean_over_threshold(
             }
         }
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -554,6 +597,54 @@ mod tests {
     fn detector() -> RefDiffChangeDetector {
         RefDiffChangeDetector::new(SourceId::new(7), camera(), ChangeConfig::spike_defaults())
             .expect("detector")
+    }
+
+    #[test]
+    fn boxed_fraction_falls_back_when_image_scratch_cannot_be_reserved() {
+        let report = ChangeReport {
+            fit: None,
+            effective_threshold: 0.0,
+            flagged_pixels: 0,
+            usable_pixels: 0,
+            saturated_pixels: 0,
+            total_pixels: 0,
+            image_regions: Vec::new(),
+            degraded: None,
+        };
+        assert_eq!(report.boxed_fraction(u32::MAX, u32::MAX), 1.0);
+    }
+
+    #[test]
+    fn detector_rejects_camera_pose_for_another_source() {
+        let result = RefDiffChangeDetector::new(
+            SourceId::new(7),
+            {
+                let pose = Pose::<Sensor, World>::from_parts(
+                    SourceId::new(9),
+                    (),
+                    [0.0, 0.0, 2.0],
+                    Rotation::from_quaternion(0.0, 1.0, 0.0, 0.0).expect("rotation"),
+                );
+                let intr = auga_core::Intrinsics::new(
+                    W,
+                    H,
+                    auga_core::PositiveFinite::new(100.0).expect("fx"),
+                    auga_core::PositiveFinite::new(100.0).expect("fy"),
+                    f64::from(W) / 2.0,
+                    f64::from(H) / 2.0,
+                )
+                .expect("intrinsics");
+                FixedCameraModel::new(intr, pose, GroundBand::new(-0.05, 0.05).expect("band"))
+                    .expect("camera")
+            },
+            ChangeConfig::spike_defaults(),
+        );
+        assert!(matches!(
+            result,
+            Err(ChangeError::InvalidParams {
+                what: "detector source must match camera pose source"
+            })
+        ));
     }
 
     /// A deterministic textured frame: a coarse checker plus a ramp, so the

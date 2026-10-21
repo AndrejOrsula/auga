@@ -23,11 +23,35 @@ pub struct ImageBox {
     pub pixels: u32,
 }
 
+/// Failure to group a mask because its pixel indices do not fit in `u32`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum RegionError {
+    /// The image contains more pixels than the union-find index type supports.
+    TooManyPixels { pixels: u64 },
+    /// A required image-sized scratch buffer could not be reserved.
+    AllocationFailed,
+}
+
+impl std::fmt::Display for RegionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TooManyPixels { pixels } => {
+                write!(f, "mask has {pixels} pixels; maximum is {}", u32::MAX)
+            }
+            Self::AllocationFailed => f.write_str("mask scratch allocation failed"),
+        }
+    }
+}
+
+impl std::error::Error for RegionError {}
+
 impl ImageBox {
     /// Area of the box in pixels (always ≥ [`Self::pixels`]).
     #[must_use]
-    pub const fn area(&self) -> u32 {
-        (self.max_u - self.min_u + 1) * (self.max_v - self.min_v + 1)
+    #[allow(clippy::cast_lossless)] // Widening casts are const here; `From` is not.
+    pub const fn area(&self) -> u128 {
+        (self.max_u as u128 - self.min_u as u128 + 1)
+            * (self.max_v as u128 - self.min_v as u128 + 1)
     }
 }
 
@@ -38,12 +62,13 @@ struct Forest {
 }
 
 impl Forest {
-    fn new(len: usize) -> Self {
-        Self {
-            parent: (0..len)
-                .map(|i| u32::try_from(i).unwrap_or(u32::MAX))
-                .collect(),
-        }
+    fn new(len: usize) -> Result<Self, RegionError> {
+        let mut parent = Vec::new();
+        parent
+            .try_reserve_exact(len)
+            .map_err(|_| RegionError::AllocationFailed)?;
+        parent.extend((0..len).map(|i| u32::try_from(i).unwrap_or(u32::MAX)));
+        Ok(Self { parent })
     }
 
     fn find(&mut self, mut i: u32) -> u32 {
@@ -78,18 +103,26 @@ impl Forest {
 /// Groups `flagged` (row-major, `width · height` entries) into 8-connected
 /// components, drops components smaller than `min_pixels`, and returns the
 /// surviving components' bounding boxes ordered by their first pixel.
-#[must_use]
+///
+/// Returns [`RegionError::TooManyPixels`] when the image has more pixels than
+/// can be represented by the union-find's `u32` indices.
 pub(super) fn components(
     flagged: &[bool],
     width: u32,
     height: u32,
     min_pixels: u32,
-) -> Vec<ImageBox> {
+) -> Result<Vec<ImageBox>, RegionError> {
     let (w, h) = (width as usize, height as usize);
-    if flagged.len() != w.saturating_mul(h) || w == 0 || h == 0 {
-        return Vec::new();
+    let pixel_count = u64::from(width) * u64::from(height);
+    if pixel_count > u64::from(u32::MAX) {
+        return Err(RegionError::TooManyPixels {
+            pixels: pixel_count,
+        });
     }
-    let mut forest = Forest::new(flagged.len());
+    if flagged.len() != w.saturating_mul(h) || w == 0 || h == 0 {
+        return Ok(Vec::new());
+    }
+    let mut forest = Forest::new(flagged.len())?;
     for v in 0..h {
         for u in 0..w {
             let i = v * w + u;
@@ -120,7 +153,11 @@ pub(super) fn components(
 
     // Accumulate per-root extents in a dense array indexed by pixel, so no
     // hash map is involved and the traversal order is the raster order.
-    let mut boxes: Vec<Option<ImageBox>> = vec![None; flagged.len()];
+    let mut boxes: Vec<Option<ImageBox>> = Vec::new();
+    boxes
+        .try_reserve_exact(flagged.len())
+        .map_err(|_| RegionError::AllocationFailed)?;
+    boxes.resize(flagged.len(), None);
     for v in 0..h {
         for u in 0..w {
             let i = v * w + u;
@@ -151,11 +188,17 @@ pub(super) fn components(
         }
     }
 
-    boxes
-        .into_iter()
-        .flatten()
-        .filter(|b| b.pixels >= min_pixels)
-        .collect()
+    let mut result = Vec::new();
+    result
+        .try_reserve_exact(flagged.len())
+        .map_err(|_| RegionError::AllocationFailed)?;
+    result.extend(
+        boxes
+            .into_iter()
+            .flatten()
+            .filter(|b| b.pixels >= min_pixels),
+    );
+    Ok(result)
 }
 
 #[cfg(test)]
@@ -174,13 +217,13 @@ mod tests {
 
     #[test]
     fn empty_mask_has_no_components() {
-        assert!(components(&mask(8, 8, &[]), 8, 8, 1).is_empty());
+        assert!(components(&mask(8, 8, &[]), 8, 8, 1).unwrap().is_empty());
     }
 
     #[test]
     fn one_square_is_one_box() {
         let on: Vec<(usize, usize)> = (2..5).flat_map(|u| (3..6).map(move |v| (u, v))).collect();
-        let got = components(&mask(10, 10, &on), 10, 10, 1);
+        let got = components(&mask(10, 10, &on), 10, 10, 1).unwrap();
         assert_eq!(got.len(), 1);
         let b = got[0];
         assert_eq!(
@@ -190,19 +233,31 @@ mod tests {
         assert_eq!(b.area(), 9);
     }
 
+    #[test]
+    fn area_widens_before_multiplying() {
+        let b = ImageBox {
+            min_u: 0,
+            min_v: 0,
+            max_u: 65_535,
+            max_v: 65_535,
+            pixels: 1,
+        };
+        assert_eq!(b.area(), 1_u128 << 32);
+    }
+
     /// Diagonal touching counts as connected (8-connectivity), so the two
     /// squares below are ONE component — a 4-connected implementation would
     /// return two and fail here.
     #[test]
     fn diagonal_contact_is_one_component() {
-        let got = components(&mask(6, 6, &[(1, 1), (2, 2)]), 6, 6, 1);
+        let got = components(&mask(6, 6, &[(1, 1), (2, 2)]), 6, 6, 1).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].pixels, 2);
     }
 
     #[test]
     fn separated_blobs_stay_separate_and_sort_by_first_pixel() {
-        let got = components(&mask(9, 4, &[(0, 0), (1, 0), (7, 3), (8, 3)]), 9, 4, 1);
+        let got = components(&mask(9, 4, &[(0, 0), (1, 0), (7, 3), (8, 3)]), 9, 4, 1).unwrap();
         assert_eq!(got.len(), 2);
         assert_eq!(got[0].min_u, 0);
         assert_eq!(got[1].min_u, 7);
@@ -221,7 +276,7 @@ mod tests {
     #[test]
     fn component_representative_is_its_smallest_pixel() {
         let on = [(0, 0), (0, 1), (0, 2), (0, 3), (2, 1), (3, 1)];
-        let got = components(&mask(10, 4, &on), 10, 4, 2);
+        let got = components(&mask(10, 4, &on), 10, 4, 2).unwrap();
         assert_eq!(got.len(), 2);
         assert_eq!(
             (got[0].min_u, got[0].pixels),
@@ -233,13 +288,32 @@ mod tests {
 
     #[test]
     fn speckle_below_min_pixels_is_dropped() {
-        let got = components(&mask(9, 4, &[(0, 0), (1, 0), (7, 3)]), 9, 4, 2);
+        let got = components(&mask(9, 4, &[(0, 0), (1, 0), (7, 3)]), 9, 4, 2).unwrap();
         assert_eq!(got.len(), 1);
         assert_eq!(got[0].pixels, 2);
     }
 
     #[test]
     fn wrong_length_mask_yields_nothing() {
-        assert!(components(&[true, false], 8, 8, 1).is_empty());
+        assert!(components(&[true, false], 8, 8, 1).unwrap().is_empty());
+    }
+
+    #[test]
+    fn mask_over_u32_pixel_limit_returns_typed_error() {
+        let result = components(&[], 65_536, 65_536, 1);
+        assert_eq!(
+            result,
+            Err(RegionError::TooManyPixels {
+                pixels: 1_u64 << 32,
+            })
+        );
+    }
+
+    #[test]
+    fn oversized_scratch_reservation_returns_typed_error() {
+        assert!(matches!(
+            Forest::new(usize::MAX),
+            Err(RegionError::AllocationFailed)
+        ));
     }
 }

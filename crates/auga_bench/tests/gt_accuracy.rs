@@ -26,7 +26,7 @@ use auga_bench::accuracy::{
 };
 use auga_bench::analytic::{AnalyticScene, InclinedPlane};
 use auga_bench::ground_truth::load;
-use auga_core::{Duration, ProviderId, Timestamp};
+use auga_core::{DemColumn, Duration, ProviderId, Timestamp};
 use auga_fusion::dem::DemView;
 
 /// The committed miniature session for this file. Deliberately **not** the
@@ -244,10 +244,14 @@ fn at_column_centres_the_point_statistic_equals_the_cell_statistic_exactly() {
     );
 
     let region = EvalRegion::from_metres(EVAL.0, EVAL.1, EVAL.0, EVAL.1, VOXEL_M).expect("region");
-    let cells = evaluate_dem(&view, &scene(), &region, VOXEL_M);
+    let cells = evaluate_dem(&view, &scene(), &region, VOXEL_M).expect("evaluation succeeds");
 
-    assert_eq!(accuracy.total(), n, "every point is accounted for");
-    assert_eq!(cells.total(), n, "the region has one column per point");
+    assert_eq!(accuracy.total(), Some(n), "every point is accounted for");
+    assert_eq!(
+        cells.total(),
+        Some(n),
+        "the region has one column per point"
+    );
     assert_eq!(
         accuracy.observed, cells.observed,
         "the same cells are Observed either way"
@@ -277,7 +281,7 @@ fn at_column_centres_the_point_statistic_equals_the_cell_statistic_exactly() {
         );
     }
     assert!(
-        (accuracy.observed_fraction() - cells.observed_fraction()).abs() < 1e-15,
+        (accuracy.observed_fraction().unwrap() - cells.observed_fraction().unwrap()).abs() < 1e-15,
         "the observability fractions must agree too"
     );
 }
@@ -379,10 +383,15 @@ fn off_centre_points_are_a_different_number_on_the_same_map() {
 fn a_headline_figure_never_prints_without_its_accounting() {
     let view = session(STAMP_NANOS, Duration::from_secs(60));
     // A handful of interior points, all comfortably inside the view.
-    let points: Vec<Point> = [(-0.02, 0.01), (0.0, 0.0), (0.03, -0.02), (0.05, 0.04)]
-        .into_iter()
-        .map(|(x, y)| truth_point(x, y, 0.003, "cluster:crater_rim"))
-        .collect();
+    let points: Vec<Point> = [
+        (-0.02, 0.01, 0.003),
+        (0.0, 0.0, 0.003),
+        (0.03, -0.02, 0.003),
+        (0.05, 0.04, 0.003),
+    ]
+    .into_iter()
+    .map(|(x, y, z)| truth_point(x, y, z, "cluster:crater_rim"))
+    .collect();
     let accuracy = evaluate(
         "gt_headline.toml",
         &artifact(&points, &[("cluster:crater_rim", 20, 4)], 2),
@@ -398,6 +407,23 @@ fn a_headline_figure_never_prints_without_its_accounting() {
     assert_eq!(accuracy.penetration_sigma_m, 0.003, "the header's σ term");
 
     let shown = accuracy.to_string();
+    let observed = accuracy
+        .observed_errors
+        .as_ref()
+        .expect("four Observed points");
+    // Independently convert the typed metre value to the display unit. This
+    // catches a formatter that prints `rms_m` under an `mm` label.
+    let expected_rms_mm = observed.rms_m * 1_000.0;
+    assert!(
+        expected_rms_mm > 0.1,
+        "fixture must have a nonzero, display-distinguishable RMS: {expected_rms_mm} mm"
+    );
+    let expected_rms =
+        format!("over 4 ground-truth points in Observed cells: RMS {expected_rms_mm:.4} mm");
+    assert!(
+        shown.contains(&expected_rms),
+        "formatted Observed RMS must use the millimetre conversion `{expected_rms}`:\n{shown}"
+    );
     for owed in [
         "over 4 ground-truth points in Observed cells",
         "RMS",
@@ -419,6 +445,46 @@ fn a_headline_figure_never_prints_without_its_accounting() {
     // The DEM error is millimetre-accurate here and σ_gt is 3 mm; the
     // σ_gt caveat applies to this figure.
     assert!(shown.contains("σ_gt caveat"), "{shown}");
+}
+
+/// Numeric headline metrics come from this known error population, not just
+/// their labels. Four absolute errors are 1, 2, 3 and 20 mm: MAE is 6.5 mm,
+/// while nearest-rank p95 is 20 mm (the median is 2 mm).
+#[test]
+fn headline_mae_and_p95_match_independently_known_point_errors() {
+    let view = session(STAMP_NANOS, Duration::from_secs(60));
+    let cell = view
+        .cell(DemColumn::new(0, 0))
+        .expect("the interior column is extracted");
+    let dem_height_m = f64::from(cell.estimate().expect("interior is observed").height);
+    let errors_m = [0.001, 0.002, 0.003, 0.020];
+    let points: Vec<Point> = errors_m
+        .iter()
+        .map(|&error_m| Point {
+            position_m: [0.005, 0.005, dem_height_m - error_m],
+            sigma_gt_m: 0.003,
+            stratum: "cluster:metric_oracle",
+        })
+        .collect();
+    let accuracy = evaluate(
+        "gt_numeric_metrics.toml",
+        &artifact(&points, &[("cluster:metric_oracle", 4, 4)], 0),
+        &view,
+    );
+    assert_eq!(accuracy.observed, 4, "all metric-oracle points are scored");
+
+    // Hand calculation from the fixture: (1 + 2 + 3 + 20) / 4 = 6.5 mm.
+    // Sorted absolute errors are [1, 2, 3, 20] mm; ceil(.95 × 4) − 1 = 3,
+    // so p95 is 20 mm, distinct from the nearest-rank median (2 mm).
+    let shown = accuracy.to_string();
+    assert!(
+        shown.contains("MAE 6.5000 mm"),
+        "expected hand-calculated MAE from [1, 2, 3, 20] mm:\n{shown}"
+    );
+    assert!(
+        shown.contains("|err| p95 20.0000 / max 20.0000 mm"),
+        "expected nearest-rank p95 from [1, 2, 3, 20] mm, distinct from median 2 mm:\n{shown}"
+    );
 }
 
 /// A voxel size that cannot place a point in a column is refused before
@@ -444,7 +510,7 @@ fn an_unusable_voxel_size_is_refused_before_anything_is_scored() {
     // Control: the same file and the same view at the real voxel size do
     // produce a figure, so the refusals above are the voxel size.
     let accuracy = evaluate_gt_points(&file, &view, VOXEL_M).unwrap();
-    assert_eq!(accuracy.total(), 1);
+    assert_eq!(accuracy.total(), Some(1));
 }
 
 /// Two strata short by the same amount: the worst-shortfall report keeps the
@@ -622,7 +688,7 @@ fn an_unscorable_point_refuses_the_whole_evaluation_by_index() {
     // Control: the unmutated fixture evaluates, so the refusals above are
     // the mutation and not the fixture.
     let accuracy = evaluate("gt_refusal_control.toml", &base, &view);
-    assert_eq!(accuracy.total(), 2);
+    assert_eq!(accuracy.total(), Some(2));
 }
 
 /// A σ_gt of exactly zero is admitted — exact synthetic truth has
@@ -663,12 +729,12 @@ fn an_artifact_with_no_point_reports_nothing_rather_than_zero() {
         &artifact(&[], &[("grid:r0:c0", 10, 0)], 0),
         &view,
     );
-    assert_eq!(accuracy.total(), 0);
+    assert_eq!(accuracy.total(), Some(0));
     assert_eq!(accuracy.observed_errors, None);
     assert_eq!(accuracy.stale_errors, None);
     assert_eq!(accuracy.sigma_gt, None);
-    assert_eq!(accuracy.observed_fraction(), 0.0);
-    assert!(accuracy.observed_fraction().is_finite());
+    assert_eq!(accuracy.observed_fraction(), Some(0.0));
+    assert!(accuracy.observed_fraction().is_some_and(f64::is_finite));
     let shown = accuracy.to_string();
     assert!(
         shown.contains("σ_gt over all 0 evaluated points: none"),

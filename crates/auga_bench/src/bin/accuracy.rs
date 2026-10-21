@@ -8,6 +8,8 @@
 //! Exit status is non-zero when any scenario misses the 1 mm RMS target, so
 //! the invocation itself is a gate.
 
+#![forbid(unsafe_code)]
+
 use auga_bench::accuracy::{EnvLabel, a2a_matrix, run_scenario};
 
 fn main() {

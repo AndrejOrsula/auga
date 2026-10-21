@@ -10,14 +10,15 @@
 //!
 //! # The attribute grammar
 //!
-//! Every field carries exactly one `#[param(...)]` attribute — a field with
-//! no attribute is a compile error, so nothing is silently excluded from the
-//! schema. The keys:
+//! Every field needs `#[param(...)]` metadata — a field with no `param`
+//! attribute is a compile error, so nothing is silently excluded from the
+//! schema. Keys may be split across multiple `#[param(...)]` attributes, but
+//! each key may appear only once across all of a field's attributes. The keys:
 //!
 //! | Key | Value | Meaning |
 //! |---|---|---|
-//! | `min = LIT` | literal comparable to the field | inclusive lower bound, checked by `validate` |
-//! | `max = LIT` | literal comparable to the field | inclusive upper bound, checked by `validate` |
+//! | `min = EXPR` | expression comparable to the field | inclusive lower bound, checked by `validate` |
+//! | `max = EXPR` | expression comparable to the field | inclusive upper bound, checked by `validate` |
 //! | `default = EXPR` | expression | recommended value, shown in the schema output |
 //! | `unit = "…"` | string literal | physical unit, shown in the schema output |
 //! | `description = "…"` | string literal | one-line doc, shown in the schema output |
@@ -26,18 +27,17 @@
 //! - **`description` is required** on every non-`nested` field: the schema
 //!   is the self-documenting `auga config schema` output, and an
 //!   undocumented parameter would print as a bare name.
-//! - **`min`/`max` are inclusive** and compared with the field's own type:
-//!   an integer field takes integer literals, a float field float literals;
-//!   a mismatched literal is a plain type error in the generated comparison.
-//!   `NaN` never satisfies a bound, so a `NaN` value in a bounded float
-//!   field fails validation rather than sneaking through.
+//! - **`min`/`max` are inclusive** expressions used in generated comparisons
+//!   with the field; Rust must be able to type-check those comparisons.
+//!   `NaN` never satisfies a bound, so a `NaN` value in a bounded float field
+//!   fails validation rather than sneaking through.
 //! - **`nested`** cannot be combined with `min`, `max`, `default` or `unit`
 //!   (it may carry a `description`). The field's type must itself implement
 //!   `ConfigSchema`; its parameters appear in the schema under the composed
 //!   path (`map.voxel`), and validation errors name that full path.
 //! - **`default` is schema metadata only**: the derive neither implements
-//!   [`Default`] nor injects the value during
-//!   deserialisation — a config file states its values explicitly.
+//!   [`Default`] nor fills a missing value during deserialisation. It does not
+//!   change Serde behavior; any Serde defaults declared separately still apply.
 //!
 //! # What is a compile error
 //!
@@ -48,6 +48,8 @@
 //! - a field with no `#[param(...)]` attribute;
 //! - a non-`nested` field without a `description`;
 //! - an unknown key (`#[param(foo = 1)]`);
+//! - a duplicate key, including one repeated across multiple
+//!   `#[param(...)]` attributes;
 //! - `nested` combined with `min`/`max`/`default`/`unit`;
 //! - `#[param = ...]` instead of `#[param(...)]`.
 //!
@@ -79,7 +81,7 @@
 #![warn(missing_docs)]
 
 use proc_macro::TokenStream;
-use proc_macro2::TokenStream as TokenStream2;
+use proc_macro2::{Delimiter, TokenStream as TokenStream2, TokenTree};
 use quote::quote;
 use syn::punctuated::Punctuated;
 use syn::token::Comma;
@@ -233,7 +235,7 @@ impl FieldPlan {
         let ty_text = source_text(&quote!(#ty));
         let min = opt_str(self.min.as_ref().map(|e| source_text(&quote!(#e))));
         let max = opt_str(self.max.as_ref().map(|e| source_text(&quote!(#e))));
-        let default = opt_str(self.default.as_ref().map(|e| source_text(&quote!(#e))));
+        let default = opt_str(self.default.as_ref().map(expr_source_text));
         let unit = opt_str(self.unit.clone());
         let description = opt_str(self.description.clone());
         let nested = if self.nested {
@@ -315,10 +317,45 @@ fn bound_check(
     }
 }
 
-/// The source text of a token stream with insignificant whitespace removed
-/// (`0.001`, `f64`, `"10Hz"` → their compact spelling for schema display).
+/// The source text of a token stream with insignificant whitespace removed,
+/// while preserving whitespace inside literal tokens.
 fn source_text(tokens: &TokenStream2) -> String {
-    tokens.to_string().split_whitespace().collect()
+    let mut text = String::new();
+    let mut previous_was_ident = false;
+    for token in tokens.clone() {
+        let is_ident = matches!(&token, TokenTree::Ident(_));
+        if previous_was_ident && is_ident {
+            text.push(' ');
+        }
+        text.push_str(&match token {
+            TokenTree::Group(group) => {
+                let (open, close) = match group.delimiter() {
+                    Delimiter::Parenthesis => ("(", ")"),
+                    Delimiter::Brace => ("{", "}"),
+                    Delimiter::Bracket => ("[", "]"),
+                    Delimiter::None => ("", ""),
+                };
+                format!("{open}{}{close}", source_text(&group.stream()))
+            }
+            other => other.to_string(),
+        });
+        previous_was_ident = is_ident;
+    }
+    text
+}
+
+/// Preserves whitespace inside string-literal defaults while compacting other
+/// expressions.
+fn expr_source_text(expr: &Expr) -> String {
+    if let Expr::Lit(syn::ExprLit {
+        lit: syn::Lit::Str(lit),
+        ..
+    }) = expr
+    {
+        quote!(#lit).to_string()
+    } else {
+        source_text(&quote!(#expr))
+    }
 }
 
 /// Lowers an optional string to an `Option<&'static str>` literal.
@@ -530,5 +567,44 @@ mod tests {
         assert!(generated.contains("max 1.0"));
         assert!(generated.contains("join_path"));
         assert!(generated.contains("validate_at"));
+    }
+
+    #[test]
+    fn type_text_keeps_required_space_after_lifetime() {
+        let input: syn::DeriveInput = parse_quote! {
+            struct Cfg {
+                #[param(description = "label")]
+                label: &'static str,
+            }
+        };
+        let generated = expand(&input).unwrap().to_string();
+        assert!(generated.contains(r#"ty : "&'static str""#), "{generated}");
+    }
+
+    #[test]
+    fn string_literal_default_preserves_internal_whitespace() {
+        let input: syn::DeriveInput = parse_quote! {
+            struct Cfg {
+                #[param(default = "10 Hz", description = "rate")]
+                rate: String,
+            }
+        };
+        let generated = expand(&input).unwrap().to_string();
+        assert!(generated.contains(r#"\"10 Hz\""#), "{generated}");
+    }
+
+    #[test]
+    fn expression_default_preserves_string_literal_whitespace() {
+        let input: syn::DeriveInput = parse_quote! {
+            struct Cfg {
+                #[param(default = concat!("10 Hz", " rate"), description = "rate")]
+                rate: String,
+            }
+        };
+        let generated = expand(&input).unwrap().to_string();
+        assert!(
+            generated.contains(r#"concat!(\"10 Hz\",\" rate\")"#),
+            "{generated}"
+        );
     }
 }

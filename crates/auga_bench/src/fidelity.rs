@@ -3,11 +3,14 @@
 //! model, fused by [`integrate_session`] with the neutral response triad
 //! (`w_max = 64`, `w_provider = 1`, `carve = false`), the DEM extracted by
 //! [`extract_dem`] and scored by [`evaluate_dem`] over `Observed` cells with
-//! the same honest gap accounting. The ONLY difference from the analytic accuracy
-//! is the *source of the depth values*: Blender/Cycles renders them here,
-//! closed-form raycasts produce them there. The offline render even reproduces
-//! the analytic `NadirCamera` optical pose exactly (quaternion `(0,1,0,0)`), so
-//! there is no convention drift between the two experiments.
+//! the same honest gap accounting. Both experiments use the same fusion and
+//! DEM-scoring machinery, but their session geometry differs: this fixture
+//! uses 160×160 rendered frames at 880 px focal length, while the analytic
+//! accuracy matrix uses 416×416 views at 1100 px. The scored regions differ too:
+//! this fixture evaluates the central `[-0.12, 0.12]²` m square, the analytic accuracy
+//! matrix `[-0.30, 0.30]²` m. Both use the exact nadir
+//! orientation quaternion `(0,1,0,0)`, so their orientation convention agrees;
+//! their camera positions are not the same.
 //!
 //! # Honesty
 //!
@@ -28,7 +31,11 @@ use crate::accuracy::{
     integrate_session,
 };
 use crate::analytic::{AnalyticScene, SigmaModel};
-use crate::synthetic::{Dem, SessionFixture, SyntheticError, parse_at, read_bytes, read_f32};
+use crate::synthetic::{
+    Dem, SessionFixture, SyntheticError, check_frame_count, checked_fixture_product,
+    checked_image_pixels, fallible_vec, line_tokens, parse_at, read_bounded, read_f32,
+    read_fixture_text, reserve_frame_line, validity_flags,
+};
 
 /// One rendered nadir frame: the pinhole camera plus its planar metric depth
 /// and per-pixel validity (the lean committed pass set — no RGB, normals or
@@ -60,30 +67,60 @@ impl FidelityFrame {
     ///
     /// # Errors
     ///
-    /// [`SyntheticError`] if the σ model rejects its (constant) inputs.
+    /// [`SyntheticError::Parse`] if the dimensions overflow or the depth or
+    /// validity buffer does not hold one sample per pixel;
+    /// [`SyntheticError::Invalid`] if the observation's buffers cannot be
+    /// reserved or the σ model rejects its (constant) inputs.
     pub fn depth_obs(
         &self,
         provider: ProviderId,
         stamp: Timestamp,
         sigma: &SigmaModel,
     ) -> Result<GeometryObs, SyntheticError> {
-        let n = (self.width as usize) * (self.height as usize);
-        let range_std_dev = Buf::from_vec(vec![sigma.range_std_m; n]);
+        let n = checked_image_pixels(self.width, self.height)?;
+        let _depth_bytes = checked_fixture_product(n, 4, "depth byte size")?;
+        // The fields are public, so the dimensions are not known to describe
+        // the buffers; checking first bounds every allocation below by data
+        // the frame already holds.
+        if self.depth.len() != n || self.valid.len() != n {
+            return Err(SyntheticError::Parse(format!(
+                "frame {} holds {} depth and {} validity samples for {n} pixels",
+                self.index,
+                self.depth.len(),
+                self.valid.len()
+            )));
+        }
+        let mut range_std_dev = reserve_exact(n)?;
+        range_std_dev.resize(n, sigma.range_std_m);
+        let mut depth = reserve_exact(n)?;
+        depth.extend_from_slice(&self.depth);
+        let validity =
+            ValidityMask::try_from_fn(n, |index| self.valid.get(index).copied().unwrap_or(false))?;
         Ok(GeometryObs {
             provider,
             stamp,
             evidence: GeometryEvidence::DepthMap {
-                depth: Buf::from_vec(self.depth.clone()),
+                depth: Buf::from_vec(depth),
                 intrinsics: self.intrinsics,
                 view: self.view,
                 uncertainty: auga_core::DepthUncertainty {
-                    range_std_dev,
+                    range_std_dev: Buf::from_vec(range_std_dev),
                     view: sigma.frame_uncertainty()?,
                 },
             },
-            validity: ValidityMask::from_bools(&self.valid),
+            validity,
         })
     }
+}
+
+/// An empty vector with room for exactly `count` elements, or
+/// [`InvalidValue::AllocationFailed`](auga_core::InvalidValue::AllocationFailed).
+fn reserve_exact<T>(count: usize) -> Result<Vec<T>, SyntheticError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(count)
+        .map_err(|_| auga_core::InvalidValue::AllocationFailed)?;
+    Ok(values)
 }
 
 /// A loaded twin-fidelity session: the rendered nadir frames.
@@ -118,15 +155,15 @@ impl FidelitySession {
     ///
     /// [`SyntheticError`] on any I/O, parse, or validation failure.
     pub fn load(dir: &Path) -> Result<Self, SyntheticError> {
-        let manifest = std::fs::read_to_string(dir.join("session.manifest"))?;
-        let (resolution, frame_lines) = parse_manifest(&manifest)?;
+        let manifest = read_fixture_text(&dir.join("session.manifest"))?;
+        let (resolution, declared_frames, frame_lines) = parse_manifest(&manifest)?;
         let (w, h) = resolution;
-        let n = (w as usize) * (h as usize);
+        let n = checked_image_pixels(w, h)?;
 
-        let mut frames = Vec::with_capacity(frame_lines.len());
+        let mut frames = fallible_vec(frame_lines.len(), "frame list")?;
         for fl in frame_lines {
             let depth = read_f32(&dir.join(format!("frame_{}.depth_f32", fl.index)), n)?;
-            let valid_bytes = read_bytes(&dir.join(format!("frame_{}.valid_u8", fl.index)))?;
+            let valid_bytes = read_bounded(&dir.join(format!("frame_{}.valid_u8", fl.index)), n)?;
             if valid_bytes.len() != n {
                 return Err(SyntheticError::Parse(format!(
                     "frame {} validity: expected {n} bytes, found {}",
@@ -134,7 +171,7 @@ impl FidelitySession {
                     valid_bytes.len()
                 )));
             }
-            let valid: Vec<bool> = valid_bytes.iter().map(|&b| b != 0).collect();
+            let valid = validity_flags(&valid_bytes)?;
             let f = PositiveFinite::new(fl.fx)?;
             let fy = PositiveFinite::new(fl.fy)?;
             let intrinsics = Intrinsics::new(w, h, f, fy, fl.cx, fl.cy)?;
@@ -153,6 +190,12 @@ impl FidelitySession {
         }
         if frames.is_empty() {
             return Err(SyntheticError::Parse("manifest lists no frame".to_owned()));
+        }
+        if frames.len() != declared_frames {
+            return Err(SyntheticError::Parse(format!(
+                "manifest declares {declared_frames} frames but lists {}",
+                frames.len()
+            )));
         }
         Ok(Self { resolution, frames })
     }
@@ -360,12 +403,21 @@ pub fn run_fidelity(
     stamp_step_nanos: i64,
     stale_after: Duration,
 ) -> Result<FidelityReport, SyntheticError> {
+    if session.frames.len() > 1 && stamp_step_nanos <= 0 {
+        return Err(SyntheticError::Parse(
+            "fidelity stamp step must be positive when session has multiple frames".to_owned(),
+        ));
+    }
     let sigma = SigmaModel::truth().map_err(SyntheticError::Invalid)?;
-    let mut observations = Vec::with_capacity(session.frames.len());
+    let mut observations = reserve_exact(session.frames.len())?;
     let mut stamp = first_stamp_nanos;
-    for frame in &session.frames {
+    for (i, frame) in session.frames.iter().enumerate() {
         observations.push(frame.depth_obs(provider, Timestamp::from_nanos(stamp), &sigma)?);
-        stamp += stamp_step_nanos;
+        if i + 1 < session.frames.len() {
+            stamp = stamp.checked_add(stamp_step_nanos).ok_or_else(|| {
+                SyntheticError::Parse("fidelity observation timestamp overflow".to_owned())
+            })?;
+        }
     }
     let params = SessionParams {
         voxel_size: scenario.voxel_size,
@@ -376,7 +428,7 @@ pub fn run_fidelity(
         carve: false,
     };
     let output = integrate_session(&params, &observations).map_err(harness_err)?;
-    let now = Timestamp::from_nanos(stamp - stamp_step_nanos);
+    let now = Timestamp::from_nanos(stamp);
     let view = extract_dem(&output.map, now, stale_after).map_err(harness_err)?;
     let region = EvalRegion::from_metres(
         scenario.eval_bounds[0],
@@ -386,7 +438,9 @@ pub fn run_fidelity(
         scenario.voxel_size,
     )
     .map_err(harness_err)?;
-    let accuracy = evaluate_dem(&view, dem, &region, scenario.voxel_size);
+    let accuracy = evaluate_dem(&view, dem, &region, scenario.voxel_size).map_err(|error| {
+        SyntheticError::Parse(format!("DEM accuracy evaluation failed: {error}"))
+    })?;
     Ok(FidelityReport {
         name: scenario.name.to_owned(),
         voxel_size: scenario.voxel_size,
@@ -416,20 +470,37 @@ struct FrameLine {
     qz: f64,
 }
 
-fn parse_manifest(text: &str) -> Result<((u32, u32), Vec<FrameLine>), SyntheticError> {
+type ParsedManifest = ((u32, u32), usize, Vec<FrameLine>);
+
+fn parse_manifest(text: &str) -> Result<ParsedManifest, SyntheticError> {
     let mut resolution: Option<(u32, u32)> = None;
+    let mut declared_frames: Option<usize> = None;
     let mut frames = Vec::new();
+    let mut frame_indexes = std::collections::HashSet::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let tok: Vec<&str> = line.split_whitespace().collect();
+        let tok = line_tokens(line)?;
         match tok.first().copied() {
             Some("resolution") => {
                 resolution = Some((parse_at::<u32>(&tok, 1)?, parse_at::<u32>(&tok, 2)?));
             }
+            Some("frames") => {
+                let count = parse_at::<usize>(&tok, 1)?;
+                check_frame_count(count)?;
+                declared_frames = Some(count);
+            }
             Some("frame") => {
+                let index = parse_at::<usize>(&tok, 1)?;
+                check_frame_count(frames.len().saturating_add(1))?;
+                reserve_frame_line(&mut frames, &mut frame_indexes)?;
+                if !frame_indexes.insert(index) {
+                    return Err(SyntheticError::Parse(format!(
+                        "duplicate frame index {index}"
+                    )));
+                }
                 let get = |key: &str| -> Result<f64, SyntheticError> {
                     let p = tok
                         .iter()
@@ -438,7 +509,7 @@ fn parse_manifest(text: &str) -> Result<((u32, u32), Vec<FrameLine>), SyntheticE
                     parse_at::<f64>(&tok, p + 1)
                 };
                 frames.push(FrameLine {
-                    index: parse_at::<usize>(&tok, 1)?,
+                    index,
                     fx: get("fx")?,
                     fy: get("fy")?,
                     cx: get("cx")?,
@@ -457,7 +528,9 @@ fn parse_manifest(text: &str) -> Result<((u32, u32), Vec<FrameLine>), SyntheticE
     }
     let resolution =
         resolution.ok_or_else(|| SyntheticError::Parse("manifest has no resolution".to_owned()))?;
-    Ok((resolution, frames))
+    let declared_frames = declared_frames
+        .ok_or_else(|| SyntheticError::Parse("manifest has no frame count".to_owned()))?;
+    Ok((resolution, declared_frames, frames))
 }
 
 /// Loads the included analytic elevation model used by the synthetic fidelity check.
@@ -472,6 +545,57 @@ pub fn committed_analytic_dem() -> Result<Dem, SyntheticError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempFixture(PathBuf);
+
+    impl TempFixture {
+        fn copy_committed(label: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("auga-fidelity-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temporary fixture directory");
+            for entry in std::fs::read_dir(FidelitySession::committed_dir())
+                .expect("read committed fixture directory")
+            {
+                let entry = entry.expect("read committed fixture entry");
+                std::fs::copy(entry.path(), path.join(entry.file_name()))
+                    .expect("copy committed fixture file");
+            }
+            Self(path)
+        }
+    }
+
+    impl Drop for TempFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn loader_rejects_frame_counts_over_the_limit() {
+        let fixture = TempFixture::copy_committed("declared-frames-bound");
+        let manifest_path = fixture.0.join("session.manifest");
+        let manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
+        std::fs::write(&manifest_path, manifest.replace("frames 3", "frames 4097"))
+            .expect("write oversized frame declaration");
+        let result = FidelitySession::load(&fixture.0);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("exceeds the 4096-frame limit")),
+            "got {result:?}"
+        );
+
+        let mut listed = String::from("resolution 160 160\n");
+        for index in 0..=crate::synthetic::MAX_FIXTURE_FRAMES {
+            listed.push_str(&format!(
+                "frame {index} fx 1 fy 1 cx 0 cy 0 tx 0 ty 0 tz 0 qw 1 qx 0 qy 0 qz 0\n"
+            ));
+        }
+        let error = parse_manifest(&listed).err();
+        assert!(
+            matches!(error, Some(SyntheticError::Parse(ref message)) if message.contains("exceeds the 4096-frame limit")),
+            "got {error:?}"
+        );
+    }
 
     #[test]
     fn committed_fixture_loads_with_expected_shape() {
@@ -495,5 +619,166 @@ mod tests {
         for (x, y) in [(0.0, 0.0), (0.1, -0.07), (-0.2, 0.15)] {
             assert_eq!(scene.dem_height(x, y), dem.height_at(x, y).unwrap());
         }
+    }
+
+    #[test]
+    fn loader_rejects_manifest_frame_count_mismatch() {
+        let fixture = TempFixture::copy_committed("frame-count");
+        let manifest_path = fixture.0.join("session.manifest");
+        let manifest = std::fs::read_to_string(&manifest_path).expect("read fixture manifest");
+        std::fs::write(&manifest_path, manifest.replace("frames 3", "frames 4"))
+            .expect("write mismatched fixture manifest");
+
+        let result = FidelitySession::load(&fixture.0);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("declares 4 frames") && message.contains("lists 3")),
+            "loader should reject declared/listed frame-count mismatch, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn loader_rejects_duplicate_frame_indexes() {
+        let fixture = TempFixture::copy_committed("duplicate-index");
+        let manifest_path = fixture.0.join("session.manifest");
+        let manifest = std::fs::read_to_string(&manifest_path).expect("read fixture manifest");
+        let first_frame = manifest.find("frame 0 ").expect("frame 0 entry");
+        let manifest = format!(
+            "{}{}",
+            &manifest[..first_frame],
+            manifest[first_frame..].replacen("frame 0 ", "frame 1 ", 1)
+        );
+        std::fs::write(&manifest_path, manifest).expect("write duplicate manifest");
+
+        let result = FidelitySession::load(&fixture.0);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("duplicate frame index 1")),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn loader_rejects_fixture_product_overflow() {
+        let fixture = TempFixture::copy_committed("product-overflow");
+        let manifest_path = fixture.0.join("session.manifest");
+        let manifest = std::fs::read_to_string(&manifest_path).expect("read fixture manifest");
+        std::fs::write(
+            &manifest_path,
+            manifest.replace("resolution 160 160", "resolution 4294967295 4294967295"),
+        )
+        .expect("write oversized dimensions");
+
+        let result = FidelitySession::load(&fixture.0);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("f32 byte size overflow")),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn loader_rejects_zero_dimensions() {
+        let fixture = TempFixture::copy_committed("zero-dimensions");
+        let manifest_path = fixture.0.join("session.manifest");
+        let manifest = std::fs::read_to_string(&manifest_path).expect("read fixture manifest");
+        std::fs::write(
+            &manifest_path,
+            manifest.replace("resolution 160 160", "resolution 0 160"),
+        )
+        .expect("write zero dimensions");
+
+        let result = FidelitySession::load(&fixture.0);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("dimensions must be nonzero")),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn depth_obs_rejects_oversized_dimensions() {
+        let session = FidelitySession::load_committed().expect("fidelity fixture loads");
+        let mut frame = session.frames[0].clone();
+        frame.width = u32::MAX;
+        frame.height = u32::MAX;
+        let sigma = SigmaModel::truth().expect("truth sigma model");
+
+        let result = frame.depth_obs(ProviderId::new(1), Timestamp::from_nanos(0), &sigma);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("depth byte size overflow")),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn depth_obs_rejects_dimensions_its_buffers_do_not_fill() {
+        let session = FidelitySession::load_committed().expect("fidelity fixture loads");
+        let mut frame = session.frames[0].clone();
+        // One pixel more than the frame's 160 x 160 buffers hold. Without the
+        // check this returned an observation whose σ buffer outgrew its
+        // depth, and 1e9 x 1 sized a 1e9-sample σ buffer before any refusal.
+        frame.width = 160 * 160 + 1;
+        frame.height = 1;
+        let sigma = SigmaModel::truth().expect("truth sigma model");
+
+        let result = frame.depth_obs(ProviderId::new(1), Timestamp::from_nanos(0), &sigma);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("samples for 25601 pixels")),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn run_fidelity_rejects_timestamp_overflow() {
+        let session = FidelitySession::load_committed().expect("fidelity fixture loads");
+        let dem = DemScene::new(committed_analytic_dem().expect("dem loads"));
+
+        let result = run_fidelity(
+            &session,
+            &dem,
+            &fidelity_matrix()[0],
+            ProviderId::new(1),
+            i64::MAX - 1,
+            1,
+            Duration::from_nanos(1),
+        );
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("timestamp overflow")),
+            "run_fidelity should reject timestamp overflow, got {result:?}"
+        );
+    }
+
+    #[test]
+    fn run_fidelity_rejects_nonpositive_step_only_for_multiple_frames() {
+        let mut session = FidelitySession::load_committed().expect("fidelity fixture loads");
+        let dem = DemScene::new(committed_analytic_dem().expect("dem loads"));
+
+        for step in [0, -1] {
+            let result = run_fidelity(
+                &session,
+                &dem,
+                &fidelity_matrix()[0],
+                ProviderId::new(1),
+                0,
+                step,
+                Duration::from_nanos(1),
+            );
+            assert!(
+                matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("stamp step must be positive")),
+                "run_fidelity should reject step {step} for multiple frames, got {result:?}"
+            );
+        }
+
+        session.frames.truncate(1);
+        let result = run_fidelity(
+            &session,
+            &dem,
+            &fidelity_matrix()[0],
+            ProviderId::new(1),
+            0,
+            0,
+            Duration::from_nanos(1),
+        );
+        assert!(
+            result.is_ok(),
+            "single-frame session should allow a zero step, got {result:?}"
+        );
     }
 }

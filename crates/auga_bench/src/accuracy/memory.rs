@@ -57,8 +57,13 @@ impl MemoryReport {
         }
     }
 
-    /// Measured logical bytes per covered m²; `None` when nothing was
-    /// covered (no density exists — never a division by zero).
+    /// Logical bytes per covered m²: every allocated block's logical bytes
+    /// over the area of the evaluation's `Observed` cells. Both terms are
+    /// measured, but over different footprints: blocks the integration
+    /// allocated outside the evaluated region count in the numerator only,
+    /// so the ratio overstates the density whenever integration reached
+    /// beyond that region. `None` when nothing was covered (no density
+    /// exists — never a division by zero).
     #[must_use]
     pub fn logical_bytes_per_m2(&self) -> Option<f64> {
         #[allow(clippy::cast_precision_loss)] // byte counts ≪ 2^52 here
@@ -145,6 +150,26 @@ mod tests {
         assert_eq!(report.logical_bytes_per_m2(), None);
         assert_eq!(report.projected_bytes_for_area(1.0), None);
         assert!(report.to_string().contains("no density"));
+    }
+
+    #[test]
+    fn projection_uses_the_caller_supplied_area() {
+        // Two blocks contain 10,240 logical bytes. At 10 mm with 100
+        // observed cells, the covered area is 0.01 m², so the 2 m² projection is
+        // 2,048,000 B.
+        let report = MemoryReport::measure(&map_with_blocks(2), 100);
+        assert_eq!(report.projected_bytes_for_area(0.0), None);
+        assert_eq!(report.projected_bytes_for_area(-1.0), None);
+        assert_eq!(report.projected_bytes_for_area(f64::NAN), None);
+        assert_eq!(report.projected_bytes_for_area(f64::MAX), None);
+        let projected = report.projected_bytes_for_area(2.0).expect("covered");
+        let hand_computed = 10_240.0 / (100.0 * 0.01 * 0.01) * 2.0;
+
+        // Map voxel size is f32, so allow its small representation error.
+        assert!(
+            (projected / hand_computed - 1.0).abs() < 1e-6,
+            "projected {projected}, expected {hand_computed}"
+        );
     }
 
     #[test]

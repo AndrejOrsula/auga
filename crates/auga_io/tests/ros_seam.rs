@@ -13,13 +13,15 @@
 
 use auga_core::map::{BlockId, Map, MapParams, Voxel, VoxelIndex, sdf_to_fixed};
 use auga_core::{
-    DemCell, DemColumn, DemProduct, DerivedView, DirtySet, Duration, NonEmptySourceMask,
-    PositiveFinite, Product, ProductKind, Rate, Sink, SinkError, SurfaceEstimate, Timestamp,
+    DemCell, DemColumn, DemProduct, DemProductError, DerivedView, DirtySet, Duration,
+    NonEmptySourceMask, PositiveFinite, Product, ProductKind, Rate, Sink, SinkError,
+    SurfaceEstimate, Timestamp,
 };
 use auga_fusion::dem::{DemSigmaInputs, DemView, DemViewParams};
 use auga_io::ros::grid_map::CellState;
 use auga_io::ros::{
-    BoundedQueuePublisher, DemRosSink, DemWindow, LAYER_ELEVATION, LAYER_STATE, RosMessage,
+    BoundedQueuePublisher, DemRosSink, DemWindow, LAYER_ELEVATION, LAYER_STATE, LAYER_VARIANCE,
+    RosMessage,
 };
 
 /// The map's voxel size. `MapParams` takes `f32`; the ROS window takes
@@ -132,17 +134,120 @@ fn observed(height: f32) -> DemCell {
     }
 }
 
+#[test]
+fn a_measured_sigma_whose_variance_overflows_is_refused_by_the_ros_encoder() {
+    let cells = fused_dem_cells();
+    let mut s = sink(&cells, 1.0, 100);
+    // σ = f32::MAX is a valid estimate at the DEM seam, but σ² overflows the
+    // f32 `variance` layer: the encoder refuses rather than write infinity
+    // under a "measured" state.
+    let huge = DemCell::Observed {
+        estimate: SurfaceEstimate {
+            height: 0.25,
+            sigma: PositiveFinite::new(f32::MAX).expect("positive finite sigma"),
+            sources: NonEmptySourceMask::new(0b1).expect("non-empty"),
+        },
+        age: Duration::ZERO,
+    };
+    let err = Sink::emit(
+        &mut s,
+        &product_of(vec![(OBSERVED, huge)]),
+        Timestamp::ORIGIN,
+    )
+    .expect_err("an unrepresentable variance must not be published");
+    assert!(
+        err.to_string().contains("variance"),
+        "the refusal names the layer: {err}"
+    );
+    assert_eq!(s.refused(), 1);
+    assert_eq!(
+        s.publisher().attempts(),
+        0,
+        "the transport was never reached"
+    );
+
+    // Non-vacuity: the same column with an ordinary σ publishes.
+    Sink::emit(
+        &mut s,
+        &product_of(vec![(OBSERVED, observed(0.25))]),
+        Timestamp::ORIGIN,
+    )
+    .expect("a representable variance publishes");
+    assert_eq!(s.refused(), 1, "the clean path adds no refusal");
+    assert_eq!(s.stats().emitted, 1);
+}
+
+/// Compare every field of two GridMap messages, including NaN-bearing layer
+/// data (whose ordinary `PartialEq` semantics make equal NaNs compare unequal).
+fn assert_grid_maps_bit_identical(a: &RosMessage, b: &RosMessage) {
+    let (RosMessage::GridMap(a), RosMessage::GridMap(b)) = (a, b) else {
+        panic!("both deterministic outputs must be GridMaps");
+    };
+    assert_eq!(a.header, b.header);
+    assert_eq!(a.info.resolution.to_bits(), b.info.resolution.to_bits());
+    assert_eq!(a.info.length_x.to_bits(), b.info.length_x.to_bits());
+    assert_eq!(a.info.length_y.to_bits(), b.info.length_y.to_bits());
+    assert_eq!(
+        a.info.pose.position.x.to_bits(),
+        b.info.pose.position.x.to_bits()
+    );
+    assert_eq!(
+        a.info.pose.position.y.to_bits(),
+        b.info.pose.position.y.to_bits()
+    );
+    assert_eq!(
+        a.info.pose.position.z.to_bits(),
+        b.info.pose.position.z.to_bits()
+    );
+    assert_eq!(
+        a.info.pose.orientation.x.to_bits(),
+        b.info.pose.orientation.x.to_bits()
+    );
+    assert_eq!(
+        a.info.pose.orientation.y.to_bits(),
+        b.info.pose.orientation.y.to_bits()
+    );
+    assert_eq!(
+        a.info.pose.orientation.z.to_bits(),
+        b.info.pose.orientation.z.to_bits()
+    );
+    assert_eq!(
+        a.info.pose.orientation.w.to_bits(),
+        b.info.pose.orientation.w.to_bits()
+    );
+    assert_eq!(a.layers, b.layers);
+    assert_eq!(a.basic_layers, b.basic_layers);
+    assert_eq!(a.data.len(), b.data.len());
+    for (a_array, b_array) in a.data.iter().zip(&b.data) {
+        assert_eq!(a_array.layout, b_array.layout);
+        assert_eq!(
+            a_array
+                .data
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>(),
+            b_array
+                .data
+                .iter()
+                .map(|value| value.to_bits())
+                .collect::<Vec<_>>()
+        );
+    }
+    assert_eq!(a.outer_start_index, b.outer_start_index);
+    assert_eq!(a.inner_start_index, b.inner_start_index);
+}
+
 // The headline: constructed, emitted, received, measured.
 
 #[test]
 fn a_fused_dem_crosses_the_frozen_seam_and_arrives_at_the_publisher() {
     let cells = fused_dem_cells();
     // The fixture is only evidence if fusion really measured something.
-    let fused_height = cells
+    let fused_estimate = cells
         .iter()
         .find_map(|(column, cell)| (*column == OBSERVED).then(|| cell.estimate()).flatten())
-        .expect("the fixture column must carry a measured estimate")
-        .height;
+        .expect("the fixture column must carry a measured estimate");
+    let fused_height = fused_estimate.height;
     assert!(
         (f64::from(fused_height) - f64::from(EXPECTED_HEIGHT)).abs() < 1e-4,
         "auga_fusion measured {fused_height} m, not the analytic crossing"
@@ -179,6 +284,14 @@ fn a_fused_dem_crosses_the_frozen_seam_and_arrives_at_the_publisher() {
         elevation.get(index).copied(),
         Some(fused_height),
         "the published elevation is the fused estimate, bit for bit"
+    );
+    let variance = layer(message, LAYER_VARIANCE);
+    let fused_variance = fused_estimate.sigma.get() * fused_estimate.sigma.get();
+    assert!(fused_variance > 0.0, "the fixture exercises nonzero σ²");
+    assert_eq!(
+        variance.get(index).copied(),
+        Some(fused_variance),
+        "the published variance is σ², not σ"
     );
     let state = layer(message, LAYER_STATE);
     assert_eq!(state.get(index).copied(), Some(CellState::Observed.code()));
@@ -252,36 +365,35 @@ fn one_product_fans_out_to_two_sinks_that_decimate_independently() {
 // Refusals: the sink never fabricates a message it cannot honestly encode.
 
 #[test]
-fn a_non_finite_measured_height_is_refused_and_nothing_is_published() {
+fn a_non_finite_measured_height_is_refused_at_the_dem_seam_and_nothing_is_published() {
     let cells = fused_dem_cells();
     let mut s = sink(&cells, 1.0, 100);
 
-    // A *measured* cell whose height is not a number: the encoder must
-    // refuse rather than write NaN under a `state` code saying "measured".
-    let poisoned = product_of(vec![(OBSERVED, observed(f32::NAN))]);
-    let err = Sink::emit(&mut s, &poisoned, Timestamp::ORIGIN)
-        .expect_err("a non-finite measurement must not be published");
-    let SinkError::Transport(message) = err else {
-        panic!("an encode refusal is not a drop");
-    };
-    assert!(
-        message.contains("refused") && message.contains("nothing was published"),
-        "the error must say what happened: {message}"
-    );
-    assert_eq!(s.refused(), 1);
+    // A *measured* cell whose height is not a number is rejected at product
+    // construction, before any sink can encode or publish it.
+    let err = DemProduct::new(vec![(OBSERVED, observed(f32::NAN))])
+        .expect_err("a non-finite measurement cannot enter the DEM seam");
+    assert!(matches!(
+        err,
+        DemProductError::InvalidObservedCell {
+            what: "height must be finite",
+            ..
+        }
+    ));
     assert_eq!(
         s.publisher().attempts(),
         0,
-        "the transport was never reached"
+        "the invalid product was never published"
     );
-    assert_eq!(s.stats().offered, 0, "a refused product was never offered");
+    assert_eq!(s.refused(), 0);
+    assert_eq!(s.stats().offered, 0, "an invalid product was never offered");
     assert!(s.stats().accounts_for_every_offer());
 
     // Non-vacuity: the same sink, the same column, a finite height — the
     // refusal is about the value, not about the fixture.
     let clean = product_of(vec![(OBSERVED, observed(0.25))]);
     Sink::emit(&mut s, &clean, Timestamp::ORIGIN).expect("a finite measurement publishes");
-    assert_eq!(s.refused(), 1, "the counter did not move on the clean path");
+    assert_eq!(s.refused(), 0, "the clean path adds no refusal");
     assert_eq!(s.stats().emitted, 1);
 }
 
@@ -394,7 +506,7 @@ fn an_empty_dem_publishes_a_rectangle_that_asserts_nothing() {
     );
 }
 
-// Determinism: the same product emits the same bytes, every time.
+// Determinism: the same product emits the same complete message, every time.
 
 #[test]
 fn the_same_product_emits_an_identical_message_every_time() {
@@ -411,28 +523,12 @@ fn the_same_product_emits_an_identical_message_every_time() {
     Sink::emit(&mut second, &product_of(cells), t).expect("draining");
     let b = second.publisher_mut().drain_all();
 
-    // `RosMessage: PartialEq` compares every layer element, but NaN != NaN,
-    // so compare the encodings by their bit patterns instead.
-    let bits = |messages: &[RosMessage]| -> Vec<(String, Vec<u32>)> {
-        messages
-            .iter()
-            .map(|m| {
-                let RosMessage::GridMap(g) = m else {
-                    panic!("expected a GridMap");
-                };
-                (
-                    format!("{:?}/{:?}", g.header, g.info),
-                    g.data
-                        .iter()
-                        .flat_map(|a| a.data.iter().map(|f| f.to_bits()))
-                        .collect(),
-                )
-            })
-            .collect()
-    };
-    assert_eq!(bits(&a), bits(&b));
+    assert_eq!(a.len(), b.len());
     assert!(
         !a.is_empty(),
         "the comparison is not over two empty vectors"
     );
+    for (first, second) in a.iter().zip(&b) {
+        assert_grid_maps_bit_identical(first, second);
+    }
 }

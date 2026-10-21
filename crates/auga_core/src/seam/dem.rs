@@ -253,6 +253,16 @@ impl DemCell {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DemProductError {
+    /// A measured cell contains metadata outside the DEM contract.
+    #[error("DEM cell at ({x}, {y}) has invalid observed metadata: {what}")]
+    InvalidObservedCell {
+        /// Global voxel x coordinate of the rejected column.
+        x: i64,
+        /// Global voxel y coordinate of the rejected column.
+        y: i64,
+        /// Invariant violated by the observed cell.
+        what: &'static str,
+    },
     /// A column did not follow its predecessor in ascending
     /// [`DemColumn`] order.
     #[error("DEM product columns must ascend: ({x}, {y}) does not follow its predecessor")]
@@ -344,7 +354,9 @@ pub enum DemProductError {
 pub struct DemProduct {
     /// Strictly ascending by column; never empty of meaning, only of
     /// columns.
-    cells: Arc<[(DemColumn, DemCell)]>,
+    // Retain the caller's Vec allocation. Converting Vec<T> to Arc<[T]>
+    // allocates and copies a second input-sized buffer.
+    cells: Arc<Vec<(DemColumn, DemCell)>>,
 }
 
 impl DemProduct {
@@ -376,15 +388,33 @@ impl DemProduct {
             }
             previous = Some(*column);
         }
+        for (column, cell) in &cells {
+            if let DemCell::Observed { estimate, age } | DemCell::Stale { estimate, age } = cell {
+                if !estimate.height.is_finite() {
+                    return Err(DemProductError::InvalidObservedCell {
+                        x: column.x,
+                        y: column.y,
+                        what: "height must be finite",
+                    });
+                }
+                if age.as_nanos() < 0 {
+                    return Err(DemProductError::InvalidObservedCell {
+                        x: column.x,
+                        y: column.y,
+                        what: "age must be non-negative",
+                    });
+                }
+            }
+        }
         Ok(Self {
-            cells: cells.into(),
+            cells: Arc::new(cells),
         })
     }
 
     /// The cells, in ascending [`DemColumn`] order.
     #[must_use]
     pub fn cells(&self) -> &[(DemColumn, DemCell)] {
-        &self.cells
+        self.cells.as_ref()
     }
 
     /// The cell for `column`, if this product reports it. `None` means
@@ -435,6 +465,28 @@ mod tests {
         };
         assert!(cell.estimate().is_none());
         assert!(cell.age().is_none());
+    }
+
+    #[test]
+    fn observed_and_stale_cells_expose_their_estimate_and_age() {
+        let estimate = SurfaceEstimate {
+            height: 12.5,
+            sigma: PositiveFinite::new(0.25_f32).expect("positive"),
+            sources: NonEmptySourceMask::new(0b10).expect("non-empty"),
+        };
+        let observed = DemCell::Observed {
+            estimate,
+            age: Duration::from_millis(3),
+        };
+        let stale = DemCell::Stale {
+            estimate,
+            age: Duration::from_secs(9),
+        };
+
+        assert_eq!(observed.estimate(), Some(&estimate));
+        assert_eq!(observed.age(), Some(Duration::from_millis(3)));
+        assert_eq!(stale.estimate(), Some(&estimate));
+        assert_eq!(stale.age(), Some(Duration::from_secs(9)));
     }
 
     fn unobserved() -> DemCell {
@@ -496,6 +548,14 @@ mod tests {
         .expect("ascending");
         assert_eq!(dem.len(), 3);
         assert!(!dem.is_empty());
+        assert_eq!(
+            dem.cells(),
+            &[
+                (DemColumn::new(-3, 7), measured(0.25)),
+                (DemColumn::new(0, 0), unobserved()),
+                (DemColumn::new(2, -1), measured(0.5)),
+            ]
+        );
         // Every present column resolves to its own cell — binary search
         // over a signed lattice, checked at both ends and the middle.
         for (column, expected) in dem.cells() {
@@ -533,5 +593,48 @@ mod tests {
             std::ptr::from_ref::<[(DemColumn, DemCell)]>(dem.cells()),
             std::ptr::from_ref::<[(DemColumn, DemCell)]>(copy.cells()),
         ));
+    }
+
+    #[test]
+    fn product_retains_input_cell_allocation_and_rejects_invalid_measurements() {
+        let cells = vec![(DemColumn::new(0, 0), measured(1.5))];
+        let input_ptr = cells.as_ptr();
+        let dem = DemProduct::new(cells).expect("valid cell");
+        assert_eq!(dem.cells().as_ptr(), input_ptr);
+
+        let negative_age = DemCell::Observed {
+            estimate: SurfaceEstimate {
+                height: 1.0,
+                sigma: PositiveFinite::new(0.1).expect("positive"),
+                sources: NonEmptySourceMask::new(1).expect("source"),
+            },
+            age: Duration::from_nanos(-1),
+        };
+        assert!(matches!(
+            DemProduct::new(vec![(DemColumn::new(0, 0), negative_age)]),
+            Err(DemProductError::InvalidObservedCell {
+                what: "age must be non-negative",
+                ..
+            })
+        ));
+        assert!(matches!(
+            DemProduct::new(vec![(DemColumn::new(0, 0), measured(f32::NAN))]),
+            Err(DemProductError::InvalidObservedCell {
+                what: "height must be finite",
+                ..
+            })
+        ));
+        // A finite σ whose square overflows f32 is still a valid estimate at
+        // the seam: only an encoding that stores σ² (the ROS `variance`
+        // layer) has to refuse it, and that is the encoder's decision.
+        let huge_sigma = DemCell::Observed {
+            estimate: SurfaceEstimate {
+                height: 1.0,
+                sigma: PositiveFinite::new(f32::MAX).expect("positive finite sigma"),
+                sources: NonEmptySourceMask::new(1).expect("source"),
+            },
+            age: Duration::ZERO,
+        };
+        assert!(DemProduct::new(vec![(DemColumn::new(0, 0), huge_sigma)]).is_ok());
     }
 }

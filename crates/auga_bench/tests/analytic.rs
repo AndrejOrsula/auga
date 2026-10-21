@@ -219,6 +219,22 @@ fn dem_height_agrees_with_the_sdf_zero_crossing() {
     }
 }
 
+#[test]
+fn inclined_plane_parameters_and_heights_match_independent_values() {
+    let scene = plane();
+    assert_eq!(scene.slope_x(), 0.3);
+    assert_eq!(scene.slope_y(), -0.15);
+    assert_eq!(scene.offset(), 0.8);
+
+    for ([x, y], expected) in [([2.0, -1.0], 1.55), ([-0.4, 1.2], 0.5)] {
+        let height = scene.dem_height(x, y);
+        assert!(
+            (height - expected).abs() < 1e-12,
+            "at ({x}, {y}), expected independent height {expected}, got {height}"
+        );
+    }
+}
+
 // Byte-level determinism per seed.
 
 /// Flattens every numeric field of a [`GeometryObs`] into bytes, so equality
@@ -622,6 +638,14 @@ fn occupied_volume_queries_are_exact_and_mutually_consistent() {
     );
 
     let aabb = tr.occupied_aabb_at(t).expect("finite box");
+    let lo = aabb.min();
+    let hi = aabb.max();
+    for axis in 0..3 {
+        let expected_lo = (c[axis] - 0.4) as f32;
+        let expected_hi = (c[axis] + 0.4) as f32;
+        assert_eq!(lo[axis], expected_lo, "tight lower bound on axis {axis}");
+        assert_eq!(hi[axis], expected_hi, "tight upper bound on axis {axis}");
+    }
     // Everything occupied is inside the box (128 deterministic samples).
     let mut rng = auga_bench::analytic::SplitMix64::new(seed_for(&HASH, "dyn/consistency"));
     for _ in 0..128 {

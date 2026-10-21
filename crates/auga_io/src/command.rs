@@ -29,7 +29,11 @@ pub use natnet::command::{
 ///
 /// # Errors
 ///
-/// [`CommandError::NoTargets`] if `serials` is empty.
+/// Returns [`CommandError::NoTargets`] if `serials` is empty,
+/// [`CommandError::DuplicateTarget`] if a serial occurs more than once,
+/// [`CommandError::InvalidComponent`] if a serial cannot be represented in
+/// NatNet's command grammar, or [`CommandError::RequestTooLong`] if a planned
+/// request exceeds NatNet's payload limit.
 pub fn plan_camera_enable(serials: Vec<String>, enabled: bool) -> Result<Tier1Write, CommandError> {
     Tier1Write::camera_enabled(serials, enabled)
 }
@@ -38,7 +42,11 @@ pub fn plan_camera_enable(serials: Vec<String>, enabled: bool) -> Result<Tier1Wr
 ///
 /// # Errors
 ///
-/// [`CommandError::NoTargets`] if `serials` is empty.
+/// Returns [`CommandError::NoTargets`] if `serials` is empty,
+/// [`CommandError::DuplicateTarget`] if a serial occurs more than once,
+/// [`CommandError::InvalidComponent`] if a serial cannot be represented in
+/// NatNet's command grammar, or [`CommandError::RequestTooLong`] if a planned
+/// request exceeds NatNet's payload limit.
 pub fn plan_camera_video_mode(serials: Vec<String>, mode: i64) -> Result<Tier1Write, CommandError> {
     Tier1Write::camera_video_mode(serials, mode)
 }
@@ -50,8 +58,13 @@ pub fn plan_camera_video_mode(serials: Vec<String>, mode: i64) -> Result<Tier1Wr
 ///
 /// # Errors
 ///
-/// [`CommandError::Tier2Refused`] for a Tier-2/unsanctioned property;
-/// [`CommandError::NoTargets`] if `nodes` is empty.
+/// Returns [`CommandError::Tier2Refused`] for a Tier-2 or unsanctioned
+/// property. Tier-1 plans can also return [`CommandError::NoTargets`] if
+/// `nodes` is empty, [`CommandError::DuplicateTarget`] if a node occurs more
+/// than once, [`CommandError::InvalidComponent`] if the property, a node, or
+/// the value cannot be represented in NatNet's command grammar, or
+/// [`CommandError::RequestTooLong`] if a planned request exceeds NatNet's
+/// payload limit.
 pub fn plan_write(
     nodes: Vec<String>,
     property: &str,
@@ -95,6 +108,13 @@ mod tests {
         let verified = step.verify(&reply).expect("match");
         let next = verified.next().expect("remaining target");
         assert_eq!(next.target(), "camB");
+    }
+
+    #[test]
+    fn tier1_camera_video_mode_delegates_to_video_mode_plan() {
+        let plan = plan_camera_video_mode(vec!["camA".into()], 2).expect("targets");
+        assert_eq!(plan.property(), "Video Mode");
+        assert_eq!(plan.value(), &PropertyValue::Int(2));
     }
 
     /// classify surfaces the same tiers auga would branch on.

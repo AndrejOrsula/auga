@@ -8,8 +8,8 @@
 //! it *removes* input from static fusion, or it *reports* where an entity
 //! was. The three products are
 //!
-//! 1. [`ExclusionVolume`]s carried by [`HullExclusion`] — one per
-//!    sub-step, each with its own `[from, until]` interval;
+//! 1. [`ExclusionVolume`]s carried by [`HullExclusion`] — one per hull per
+//!    covered sub-step, each with its own `[from, until]` interval;
 //! 2. an **attenuation currency** — [`HullMask::weight_factor_q16`], the
 //!    Q0.16 factor an incoming static observation's weight is multiplied
 //!    by, in the same fixed-point arithmetic as [`crate::response`];
@@ -84,8 +84,8 @@
 //! [`DynCtx`] carries only the instant, and its doc anticipates growing
 //! "when the first policy lands". This *is* the first policy, and it did
 //! not need the growth: [`DynamicsPolicy::mask`](auga_core::DynamicsPolicy::mask) takes `&mut self`, so the
-//! policy owns its hull set, its borrow of the [`PoseBuffer`](auga_core::PoseBuffer) and the one
-//! instant it was last asked about
+//! policy borrows its hull set and the [`PoseBuffer`](auga_core::PoseBuffer), and owns only the
+//! one instant it was last asked about
 //! ([`MocapHull::last_evaluated`]) — no pose, sample or placement, and no
 //! per-body state of any kind — and reads only `ctx.stamp` from the
 //! context.
@@ -100,7 +100,9 @@
 //! the body moved inside that interval. The policy therefore evaluates the
 //! window `[from, until]` as a [`SubStepPlan`] of at most
 //! [`HullPolicyParams::max_substep`]-long sub-steps, places the hull at
-//! **every sub-step boundary** through [`Hull::place_at`](auga_core::hull::Hull::place_at), and emits one exclusion per sub-step.
+//! **every sub-step boundary** through [`Hull::place_at`](auga_core::hull::Hull::place_at), and emits one exclusion per hull per sub-step
+//! whose boundary placements are available and whose bounds are
+//! representable.
 //!
 //! A sub-step's volume must contain the hull at every instant *inside* the
 //! sub-step, not only at its two boundaries. Let `e` be the nearer

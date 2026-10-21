@@ -1,9 +1,16 @@
-//! Golden-comparison scaffolding.
-//!
 //! When the hashes disagree,
 //! [`compare_maps`] localises the disagreement to named [`BlockId`]s and
 //! the first differing voxel/field — a golden failure that only says
 //! "hash mismatch" is undebuggable.
+//!
+//! Deliberate limits of this module:
+//! - pinned golden data lives in `tests/golden.rs`, not here;
+//! - **no measurements** are claimed — this is pure comparison logic,
+//!   exercised by unit tests on synthetic in-memory maps;
+//! - comparison covers exactly the **hashed** state (sdf/weight/m2/sources
+//!   and block occupancy): fields the map-state hash excludes (`rgb`, all
+//!   of `BlockMeta`) are excluded here too, so "maps compare equal" and
+//!   "hashes agree" can never contradict each other.
 
 use core::fmt;
 
@@ -123,11 +130,11 @@ pub struct MapComparison {
 impl MapComparison {
     /// `true` when the maps agree on all hashed state.
     ///
-    /// Always equal to `self.hashes.is_match()` — the block-level lists
-    /// exist to *localise* a mismatch, never to overrule the hash.
+    /// The canonical hash verdict is authoritative. Block-level lists
+    /// localise a mismatch, but cannot overrule it.
     #[must_use]
     pub fn is_match(&self) -> bool {
-        self.missing.is_empty() && self.unexpected.is_empty() && self.differing.is_empty()
+        self.hashes.is_match()
     }
 }
 
@@ -363,5 +370,20 @@ mod tests {
         assert!(!mm.is_match());
         let text = mm.to_string();
         assert!(text.contains(&a.state_hash().to_hex()) && text.contains(&b.state_hash().to_hex()));
+    }
+
+    #[test]
+    fn map_comparison_match_requires_hash_agreement() {
+        let map = synthetic(&[BlockId::new(0, 0, 0)]);
+        let hash = map.state_hash();
+        let mismatch = compare_hashes(hash, synthetic(&[BlockId::new(1, 1, 1)]).state_hash());
+        let comparison = MapComparison {
+            hashes: mismatch,
+            missing: Vec::new(),
+            unexpected: Vec::new(),
+            differing: Vec::new(),
+        };
+
+        assert!(!comparison.is_match());
     }
 }

@@ -177,8 +177,8 @@ impl VoxelIndex {
 /// Per axis: `g = ⌊p / voxel_size⌋` (global voxel coordinate, floored so
 /// negative coordinates round toward −∞), then
 /// `block = g div_euclid 8`, `voxel = g rem_euclid 8`. The division runs in
-/// `f64` so the `f32` inputs are exact operands and the quotient rounding
-/// is well clear of the flooring step for any coordinate the map can hold.
+/// `f64` so the `f32` inputs are exact operands; a fused remainder check
+/// corrects quotient rounding at integer boundaries.
 ///
 /// Returns `None` when `voxel_size` is not finite and positive, when any
 /// coordinate of `p` is not finite, or when the resulting block coordinate
@@ -205,14 +205,24 @@ pub fn locate_point(p: [f32; 3], voxel_size: f32) -> Option<(BlockId, VoxelIndex
         if !c.is_finite() {
             return None;
         }
-        let g_f = (f64::from(c) / f64::from(voxel_size)).floor();
-        // f64 with |g_f| <= i64::MAX/8 converts exactly; anything larger is
-        // rejected below when the block coordinate leaves i32 anyway, so the
-        // early range check only needs to keep the cast lossless.
-        if !(-9.0e18..=9.0e18).contains(&g_f) {
+        let size = f64::from(voxel_size);
+        let quotient = (f64::from(c) / size).floor();
+        // A representable block has a global voxel coordinate in this range.
+        // Keep a two-voxel margin for division rounding, then correct the
+        // floored quotient exactly enough to preserve the later block check.
+        let min_global = i64::from(i32::MIN) * i64::from(VOXELS_PER_SIDE);
+        let max_global =
+            i64::from(i32::MAX) * i64::from(VOXELS_PER_SIDE) + i64::from(VOXELS_PER_SIDE - 1);
+        if quotient < (min_global - 2) as f64 || quotient > (max_global + 2) as f64 {
             return None;
         }
-        let g = g_f as i64;
+        let mut g = quotient as i64;
+        let remainder = (g as f64).mul_add(-size, f64::from(c));
+        if remainder < 0.0 {
+            g -= 1;
+        } else if remainder >= size {
+            g += 1;
+        }
         let b = g.div_euclid(i64::from(VOXELS_PER_SIDE));
         block[axis] = i32::try_from(b).ok()?;
         // rem_euclid of a positive modulus is always in 0..8.
@@ -277,9 +287,50 @@ mod tests {
     }
 
     #[test]
+    fn locate_point_floors_quotient_at_large_integer_boundary() {
+        let voxel_size = f32::from_bits(0x3fff_ffff);
+        let (block, voxel) = locate_point([17_146_313_728.0, 0.0, 0.0], voxel_size)
+            .expect("point is within the block coordinate range");
+        assert_eq!(block.global_voxel(voxel)[0], 8_573_157_374);
+    }
+
+    #[test]
+    fn locate_point_accepts_minimum_block_coordinate() {
+        let (block, voxel) = locate_point([-17_179_869_184.0, 0.0, 0.0], 1.0)
+            .expect("the minimum block coordinate is representable");
+        assert_eq!(block.x, i32::MIN);
+        assert_eq!(voxel.x(), 0);
+    }
+
+    // Far beyond the last representable block the floored quotient would
+    // saturate `i64` and the remainder correction would overflow; the range
+    // check refuses such coordinates first.
+    #[test]
+    fn locate_point_refuses_coordinates_beyond_the_block_range() {
+        for c in [1.0e30_f32, -1.0e30, f32::MAX, f32::MIN] {
+            assert!(locate_point([c, 0.0, 0.0], 0.05).is_none(), "x = {c}");
+            assert!(locate_point([0.0, 0.0, c], 0.05).is_none(), "z = {c}");
+        }
+    }
+
+    #[test]
     fn global_voxel_recombines_block_and_index() {
         let (b, v) = locate_point([1.23, -0.07, 0.32], 0.05).expect("finite input");
         // g = (24, -2, 6) derived in tests/map.rs.
         assert_eq!(b.global_voxel(v), [24, -2, 6]);
+    }
+
+    #[test]
+    fn block_id_world_coordinates_use_eight_voxels_per_axis() {
+        let block = BlockId::new(3, -2, 1);
+        assert_eq!(block.min_corner(0.05), [1.2, -0.8, 0.4]);
+
+        let voxel = VoxelIndex::new(5, 2, 7).expect("each coordinate is below eight");
+        assert_eq!(block.global_voxel(voxel), [29, -14, 15]);
+    }
+
+    #[test]
+    fn block_id_display_is_lexical_coordinate_tuple() {
+        assert_eq!(BlockId::new(-12, 0, 34).to_string(), "(-12, 0, 34)");
     }
 }

@@ -72,7 +72,7 @@ use auga_core::{DemCell, DemColumn};
 use auga_fusion::dem::DemView;
 
 use super::AccuracyError;
-use super::harness::{fraction, nearest_rank};
+use super::harness::{finite_mean, fraction, nearest_rank, standard_deviation};
 
 /// One ground-truth point after scoring: its signed height error and the
 /// σ_gt it arrived with. The pair travels together so a statistic can never
@@ -115,9 +115,7 @@ impl SigmaGtSummary {
         }
         let mut sorted = sigmas.to_vec();
         sorted.sort_unstable_by(f64::total_cmp);
-        #[allow(clippy::cast_precision_loss)] // point counts ≪ 2^52
-        let n_f = sorted.len() as f64;
-        let rms_m = (sorted.iter().map(|s| s * s).sum::<f64>() / n_f).sqrt();
+        let rms_m = root_mean_square(&sorted);
         Some(Self {
             n: sorted.len(),
             rms_m,
@@ -126,6 +124,32 @@ impl SigmaGtSummary {
             max_m: *sorted.last()?,
         })
     }
+}
+
+/// Root mean square without squaring values at their original scale.
+fn root_mean_square(values: &[f64]) -> f64 {
+    if values.iter().any(|value| value.is_nan()) {
+        return f64::NAN;
+    }
+    let scale = values.iter().map(|value| value.abs()).fold(0.0, f64::max);
+    if scale == 0.0 || !scale.is_finite() {
+        return scale;
+    }
+    #[allow(clippy::cast_precision_loss)] // artifact point counts ≪ 2^52
+    let n = values.len() as f64;
+    let safe_square_limit = (f64::MAX / n).sqrt() * 0.5;
+    if scale <= safe_square_limit {
+        return (values.iter().map(|value| value * value).sum::<f64>() / n).sqrt();
+    }
+    let mean_scaled_squares = values
+        .iter()
+        .map(|value| {
+            let scaled = value / scale;
+            scaled * scaled
+        })
+        .sum::<f64>()
+        / n;
+    scale * mean_scaled_squares.sqrt()
 }
 
 impl core::fmt::Display for SigmaGtSummary {
@@ -211,21 +235,13 @@ impl GtPointErrorStats {
         if scored.is_empty() {
             return None;
         }
-        #[allow(clippy::cast_precision_loss)] // point counts ≪ 2^52
-        let n_f = scored.len() as f64;
-        let bias_m = scored.iter().map(|s| s.error_m).sum::<f64>() / n_f;
-        let rms_m = (scored.iter().map(|s| s.error_m * s.error_m).sum::<f64>() / n_f).sqrt();
-        let mae_m = scored.iter().map(|s| s.error_m.abs()).sum::<f64>() / n_f;
-        let std_m = (scored
-            .iter()
-            .map(|s| {
-                let d = s.error_m - bias_m;
-                d * d
-            })
-            .sum::<f64>()
-            / n_f)
-            .sqrt();
+        let errors: Vec<f64> = scored.iter().map(|s| s.error_m).collect();
+        let bias_m = finite_mean(&errors);
+        let rms_m = root_mean_square(&errors);
         let mut abs: Vec<f64> = scored.iter().map(|s| s.error_m.abs()).collect();
+        // Summed in point order, before the sort below reorders them.
+        let mae_m = finite_mean(&abs);
+        let std_m = standard_deviation(&errors, bias_m);
         abs.sort_unstable_by(f64::total_cmp);
         let sigmas: Vec<f64> = scored.iter().map(|s| s.sigma_gt_m).collect();
         Some(Self {
@@ -403,29 +419,39 @@ pub struct GtPointAccuracy {
 }
 
 impl GtPointAccuracy {
-    /// Total evaluated points (every point in the artifact).
+    /// Total evaluated points (every point in the artifact), or `None` if
+    /// the public counters cannot be added without overflowing.
     #[must_use]
-    pub const fn total(&self) -> usize {
-        self.observed + self.stale + self.unobserved
+    pub const fn total(&self) -> Option<usize> {
+        checked_total(self.observed, self.stale, self.unobserved)
     }
 
     /// The **observability fraction**: `Observed` share of the evaluated
-    /// points.
+    /// points, or `None` if the public counters overflow.
     #[must_use]
-    pub fn observed_fraction(&self) -> f64 {
-        fraction(self.observed, self.total())
+    pub fn observed_fraction(&self) -> Option<f64> {
+        self.total().map(|total| fraction(self.observed, total))
     }
 
-    /// `Stale` share of the evaluated points.
+    /// `Stale` share of the evaluated points, or `None` if the public counters
+    /// overflow.
     #[must_use]
-    pub fn stale_fraction(&self) -> f64 {
-        fraction(self.stale, self.total())
+    pub fn stale_fraction(&self) -> Option<f64> {
+        self.total().map(|total| fraction(self.stale, total))
     }
 
-    /// Share of evaluated points with no estimate.
+    /// Share of evaluated points with no estimate, or `None` if the public
+    /// counters overflow.
     #[must_use]
-    pub fn unobserved_fraction(&self) -> f64 {
-        fraction(self.unobserved, self.total())
+    pub fn unobserved_fraction(&self) -> Option<f64> {
+        self.total().map(|total| fraction(self.unobserved, total))
+    }
+}
+
+const fn checked_total(observed: usize, stale: usize, unobserved: usize) -> Option<usize> {
+    match observed.checked_add(stale) {
+        Some(state_total) => state_total.checked_add(unobserved),
+        None => None,
     }
 }
 
@@ -468,6 +494,10 @@ impl core::fmt::Display for GtPointAccuracy {
     /// caveat when a reported RMS is below its own σ_gt. None of it
     /// is conditional on the numbers being flattering.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let total = self.total().ok_or(core::fmt::Error)?;
+        let observed_fraction = self.observed_fraction().ok_or(core::fmt::Error)?;
+        let stale_fraction = self.stale_fraction().ok_or(core::fmt::Error)?;
+        let unobserved_fraction = self.unobserved_fraction().ok_or(core::fmt::Error)?;
         write_population(f, "Observed", self.observed, self.observed_errors.as_ref())?;
         write_population(f, "Stale", self.stale, self.stale_errors.as_ref())?;
         writeln!(
@@ -476,19 +506,19 @@ impl core::fmt::Display for GtPointAccuracy {
              ({:.2}%), Unobserved {} ({:.2}%; {} outside the DEM's extracted domain) of {} \
              evaluated points",
             self.observed,
-            self.observed_fraction() * 100.0,
+            observed_fraction * 100.0,
             self.stale,
-            self.stale_fraction() * 100.0,
+            stale_fraction * 100.0,
             self.unobserved,
-            self.unobserved_fraction() * 100.0,
+            unobserved_fraction * 100.0,
             self.outside_domain,
-            self.total(),
+            total,
         )?;
         match &self.sigma_gt {
             Some(s) => writeln!(
                 f,
                 "σ_gt over all {} evaluated points: {}; header penetration σ {:.4} mm",
-                self.total(),
+                total,
                 s,
                 self.penetration_sigma_m * 1e3,
             )?,
@@ -523,8 +553,8 @@ impl core::fmt::Display for GtPointAccuracy {
 
 /// The DEM column **containing** `(x, y)`: `⌊x/v⌋, ⌊y/v⌋`, the global-voxel
 /// mapping of [`auga_core::map::locate_point`]. `None` when a coordinate is
-/// not finite or lies outside the range where the `f64 → i64` conversion is
-/// exact (the same `±9e18` guard the core uses).
+/// not finite or its voxel coordinate lies outside this helper's inclusive
+/// `[-9e18, 9e18]` guard before conversion to `i64`.
 fn column_containing(x: f64, y: f64, voxel_size: f64) -> Option<DemColumn> {
     let axis = |c: f64| -> Option<i64> {
         // The two guards overlap and that is deliberate rather than
@@ -666,6 +696,12 @@ fn error_of(index: usize, dem_height_m: f64, truth_z_m: f64) -> Result<f64, Accu
 mod tests {
     use super::*;
 
+    #[test]
+    fn total_refuses_counter_overflow() {
+        assert_eq!(checked_total(usize::MAX, 1, 0), None);
+        assert_eq!(checked_total(usize::MAX - 1, 1, 0), Some(usize::MAX));
+    }
+
     /// A population from `(error, σ_gt)` pairs, in metres.
     fn population(pairs: &[(f64, f64)]) -> Vec<Scored> {
         pairs
@@ -746,6 +782,89 @@ mod tests {
         assert!((e.p95_m - 6e-3).abs() < 1e-15, "{}", e.p95_m);
         assert!((e.max_m - 6e-3).abs() < 1e-15, "{}", e.max_m);
         assert_eq!(e.sigma_gt.n, 4);
+    }
+
+    #[test]
+    fn standard_deviation_scales_only_after_finite_calculation_overflows() {
+        let large = [1e308, -1e308];
+        let plain = (large
+            .iter()
+            .map(|value| {
+                let deviation = value - 0.0;
+                deviation * deviation
+            })
+            .sum::<f64>()
+            / 2.0)
+            .sqrt();
+        assert!(plain.is_infinite(), "fixture must overflow the direct sum");
+        assert_eq!(standard_deviation(&large, 0.0), 1e308);
+
+        let ordinary = [1e-3, 3e-3, -2e-3, 6e-3];
+        let bias = finite_mean(&ordinary);
+        let plain = (ordinary
+            .iter()
+            .map(|value| {
+                let deviation = value - bias;
+                deviation * deviation
+            })
+            .sum::<f64>()
+            / ordinary.len() as f64)
+            .sqrt();
+        assert_eq!(standard_deviation(&ordinary, bias), plain);
+    }
+
+    #[test]
+    fn finite_error_and_sigma_rms_do_not_overflow_while_squaring() {
+        let before_fix = ([1e200, 1e200]
+            .iter()
+            .map(|value| value * value)
+            .sum::<f64>()
+            / 2.0)
+            .sqrt();
+        assert!(before_fix.is_infinite(), "squaring finite errors overflows");
+
+        let stats = GtPointErrorStats::over(&population(&[(1e200, 1e200), (1e200, 1e200)]))
+            .expect("non-empty");
+        assert_eq!(stats.rms_m, 1e200);
+        assert_eq!(stats.sigma_gt.rms_m, 1e200);
+
+        let ordinary = [1e-3, -3e-3, 2e-3];
+        let old_rms = (ordinary.iter().map(|value| value * value).sum::<f64>() / 3.0).sqrt();
+        assert_eq!(root_mean_square(&ordinary), old_rms);
+    }
+
+    #[test]
+    fn finite_error_bias_and_mae_do_not_overflow_while_summing() {
+        let before_fix = [1e308, 1e308].iter().sum::<f64>() / 2.0;
+        assert!(
+            before_fix.is_infinite(),
+            "the unscaled calculation overflows"
+        );
+
+        let stats = GtPointErrorStats::over(&population(&[(1e308, 1e-3), (1e308, 1e-3)]))
+            .expect("non-empty");
+        assert_eq!(stats.bias_m, 1e308);
+        assert_eq!(stats.mae_m, 1e308);
+        assert_eq!(stats.rms_m, 1e308);
+        assert_eq!(stats.std_m, 0.0);
+
+        let stats = GtPointErrorStats::over(&population(&[(-1e308, 1e-3), (-1e308, 1e-3)]))
+            .expect("non-empty");
+        assert_eq!(stats.bias_m, -1e308);
+        assert_eq!(stats.mae_m, 1e308);
+    }
+
+    #[test]
+    fn ordinary_bias_and_mae_are_bit_identical_to_the_plain_mean() {
+        let errors = [1e-3, -3e-3, 2e-3, 7e-4, -1.1e-2];
+        let pairs: Vec<(f64, f64)> = errors.iter().map(|&e| (e, 2e-3)).collect();
+        let stats = GtPointErrorStats::over(&population(&pairs)).expect("non-empty");
+        #[allow(clippy::cast_precision_loss)] // five points
+        let n = errors.len() as f64;
+        let plain_bias = errors.iter().sum::<f64>() / n;
+        let plain_mae = errors.iter().map(|e| e.abs()).sum::<f64>() / n;
+        assert_eq!(stats.bias_m.to_bits(), plain_bias.to_bits());
+        assert_eq!(stats.mae_m.to_bits(), plain_mae.to_bits());
     }
 
     #[test]
@@ -971,18 +1090,18 @@ body = 3
 penetration_sigma_m = 0.0
 
 [header.session]
-config_hash = "00"
-calibration_hash = "01"
-stream_hash = "02"
+config_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+calibration_hash = "1111111111111111111111111111111111111111111111111111111111111111"
+stream_hash = "2222222222222222222222222222222222222222222222222222222222222222"
 
 [header.pivot_artifact]
 tip_offset_m = [0.1, 0.0, 0.2]
 rms_m = 1e-6
 rotation_spread = 0.44
 sample_count = 60
-session_config_hash = "00"
-session_calibration_hash = "01"
-session_stream_hash = "03"
+session_config_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+session_calibration_hash = "1111111111111111111111111111111111111111111111111111111111111111"
+session_stream_hash = "3333333333333333333333333333333333333333333333333333333333333333"
 
 [header.config.dwell]
 radius_m = 0.005

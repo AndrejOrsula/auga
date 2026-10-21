@@ -415,14 +415,28 @@ impl RecordKey {
 /// A clock event has no sequence number of its own; it records `0`, which
 /// places the mapping ahead of the observations it explains.
 pub(super) fn encode_event(event: &SessionEvent) -> Result<Vec<u8>, SessionFormatError> {
-    let mut payload = Vec::new();
+    let mut out = Vec::new();
+    encode_event_into(&mut out, &mut Vec::new(), event)?;
+    Ok(out)
+}
+
+/// [`encode_event`] into caller-owned buffers, so a reader re-encoding every
+/// record for the canonical check reuses two allocations instead of making
+/// two per record. Clears both buffers first; `payload` is scratch.
+pub(super) fn encode_event_into(
+    out: &mut Vec<u8>,
+    payload: &mut Vec<u8>,
+    event: &SessionEvent,
+) -> Result<(), SessionFormatError> {
+    out.clear();
+    payload.clear();
     let (kind, stamp, source, seq) = match event {
         SessionEvent::Clock { source, model } => {
-            encode_clock_model(&mut payload, model);
+            encode_clock_model(payload, model);
             (KIND_CLOCK, model.updated, *source, 0_u64)
         }
         SessionEvent::Observation(obs) => {
-            encode_payload(&mut payload, &obs.payload)?;
+            encode_payload(payload, &obs.payload)?;
             (KIND_OBSERVATION, obs.stamp, obs.source, obs.seq)
         }
         // `SessionEvent` is `#[non_exhaustive]`; an unknown variant is refused
@@ -433,14 +447,14 @@ pub(super) fn encode_event(event: &SessionEvent) -> Result<Vec<u8>, SessionForma
         }
     };
 
-    let mut out = Vec::with_capacity(RECORD_PREFIX_LEN + payload.len());
-    put_u8(&mut out, kind);
-    put_i64(&mut out, stamp.as_nanos());
-    put_u32(&mut out, source.get());
-    put_u64(&mut out, seq);
-    put_count(&mut out, "event payload", payload.len())?;
-    out.extend_from_slice(&payload);
-    Ok(out)
+    out.reserve(RECORD_PREFIX_LEN + payload.len());
+    put_u8(out, kind);
+    put_i64(out, stamp.as_nanos());
+    put_u32(out, source.get());
+    put_u64(out, seq);
+    put_count(out, "event payload", payload.len())?;
+    out.extend_from_slice(payload);
+    Ok(())
 }
 
 /// Decodes one record produced by [`encode_event`].

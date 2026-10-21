@@ -474,3 +474,42 @@ impl fmt::Display for ConfigHash {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ParamSpec, Schema};
+
+    #[test]
+    fn schema_listing_indents_nested_parameters_one_level() {
+        let schema = Schema {
+            name: "Root",
+            params: vec![ParamSpec {
+                name: "child",
+                ty: "ChildConfig",
+                min: None,
+                max: None,
+                default: None,
+                unit: None,
+                description: None,
+                nested: Some(Schema {
+                    name: "ChildConfig",
+                    params: vec![ParamSpec {
+                        name: "value",
+                        ty: "u32",
+                        min: None,
+                        max: None,
+                        default: None,
+                        unit: None,
+                        description: None,
+                        nested: None,
+                    }],
+                }),
+            }],
+        };
+
+        assert_eq!(
+            schema.to_string(),
+            "Root\n  [child] — ChildConfig\n    child.value: u32\n"
+        );
+    }
+}

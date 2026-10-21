@@ -78,7 +78,7 @@ fn invalid_singleton_session() -> Vec<u8> {
         server_endpoint: "127.0.0.1:1510".to_owned(),
     };
     config.clock.observed_tier = 2;
-    config.clock.observed_basis = "unestimated:insufficient_samples".to_owned();
+    "unestimated:insufficient_samples".clone_into(&mut config.clock.observed_basis);
     config.clock.observed_sigma_secs = 0.005;
     let header = SessionHeader::new(
         ConfigHash::of(&config).unwrap(),
@@ -115,6 +115,65 @@ fn invalid_singleton_session() -> Vec<u8> {
             }]),
         }))
         .unwrap();
+    recorder.finish().unwrap()
+}
+
+fn valid_replay_session() -> Vec<u8> {
+    let mut config = DeploymentConfig::example();
+    config.body.id = 7;
+    config.ros.rate_hz = 10.0;
+    config.pose.max_extrapolation_ms = 3_000;
+    config.health.max_frame_interval_ms = 5_000;
+    config.health.down_after_ms = 10_000;
+    config.identity = auga::config::IdentityConfig {
+        application_name: "loopback".to_owned(),
+        server_version: "1.0.0.0".to_owned(),
+        protocol_version: "4.1.0.0".to_owned(),
+        high_res_clock_frequency: 1_000_000,
+        modeldef_digest: "00".repeat(32),
+        server_endpoint: "127.0.0.1:1510".to_owned(),
+    };
+    config.clock.observed_tier = 2;
+    "unestimated:insufficient_samples".clone_into(&mut config.clock.observed_basis);
+    config.clock.observed_sigma_secs = 0.005;
+    let header = SessionHeader::new(
+        ConfigHash::of(&config).unwrap(),
+        config.canonical_toml().unwrap(),
+    );
+    let mut recorder = SessionRecorder::new(header).unwrap();
+    recorder
+        .record(&SessionEvent::Clock {
+            source: SourceId::new(1),
+            model: ClockModel {
+                offset: CoreDuration::ZERO,
+                drift_ppm: 0.0,
+                confidence: Probability::new(0.5).unwrap(),
+                updated: Timestamp::ORIGIN,
+            },
+        })
+        .unwrap();
+    for seq in 0..24_u64 {
+        let nanos = i64::try_from(seq).unwrap() * 100_000_000;
+        let stamp = Timestamp::from_nanos(nanos);
+        recorder
+            .record(&SessionEvent::Observation(Observation {
+                source: SourceId::new(1),
+                seq,
+                stamp,
+                payload: Payload::Poses(vec![RigidBodySample {
+                    body: BodyId::new(7),
+                    stamp,
+                    pose: Pose::<Body, World>::from_parts(
+                        BodyId::new(7),
+                        (),
+                        [nanos as f64 * 1.0e-11, 0.0, 0.0],
+                        Rotation::identity(),
+                    ),
+                    mean_marker_error: 0.001,
+                }]),
+            }))
+            .unwrap();
+    }
     recorder.finish().unwrap()
 }
 
@@ -161,5 +220,38 @@ fn invalid_complete_session_fails_before_reading_zenoh_config() {
     assert!(
         !stderr.contains("JSON5") && !stderr.contains("zenoh config"),
         "transport config was read before complete replay validation: {stderr}"
+    );
+}
+
+#[test]
+fn valid_replay_publishes_each_snapshot_to_all_three_topics() {
+    let temp = TempDir::new();
+    let session_path = temp.path().join("valid-replay.augases");
+    fs::write(&session_path, valid_replay_session()).unwrap();
+    let config_path = temp.path().join("zenoh-loopback.json5");
+    fs::write(
+        &config_path,
+        r"{
+            listen: { endpoints: [] },
+            connect: { endpoints: [] },
+            scouting: { multicast: { enabled: false }, gossip: { enabled: false } }
+        }",
+    )
+    .unwrap();
+
+    let output = run_bounded(
+        &["publish-replay", session_path.to_str().unwrap()],
+        Some(&config_path),
+    );
+    assert!(
+        output.status.success(),
+        "publish-replay failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        stdout.contains("snapshots=24 scheduled_samples=24 skipped_deadlines=0 gap_observations=0 accepted_puts_dem=24 accepted_puts_cloud=24 accepted_puts_health=24 subscriber_receipts=unmeasured"),
+        "unexpected publication summary: {stdout}"
     );
 }

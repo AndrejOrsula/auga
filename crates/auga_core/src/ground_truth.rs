@@ -320,18 +320,18 @@ impl GroundTruthFile {
     /// penetration_sigma_m = 0.003
     ///
     /// [header.session]
-    /// config_hash = "00"
-    /// calibration_hash = "01"
-    /// stream_hash = "02"
+    /// config_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+    /// calibration_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+    /// stream_hash = "0000000000000000000000000000000000000000000000000000000000000000"
     ///
     /// [header.pivot_artifact]
     /// tip_offset_m = [0.1, 0.0, 0.2]
     /// rms_m = 1e-6
     /// rotation_spread = 0.44
     /// sample_count = 60
-    /// session_config_hash = "00"
-    /// session_calibration_hash = "01"
-    /// session_stream_hash = "03"
+    /// session_config_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+    /// session_calibration_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+    /// session_stream_hash = "0000000000000000000000000000000000000000000000000000000000000000"
     ///
     /// [header.config.dwell]
     /// radius_m = 0.005
@@ -391,6 +391,43 @@ impl GroundTruthFile {
                 found: file.format_version,
                 expected: OUTPUT_FORMAT_VERSION,
             });
+        }
+        let identity_hashes = [
+            (
+                "header.session.config_hash",
+                file.header.session.config_hash.as_str(),
+            ),
+            (
+                "header.session.calibration_hash",
+                file.header.session.calibration_hash.as_str(),
+            ),
+            (
+                "header.session.stream_hash",
+                file.header.session.stream_hash.as_str(),
+            ),
+            (
+                "header.pivot_artifact.session_config_hash",
+                file.header.pivot_artifact.session_config_hash.as_str(),
+            ),
+            (
+                "header.pivot_artifact.session_calibration_hash",
+                file.header.pivot_artifact.session_calibration_hash.as_str(),
+            ),
+            (
+                "header.pivot_artifact.session_stream_hash",
+                file.header.pivot_artifact.session_stream_hash.as_str(),
+            ),
+        ];
+        for (field, hash) in identity_hashes {
+            if hash.len() != 64
+                || !hash
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+            {
+                return Err(GroundTruthError::Parse {
+                    message: format!("{field} must be 64 lowercase hexadecimal characters"),
+                });
+            }
         }
         Ok(file)
     }
@@ -714,6 +751,45 @@ captured = 1
             }
         );
         assert!(error.to_string().contains("format_version 2"), "{error}");
+    }
+
+    #[test]
+    fn every_identity_hash_must_be_64_lowercase_hex_characters() {
+        let fields = [
+            "config_hash",
+            "calibration_hash",
+            "stream_hash",
+            "session_config_hash",
+            "session_calibration_hash",
+            "session_stream_hash",
+        ];
+        for field in fields {
+            for invalid in ["00", &"A".repeat(64), &"g".repeat(64)] {
+                let key = format!("{field} = \"");
+                let source = PRE_RELOCATION_FILE
+                    .lines()
+                    .map(|line| {
+                        if line.starts_with(&key) {
+                            format!("{field} = \"{invalid}\"")
+                        } else {
+                            line.to_owned()
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert_ne!(
+                    source, PRE_RELOCATION_FILE,
+                    "{field}: fixture missing field"
+                );
+                assert!(
+                    matches!(
+                        GroundTruthFile::parse(&source),
+                        Err(GroundTruthError::Parse { .. })
+                    ),
+                    "{field} accepted {invalid:?}"
+                );
+            }
+        }
     }
 
     #[test]

@@ -373,6 +373,18 @@ fn tau_curve_longer_memory_constant_forgets_faster_under_staleness() {
 
 // Horizon rejection (rejected AND counted) and in-horizon attenuation.
 
+/// The exponent conversion rounds the exact half-LSB upward: 1 ns · 2¹⁶ /
+/// 131072 ns = 0.5, so Q0.16 exponent `x = 1` and the committed exp(−x)
+/// table returns 65535. Truncating the division would use x = 0 and return
+/// RESP_ONE instead.
+#[test]
+fn recency_rounds_the_half_lsb_exponent_up() {
+    assert_eq!(
+        recency_q16(Duration::from_nanos(1), Duration::from_nanos(131_072)),
+        65_535
+    );
+}
+
 /// An observation whose age exceeds the horizon is rejected for the stale
 /// block — counted, with the block's voxels untouched — while blocks it
 /// freshly allocates still update (age 0 there).
@@ -442,6 +454,41 @@ fn past_horizon_observation_is_rejected_and_counted() {
         target_voxel(&map2),
         before,
         "inside the horizon the (attenuated) update applies"
+    );
+}
+
+#[test]
+fn observation_at_exact_horizon_is_accepted() {
+    let response = ResponseParams {
+        tau: Duration::from_secs(4),
+        horizon: Duration::from_secs(1),
+        carve: true,
+        ..ResponseParams::NEUTRAL
+    };
+    let mut cpu = CpuIntegrator::with_response(
+        IntegratorParams {
+            w_max: 64,
+            w_provider: 1,
+        },
+        response,
+    )
+    .expect("valid");
+    let mut map = test_map();
+    let t_end = build_surface(&mut map, &mut cpu, Timestamp::from_nanos(10_000_000_000));
+    let before = target_voxel(&map);
+    let stats = cpu
+        // Build observations are stamped 1 ms before the returned `t_end`;
+        // subtract 1001 ms to make the block age exactly the 1000 ms horizon.
+        .integrate(&mut map, &cut_obs(t_end - Duration::from_millis(1001)))
+        .expect("supported");
+    assert_eq!(
+        stats.rejected_stale_blocks, 0,
+        "age equal to horizon remains accepted"
+    );
+    assert_ne!(
+        target_voxel(&map),
+        before,
+        "accepted update changes target voxel"
     );
 }
 
@@ -683,6 +730,167 @@ fn depth_carving_frees_the_observed_sight_line() {
     if let Some(b) = map.block(id) {
         assert_eq!(b.voxel(vi).weight, 0, "occluded side always untouched");
     }
+}
+
+/// A carving integrator with unit provider weight.
+fn carving_cpu() -> CpuIntegrator {
+    CpuIntegrator::with_response(
+        IntegratorParams {
+            w_max: 64,
+            w_provider: 1,
+        },
+        ResponseParams {
+            carve: true,
+            ..ResponseParams::NEUTRAL
+        },
+    )
+    .expect("valid")
+}
+
+/// A long off-axis sight-line is carved, not rejected as degenerate. The
+/// single pixel looks along the (1, 1, 1) diagonal from the origin with
+/// depth 1.5 m, so the apex-to-band slab's AABB spans 13 × 13 × 9 = 1521
+/// blocks (0.2 m edge): under the per-axis span bound, beyond 1024 blocks
+/// in total. Wide-angle depth cameras carve such slabs at every off-centre
+/// pixel.
+#[test]
+fn depth_carving_keeps_long_off_axis_sight_lines() {
+    let source = SourceId::new(1);
+    let view: Pose<Sensor, World> =
+        Pose::from_parts(source, (), [0.0, 0.0, 0.0], Rotation::identity());
+    // Pixel 0 spans x/z, y/z ∈ [0.5, 1.5]; its centre ray is (1, 1, 1).
+    let intr = Intrinsics::new(
+        1,
+        1,
+        PositiveFinite::new(1.0).expect("positive"),
+        PositiveFinite::new(1.0).expect("positive"),
+        -0.5,
+        -0.5,
+    )
+    .expect("valid intrinsics");
+    let ctx = truth_ctx(1, Timestamp::from_nanos(1_000));
+    let sigma = SigmaModel::truth().expect("constants valid");
+    let obs = GeometryObs {
+        provider: ctx.provider,
+        stamp: ctx.stamp,
+        evidence: GeometryEvidence::DepthMap {
+            depth: Buf::from_vec(vec![1.5_f32]),
+            intrinsics: intr,
+            view,
+            uncertainty: auga_core::DepthUncertainty {
+                range_std_dev: Buf::from_vec(vec![sigma.range_std_m]),
+                view: ctx.frame,
+            },
+        },
+        validity: ValidityMask::from_bools(&[true]),
+    };
+    let mut cpu = carving_cpu();
+    let mut map = test_map();
+    let stats = cpu.integrate(&mut map, &obs).expect("supported");
+    assert_eq!(
+        stats.skipped_degenerate, 0,
+        "the sight-line slab is legitimate"
+    );
+    // Marked piecewise along the sight-line, not as the whole AABB.
+    assert!(
+        map.len() < 1024,
+        "{} blocks allocated for one thin sight-line",
+        map.len()
+    );
+    // A voxel centre on the centre ray, 0.7375 m in front of the surface.
+    let probe = [0.7625_f32, 0.7625, 0.7625];
+    let (id, vi) = map.locate(probe).expect("in lattice");
+    let carved = map
+        .block(id)
+        .map(|b| b.voxel(vi))
+        .expect("carving allocates the sight-line");
+    assert!(
+        carved.weight > 0 && carved.sdf == 32767,
+        "sight-line voxel pushed fully free, got {carved:?}"
+    );
+}
+
+/// A long diagonal free-space ray is carved along its whole length. Its
+/// half-voxel-inflated AABB spans 13 blocks per axis (0 ..= 12), 2197 in
+/// total.
+#[test]
+fn full_ray_carving_keeps_long_diagonal_rays() {
+    let seg = RaySegment::new([0.0125, 0.0125, 0.0125], [2.5125, 2.5125, 2.5125]).expect("finite");
+    let mut cpu = carving_cpu();
+    let mut map = test_map();
+    let stats = cpu
+        .integrate(&mut map, &rays_obs(Timestamp::from_nanos(1_000), vec![seg]))
+        .expect("supported");
+    assert_eq!(stats.skipped_degenerate, 0, "the carved ray is legitimate");
+    // Marked piecewise along the ray, not as the whole 13³-block AABB.
+    assert!(
+        map.len() < 1024,
+        "{} blocks allocated for one thin ray",
+        map.len()
+    );
+    let probe = [1.2625_f32, 1.2625, 1.2625]; // mid-ray voxel centre
+    let (id, vi) = map.locate(probe).expect("in lattice");
+    let carved = map
+        .block(id)
+        .map(|b| b.voxel(vi))
+        .expect("carving allocates the ray");
+    assert_eq!(
+        (carved.sdf, carved.weight),
+        (32767, 1),
+        "mid-ray voxel pushed fully free"
+    );
+}
+
+/// Far from the origin an `f32` voxel centre can round into another voxel,
+/// so an update could classify one voxel by another's position. With 1 m
+/// voxels a ray along `y` at `x = 2²⁹` sits beyond the mark lattice (2¹⁹
+/// blocks, 2²² voxels per axis): rejected and counted, the map untouched.
+/// Before the lattice bound it was accepted and its update visited voxels
+/// whose centres had rounded onto the ray from up to 12 m away.
+#[test]
+fn carving_beyond_the_mark_lattice_is_rejected() {
+    let mut map = Map::new(MapParams {
+        voxel_size: 1.0,
+        truncation_voxels: 1.0,
+        block_capacity: 64,
+        bounds: None,
+    })
+    .expect("valid params");
+    let seg =
+        RaySegment::new([536_870_912.0, 0.5, 0.5], [536_870_912.0, 1.5, 0.5]).expect("finite");
+    let stats = carving_cpu()
+        .integrate(&mut map, &rays_obs(Timestamp::from_nanos(1_000), vec![seg]))
+        .expect("supported");
+    assert_eq!(stats.skipped_degenerate, 1, "beyond the mark lattice");
+    assert!(map.is_empty(), "a rejected element marks nothing");
+}
+
+/// Just inside the mark lattice the same ray is carved: `x = 2²² − 15.5`
+/// is voxel `2²² − 16`'s centre, in block `2¹⁹ − 2`.
+#[test]
+fn carving_just_inside_the_mark_lattice_is_kept() {
+    let mut map = Map::new(MapParams {
+        voxel_size: 1.0,
+        truncation_voxels: 1.0,
+        block_capacity: 64,
+        bounds: None,
+    })
+    .expect("valid params");
+    let x = 4_194_288.5_f32;
+    let seg = RaySegment::new([x, 0.5, 0.5], [x, 8.5, 0.5]).expect("finite");
+    let stats = carving_cpu()
+        .integrate(&mut map, &rays_obs(Timestamp::from_nanos(1_000), vec![seg]))
+        .expect("supported");
+    assert_eq!(stats.skipped_degenerate, 0, "inside the mark lattice");
+    let (id, vi) = map.locate([x, 3.5, 0.5]).expect("in lattice");
+    let carved = map
+        .block(id)
+        .map(|b| b.voxel(vi))
+        .expect("carving allocates the ray");
+    assert!(
+        carved.weight > 0 && carved.sdf > 0,
+        "mid-ray voxel pushed free: {carved:?}"
+    );
 }
 
 // The neutral-equivalence proof (GPU-compatibility argument).

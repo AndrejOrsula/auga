@@ -25,8 +25,8 @@ const BAR_CELLS: usize = 20;
 pub struct Arena {
     min_x: f64,
     min_y: f64,
-    max_x: f64,
-    max_y: f64,
+    width: f64,
+    height: f64,
 }
 
 impl Arena {
@@ -36,13 +36,13 @@ impl Arena {
         let resolution = config.ros.resolution_m;
         let min_x = config.ros.window_x as f64 * resolution;
         let min_y = config.ros.window_y as f64 * resolution;
-        let max_x = min_x + config.ros.size_x as f64 * resolution;
-        let max_y = min_y + config.ros.size_y as f64 * resolution;
+        let width = config.ros.size_x as f64 * resolution;
+        let height = config.ros.size_y as f64 * resolution;
         let arena = Self {
             min_x,
             min_y,
-            max_x,
-            max_y,
+            width,
+            height,
         };
         (arena.width() > 0.0
             && arena.height() > 0.0
@@ -52,11 +52,11 @@ impl Arena {
     }
 
     fn width(&self) -> f64 {
-        self.max_x - self.min_x
+        self.width
     }
 
     fn height(&self) -> f64 {
-        self.max_y - self.min_y
+        self.height
     }
 
     /// The map cell of a floor-plane point, clamped to the border, and
@@ -66,7 +66,7 @@ impl Arena {
             return None;
         }
         let u = (x - self.min_x) / self.width();
-        let v = (self.max_y - y) / self.height();
+        let v = 1.0 - (y - self.min_y) / self.height();
         let outside = !(0.0..=1.0).contains(&u) || !(0.0..=1.0).contains(&v);
         let col = (u.clamp(0.0, 1.0) * (MAP_COLS - 1) as f64).round() as usize;
         let row = (v.clamp(0.0, 1.0) * (MAP_ROWS - 1) as f64).round() as usize;
@@ -105,6 +105,9 @@ impl Style {
 /// with the fixed labels every panel line fits 80 columns.
 const NAME_COLS: usize = 44;
 const PATH_COLS: usize = 68;
+/// Widest run outcome the panel prints after `auga run  `, in terminal
+/// cells, so a caller's outcome cannot wrap the first line either.
+const OUTCOME_COLS: usize = 70;
 
 /// At most the terminal cells `c` takes, without a width table dependency.
 /// Unicode has no East Asian Wide or Fullwidth character below U+1100, so
@@ -128,8 +131,27 @@ fn cells(c: char) -> usize {
 /// cursor or inject escapes.
 fn printable(text: &str) -> Vec<char> {
     text.chars()
-        .map(|c| if c.is_control() { '?' } else { c })
+        .flat_map(|c| {
+            if is_format_char(c) {
+                format!("\\u{{{:04X}}}", u32::from(c))
+                    .chars()
+                    .collect::<Vec<_>>()
+            } else if c.is_control() {
+                vec!['?']
+            } else {
+                vec![c]
+            }
+        })
         .collect()
+}
+
+/// Unicode format characters can invisibly reorder or join terminal text.
+fn is_format_char(c: char) -> bool {
+    matches!(u32::from(c), 0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F
+        | 0x0890..=0x0891 | 0x08E2 | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E
+        | 0x2060..=0x2064 | 0x2066..=0x206F | 0xFEFF | 0xFFF9..=0xFFFB
+        | 0x110BD | 0x110CD | 0x13430..=0x1343F | 0x1BCA0..=0x1BCA3
+        | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
 }
 
 /// `text` safe to print on the panel's terminal: control characters
@@ -237,7 +259,7 @@ impl LivePanel {
         let mut out = String::new();
         let rule = "─".repeat(MAP_COLS + 2);
         let status = match outcome {
-            Some(outcome) => style.paint("1", outcome),
+            Some(outcome) => style.paint("1", &clip_start(outcome, OUTCOME_COLS)),
             None => style.paint("1;36", "● recording"),
         };
         // One logical line per terminal row: redraw moves the cursor up by
@@ -398,6 +420,16 @@ mod tests {
     }
 
     #[test]
+    fn arena_keeps_configured_extent_at_large_integer_origin() {
+        let mut config = DeploymentConfig::example();
+        config.ros.window_x = i64::MAX;
+        config.ros.size_x = 120;
+        config.ros.resolution_m = 1.0e-6;
+        let arena = Arena::from_config(&config).expect("positive configured extent");
+        assert!((arena.width() - 120.0e-6).abs() < 1.0e-18);
+    }
+
+    #[test]
     fn plain_render_names_body_counts_state_and_warning() {
         let panel = LivePanel::new("take1.augases".to_owned(), 100.0, Some(arena()), false);
         let text = panel.render(&progress(4_200, Some([1.5, -0.5, 0.3])), None);
@@ -421,6 +453,11 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_makes_format_characters_visible() {
+        assert_eq!(sanitize("a\u{200b}b\u{202e}c"), "a\\u{200B}b\\u{202E}c");
+    }
+
+    #[test]
     fn every_line_fits_80_columns_and_names_cannot_inject_escapes() {
         let output = format!("/very/long/{}take.augases", "nested/".repeat(30));
         let panel = LivePanel::new(output, 100.0, Some(arena()), false);
@@ -438,7 +475,12 @@ mod tests {
             let width: usize = line.chars().map(cells).sum();
             assert!(width <= 80, "{width} > 80: {line}");
         }
-        for outcome in [None, Some("✖ stopped early, session written")] {
+        let long_outcome = format!("✖ {}\x1b[2J", "stopped ".repeat(20));
+        for outcome in [
+            None,
+            Some("✖ stopped early, session written"),
+            Some(long_outcome.as_str()),
+        ] {
             let text = panel.render(&long, outcome);
             for line in text.lines() {
                 let width: usize = line.chars().map(cells).sum();

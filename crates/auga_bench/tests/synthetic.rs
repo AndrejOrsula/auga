@@ -17,7 +17,9 @@
 )]
 
 use auga_bench::capture::sha256::hex;
-use auga_bench::synthetic::{SessionFixture, SyntheticSource, hash_stream};
+use auga_bench::synthetic::{
+    SessionFixture, SessionParams, SyntheticError, SyntheticSource, hash_stream,
+};
 
 /// The run-identity seed the determinism golden derives from.
 const SEED: [u8; 32] = [0xA8; 32];
@@ -41,8 +43,8 @@ fn reprojection_residuals(frame: &auga_bench::synthetic::FrameData) -> (f64, f64
             if !frame.valid[idx] {
                 continue;
             }
-            let p_true = frame.position_at(u, v);
-            let p_reproj = frame.reproject(u, v);
+            let p_true = frame.position_at(u, v).expect("in-bounds position exists");
+            let p_reproj = frame.reproject(u, v).expect("valid pixel reprojects");
             // Full 3-D residual (metres).
             let full = dist(p_true, p_reproj);
             // Along-optical-axis (planar depth) residual: the stored depth vs
@@ -139,8 +141,8 @@ fn hand_worked_pixel_reprojection() {
     ];
     let origin = frame.view.transform_point([0.0, 0.0, 0.0]);
     let dir_world = frame.view.transform_vector(dir_sensor);
-    let p = frame.reproject(u, v);
-    let p_true = frame.position_at(u, v);
+    let p = frame.reproject(u, v).expect("valid pixel reprojects");
+    let p_true = frame.position_at(u, v).expect("in-bounds position exists");
 
     println!("HAND-WORKED PIXEL (frame 0, u=64, v=36):");
     println!("  intrinsics fx={fxp} fy={fyp} cx={cx} cy={cy}");
@@ -162,15 +164,41 @@ fn hand_worked_pixel_reprojection() {
     );
 }
 
+#[test]
+fn pixel_accessors_reject_invalid_and_out_of_range_pixels() {
+    let fx = SessionFixture::load_committed().expect("committed fixture loads");
+    let frame = &fx.frames[0];
+    let invalid = frame
+        .valid
+        .iter()
+        .position(|&valid| !valid)
+        .expect("fixture contains a masked invalid pixel");
+    let u = (invalid % frame.width as usize) as u32;
+    let v = (invalid / frame.width as usize) as u32;
+
+    assert!(
+        frame.reproject(u, v).is_none(),
+        "masked invalid returns None"
+    );
+    assert!(
+        frame.reproject(frame.width, 0).is_none(),
+        "out-of-range reprojection returns None"
+    );
+    assert!(
+        frame.position_at(frame.width, 0).is_none(),
+        "out-of-range position returns None"
+    );
+}
+
 /// The determinism golden: the observation stream hashes to the pinned value,
 /// and two independent replays are byte-identical.
 #[test]
 fn synthetic_observation_stream_is_deterministic_given_a_seed() {
     let fx = SessionFixture::load_committed().expect("load");
-    let mut a = SyntheticSource::from_seed(fx.clone(), &SEED);
-    let mut b = SyntheticSource::from_seed(fx.clone(), &SEED);
-    let ha = hash_stream(&mut a);
-    let hb = hash_stream(&mut b);
+    let mut a = SyntheticSource::from_seed(fx.clone(), &SEED).expect("valid seeded source");
+    let mut b = SyntheticSource::from_seed(fx.clone(), &SEED).expect("valid seeded source");
+    let ha = hash_stream(&mut a).expect("valid synthetic stream hashes");
+    let hb = hash_stream(&mut b).expect("valid synthetic stream hashes");
     println!("stream hash = {}", hex(&ha));
     assert_eq!(ha, hb, "same seed ⇒ byte-identical stream");
     assert_eq!(
@@ -181,9 +209,89 @@ fn synthetic_observation_stream_is_deterministic_given_a_seed() {
 
     // A different seed changes the derived source id / base stamp, hence the
     // stream — determinism is a *function* of the seed, not a constant.
-    let mut c = SyntheticSource::from_seed(fx, &[0x11; 32]);
-    let hc = hash_stream(&mut c);
+    let mut c = SyntheticSource::from_seed(fx, &[0x11; 32]).expect("valid seeded source");
+    let hc = hash_stream(&mut c).expect("valid synthetic stream hashes");
     assert_ne!(ha, hc, "a different seed yields a different stream");
+}
+
+#[test]
+fn dem_loader_reads_only_expected_bytes_plus_one() {
+    let dir = std::env::temp_dir().join(format!("auga-dem-bound-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).expect("create fixture dir");
+    std::fs::write(
+        dir.join("dem.meta"),
+        "rows 1\ncols 1\narena_x 1\narena_y 1\n",
+    )
+    .expect("write metadata");
+    std::fs::write(dir.join("dem.f64"), vec![0_u8; 1_000_000]).expect("write oversized DEM");
+    let error = auga_bench::synthetic::Dem::load(&dir).expect_err("oversized payload rejected");
+    assert!(error.to_string().contains("found 9"), "{error}");
+    std::fs::remove_dir_all(dir).expect("remove fixture dir");
+}
+
+#[test]
+fn decode_error_degrades_health_and_a_clean_decode_recovers_it() {
+    use auga_core::{Buf, HealthState, ImageBuf, PixelFormat, Poll, StreamSource};
+
+    let mut fixture = SessionFixture::load_committed().expect("fixture loads");
+    fixture.frames[0].rgb.clear();
+    // The detail the source must carry: the image constructor's own refusal
+    // of an empty RGB buffer at the frame's dimensions.
+    let expected = ImageBuf::new(
+        fixture.frames[0].width,
+        fixture.frames[0].height,
+        PixelFormat::Rgb8,
+        Buf::from_vec(Vec::new()),
+    )
+    .expect_err("an empty RGB buffer is malformed")
+    .to_string();
+    let params = SessionParams {
+        source: auga_core::SourceId::new(1),
+        first_stamp: auga_core::Timestamp::from_nanos(10),
+        frame_period_nanos: 1,
+    };
+    let mut source = SyntheticSource::new(fixture, params).expect("valid source");
+    let Poll::Ready(Err(auga_core::SourceError::Decode(detail))) = source.poll() else {
+        panic!("a malformed image must be a decode error");
+    };
+    assert!(detail.contains(&expected), "{detail:?} lacks {expected:?}");
+    assert_eq!(source.health().state, HealthState::Degraded);
+    assert!(matches!(source.poll(), Poll::Ready(Ok(_))));
+    assert_eq!(source.health().state, HealthState::Ok);
+}
+
+#[test]
+fn synthetic_source_rejects_nonpositive_period() {
+    let fixture = SessionFixture::load_committed().expect("fixture loads");
+    let base = SessionParams {
+        source: auga_core::SourceId::new(1),
+        first_stamp: auga_core::Timestamp::from_nanos(0),
+        frame_period_nanos: 0,
+    };
+    assert!(matches!(
+        SyntheticSource::new(fixture.clone(), base),
+        Err(SyntheticError::InvalidFramePeriod)
+    ));
+}
+
+#[test]
+fn synthetic_source_rejects_timestamp_overflow() {
+    let fixture = SessionFixture::load_committed().expect("fixture loads");
+    let base = SessionParams {
+        source: auga_core::SourceId::new(1),
+        first_stamp: auga_core::Timestamp::from_nanos(0),
+        frame_period_nanos: 0,
+    };
+    let overflow = SessionParams {
+        first_stamp: auga_core::Timestamp::from_nanos(i64::MAX),
+        frame_period_nanos: 1,
+        ..base
+    };
+    assert!(matches!(
+        SyntheticSource::new(fixture, overflow),
+        Err(SyntheticError::TimestampOverflow { .. })
+    ));
 }
 
 /// Honest twin-fidelity: the rendered surface agrees with the analytic DEM over
@@ -199,7 +307,7 @@ fn rendered_surface_matches_analytic_dem_to_discretization() {
             if !frame.valid[idx] {
                 continue;
             }
-            let p = frame.position_at(u, v);
+            let p = frame.position_at(u, v).expect("in-bounds position exists");
             // Only the bed footprint carries a DEM; walls/floor/rover do not.
             // Restrict to the interior so wall pixels are excluded, and keep
             // near-horizontal surface (bed) by requiring the DEM sample to

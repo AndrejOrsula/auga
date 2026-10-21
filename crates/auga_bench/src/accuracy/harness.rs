@@ -121,13 +121,25 @@ pub struct SessionOutput {
 }
 
 /// Field-wise accumulation of per-observation counters.
-fn add_stats(total: &mut IntegrateStats, s: &IntegrateStats) {
-    total.fused_updates += s.fused_updates;
-    total.updated_blocks += s.updated_blocks;
-    total.skipped_invalid += s.skipped_invalid;
-    total.skipped_degenerate += s.skipped_degenerate;
-    total.rejected_stale_blocks += s.rejected_stale_blocks;
-    total.faded_out_blocks += s.faded_out_blocks;
+fn add_stats(total: &mut IntegrateStats, s: &IntegrateStats) -> Result<(), AccuracyError> {
+    macro_rules! add_checked {
+        ($field:ident) => {
+            total.$field =
+                total
+                    .$field
+                    .checked_add(s.$field)
+                    .ok_or(AccuracyError::InvalidParams {
+                        what: "integrator statistics overflow",
+                    })?;
+        };
+    }
+    add_checked!(fused_updates);
+    add_checked!(updated_blocks);
+    add_checked!(skipped_invalid);
+    add_checked!(skipped_degenerate);
+    add_checked!(rejected_stale_blocks);
+    add_checked!(faded_out_blocks);
+    Ok(())
 }
 
 /// # Errors
@@ -153,7 +165,7 @@ pub fn integrate_session(
     let mut stats = IntegrateStats::default();
     for obs in observations {
         let s = cpu.integrate(&mut map, obs)?;
-        add_stats(&mut stats, &s);
+        add_stats(&mut stats, &s)?;
     }
     Ok(SessionOutput {
         map,
@@ -192,6 +204,8 @@ pub struct EvalRegion {
     x_hi: i64,
     y_lo: i64,
     y_hi: i64,
+    voxel_size_bits: u32,
+    column_count: usize,
 }
 
 impl EvalRegion {
@@ -200,8 +214,9 @@ impl EvalRegion {
     ///
     /// # Errors
     ///
-    /// [`AccuracyError::InvalidParams`] on non-finite bounds, `min > max`,
-    /// a non-positive voxel size, or an empty column set.
+    /// [`AccuracyError::InvalidParams`] on non-finite or unrepresentable
+    /// bounds, `min > max`, a non-positive voxel size, an empty column set,
+    /// or overflowing region dimensions.
     pub fn from_metres(
         x_min: f64,
         x_max: f64,
@@ -225,40 +240,48 @@ impl EvalRegion {
                 what: "region bounds must satisfy min <= max",
             });
         }
-        let lo = |min: f64| -> i64 {
+        let lo = |min: f64| -> Result<i64, AccuracyError> {
             // First column whose centre (g + 0.5)·v >= min.
-            #[allow(clippy::cast_possible_truncation)] // scene-scale metres / voxel
-            {
-                (min / v - 0.5).ceil() as i64
-            }
+            checked_index((min / v - 0.5).ceil())
         };
-        let hi = |max: f64| -> i64 {
+        let hi = |max: f64| -> Result<i64, AccuracyError> {
             // Last column whose centre (g + 0.5)·v <= max.
-            #[allow(clippy::cast_possible_truncation)] // scene-scale metres / voxel
-            {
-                (max / v - 0.5).floor() as i64
-            }
+            checked_index((max / v - 0.5).floor())
         };
         let region = Self {
-            x_lo: lo(x_min),
-            x_hi: hi(x_max),
-            y_lo: lo(y_min),
-            y_hi: hi(y_max),
+            x_lo: lo(x_min)?,
+            x_hi: hi(x_max)?,
+            y_lo: lo(y_min)?,
+            y_hi: hi(y_max)?,
+            voxel_size_bits: voxel_size.to_bits(),
+            column_count: 0,
         };
         if region.x_lo > region.x_hi || region.y_lo > region.y_hi {
             return Err(AccuracyError::InvalidParams {
                 what: "region contains no column centre",
             });
         }
-        Ok(region)
+        let nx = inclusive_len(region.x_lo, region.x_hi)?;
+        let ny = inclusive_len(region.y_lo, region.y_hi)?;
+        let column_count = nx.checked_mul(ny).ok_or(AccuracyError::InvalidParams {
+            what: "region column count overflows usize",
+        })?;
+        Ok(Self {
+            column_count,
+            ..region
+        })
     }
 
     /// Number of columns in the region.
     #[must_use]
     pub fn len(&self) -> usize {
-        let nx = (self.x_hi - self.x_lo + 1).unsigned_abs() as usize;
-        let ny = (self.y_hi - self.y_lo + 1).unsigned_abs() as usize;
-        nx * ny
+        self.column_count
+    }
+
+    /// The voxel size used to derive this region's column indices.
+    #[must_use]
+    pub const fn voxel_size(&self) -> f32 {
+        f32::from_bits(self.voxel_size_bits)
     }
 
     /// Whether the region holds no column (unreachable via
@@ -273,6 +296,26 @@ impl EvalRegion {
         (self.x_lo..=self.x_hi)
             .flat_map(move |gx| (self.y_lo..=self.y_hi).map(move |gy| DemColumn::new(gx, gy)))
     }
+}
+
+fn checked_index(index: f64) -> Result<i64, AccuracyError> {
+    // Centre coordinates are evaluated as `(g as f64 + 0.5) * v` below.
+    // At |g| >= 2^52, f64 cannot represent that half-voxel offset reliably.
+    const EXACT_CENTRE_LIMIT: f64 = 4_503_599_627_370_496.0; // 2^52, exclusive
+    if !index.is_finite() || index <= -EXACT_CENTRE_LIMIT || index >= EXACT_CENTRE_LIMIT {
+        return Err(AccuracyError::InvalidParams {
+            what: "region bound maps outside exactly representable column centres",
+        });
+    }
+    #[allow(clippy::cast_possible_truncation)] // bounded integral f64
+    Ok(index as i64)
+}
+
+fn inclusive_len(lo: i64, hi: i64) -> Result<usize, AccuracyError> {
+    let width = i128::from(hi) - i128::from(lo) + 1;
+    usize::try_from(width).map_err(|_| AccuracyError::InvalidParams {
+        what: "region dimension overflows usize",
+    })
 }
 
 /// Error statistics over the `Observed` cells of an evaluation.
@@ -318,28 +361,31 @@ pub struct DemAccuracy {
 }
 
 impl DemAccuracy {
-    /// Total evaluated cells.
+    /// Total evaluated cells, or `None` if the caller-built counts overflow.
     #[must_use]
-    pub const fn total(&self) -> usize {
-        self.observed + self.stale + self.unobserved
+    pub const fn total(&self) -> Option<usize> {
+        match self.observed.checked_add(self.stale) {
+            Some(partial) => partial.checked_add(self.unobserved),
+            None => None,
+        }
     }
 
-    /// `Observed` fraction of the evaluated region.
+    /// `Observed` fraction, or `None` if caller-built counts overflow.
     #[must_use]
-    pub fn observed_fraction(&self) -> f64 {
-        fraction(self.observed, self.total())
+    pub fn observed_fraction(&self) -> Option<f64> {
+        self.total().map(|total| fraction(self.observed, total))
     }
 
-    /// `Stale` fraction of the evaluated region.
+    /// `Stale` fraction, or `None` if caller-built counts overflow.
     #[must_use]
-    pub fn stale_fraction(&self) -> f64 {
-        fraction(self.stale, self.total())
+    pub fn stale_fraction(&self) -> Option<f64> {
+        self.total().map(|total| fraction(self.stale, total))
     }
 
-    /// `Unobserved` fraction of the evaluated region.
+    /// `Unobserved` fraction, or `None` if caller-built counts overflow.
     #[must_use]
-    pub fn unobserved_fraction(&self) -> f64 {
-        fraction(self.unobserved, self.total())
+    pub fn unobserved_fraction(&self) -> Option<f64> {
+        self.total().map(|total| fraction(self.unobserved, total))
     }
 }
 
@@ -379,18 +425,25 @@ impl core::fmt::Display for DemAccuracy {
                 "no Observed cell in the evaluated region — no error statistic"
             )?,
         }
-        write!(
-            f,
-            "cell states (gaps never silently excluded): Observed {} ({:.2}%), Stale {} \
-             ({:.2}%), Unobserved {} ({:.2}%) of {} evaluated cells",
-            self.observed,
-            self.observed_fraction() * 100.0,
-            self.stale,
-            self.stale_fraction() * 100.0,
-            self.unobserved,
-            self.unobserved_fraction() * 100.0,
-            self.total(),
-        )
+        match self.total() {
+            Some(total) => write!(
+                f,
+                "cell states (gaps never silently excluded): Observed {} ({:.2}%), Stale {} \
+                 ({:.2}%), Unobserved {} ({:.2}%) of {} evaluated cells",
+                self.observed,
+                fraction(self.observed, total) * 100.0,
+                self.stale,
+                fraction(self.stale, total) * 100.0,
+                self.unobserved,
+                fraction(self.unobserved, total) * 100.0,
+                total,
+            ),
+            None => write!(
+                f,
+                "invalid DEM cell counts (total overflows usize): Observed {}, Stale {}, Unobserved {}",
+                self.observed, self.stale, self.unobserved,
+            ),
+        }
     }
 }
 
@@ -415,17 +468,100 @@ pub(super) fn nearest_rank(sorted: &[f64], q: f64) -> f64 {
     sorted[idx.min(sorted.len() - 1)]
 }
 
+/// Arithmetic mean that preserves the plain sum when it stays finite and
+/// scales finite inputs only when summing them overflows.
+pub(super) fn finite_mean(values: &[f64]) -> f64 {
+    #[allow(clippy::cast_precision_loss)] // accuracy populations are far below 2^52
+    let n = values.len() as f64;
+    let sum = values.iter().sum::<f64>();
+    if sum.is_finite() || values.iter().any(|value| !value.is_finite()) {
+        return sum / n;
+    }
+    let scale = values.iter().map(|value| value.abs()).fold(0.0, f64::max);
+    scale * (values.iter().map(|value| value / scale).sum::<f64>() / n)
+}
+
+/// Standard deviation around a known mean, retaining the direct calculation
+/// whenever its deviations and squared sum stay finite.
+pub(super) fn standard_deviation(values: &[f64], mean: f64) -> f64 {
+    #[allow(clippy::cast_precision_loss)] // accuracy populations are far below 2^52
+    let n = values.len() as f64;
+    let squared_sum = values
+        .iter()
+        .map(|value| {
+            let deviation = value - mean;
+            deviation * deviation
+        })
+        .sum::<f64>();
+    if squared_sum.is_finite() {
+        return (squared_sum / n).sqrt();
+    }
+    if values.iter().any(|value| !value.is_finite()) || !mean.is_finite() {
+        return (squared_sum / n).sqrt();
+    }
+
+    let scale = values
+        .iter()
+        .map(|value| value.abs())
+        .fold(mean.abs(), f64::max);
+    if scale == 0.0 {
+        return 0.0;
+    }
+    let mean_scaled = mean / scale;
+    let mean_scaled_squares = values
+        .iter()
+        .map(|value| {
+            let deviation = value / scale - mean_scaled;
+            deviation * deviation
+        })
+        .sum::<f64>()
+        / n;
+    scale * mean_scaled_squares.sqrt()
+}
+
+/// Root mean square without squaring values at their original scale.
+fn root_mean_square(values: &[f64]) -> f64 {
+    if values.iter().any(|value| value.is_nan()) {
+        return f64::NAN;
+    }
+    let scale = values.iter().map(|value| value.abs()).fold(0.0, f64::max);
+    if scale == 0.0 || !scale.is_finite() {
+        return scale;
+    }
+    #[allow(clippy::cast_precision_loss)] // accuracy populations are far below 2^52
+    let n = values.len() as f64;
+    let safe_square_limit = (f64::MAX / n).sqrt() * 0.5;
+    if scale <= safe_square_limit {
+        return (values.iter().map(|value| value * value).sum::<f64>() / n).sqrt();
+    }
+    let mean_scaled_squares = values
+        .iter()
+        .map(|value| {
+            let scaled = value / scale;
+            scaled * scaled
+        })
+        .sum::<f64>()
+        / n;
+    scale * mean_scaled_squares.sqrt()
+}
+
 //DEM classification rejects heights that cannot be represented as finite f32
 //values before they enter accuracy statistics.
-#[must_use]
 pub fn evaluate_dem(
     view: &DemView,
     scene: &impl AnalyticScene,
     region: &EvalRegion,
-    voxel_size: f32,
-) -> DemAccuracy {
-    let v = f64::from(voxel_size);
-    let mut signed: Vec<f64> = Vec::with_capacity(region.len());
+    _voxel_size: f32,
+) -> Result<DemAccuracy, AccuracyError> {
+    // The region owns the voxel size used to derive its columns. Keep the
+    // legacy argument for API compatibility; it cannot change truth lookup.
+    let v = f64::from(region.voxel_size());
+    let mut signed: Vec<f64> = Vec::new();
+    signed
+        .try_reserve_exact(region.len())
+        .map_err(|_| AccuracyError::InvalidParams {
+            what: "DEM evaluation result allocation failed",
+        })?;
     let mut stale = 0_usize;
     let mut unobserved = 0_usize;
     for column in region.columns() {
@@ -453,11 +589,14 @@ pub fn evaluate_dem(
     let errors = if observed == 0 {
         None
     } else {
-        #[allow(clippy::cast_precision_loss)] // cell counts ≪ 2^52
-        let n = observed as f64;
-        let rms_m = (signed.iter().map(|e| e * e).sum::<f64>() / n).sqrt();
-        let bias_m = signed.iter().sum::<f64>() / n;
-        let mut abs: Vec<f64> = signed.iter().map(|e| e.abs()).collect();
+        let rms_m = root_mean_square(&signed);
+        let bias_m = finite_mean(&signed);
+        let mut abs: Vec<f64> = Vec::new();
+        abs.try_reserve_exact(signed.len())
+            .map_err(|_| AccuracyError::InvalidParams {
+                what: "DEM evaluation result allocation failed",
+            })?;
+        abs.extend(signed.iter().map(|e| e.abs()));
         abs.sort_unstable_by(f64::total_cmp);
         Some(ErrorStats {
             rms_m,
@@ -468,12 +607,12 @@ pub fn evaluate_dem(
             max_m: abs[abs.len() - 1],
         })
     };
-    DemAccuracy {
+    Ok(DemAccuracy {
         observed,
         stale,
         unobserved,
         errors,
-    }
+    })
 }
 
 /// The complete depth-evidence accuracy run: render exact nadir depth
@@ -496,11 +635,17 @@ pub fn run_depth_session(
     stamp_step_nanos: i64,
     stale_after: Duration,
 ) -> Result<(SessionOutput, DemView), AccuracyError> {
+    if stamp_step_nanos <= 0 {
+        return Err(AccuracyError::InvalidParams {
+            what: "stamp_step_nanos must be > 0",
+        });
+    }
     let sigma = crate::analytic::SigmaModel::truth()?;
     let source = SourceId::new(1);
     let mut observations = Vec::with_capacity(cameras.len());
     let mut stamp_nanos = first_stamp_nanos;
-    for camera in cameras {
+    let mut last_stamp_nanos = first_stamp_nanos;
+    for (index, camera) in cameras.iter().enumerate() {
         let ctx = crate::analytic::EvidenceCtx {
             provider,
             stamp: Timestamp::from_nanos(stamp_nanos),
@@ -516,10 +661,27 @@ pub fn run_depth_session(
             &view,
             max_range,
         )?);
-        stamp_nanos += stamp_step_nanos;
+        last_stamp_nanos = stamp_nanos;
+        if index + 1 < cameras.len() {
+            stamp_nanos =
+                stamp_nanos
+                    .checked_add(stamp_step_nanos)
+                    .ok_or(AccuracyError::InvalidParams {
+                        what: "observation timestamps overflow i64",
+                    })?;
+        }
     }
     let output = integrate_session(params, &observations)?;
-    let now = Timestamp::from_nanos(stamp_nanos - stamp_step_nanos);
+    let now_nanos = if cameras.is_empty() {
+        first_stamp_nanos
+            .checked_sub(stamp_step_nanos)
+            .ok_or(AccuracyError::InvalidParams {
+                what: "empty-session timestamp underflows i64",
+            })?
+    } else {
+        last_stamp_nanos
+    };
+    let now = Timestamp::from_nanos(now_nanos);
     let view = extract_dem(&output.map, now, stale_after)?;
     Ok((output, view))
 }
@@ -547,12 +709,98 @@ mod tests {
     }
 
     #[test]
+    fn eval_region_rejects_unrepresentable_indices() {
+        assert!(EvalRegion::from_metres(f64::MAX, f64::MAX, 0.0, 1.0, f32::MIN_POSITIVE).is_err());
+    }
+
+    #[test]
+    fn eval_region_rejects_indices_whose_centres_are_not_exact_f64() {
+        // At this scale, the half-voxel centre is lost in f64 arithmetic.
+        let bound = 9_007_199_254_740_992.0; // 2^53
+        assert!(EvalRegion::from_metres(bound, bound, 0.5, 0.5, 1.0).is_err());
+    }
+
+    #[test]
+    fn eval_region_rejects_area_overflow() {
+        assert!(EvalRegion::from_metres(0.0, 4_294_967_296.0, 0.0, 4_294_967_296.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn eval_region_retains_the_voxel_size_used_to_make_indices() {
+        let region = EvalRegion::from_metres(0.0, 0.1, 0.0, 0.1, 0.01).expect("valid");
+        assert_eq!(region.voxel_size(), 0.01);
+    }
+
+    #[test]
+    fn dem_evaluation_uses_the_region_voxel_size() {
+        use crate::analytic::InclinedPlane;
+        use auga_core::Timestamp;
+        use auga_core::map::{BlockId, Map, MapParams, SDF_FIXED_ONE, Voxel, VoxelIndex};
+        use auga_fusion::dem::{DemSigmaInputs, DemView, DemViewParams};
+
+        let voxel_size = 0.1;
+        let mut map = Map::new(MapParams {
+            voxel_size,
+            truncation_voxels: 1.0,
+            block_capacity: 2,
+            bounds: None,
+        })
+        .expect("valid map");
+        let stamp = Timestamp::ORIGIN;
+        let id = BlockId::new(0, 0, 0);
+        let block = map.allocate(id, stamp).expect("block");
+        for (z, sdf) in [(5_u8, SDF_FIXED_ONE), (4, -SDF_FIXED_ONE)] {
+            block.set_voxel(
+                VoxelIndex::new(0, 0, z).expect("voxel index"),
+                Voxel {
+                    sdf,
+                    weight: 1,
+                    sources: 1,
+                    ..Voxel::default()
+                },
+            );
+        }
+        map.record_observation(id, stamp);
+        let mut view = DemView::new(
+            DemViewParams {
+                stale_after: Duration::from_secs(1),
+                sigma: DemSigmaInputs::new(0.0, 0.0, 0.0).expect("sigma"),
+            },
+            stamp,
+        )
+        .expect("view");
+        view.rebuild(&map);
+        let scene = InclinedPlane::new(1.0, 2.0, 1.0).expect("non-vacuous plane");
+        let region = EvalRegion::from_metres(0.0, 0.01, 0.0, 0.01, 0.01).expect("valid region");
+
+        let matching = evaluate_dem(&view, &scene, &region, 0.01).expect("evaluation succeeds");
+        let mismatched_legacy_argument =
+            evaluate_dem(&view, &scene, &region, 0.1).expect("evaluation succeeds");
+        assert!(
+            matching.observed > 0,
+            "fixture must contain an observed cell"
+        );
+        assert_eq!(matching.errors, mismatched_legacy_argument.errors);
+    }
+
+    #[test]
     fn nearest_rank_is_the_documented_convention() {
         let sorted = [1.0, 2.0, 3.0, 4.0];
         assert_eq!(nearest_rank(&sorted, 0.50), 2.0);
         assert_eq!(nearest_rank(&sorted, 0.90), 4.0);
         assert_eq!(nearest_rank(&sorted, 1.0), 4.0);
         assert_eq!(nearest_rank(&sorted, 0.01), 1.0);
+    }
+
+    #[test]
+    fn finite_mean_scales_only_after_finite_sum_overflows() {
+        let ordinary = [1e-3, -3e-3, 2e-3];
+        let plain = ordinary.iter().sum::<f64>() / ordinary.len() as f64;
+        assert_eq!(finite_mean(&ordinary), plain);
+
+        let large = [f64::MAX, f64::MAX];
+        assert!(large.iter().sum::<f64>().is_infinite());
+        assert_eq!(finite_mean(&large), f64::MAX);
     }
 
     #[test]
@@ -563,7 +811,9 @@ mod tests {
             unobserved: 4,
             errors: None,
         };
-        let sum = a.observed_fraction() + a.stale_fraction() + a.unobserved_fraction();
+        let sum = a.observed_fraction().unwrap()
+            + a.stale_fraction().unwrap()
+            + a.unobserved_fraction().unwrap();
         assert!((sum - 1.0).abs() < 1e-12);
         let empty = DemAccuracy {
             observed: 0,
@@ -571,6 +821,137 @@ mod tests {
             unobserved: 0,
             errors: None,
         };
-        assert_eq!(empty.observed_fraction(), 0.0);
+        assert_eq!(empty.observed_fraction(), Some(0.0));
+    }
+
+    #[test]
+    fn dem_accuracy_reports_overflowing_counts_as_invalid() {
+        let accuracy = DemAccuracy {
+            observed: usize::MAX,
+            stale: 1,
+            unobserved: 0,
+            errors: None,
+        };
+        assert_eq!(accuracy.total(), None);
+        assert_eq!(accuracy.observed_fraction(), None);
+        assert_eq!(accuracy.stale_fraction(), None);
+        assert_eq!(accuracy.unobserved_fraction(), None);
+        assert!(accuracy.to_string().contains("invalid DEM cell counts"));
+    }
+
+    #[test]
+    fn dem_evaluation_reports_region_allocation_failure() {
+        use crate::analytic::InclinedPlane;
+        use auga_core::Timestamp;
+        use auga_fusion::dem::{DemSigmaInputs, DemView, DemViewParams};
+
+        let view = DemView::new(
+            DemViewParams {
+                stale_after: Duration::from_secs(1),
+                sigma: DemSigmaInputs::new(0.0, 0.0, 0.0).expect("valid sigma"),
+            },
+            Timestamp::ORIGIN,
+        )
+        .expect("valid view");
+        let scene = InclinedPlane::new(1.0, 2.0, 1.0).expect("valid plane");
+        let region = EvalRegion::from_metres(0.0, 4_294_967_296.0, 0.0, 1_073_741_824.0, 1.0)
+            .expect("representable region");
+
+        let result = evaluate_dem(&view, &scene, &region, 1.0);
+        assert!(result.is_err(), "large region allocation must be fallible");
+    }
+
+    #[test]
+    fn depth_session_rejects_non_positive_step() {
+        use crate::analytic::InclinedPlane;
+
+        let scene = InclinedPlane::new(1.0, 0.0, 1.0).expect("valid plane");
+        let params = SessionParams {
+            voxel_size: 0.1,
+            truncation_voxels: 1.0,
+            block_capacity: 1024,
+            w_max: 10,
+            w_provider: 1,
+            carve: false,
+        };
+        let camera = NadirCamera {
+            width: 1,
+            height: 1,
+            focal_px: 1.0,
+            position: [0.0, 0.0, 1.0],
+        };
+        for step in [0, -1] {
+            let result = run_depth_session(
+                &scene,
+                &[camera],
+                &params,
+                2.0,
+                auga_core::ProviderId::new(1),
+                0,
+                step,
+                Duration::from_secs(1),
+            );
+            assert!(
+                matches!(
+                    &result,
+                    Err(AccuracyError::InvalidParams {
+                        what: "stamp_step_nanos must be > 0",
+                    })
+                ),
+                "step {step} result: {result:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn depth_session_rejects_timestamp_step_overflow() {
+        use crate::analytic::InclinedPlane;
+
+        let scene = InclinedPlane::new(1.0, 0.0, 1.0).expect("valid plane");
+        let params = SessionParams {
+            voxel_size: 0.1,
+            truncation_voxels: 1.0,
+            block_capacity: 1024,
+            w_max: 10,
+            w_provider: 1,
+            carve: false,
+        };
+        let camera = NadirCamera {
+            width: 1,
+            height: 1,
+            focal_px: 1.0,
+            position: [0.0, 0.0, 1.0],
+        };
+        let result = run_depth_session(
+            &scene,
+            &[camera, camera],
+            &params,
+            2.0,
+            auga_core::ProviderId::new(1),
+            i64::MAX,
+            1,
+            Duration::from_secs(1),
+        );
+        assert!(
+            matches!(
+                &result,
+                Err(AccuracyError::InvalidParams {
+                    what: "observation timestamps overflow i64",
+                })
+            ),
+            "overflow result: {result:?}"
+        );
+    }
+
+    #[test]
+    fn finite_error_rms_does_not_overflow_while_squaring() {
+        let errors = [1e200, 1e200];
+        let before_fix = (errors.iter().map(|e| e * e).sum::<f64>() / 2.0).sqrt();
+        assert!(before_fix.is_infinite(), "squaring finite errors overflows");
+        assert_eq!(root_mean_square(&errors), 1e200);
+
+        let ordinary = [1e-3, -3e-3, 2e-3];
+        let old_rms = (ordinary.iter().map(|e| e * e).sum::<f64>() / 3.0).sqrt();
+        assert_eq!(root_mean_square(&ordinary), old_rms);
     }
 }

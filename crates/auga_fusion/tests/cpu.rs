@@ -430,6 +430,29 @@ fn disjoint_points_scrambled_order_hashes_identically() {
     );
 }
 
+/// A +Z free-side normal gives positive signed distance above the point and
+/// negative signed distance below it.
+#[test]
+fn oriented_point_sdf_polarity_follows_the_normal() {
+    let point = [0.0125_f32, 0.0125, 0.2];
+    let up = [0.0_f32, 0.0, 1.0];
+    let obs = points_obs(2, 8_000, vec![point], vec![up]);
+    let mut map = test_map(512);
+    let mut cpu = integrator(64, 1);
+
+    cpu.integrate(&mut map, &obs).expect("supported evidence");
+
+    let above_pos = [point[0], point[1], point[2] + 0.025];
+    let (above_id, above_i) = map.locate(above_pos).expect("above in lattice");
+    let above = map.block(above_id).expect("above allocated").voxel(above_i);
+    let below_pos = [point[0], point[1], point[2] - 0.025];
+    let (below_id, below_i) = map.locate(below_pos).expect("below in lattice");
+    let below = map.block(below_id).expect("below allocated").voxel(below_i);
+
+    assert!(above.weight > 0 && above.sdf > 0, "above point: {above:?}");
+    assert!(below.weight > 0 && below.sdf < 0, "below point: {below:?}");
+}
+
 // Band discipline: out-of-band voxels untouched; carving only within band.
 
 /// After integrating one depth map, every voxel that was touched must
@@ -801,6 +824,38 @@ fn block_meta_and_validity_accounting() {
     let meta = map.meta(id).expect("still allocated");
     assert_eq!(meta.last_update, Timestamp::from_nanos(12_000));
     assert_eq!(meta.obs_count, 2);
+}
+
+#[test]
+fn invalid_positive_depth_is_counted_without_allocating_or_fusing() {
+    let scene = InclinedPlane::new(0.08, -0.05, 0.25).expect("non-vacuous plane");
+    let intr = Intrinsics::new(
+        1,
+        1,
+        PositiveFinite::new(16.0).expect("positive"),
+        PositiveFinite::new(16.0).expect("positive"),
+        0.5,
+        0.5,
+    )
+    .expect("valid intrinsics");
+    let view = nadir_view(SourceId::new(1), [0.0125, 0.0125, 2.0]);
+    let ctx = truth_ctx(1, 13_000);
+    let mut obs = generate::depth_map(&scene, &ctx, &intr, &view, 10.0).expect("valid render");
+    let GeometryEvidence::DepthMap { depth, .. } = &obs.evidence else {
+        unreachable!("constructed as DepthMap above");
+    };
+    assert_eq!(depth.as_slice().len(), 1);
+    assert!(depth.as_slice()[0].is_finite() && depth.as_slice()[0] > 0.0);
+    obs.validity = ValidityMask::from_bools(&[false]);
+
+    let mut map = test_map(64);
+    let mut cpu = integrator(64, 1);
+    let stats = cpu.integrate(&mut map, &obs).expect("supported evidence");
+
+    assert_eq!(stats.skipped_invalid, 1, "masked depth pixel is counted");
+    assert_eq!(stats.fused_updates, 0, "masked depth pixel is not fused");
+    assert_eq!(stats.updated_blocks, 0);
+    assert!(map.is_empty(), "masked depth pixel allocated TSDF blocks");
 }
 
 /// Two providers touching the same voxel OR their bits together.

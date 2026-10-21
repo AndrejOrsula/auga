@@ -6,7 +6,8 @@
 //! constant-rate yaw), so a consumer that interpolates
 //! the decoded samples has closed-form ground truth to check against. The
 //! schedule is a pure function of its parameters: same inputs, same frames,
-//! same [`digest`](SyntheticPoseSession::digest) — the determinism pin.
+//! same [`digest`](SyntheticPoseSession::digest) — a deterministic 64-bit
+//! fingerprint.
 //!
 //! This owns no wire format and no clock: it produces `World`-frame poses per
 //! frame. The `World`→Motive conversion and the actual NatNet bytes are
@@ -22,7 +23,9 @@ use super::{AnalyticError, CircleTrajectory};
 /// for a scheduled dropout (a present-but-untracked frame).
 #[derive(Debug, Clone)]
 pub struct ScheduledFrame {
-    /// Monotonic frame number.
+    /// Frame index converted to `i32`, saturating at `i32::MAX` when the
+    /// session index is larger. Thus values need not remain unique or
+    /// strictly increasing for sessions longer than `i32::MAX + 1` frames.
     pub frame_number: i32,
     /// The true session instant of the frame (no clock offset applied).
     pub true_time: Timestamp,
@@ -49,7 +52,11 @@ impl SyntheticPoseSession {
     /// # Errors
     ///
     /// [`AnalyticError`] if the trajectory pose is ill-formed at any frame
-    /// (it never is for a finite circle) or the timeline overflows.
+    /// (it never is for a finite circle), `dt` is negative, or timestamp
+    /// arithmetic overflows.
+    /// Timestamp overflow is reported as
+    /// `AnalyticError::Invalid(InvalidValue::NonFinite)` because the shared
+    /// error type has no dedicated timestamp-range variant.
     pub fn from_circle(
         trajectory: &CircleTrajectory,
         t0: Timestamp,
@@ -58,21 +65,31 @@ impl SyntheticPoseSession {
         dropout: core::ops::Range<usize>,
         clock_offset: Duration,
     ) -> Result<Self, AnalyticError> {
+        if dt.as_nanos() < 0 {
+            return Err(AnalyticError::Invalid(auga_core::InvalidValue::NonPositive));
+        }
         let body = trajectory.body();
-        let mut frames = Vec::with_capacity(n);
+        let mut frames = Vec::new();
+        frames
+            .try_reserve_exact(n)
+            .map_err(|_| AnalyticError::Invalid(auga_core::InvalidValue::AllocationFailed))?;
         for i in 0..n {
+            let offset =
+                scale(dt, i).ok_or(AnalyticError::Invalid(auga_core::InvalidValue::NonFinite))?;
             let true_time = t0
-                .checked_add(scale(dt, i))
+                .checked_add(offset)
                 .ok_or(AnalyticError::Invalid(auga_core::InvalidValue::NonFinite))?;
             let pose = if dropout.contains(&i) {
                 None
             } else {
                 Some(trajectory.pose_at(true_time)?)
             };
+            let mut bodies = reserve_body_samples(1)?;
+            bodies.push((body, pose));
             frames.push(ScheduledFrame {
                 frame_number: i32::try_from(i).unwrap_or(i32::MAX),
                 true_time,
-                bodies: vec![(body, pose)],
+                bodies,
             });
         }
         Ok(Self {
@@ -100,10 +117,11 @@ impl SyntheticPoseSession {
         self.clock_offset
     }
 
-    /// A 64-bit FNV-1a digest over the whole schedule — the determinism pin.
+    /// A 64-bit FNV-1a digest over the whole schedule, used as a deterministic
+    /// fingerprint. It is not collision-free.
     /// Covers every frame number, instant, body id, tracked/dropout flag and
-    /// (for tracked frames) the pose translation and orientation. A change to
-    /// any scheduled value changes the digest.
+    /// (for tracked frames) the pose translation and orientation. These
+    /// values feed the digest, but distinct schedules can collide.
     #[must_use]
     pub fn digest(&self) -> u64 {
         let mut h = Fnv::new();
@@ -131,12 +149,24 @@ impl SyntheticPoseSession {
     }
 }
 
-/// `dt · i` as a [`Duration`], saturating (the caller keeps `i` small).
-fn scale(dt: Duration, i: usize) -> Duration {
-    Duration::from_nanos(
-        dt.as_nanos()
-            .saturating_mul(i64::try_from(i).unwrap_or(i64::MAX)),
-    )
+/// Creates body-sample storage with fallible reservation so allocation
+/// failure remains an ordinary construction error on this library path.
+#[allow(clippy::type_complexity, reason = "matches ScheduledFrame::bodies")]
+fn reserve_body_samples(
+    additional: usize,
+) -> Result<Vec<(BodyId, Option<Pose<Body, World>>)>, AnalyticError> {
+    let mut bodies = Vec::new();
+    bodies
+        .try_reserve_exact(additional)
+        .map_err(|_| AnalyticError::Invalid(auga_core::InvalidValue::AllocationFailed))?;
+    Ok(bodies)
+}
+
+/// `dt · i` as a [`Duration`], or `None` when the offset is unrepresentable.
+fn scale(dt: Duration, i: usize) -> Option<Duration> {
+    let factor = i64::try_from(i).ok()?;
+    let nanos = dt.as_nanos().checked_mul(factor)?;
+    Some(Duration::from_nanos(nanos))
 }
 
 /// A tiny FNV-1a 64-bit hasher — dependency-free, deterministic, and enough
@@ -235,5 +265,67 @@ mod tests {
         )
         .expect("schedules");
         assert_eq!(a.digest(), b.digest(), "same inputs → same digest");
+    }
+
+    #[test]
+    fn schedule_rejects_timestamp_multiplication_overflow() {
+        let result = SyntheticPoseSession::from_circle(
+            &traj(),
+            Timestamp::ORIGIN,
+            Duration::from_nanos(i64::MAX),
+            3,
+            0..0,
+            Duration::ZERO,
+        );
+        assert!(matches!(
+            result,
+            Err(AnalyticError::Invalid(auga_core::InvalidValue::NonFinite))
+        ));
+    }
+
+    #[test]
+    fn schedule_rejects_negative_dt() {
+        let result = SyntheticPoseSession::from_circle(
+            &traj(),
+            Timestamp::ORIGIN,
+            Duration::from_nanos(-1),
+            2,
+            0..0,
+            Duration::ZERO,
+        );
+        assert!(matches!(
+            result,
+            Err(AnalyticError::Invalid(auga_core::InvalidValue::NonPositive))
+        ));
+    }
+
+    #[test]
+    fn schedule_rejects_unallocatable_frame_count_without_panicking() {
+        let result = std::panic::catch_unwind(|| {
+            SyntheticPoseSession::from_circle(
+                &traj(),
+                Timestamp::ORIGIN,
+                Duration::ZERO,
+                usize::MAX,
+                0..0,
+                Duration::ZERO,
+            )
+        });
+        assert!(matches!(
+            result,
+            Ok(Err(AnalyticError::Invalid(
+                auga_core::InvalidValue::AllocationFailed
+            )))
+        ));
+    }
+
+    #[test]
+    fn body_sample_reservation_reports_capacity_overflow() {
+        assert!(matches!(
+            reserve_body_samples(usize::MAX),
+            Err(AnalyticError::Invalid(
+                auga_core::InvalidValue::AllocationFailed
+            ))
+        ));
     }
 }

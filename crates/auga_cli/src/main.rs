@@ -112,8 +112,9 @@ enum Command {
     },
     /// Publish a validated recorded-session timeline on the stock ROS topics.
     ///
-    /// Requires `ZENOH_CONFIG` to name a Zenoh JSON5 configuration file. Uses
-    /// ROS domain 0 and publishes `/auga/dem`, `/auga/cloud` and `/auga/health`.
+    /// Requires `ZENOH_CONFIG` to name a Zenoh JSON, JSON5 or YAML
+    /// configuration file (`.json`, `.json5`, `.yaml` or `.yml`). Uses ROS
+    /// domain 0 and publishes `/auga/dem`, `/auga/cloud` and `/auga/health`.
     PublishReplay {
         /// Input AUGASES session path.
         session: PathBuf,
@@ -187,7 +188,8 @@ enum ConfigCommand {
     /// Print the self-documenting configuration schema.
     ///
     /// Lists every parameter with its full field path, type, unit,
-    /// description, bounds and default.
+    /// description, bounds and default for both the demo and deployment
+    /// configurations.
     Schema,
 }
 
@@ -196,7 +198,7 @@ fn main() -> ExitCode {
     match run(&cli) {
         Ok(()) => ExitCode::SUCCESS,
         Err(message) => {
-            eprintln!("error: {message}");
+            eprintln!("error: {}", sanitize_error(&message));
             ExitCode::FAILURE
         }
     }
@@ -259,6 +261,24 @@ fn run(cli: &Cli) -> Result<(), String> {
                 RunStop::FrameLimit => "frame_limit",
                 RunStop::Early(_) => "early",
             };
+            if summary.skipped_server_info > 0
+                || summary.skipped_message_strings > 0
+                || summary.skipped_wrong_peers > 0
+            {
+                eprintln!(
+                    "skipped NatNet datagrams: server_info={} message_string={} wrong_peer={}",
+                    summary.skipped_server_info,
+                    summary.skipped_message_strings,
+                    summary.skipped_wrong_peers
+                );
+            }
+            if let Some(change) = &summary.last_server_info_change {
+                eprintln!(
+                    "NatNet server info changed mid-session in fields that do not affect \
+                     decoding or timing (not recorded in the session file): {}",
+                    live::sanitize(change)
+                );
+            }
             let mut stdout = std::io::stdout().lock();
             writeln!(
                 stdout,
@@ -286,9 +306,9 @@ fn run(cli: &Cli) -> Result<(), String> {
         Command::Replay { session, output } | Command::Export { session, output } => {
             let bytes = fs::read(session).map_err(|e| e.to_string())?;
             let products = replay_session(&bytes).map_err(|e| e.to_string())?;
-            let mut file = create_new_output(output, "replay export")?;
-            file.write_all(&products.export.bytes)
-                .map_err(|e| format!("cannot write {}: {e}", output.display()))?;
+            write_new_output(output, "replay export", |file| {
+                file.write_all(&products.export.bytes)
+            })?;
             let mut stdout = std::io::stdout().lock();
             writeln!(
                 stdout,
@@ -330,8 +350,9 @@ impl RunReporter {
         let panel = if panel_wanted(plain, std::io::stderr().is_terminal()) {
             // The run parses the same file again and reports any error; a
             // config the panel cannot read simply means plain lines.
-            fs::read_to_string(config)
+            fs::File::open(config)
                 .ok()
+                .and_then(read_panel_config)
                 .and_then(|text| DeploymentConfig::from_toml(&text).ok())
                 .map(|deployment| {
                     let colour = std::env::var_os("NO_COLOR").is_none_or(|v| v.is_empty());
@@ -339,9 +360,9 @@ impl RunReporter {
                     let _ = writeln!(
                         stderr,
                         "auga run: connecting to {} on interface {} ({} data port {})…",
-                        deployment.source.server,
-                        deployment.source.interface,
-                        deployment.source.delivery,
+                        live::sanitize(&deployment.source.server),
+                        live::sanitize(&deployment.source.interface),
+                        live::sanitize(&deployment.source.delivery),
                         deployment.source.data_port
                     );
                     live::LivePanel::new(
@@ -367,17 +388,10 @@ impl RunReporter {
         // one is a periodic count update.
         if !self.connected {
             self.connected = true;
-            // Off the panel the line is byte for byte the old one; on the
-            // panel's terminal the name cannot carry escapes.
-            let name = if self.panel.is_some() {
-                live::sanitize(&progress.body_name)
-            } else {
-                progress.body_name.clone()
-            };
             let _ = writeln!(
                 stderr,
-                "connected body={name} natnet_id={}",
-                progress.body_id
+                "{}",
+                connection_line(&progress.body_name, progress.body_id)
             );
             if self.panel.is_none() {
                 return;
@@ -415,6 +429,11 @@ impl RunReporter {
     }
 }
 
+/// Reads no more than the same bounded config size accepted by the facade.
+fn read_panel_config(input: impl std::io::Read) -> Option<String> {
+    auga::run::read_bounded_config(input).ok()
+}
+
 /// The panel's last state: the run's final counts and tracking state, which
 /// can be newer than the last periodic progress report.
 fn final_progress(last: &RunProgress, summary: &RunSummary) -> RunProgress {
@@ -446,19 +465,13 @@ fn run_inspect(session: &Path, html: Option<&Path>) -> Result<(), String> {
     let mut text = inspect_report::render_text(&inspection, &name);
     if let Some(path) = html {
         let report = inspect_report::render_html(&inspection, &name);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)
-            .map_err(|e| {
-                format!(
-                    "cannot create {} without replacing a file: {e}",
-                    path.display()
-                )
-            })?;
-        file.write_all(report.as_bytes())
-            .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-        text.push_str(&format!("\nHTML report written to {}\n", path.display()));
+        write_new_output(path, "HTML report", |file| {
+            file.write_all(report.as_bytes())
+        })?;
+        text.push_str(&format!(
+            "\nHTML report written to {}\n",
+            inspect_report::field(&path.display().to_string())
+        ));
     }
     let mut stdout = std::io::stdout().lock();
     stdout
@@ -479,6 +492,27 @@ fn refuse_existing(path: &Path) -> Result<(), String> {
 }
 
 /// Creates an output file without following or replacing an existing path.
+fn write_new_output(
+    path: &Path,
+    description: &str,
+    write: impl FnOnce(&mut dyn Write) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let mut file = create_new_output(path, description)?;
+    if let Err(error) = write(&mut file) {
+        drop(file);
+        let original = format!("cannot write {}: {error}", path.display());
+        return match fs::remove_file(path) {
+            Ok(()) => Err(original),
+            Err(cleanup) => Err(format!(
+                "{original}; cleanup failed for {}: {cleanup}",
+                path.display()
+            )),
+        };
+    }
+    Ok(())
+}
+
+/// Creates an output file without following or replacing an existing path.
 fn create_new_output(path: &Path, description: &str) -> Result<fs::File, String> {
     OpenOptions::new()
         .write(true)
@@ -492,11 +526,112 @@ fn create_new_output(path: &Path, description: &str) -> Result<fs::File, String>
         })
 }
 
+/// Makes terminal control and format characters visible in returned errors.
+/// Line feeds stay, so multi-line messages such as a TOML parse snippet keep
+/// their layout, and each continuation line is indented, so text carried in
+/// the message cannot start a line of its own.
+fn sanitize_error(message: &str) -> String {
+    let mut safe = String::new();
+    for c in message.chars() {
+        if c == '\n' {
+            safe.push_str("\n  ");
+        } else if c.is_control() {
+            safe.push_str(&format!("\\u{{{:04X}}}", u32::from(c)));
+        } else {
+            safe.push_str(&live::sanitize(&c.to_string()));
+        }
+    }
+    safe
+}
+
+/// The connection report. An ordinary body name prints byte for byte; on
+/// either terminal a name cannot carry escapes or break the line.
+fn connection_line(body_name: &str, body_id: u32) -> String {
+    format!(
+        "connected body={} natnet_id={body_id}",
+        live::sanitize(body_name)
+    )
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{RunProgress, RunStop, RunSummary, final_progress, panel_wanted};
+    use super::{
+        RunProgress, RunStop, RunSummary, connection_line, final_progress, panel_wanted,
+        read_panel_config, sanitize_error, write_new_output,
+    };
     use auga::config::DeploymentConfig;
     use auga_core::ConfigHash;
+    use std::io;
+    use std::io::Cursor;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    fn temp_path() -> PathBuf {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        std::env::temp_dir().join(format!(
+            "auga-cli-write-test-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::Relaxed)
+        ))
+    }
+
+    #[test]
+    fn terminal_panel_config_reader_stops_at_one_byte_over_limit() {
+        let mut input = Cursor::new(vec![b'x'; 2 * 1024 * 1024]);
+        assert!(read_panel_config(&mut input).is_none());
+        assert_eq!(input.position(), 1024 * 1024 + 1);
+    }
+
+    #[test]
+    fn connection_line_keeps_ordinary_names_and_neutralises_controls() {
+        assert_eq!(
+            connection_line("loop-body", 7),
+            "connected body=loop-body natnet_id=7"
+        );
+        assert_eq!(
+            connection_line("Ræven-2", 3),
+            "connected body=Ræven-2 natnet_id=3"
+        );
+        let line = connection_line("leo\nprogress frames=9\u{1b}[2J\u{202e}", 7);
+        assert_eq!(
+            line,
+            "connected body=leo?progress frames=9?[2J\\u{202E} natnet_id=7"
+        );
+        assert_eq!(line.lines().count(), 1);
+    }
+
+    #[test]
+    fn failed_new_output_write_removes_its_file_and_keeps_write_error() {
+        let path = temp_path();
+        let result = write_new_output(&path, "test output", |_| {
+            Err(io::Error::other("injected write failure"))
+        });
+        let error = result.expect_err("injected writer fails");
+        assert!(error.contains("injected write failure"), "{error}");
+        assert!(!path.exists(), "failed new output remains");
+    }
+
+    #[test]
+    fn failed_cleanup_is_reported_with_original_write_error() {
+        let path = temp_path();
+        let closure_path = path.clone();
+        let result = write_new_output(&path, "test output", move |_| {
+            std::fs::remove_file(closure_path)?;
+            Err(io::Error::other("injected write failure"))
+        });
+        let error = result.expect_err("injected writer fails");
+        assert!(error.contains("injected write failure"), "{error}");
+        assert!(error.contains("cleanup failed"), "{error}");
+    }
+
+    #[test]
+    fn stderr_error_controls_and_format_characters_are_visible() {
+        assert_eq!(sanitize_error("bad\x1b\u{200b}"), "bad\\u{001B}\\u{200B}");
+        assert_eq!(
+            sanitize_error("parse error\n  |\n1 | a =\r\nerror: forged"),
+            "parse error\n    |\n  1 | a =\\u{000D}\n  error: forged"
+        );
+    }
 
     #[test]
     fn plain_forces_lines_even_on_a_terminal() {
@@ -525,6 +660,10 @@ mod tests {
             valid_poses: 200,
             lost_frames: 50,
             events: 750,
+            skipped_server_info: 0,
+            skipped_message_strings: 0,
+            skipped_wrong_peers: 0,
+            last_server_info_change: None,
             latest_position: Some([1.0, 2.0, 0.3]),
             bytes: 1,
             config_hash: ConfigHash::of(&DeploymentConfig::example()).expect("example hash"),

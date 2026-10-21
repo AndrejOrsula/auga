@@ -538,7 +538,10 @@
 //!   b(k) = min + (max − min) * k / count
 //!   ```
 //!
-//!   evaluated in `f64` in exactly that association. The assigned cell is
+//!   evaluated in `f64` in exactly that association whenever the intermediate
+//!   product is finite. If multiplying the span by `k` would overflow, the
+//!   equivalent fraction is formed first to keep the boundary finite. The
+//!   assigned cell is
 //!   the **largest `k` with `b(k) ≤ v`**, found by binary search rather than
 //!   by dividing; `b` is non-decreasing in `k` because every operation in it
 //!   is monotone in `k`, so the search is well defined. Columns index `x`,
@@ -582,7 +585,8 @@
 //!   dropped. The plan is a plan, not a filter: capture is never rejected
 //!   for deviating from it; the deviation is what gets reported.
 
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::Path;
 
 use auga_core::ground_truth::{
@@ -590,11 +594,20 @@ use auga_core::ground_truth::{
     GroundTruthHeader, GtPoint, OUTPUT_FORMAT_VERSION, PivotArtifactIdentity, PlanEcho,
     SigmaComponents, SigmaEcho,
 };
-use auga_core::{BodyId, Payload, RigidBodySample, SessionEvent, Timestamp};
+use auga_core::{BodyId, RigidBodySample, Timestamp};
 use auga_io::session::SessionReplayer;
 use serde::{Deserialize, Serialize};
 
+use crate::calibrate::{bodies_present, body_samples};
 use crate::pivot_artifact::{ArtifactError, PivotArtifact, session_identity};
+
+/// Maximum planned grid cells. The shipped plans found in assets, docs,
+/// examples and tests are at most 2×2; 10,000 cells leaves room for finer
+/// plans while bounding the coverage vector and its per-point label lookup.
+const MAX_GRID_CELLS: u32 = 10_000;
+
+/// Largest capture config [`CaptureConfig::load`] reads, bytes.
+pub const MAX_CAPTURE_CONFIG_BYTES: usize = 1024 * 1024;
 
 /// The fraction of `dwell.radius_m` a candidate's **net displacement** —
 /// anchor position to last-sample position — may reach and still be
@@ -674,6 +687,18 @@ pub enum CaptureError {
         /// Which bound failed.
         reason: String,
     },
+    /// A dwell's components compose a σ_gt above `f64::MAX`: the point
+    /// has no representable uncertainty, so the capture publishes no file
+    /// rather than a point with `σ_gt = inf`.
+    #[error(
+        "refused: the dwell starting at {t_start_ns} ns composes a non-finite \
+         σ_gt (its scatter, marker residual, pivot RMS and penetration σ \
+         overflow in quadrature)"
+    )]
+    SigmaNotFinite {
+        /// The dwell's first sample stamp, nanoseconds.
+        t_start_ns: i64,
+    },
     /// The pivot artifact was refused (missing, tampered, unknown version).
     #[error(transparent)]
     Artifact(#[from] ArtifactError),
@@ -701,7 +726,8 @@ pub enum CaptureError {
     BodyNotFound {
         /// The body the artifact calibrated.
         body: u32,
-        /// Comma-separated ids of the bodies that do appear, or `"none"`.
+        /// Comma-separated ids of the bodies that do appear, or `"none"`;
+        /// at most 32 ids, then `…`.
         seen: String,
     },
     /// A wand sample carries a non-finite position or an invalid marker
@@ -740,6 +766,17 @@ pub enum CaptureError {
         /// The offending sample's stamp, nanoseconds — strictly less than
         /// `previous_ns`; equal stamps are permitted.
         stamp_ns: i64,
+    },
+    /// A wand pose's corrected stamp disagrees with the observation record.
+    #[error("pose sample stamp differs from containing corrected observation")]
+    ObservationStampMismatch,
+    /// The allocator could not hold a session-sized working set.
+    #[error("refused: cannot allocate {count} {what}")]
+    AllocationFailed {
+        /// What was being allocated.
+        what: &'static str,
+        /// How many elements were requested.
+        count: usize,
     },
     /// The output could not be serialised or written.
     #[error("cannot write ground-truth output {path}: {message}")]
@@ -997,6 +1034,9 @@ impl CaptureConfig {
                     format!("extent must be non-empty (x {x0}..{x1}, y {y0}..{y1})"),
                 ));
             }
+            if !(x1 - x0).is_finite() || !(y1 - y0).is_finite() {
+                return Err(invalid(prefix, "extent spans must be finite".to_owned()));
+            }
             Ok(())
         };
         let grid = raw.plan.grid;
@@ -1012,6 +1052,21 @@ impl CaptureConfig {
                 "plan.grid",
                 format!(
                     "rows ({}) and cols ({}) must be at least 1",
+                    grid.rows, grid.cols
+                ),
+            ));
+        }
+        if grid.rows > MAX_GRID_CELLS
+            || grid.cols > MAX_GRID_CELLS
+            || grid
+                .rows
+                .checked_mul(grid.cols)
+                .is_none_or(|cells| cells > MAX_GRID_CELLS)
+        {
+            return Err(invalid(
+                "plan.grid",
+                format!(
+                    "rows ({}) × cols ({}) must not exceed {MAX_GRID_CELLS} total cells",
                     grid.rows, grid.cols
                 ),
             ));
@@ -1053,12 +1108,25 @@ impl CaptureConfig {
     ///
     /// # Errors
     ///
-    /// [`CaptureError::ConfigRead`] plus everything [`Self::parse`] refuses.
+    /// [`CaptureError::ConfigRead`] if the file cannot be read or exceeds
+    /// [`MAX_CAPTURE_CONFIG_BYTES`], plus everything [`Self::parse`] refuses.
     pub fn load(path: &Path) -> Result<Self, CaptureError> {
-        let text = std::fs::read_to_string(path).map_err(|e| CaptureError::ConfigRead {
+        let read_error = |message: String| CaptureError::ConfigRead {
             path: path.display().to_string(),
-            message: e.to_string(),
-        })?;
+            message,
+        };
+        let limit = u64::try_from(MAX_CAPTURE_CONFIG_BYTES)
+            .map_err(|_| read_error("read limit overflow".to_owned()))?
+            .saturating_add(1);
+        let mut text = String::new();
+        std::fs::File::open(path)
+            .and_then(|file| file.take(limit).read_to_string(&mut text))
+            .map_err(|e| read_error(e.to_string()))?;
+        if text.len() > MAX_CAPTURE_CONFIG_BYTES {
+            return Err(read_error(format!(
+                "config exceeds the {MAX_CAPTURE_CONFIG_BYTES}-byte limit"
+            )));
+        }
         Self::parse(&text, path)
     }
 }
@@ -1117,39 +1185,33 @@ pub struct TipSample {
 /// `body` (naming the bodies that do appear);
 /// [`CaptureError::InvalidSample`] for a non-finite tip position or a
 /// non-finite/negative marker residual;
-/// [`CaptureError::NonMonotonicTrajectory`] for a stamp inversion.
+/// [`CaptureError::NonMonotonicTrajectory`] for a stamp inversion;
+/// [`CaptureError::ObservationStampMismatch`] for a pose sample whose stamp
+/// differs from its containing record's;
+/// [`CaptureError::AllocationFailed`] when the allocator cannot hold the
+/// trajectory.
 pub fn tip_trajectory(
     replayer: &SessionReplayer,
     body: BodyId,
     tip_offset_m: [f64; 3],
 ) -> Result<Vec<TipSample>, CaptureError> {
-    let mut tips = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
-    for event in replayer.events() {
-        if let SessionEvent::Observation(obs) = event
-            && let Payload::Poses(samples) = &obs.payload
-        {
-            for sample in samples {
-                seen.insert(sample.body.get());
-                if sample.body == body {
-                    tips.push(tip_of(sample, tip_offset_m));
-                }
-            }
-        }
-    }
-    if tips.is_empty() {
-        let seen = if seen.is_empty() {
-            "none".to_owned()
-        } else {
-            seen.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
+    let samples = body_samples(replayer, body).count();
+    if samples == 0 {
         return Err(CaptureError::BodyNotFound {
             body: body.get(),
-            seen,
+            seen: bodies_present(replayer),
         });
+    }
+    let mut tips = Vec::new();
+    tips.try_reserve_exact(samples)
+        .map_err(|_| CaptureError::AllocationFailed {
+            what: "wand tip sample(s)",
+            count: samples,
+        })?;
+    let mut stamp_mismatch = false;
+    for (record_stamp, sample) in body_samples(replayer, body) {
+        stamp_mismatch |= sample.stamp != record_stamp;
+        tips.push(tip_of(sample, tip_offset_m));
     }
     let mut previous: Option<Timestamp> = None;
     for (index, tip) in tips.iter().enumerate() {
@@ -1167,6 +1229,9 @@ pub fn tip_trajectory(
             });
         }
         previous = Some(tip.stamp);
+    }
+    if stamp_mismatch {
+        return Err(CaptureError::ObservationStampMismatch);
     }
     Ok(tips)
 }
@@ -1243,6 +1308,10 @@ pub struct Dwell {
 /// reaching the overflow at all needs more than 1024 samples at near-maximal
 /// spacing; a two-sample window can never do it.
 ///
+/// An accepted window whose centroid, mean marker residual or scatter is not
+/// finite has no representable statistics: it publishes no dwell, and the
+/// scan continues after it as it does after a published one.
+///
 /// # Complexity
 ///
 /// O(n²) worst case: a failed candidate re-anchors at `anchor + 1` rather
@@ -1254,8 +1323,15 @@ pub struct Dwell {
 /// the build profile, and repeated measurement of n = 20 000 under such a
 /// config has returned a different figure each time it has been tried. This
 /// is an offline CLI path, not a real-time one.
-#[must_use]
-pub fn detect_dwells(samples: &[TipSample], config: &DwellConfig) -> Vec<Dwell> {
+///
+/// # Errors
+///
+/// [`CaptureError::AllocationFailed`] when the allocator cannot hold the
+/// detected dwells.
+pub fn detect_dwells(
+    samples: &[TipSample],
+    config: &DwellConfig,
+) -> Result<Vec<Dwell>, CaptureError> {
     let mut dwells = Vec::new();
     let n = samples.len();
     let max_net_displacement_m = config.radius_m * MAX_NET_DISPLACEMENT_FRACTION;
@@ -1294,13 +1370,21 @@ pub fn detect_dwells(samples: &[TipSample], config: &DwellConfig) -> Vec<Dwell> 
                     && net_displacement_m <= max_net_displacement_m
             });
         if let Some(duration_ns) = accepted {
-            dwells.push(dwell_of(&samples[anchor..=end], duration_ns));
+            if let Some(dwell) = dwell_of(&samples[anchor..=end], duration_ns) {
+                dwells
+                    .try_reserve(1)
+                    .map_err(|_| CaptureError::AllocationFailed {
+                        what: "dwell(s)",
+                        count: dwells.len().saturating_add(1),
+                    })?;
+                dwells.push(dwell);
+            }
             anchor = end + 1;
         } else {
             anchor += 1;
         }
     }
-    dwells
+    Ok(dwells)
 }
 
 /// Euclidean distance between two points, metres.
@@ -1308,12 +1392,17 @@ fn distance(a: [f64; 3], b: [f64; 3]) -> f64 {
     let dx = a[0] - b[0];
     let dy = a[1] - b[1];
     let dz = a[2] - b[2];
-    dx.mul_add(dx, dy.mul_add(dy, dz * dz)).sqrt()
+    let squared = dx.mul_add(dx, dy.mul_add(dy, dz * dz));
+    if squared.is_finite() && (squared > 0.0 || (dx == 0.0 && dy == 0.0 && dz == 0.0)) {
+        squared.sqrt()
+    } else {
+        dx.hypot(dy).hypot(dz)
+    }
 }
 
 /// The statistics of an accepted dwell window (non-empty by construction).
 /// `duration_ns` is the span the caller already checked was representable.
-fn dwell_of(window: &[TipSample], duration_ns: i64) -> Dwell {
+fn dwell_of(window: &[TipSample], duration_ns: i64) -> Option<Dwell> {
     #[allow(
         clippy::cast_precision_loss,
         reason = "sample counts are far below 2^52"
@@ -1327,24 +1416,81 @@ fn dwell_of(window: &[TipSample], duration_ns: i64) -> Dwell {
         }
         mme += sample.mean_marker_error;
     }
-    for c in &mut centroid {
-        *c /= n;
+    for (axis, mean) in centroid.iter_mut().enumerate() {
+        if mean.is_finite() {
+            *mean /= n;
+        } else {
+            // Preserve the historical sum/divide bits whenever its running
+            // sum stays finite. If it overflows, scale by the largest
+            // magnitude before summing so large finite coordinates retain a
+            // representable mean.
+            let scale = window
+                .iter()
+                .map(|sample| sample.position_m[axis].abs())
+                .fold(0.0_f64, f64::max);
+            *mean = if scale == 0.0 {
+                0.0
+            } else {
+                let scaled_sum = window
+                    .iter()
+                    .map(|sample| sample.position_m[axis] / scale)
+                    .sum::<f64>();
+                (scaled_sum / n) * scale
+            };
+        }
     }
-    mme /= n;
-    let mut sum_sq = 0.0;
+    if mme.is_finite() {
+        mme /= n;
+    } else {
+        let scale = window
+            .iter()
+            .map(|sample| sample.mean_marker_error.abs())
+            .fold(0.0_f64, f64::max);
+        mme = if scale == 0.0 {
+            0.0
+        } else {
+            (window
+                .iter()
+                .map(|sample| sample.mean_marker_error / scale)
+                .sum::<f64>()
+                / n)
+                * scale
+        };
+    }
+    let mut max_distance = 0.0_f64;
     for sample in window {
         let d = distance(sample.position_m, centroid);
-        sum_sq += d * d;
+        if !d.is_finite() {
+            return None;
+        }
+        max_distance = max_distance.max(d);
     }
-    Dwell {
+    let scatter_m = if max_distance == 0.0 {
+        0.0
+    } else {
+        (window
+            .iter()
+            .map(|sample| {
+                let d = distance(sample.position_m, centroid) / max_distance;
+                d * d
+            })
+            .sum::<f64>()
+            / n)
+            .sqrt()
+            * max_distance
+    };
+    if !centroid.iter().all(|v| v.is_finite()) || !mme.is_finite() || !scatter_m.is_finite() {
+        return None;
+    }
+    Some(Dwell {
         centroid_m: centroid,
         samples: window.len(),
         t_start: window[0].stamp,
         t_end: window[window.len() - 1].stamp,
         duration_ns,
-        scatter_m: (sum_sq / n).sqrt(),
+        scatter_m,
         mean_marker_error_m: mme,
-    }
+    })
 }
 
 // σ_gt composition
@@ -1352,6 +1498,13 @@ fn dwell_of(window: &[TipSample], duration_ns: i64) -> Dwell {
 /// Composes σ_gt from its named components by sum in quadrature (module
 /// docs state the independence model this assumes). Returns the composed
 /// σ_gt and the component breakdown.
+///
+/// The plain sum of squares is used whenever it neither overflows nor
+/// underflows; otherwise the terms are combined with `hypot`, so finite
+/// components whose squares overflow still compose a finite σ_gt when the
+/// result is representable. A σ_gt above `f64::MAX` is `inf`;
+/// [`capture_ground_truth`] refuses it
+/// ([`CaptureError::SigmaNotFinite`]).
 #[must_use]
 pub fn compose_sigma(
     scatter_m: f64,
@@ -1360,8 +1513,13 @@ pub fn compose_sigma(
     penetration_m: f64,
 ) -> (f64, SigmaComponents) {
     let tracking_m = scatter_m.hypot(mean_marker_error_m);
-    let sigma_gt_m =
-        (tracking_m * tracking_m + pivot_m * pivot_m + penetration_m * penetration_m).sqrt();
+    let squared = tracking_m * tracking_m + pivot_m * pivot_m + penetration_m * penetration_m;
+    let all_zero = tracking_m == 0.0 && pivot_m == 0.0 && penetration_m == 0.0;
+    let sigma_gt_m = if squared.is_finite() && (squared.is_normal() || all_zero) {
+        squared.sqrt()
+    } else {
+        tracking_m.hypot(pivot_m).hypot(penetration_m)
+    };
     (
         sigma_gt_m,
         SigmaComponents {
@@ -1434,12 +1592,21 @@ fn in_extent(x: f64, y: f64, x0: f64, x1: f64, y0: f64, y1: f64) -> bool {
 }
 
 /// The `k`-th cell boundary of `count` equal cells over `[min, max]`:
-/// `min + (max − min) · k / count`, in exactly that association.
+/// `min + (max − min) · k / count`. Preserve that association when the
+/// intermediate product stays finite; otherwise form the fraction first to
+/// prevent overflow.
 ///
 /// Non-decreasing in `k`, because every operation in it is monotone in `k`
 /// and `max > min` is validated. `boundary(_, _, _, 0) == min` exactly.
 fn cell_boundary(min: f64, max: f64, count: u32, k: u32) -> f64 {
-    min + (max - min) * f64::from(k) / f64::from(count)
+    let span = max - min;
+    let scaled = span * f64::from(k);
+    let offset = if scaled.is_finite() {
+        scaled / f64::from(count)
+    } else {
+        span * (f64::from(k) / f64::from(count))
+    };
+    min + offset
 }
 
 /// The cell index of `v` in `count` equal cells over `[min, max]`: the
@@ -1481,9 +1648,27 @@ fn cell_index(v: f64, min: f64, max: f64, count: u32) -> u32 {
 /// stratum (clusters in declaration order, then grid cells row-major),
 /// target vs captured, plus the count of unplanned points — reported, not
 /// dropped.
-#[must_use]
-pub fn coverage(plan: &PlanConfig, assigned: &[Stratum]) -> (Vec<CoverageRow>, u32) {
+///
+/// # Errors
+///
+/// [`CaptureError::AllocationFailed`] when the allocator cannot hold the
+/// rows.
+pub fn coverage(
+    plan: &PlanConfig,
+    assigned: &[Stratum],
+) -> Result<(Vec<CoverageRow>, u32), CaptureError> {
+    let grid_cells = usize::try_from(plan.grid.rows)
+        .ok()
+        .zip(usize::try_from(plan.grid.cols).ok())
+        .and_then(|(rows, cols)| rows.checked_mul(cols));
+    let count = grid_cells.and_then(|cells| cells.checked_add(plan.cluster.len()));
     let mut rows = Vec::new();
+    count
+        .and_then(|count| rows.try_reserve_exact(count).ok())
+        .ok_or(CaptureError::AllocationFailed {
+            what: "coverage row(s)",
+            count: count.unwrap_or(usize::MAX),
+        })?;
     for cluster in &plan.cluster {
         rows.push(CoverageRow {
             stratum: Stratum::Cluster(cluster.label.clone()).label(),
@@ -1511,7 +1696,7 @@ pub fn coverage(plan: &PlanConfig, assigned: &[Stratum]) -> (Vec<CoverageRow>, u
             row.captured = row.captured.saturating_add(1);
         }
     }
-    (rows, unplanned)
+    Ok((rows, unplanned))
 }
 
 // Output format
@@ -1544,7 +1729,8 @@ impl From<&CaptureConfig> for ConfigEcho {
 ///
 /// # Errors
 ///
-/// Everything [`tip_trajectory`] refuses.
+/// Everything [`tip_trajectory`], [`detect_dwells`] and [`coverage`] refuse,
+/// and [`CaptureError::SigmaNotFinite`].
 pub fn capture_ground_truth(
     replayer: &SessionReplayer,
     artifact: &PivotArtifact,
@@ -1552,10 +1738,20 @@ pub fn capture_ground_truth(
 ) -> Result<GroundTruthFile, CaptureError> {
     let body = BodyId::new(artifact.fit.body);
     let tips = tip_trajectory(replayer, body, artifact.fit.tip_offset_m)?;
-    let dwells = detect_dwells(&tips, &config.dwell);
+    let dwells = detect_dwells(&tips, &config.dwell)?;
 
-    let mut points = Vec::with_capacity(dwells.len());
-    let mut assigned = Vec::with_capacity(dwells.len());
+    let allocation = CaptureError::AllocationFailed {
+        what: "ground-truth point(s)",
+        count: dwells.len(),
+    };
+    let mut points = Vec::new();
+    points
+        .try_reserve_exact(dwells.len())
+        .map_err(|_| allocation.clone())?;
+    let mut assigned = Vec::new();
+    assigned
+        .try_reserve_exact(dwells.len())
+        .map_err(|_| allocation)?;
     for dwell in &dwells {
         let (sigma_gt_m, sigma) = compose_sigma(
             dwell.scatter_m,
@@ -1563,6 +1759,11 @@ pub fn capture_ground_truth(
             artifact.fit.rms_m,
             config.sigma.penetration_m,
         );
+        if !sigma_gt_m.is_finite() {
+            return Err(CaptureError::SigmaNotFinite {
+                t_start_ns: dwell.t_start.as_nanos(),
+            });
+        }
         let stratum = assign_stratum(&config.plan, dwell.centroid_m[0], dwell.centroid_m[1]);
         // Reported, not compared — and representable by construction: a
         // `Dwell` exists only for a window whose span `detect_dwells`
@@ -1584,7 +1785,7 @@ pub fn capture_ground_truth(
         });
         assigned.push(stratum);
     }
-    let (coverage_rows, unplanned_points) = coverage(&config.plan, &assigned);
+    let (coverage_rows, unplanned_points) = coverage(&config.plan, &assigned)?;
 
     Ok(GroundTruthFile {
         format_version: OUTPUT_FORMAT_VERSION,
@@ -1656,8 +1857,12 @@ pub fn run_capture(
         }
         .to_string()
     })?;
-    let mut destination = crate::create_new_output(output, "ground-truth output")?;
-    destination.write_all(toml_text.as_bytes()).map_err(|e| {
+    write_or_remove(output, |destination| {
+        destination.write_all(toml_text.as_bytes())?;
+        destination.flush()?;
+        destination.sync_all()
+    })
+    .map_err(|e| {
         CaptureError::OutputWrite {
             path: output.display().to_string(),
             message: e.to_string(),
@@ -1666,6 +1871,51 @@ pub fn run_capture(
     })?;
 
     render_summary(&file, output, out).map_err(|e| e.to_string())
+}
+
+/// Write a newly-created artifact and remove it if any durability step fails.
+fn write_or_remove(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    if let Err(original) = write(&mut file) {
+        return match fs::remove_file(path) {
+            Ok(()) => Err(original),
+            Err(removal) => Err(io::Error::other(format!(
+                "{original}; failed to remove incomplete output {}: {removal}",
+                path.display()
+            ))),
+        };
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod output_cleanup_tests {
+    use std::io;
+
+    #[test]
+    fn failed_ground_truth_write_removes_partial_file_and_keeps_original_error() {
+        let path = std::env::temp_dir().join(format!(
+            "auga-capture-write-failure-{}-{}.toml",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let result = super::write_or_remove(&path, |file| {
+            use std::io::Write;
+            file.write_all(b"partial")?;
+            Err(io::Error::other("injected writer failure"))
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("injected writer failure")
+        );
+        assert!(
+            !path.exists(),
+            "partial artifact remains at {}",
+            path.display()
+        );
+    }
 }
 
 /// Prints the human summary of a capture to `out`.
@@ -1708,6 +1958,13 @@ mod tests {
     use crate::pivot_artifact::{ARTIFACT_FORMAT_VERSION, ArtifactFit};
 
     use super::*;
+    use auga_core::{Payload, SessionEvent};
+
+    /// [`super::detect_dwells`] for fixtures small enough that its
+    /// allocation cannot fail; shadows the glob import above.
+    fn detect_dwells(samples: &[TipSample], config: &DwellConfig) -> Vec<Dwell> {
+        super::detect_dwells(samples, config).expect("a fixture's dwells fit in memory")
+    }
 
     /// A tip sample at `ms` milliseconds with position `p` and marker
     /// residual `mme`.
@@ -1717,6 +1974,86 @@ mod tests {
             position_m: p,
             mean_marker_error: mme,
         }
+    }
+
+    #[test]
+    fn a_config_over_the_read_limit_is_refused() {
+        let path = std::env::temp_dir().join(format!(
+            "auga-capture-config-limit-{}.toml",
+            std::process::id()
+        ));
+        let mut text = String::from("#");
+        text.push_str(&" ".repeat(MAX_CAPTURE_CONFIG_BYTES));
+        std::fs::write(&path, text).unwrap();
+        let result = CaptureConfig::load(&path);
+        std::fs::remove_file(&path).unwrap();
+        match result {
+            Err(CaptureError::ConfigRead { message, .. }) => {
+                assert!(
+                    message.contains("exceeds the 1048576-byte limit"),
+                    "{message}"
+                );
+            }
+            other => panic!("expected the read limit, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn overflowing_centroid_sum_falls_back_and_finite_sum_keeps_its_bits() {
+        let huge = (0..51)
+            .map(|i| sample(10 * i, [1.0e308; 3], 1.0e-4))
+            .collect::<Vec<_>>();
+        let dwells = detect_dwells(&huge, &dwell_config());
+        assert_eq!(dwells.len(), 1, "{dwells:?}");
+        assert_eq!(dwells[0].samples, 51);
+        assert_eq!(dwells[0].centroid_m, [1.0e308; 3]);
+        assert!(dwells[0].centroid_m.iter().all(|value| value.is_finite()));
+
+        let ordinary = vec![
+            sample(0, [0.1, -0.2, 1.25], 1e-4),
+            sample(10, [0.3, 0.4, -0.75], 1e-4),
+            sample(20, [-0.8, 0.6, 2.5], 1e-4),
+        ];
+        let mut historical = [0.0; 3];
+        for point in &ordinary {
+            for (sum, value) in historical.iter_mut().zip(point.position_m) {
+                *sum += value;
+            }
+        }
+        for value in &mut historical {
+            *value /= ordinary.len() as f64;
+        }
+        let result = dwell_of(&ordinary, 20_000_000).unwrap();
+        assert_eq!(
+            result.centroid_m.map(f64::to_bits),
+            historical.map(f64::to_bits),
+            "finite running sums must retain the historical sum/divide bits"
+        );
+    }
+
+    #[test]
+    fn finite_max_inputs_have_finite_aggregates_and_nonfinite_stats_are_rejected() {
+        let max = f64::MAX;
+        let samples = [
+            sample(0, [max, 0.0, 0.0], max),
+            sample(1, [max, 0.0, 0.0], max),
+        ];
+        let dwell = dwell_of(&samples, 1_000_000).unwrap();
+        assert_eq!(dwell.centroid_m[0], max);
+        assert_eq!(dwell.mean_marker_error_m, max);
+        assert_eq!(dwell.scatter_m, 0.0);
+        assert!(dwell.centroid_m.iter().all(|value| value.is_finite()));
+        assert!(dwell.mean_marker_error_m.is_finite());
+        assert!(dwell.scatter_m.is_finite());
+
+        // A separation larger than f64::MAX can still have a finite RMS
+        // scatter when the mean and the statistic are representable.
+        let wide_separation = [
+            sample(0, [max, 0.0, 0.0], 0.0),
+            sample(1, [-max, 0.0, 0.0], 0.0),
+        ];
+        let wide_dwell = dwell_of(&wide_separation, 1_000_000).unwrap();
+        assert!(wide_dwell.scatter_m.is_finite());
     }
 
     /// The `[dwell]` section most tests share: 5 mm radius, 0.5 s minimum,
@@ -2115,6 +2452,17 @@ max_gap_s = 0.25",
         assert!((sigma_gt - 1.0e-3).abs() < 1e-18);
     }
 
+    /// Finite components whose squares overflow still compose a finite
+    /// σ_gt; components whose quadrature sum exceeds `f64::MAX` compose
+    /// `inf`, which the capture refuses.
+    #[test]
+    fn sigma_composition_survives_overflowing_squares() {
+        let (sigma_gt, _) = compose_sigma(0.0, 1.0e200, 0.0, 1.0e-3);
+        assert_eq!(sigma_gt, 1.0e200);
+        let (sigma_gt, _) = compose_sigma(0.0, f64::MAX, f64::MAX, 1.0e-3);
+        assert!(sigma_gt.is_infinite());
+    }
+
     // -- config ------------------------------------------------------------
 
     /// A complete valid config for the parse tests.
@@ -2136,6 +2484,56 @@ max_gap_s = 0.25",
         assert_eq!(config.plan.grid.rows, 2);
         assert_eq!(config.plan.cluster.len(), 1);
         assert_eq!(config.plan.cluster[0].label, "crater_rim");
+    }
+
+    /// The largest shipped grid is 2×2; the configured ceiling stays small
+    /// enough to bound coverage work while allowing finer plans than those
+    /// fixtures. Parsing the exact cell ceiling allocates no coverage rows.
+    #[test]
+    fn grid_cell_limit_accepts_ceiling_and_refuses_oversized_plans() {
+        let base = config_toml("[sigma]\npenetration_m = 0.003");
+        let ceiling = base
+            .replace("rows = 2", "rows = 100")
+            .replace("cols = 2", "cols = 100");
+        let accepted = CaptureConfig::parse(&ceiling, Path::new("capture.toml")).unwrap();
+        assert_eq!(
+            accepted.plan.grid.rows * accepted.plan.grid.cols,
+            MAX_GRID_CELLS
+        );
+
+        for (rows, cols) in [(MAX_GRID_CELLS + 1, 1), (101, 100)] {
+            let oversized = base
+                .replace("rows = 2", &format!("rows = {rows}"))
+                .replace("cols = 2", &format!("cols = {cols}"));
+            match CaptureConfig::parse(&oversized, Path::new("capture.toml")).unwrap_err() {
+                CaptureError::ConfigInvalid { field, reason, .. } => {
+                    assert_eq!(field, "plan.grid");
+                    assert!(reason.contains("10000"), "{reason}");
+                    assert!(reason.contains("total cells"), "{reason}");
+                }
+                other => panic!("expected ConfigInvalid, got {other:?}"),
+            }
+        }
+    }
+
+    /// Finite endpoints whose subtraction overflows are not usable extents.
+    #[test]
+    fn extent_with_non_finite_span_is_refused() {
+        let text = config_toml("[sigma]\npenetration_m = 0.003").replace(
+            "x_min_m = 0.0\nx_max_m = 2.0",
+            "x_min_m = -1e308\nx_max_m = 1e308",
+        );
+        let err = CaptureConfig::parse(&text, Path::new("capture.toml")).unwrap_err();
+        match err {
+            CaptureError::ConfigInvalid { field, reason, .. } => {
+                assert_eq!(field, "plan.grid");
+                assert!(
+                    reason.contains("span") && reason.contains("finite"),
+                    "{reason}"
+                );
+            }
+            other => panic!("expected ConfigInvalid, got {other:?}"),
+        }
     }
 
     #[test]
@@ -2317,6 +2715,18 @@ max_gap_s = 0.25",
         // the grid.
         assert_eq!(
             assign_stratum(&plan, 1.5, 0.3),
+            Stratum::Grid { row: 0, col: 1 }
+        );
+    }
+
+    /// A wide but finite span must not overflow while locating a cell.
+    #[test]
+    fn finite_wide_extent_boundaries_do_not_overflow() {
+        assert_eq!(cell_index(0.0, -8.0e307, 8.0e307, 4), 2);
+        // Existing ordinary extents retain their bin assignments.
+        let p = plan();
+        assert_eq!(
+            assign_stratum(&p, 1.5, 0.25),
             Stratum::Grid { row: 0, col: 1 }
         );
     }
@@ -2870,7 +3280,7 @@ max_gap_s = 1e-6",
             Stratum::Cluster("crater_rim".to_owned()),
             Stratum::Unplanned,
         ];
-        let (rows, unplanned) = coverage(&plan, &assigned);
+        let (rows, unplanned) = coverage(&plan, &assigned).unwrap();
         // 1 cluster + 4 grid cells, cluster first, grid row-major.
         assert_eq!(rows.len(), 5);
         assert_eq!(
@@ -2974,6 +3384,32 @@ max_gap_s = 1e-6",
         recorder.finish().unwrap()
     }
 
+    /// Records nanosecond poses with the same enclosing observation stamp.
+    fn session_bytes_with_matching_stamps_ns(
+        poses: &[(i64, Pose<Body, World>, f64)],
+        wand: u32,
+    ) -> Vec<u8> {
+        let header = SessionHeader::new(ConfigHash::from_bytes([0; 32]), String::new());
+        let mut recorder = SessionRecorder::new(header).unwrap();
+        for (i, (ns, pose, mme)) in poses.iter().enumerate() {
+            let stamp = Timestamp::from_nanos(*ns);
+            recorder
+                .record(&SessionEvent::Observation(Observation {
+                    source: SourceId::new(1),
+                    seq: i as u64,
+                    stamp,
+                    payload: Payload::Poses(vec![auga_core::RigidBodySample {
+                        body: BodyId::new(wand),
+                        stamp,
+                        pose: *pose,
+                        mean_marker_error: *mme,
+                    }]),
+                }))
+                .unwrap();
+        }
+        recorder.finish().unwrap()
+    }
+
     /// Records one wand pose sample per entry through the real recorder.
     fn session_bytes(poses: &[(i64, Pose<Body, World>, f64)], wand: u32) -> Vec<u8> {
         let header = SessionHeader::new(ConfigHash::from_bytes([0; 32]), String::new());
@@ -3043,6 +3479,23 @@ max_gap_s = 1e-6",
         }
         assert_eq!(tips[0].stamp.as_nanos(), 0);
         assert_eq!(tips[1].stamp.as_nanos(), 10_000_000);
+    }
+
+    #[test]
+    fn tip_trajectory_rejects_pose_stamp_different_from_record_stamp() {
+        let pose = Pose::<Body, World>::from_parts(
+            BodyId::new(7),
+            (),
+            [1.0, 2.0, 3.0],
+            Rotation::identity(),
+        );
+        let bytes = session_bytes_with_record_order(&[(1, pose, 0.0)], 7);
+        let replayer = SessionReplayer::open(&bytes).unwrap();
+        let error = tip_trajectory(&replayer, BodyId::new(7), [0.0; 3]).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "pose sample stamp differs from containing corrected observation"
+        );
     }
 
     /// An absent wand body names the bodies that do exist.
@@ -3719,7 +4172,10 @@ scatter_m = 0.001
     #[test]
     fn the_net_displacement_bound_is_inclusive() {
         let config = dwell_config();
-        let bound = config.radius_m * MAX_NET_DISPLACEMENT_FRACTION;
+        assert_eq!(MAX_NET_DISPLACEMENT_FRACTION, 0.5);
+        assert_eq!(config.radius_m, 0.005);
+        let bound = config.radius_m * 0.5;
+        assert_eq!(bound, 0.0025);
         let run = |last_x: f64| -> Vec<TipSample> {
             let mut samples: Vec<TipSample> = (0..59)
                 .map(|i| sample(10 * i, [0.0, 0.0, 0.0], 1e-4))
@@ -4840,7 +5296,7 @@ max_gap_s = 9.0e6",
         // stamped identically.
         let duplicated: Vec<(i64, Pose<Body, World>, f64)> =
             (0..60).map(|_| (0i64, pose(1.0), 1.0e-4)).collect();
-        let bytes = session_bytes_with_record_order_ns(&duplicated, 9);
+        let bytes = session_bytes_with_matching_stamps_ns(&duplicated, 9);
         let replayer = SessionReplayer::open(&bytes).unwrap();
         assert_eq!(
             tip_trajectory(&replayer, BodyId::new(9), [0.0; 3])

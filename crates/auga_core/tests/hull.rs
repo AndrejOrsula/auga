@@ -96,12 +96,14 @@ fn synthetic_buffer(marker_error: f64) -> PoseBuffer {
     for i in 0..=200 {
         let t = f64::from(i) * H;
         let (translation, rotation) = true_pose(t);
-        buffer.ingest(RigidBodySample {
-            body: body(),
-            stamp: t_at(t),
-            pose: Pose::<Body, World>::from_parts(body(), (), translation, rotation),
-            mean_marker_error: marker_error,
-        });
+        buffer
+            .ingest(RigidBodySample {
+                body: body(),
+                stamp: t_at(t),
+                pose: Pose::<Body, World>::from_parts(body(), (), translation, rotation),
+                mean_marker_error: marker_error,
+            })
+            .expect("valid pose sample");
     }
     buffer
 }
@@ -1369,12 +1371,14 @@ fn a_hull_is_never_placed_on_a_pose_the_buffer_refuses() {
     );
     for t in [0.0, H, 0.4, 0.4 + H] {
         let (translation, rotation) = true_pose(t);
-        gappy.ingest(RigidBodySample {
-            body: body(),
-            stamp: t_at(t),
-            pose: Pose::<Body, World>::from_parts(body(), (), translation, rotation),
-            mean_marker_error: MARKER_ERROR_M,
-        });
+        gappy
+            .ingest(RigidBodySample {
+                body: body(),
+                stamp: t_at(t),
+                pose: Pose::<Body, World>::from_parts(body(), (), translation, rotation),
+                mean_marker_error: MARKER_ERROR_M,
+            })
+            .expect("valid pose sample");
     }
     assert!(matches!(
         hull.place_at(&gappy, t_at(0.2)),

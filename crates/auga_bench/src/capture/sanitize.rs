@@ -25,7 +25,10 @@
 //!   the full capture. A reviewer holding the full capture (or only its
 //!   published hash plus the packet hashes) can therefore prove the
 //!   committed subset is drawn verbatim from it — metadata included —
-//!   without trusting the sanitiser.
+//!   without trusting the sanitiser. Finally the manifest's rule line must
+//!   be exactly a line [`SubsetRule::describe`] writes, and re-applying that
+//!   rule to the full capture must select exactly the listed packets, so
+//!   the rule is a checked claim rather than a free-text label.
 //!
 //! Selection ([`select_subset`]) uses only the 4-byte framing peek
 //! ([`crate::capture::frame`]): first N FrameOfData-shaped packets plus
@@ -61,6 +64,23 @@ impl SubsetRule {
                 ""
             }
         )
+    }
+}
+
+impl SubsetRule {
+    /// The rule whose [`describe`](Self::describe) line is exactly `text`,
+    /// or `None` when no rule renders as `text` (another wording, a leading
+    /// zero, trailing text).
+    pub fn from_description(text: &str) -> Option<Self> {
+        let count = text.strip_prefix("first ")?.split_once(' ')?.0;
+        let first_frames = count.parse::<usize>().ok()?;
+        [false, true]
+            .into_iter()
+            .map(|keep_command_replies| Self {
+                first_frames,
+                keep_command_replies,
+            })
+            .find(|rule| rule.describe() == text)
     }
 }
 
@@ -131,8 +151,8 @@ pub enum SanitizeError {
     Container(super::container::ContainerError),
     /// A manifest line did not parse.
     ManifestParse {
-        /// One-based line number.
-        line: usize,
+        /// One-based line number, or `None` when a required line is absent.
+        line: Option<usize>,
         /// What was wrong.
         reason: String,
     },
@@ -147,9 +167,11 @@ impl core::fmt::Display for SanitizeError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::Container(e) => write!(f, "container: {e}"),
-            Self::ManifestParse { line, reason } => {
-                write!(f, "manifest line {line}: {reason}")
-            }
+            Self::ManifestParse {
+                line: Some(line),
+                reason,
+            } => write!(f, "manifest line {line}: {reason}"),
+            Self::ManifestParse { line: None, reason } => write!(f, "manifest: {reason}"),
             Self::Mismatch { what } => write!(f, "verification mismatch: {what}"),
         }
     }
@@ -182,18 +204,20 @@ pub fn sanitize(full_container: &[u8], rule: &SubsetRule) -> Result<Sanitized, S
         .iter()
         .filter_map(|&i| full_records.get(i).cloned())
         .collect();
-    let subset_container = encode_container(&subset_records);
-    let entries = kept
-        .iter()
-        .enumerate()
-        .filter_map(|(subset_index, &full_index)| {
-            Some(ManifestEntry {
-                subset_index,
-                full_index,
-                record_sha256: hex(&sha256(&full_records.get(full_index)?.encode())),
-            })
-        })
-        .collect();
+    let subset_container = encode_container(&subset_records)?;
+    let mut entries = Vec::with_capacity(kept.len());
+    for (subset_index, &full_index) in kept.iter().enumerate() {
+        let record = full_records
+            .get(full_index)
+            .ok_or_else(|| SanitizeError::Mismatch {
+                what: format!("selected full packet index {full_index} is out of range"),
+            })?;
+        entries.push(ManifestEntry {
+            subset_index,
+            full_index,
+            record_sha256: hex(&sha256(&record.encode()?)),
+        });
+    }
     Ok(Sanitized {
         manifest: Manifest {
             full_sha256: hex(&sha256(full_container)),
@@ -232,7 +256,7 @@ impl Manifest {
     pub fn parse(text: &str) -> Result<Self, SanitizeError> {
         fn err(line: usize, reason: impl Into<String>) -> SanitizeError {
             SanitizeError::ManifestParse {
-                line,
+                line: Some(line),
                 reason: reason.into(),
             }
         }
@@ -242,9 +266,10 @@ impl Manifest {
             return Err(err(1, format!("expected {MANIFEST_HEADER:?}")));
         }
         let mut field = |name: &str| -> Result<String, SanitizeError> {
-            let (n, l) = lines
-                .next()
-                .ok_or_else(|| err(0, format!("missing field {name}")))?;
+            let (n, l) = lines.next().ok_or_else(|| SanitizeError::ManifestParse {
+                line: None,
+                reason: format!("missing field {name}"),
+            })?;
             l.strip_prefix(&format!("{name} = "))
                 .map(str::to_owned)
                 .ok_or_else(|| err(n + 1, format!("expected field {name}")))
@@ -364,20 +389,36 @@ pub fn verify(
         let full_rec = full
             .get(e.full_index)
             .ok_or_else(|| mismatch(format!("full index {} out of range", e.full_index)))?;
-        let sub_hash = hex(&sha256(&sub_rec.encode()));
+        let sub_hash = hex(&sha256(&sub_rec.encode()?));
         if sub_hash != e.record_sha256 {
             return Err(mismatch(format!(
                 "subset packet {} hash {sub_hash} != manifest {}",
                 e.subset_index, e.record_sha256
             )));
         }
-        let full_rec_hash = hex(&sha256(&full_rec.encode()));
+        let full_rec_hash = hex(&sha256(&full_rec.encode()?));
         if full_rec_hash != e.record_sha256 {
             return Err(mismatch(format!(
                 "subset packet {} does not resolve against full packet {} ({} != {})",
                 e.subset_index, e.full_index, e.record_sha256, full_rec_hash
             )));
         }
+    }
+    let rule = SubsetRule::from_description(&manifest.rule).ok_or_else(|| {
+        mismatch(format!(
+            "manifest rule {:?} is not a selection rule this tool writes",
+            manifest.rule
+        ))
+    })?;
+    let selected = select_subset(&full, &rule);
+    let listed: Vec<usize> = manifest.entries.iter().map(|e| e.full_index).collect();
+    if selected != listed {
+        return Err(mismatch(format!(
+            "the manifest rule selects {} packets of the full capture but the manifest \
+             lists {}; the subset does not follow its own rule",
+            selected.len(),
+            listed.len()
+        )));
     }
     Ok(())
 }
@@ -388,7 +429,7 @@ mod tests {
     use crate::capture::synthetic;
 
     fn full_image() -> Vec<u8> {
-        encode_container(&synthetic::multicast_fixture_records())
+        encode_container(&synthetic::multicast_fixture_records()).expect("encode fixture")
     }
 
     #[test]
@@ -404,6 +445,98 @@ mod tests {
         let reparsed = Manifest::parse(&s.manifest.render()).expect("parse");
         assert_eq!(reparsed, s.manifest);
         verify(&full, &s.subset_container, &reparsed).expect("verify reparsed");
+    }
+
+    #[test]
+    fn missing_required_manifest_field_has_no_line_number() {
+        let lines = [
+            MANIFEST_HEADER,
+            "full_container_sha256 = hash",
+            "full_packet_count = 0",
+            "subset_container_sha256 = hash",
+            "rule = example",
+        ];
+        let fields = [
+            "full_container_sha256",
+            "full_packet_count",
+            "subset_container_sha256",
+            "rule",
+        ];
+
+        for (missing_line, field) in (1..lines.len()).zip(fields) {
+            let text = format!("{}\n", lines[..missing_line].join("\n"));
+            let error = Manifest::parse(&text).expect_err("missing field must fail");
+            assert!(matches!(
+                &error,
+                SanitizeError::ManifestParse {
+                    line: None,
+                    reason,
+                } if reason == &format!("missing field {field}")
+            ));
+            assert_eq!(
+                error.to_string(),
+                format!("manifest: missing field {field}")
+            );
+        }
+    }
+
+    /// Reapply the manifest selection rule when verifying a subset.
+    #[test]
+    fn a_subset_must_follow_its_own_rule() {
+        let full = full_image();
+        let rule = SubsetRule {
+            first_frames: 3,
+            keep_command_replies: true,
+        };
+        let s = sanitize(&full, &rule).expect("sanitize");
+        assert_eq!(SubsetRule::from_description(&s.manifest.rule), Some(rule));
+
+        // The same verbatim subset under a rule that selects fewer packets.
+        let mut fewer = s.manifest.clone();
+        fewer.rule = SubsetRule {
+            first_frames: 2,
+            keep_command_replies: true,
+        }
+        .describe();
+        let err = verify(&full, &s.subset_container, &fewer).expect_err("rule mismatch");
+        assert!(
+            err.to_string().contains("does not follow its own rule"),
+            "{err}"
+        );
+
+        // A rule line this tool never writes.
+        for text in [
+            "first 03 FrameOfData-shaped (id 7) packets; selection by 4-byte id+size framing peek only",
+            "hand-picked packets",
+            "",
+        ] {
+            let mut free = s.manifest.clone();
+            free.rule = text.to_owned();
+            let err = verify(&full, &s.subset_container, &free).expect_err("unparsed rule");
+            assert!(err.to_string().contains("not a selection rule"), "{err}");
+        }
+
+        // A hand-picked subsequence: drop the middle frame of the subset
+        // while keeping hashes, indices and the bijection honest.
+        let records = decode_container(&s.subset_container).expect("subset parses");
+        let picked: Vec<PacketRecord> = records
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| *i != 1)
+            .map(|(_, r)| r.clone())
+            .collect();
+        let picked_subset = encode_container(&picked).expect("encode picked subset");
+        let mut picked_manifest = s.manifest.clone();
+        picked_manifest.subset_sha256 = hex(&sha256(&picked_subset));
+        picked_manifest.entries.remove(1);
+        for (i, e) in picked_manifest.entries.iter_mut().enumerate() {
+            e.subset_index = i;
+        }
+        let err = verify(&full, &picked_subset, &picked_manifest).expect_err("hand-picked subset");
+        assert!(
+            err.to_string().contains("does not follow its own rule"),
+            "{err}"
+        );
     }
 
     #[test]
@@ -459,7 +592,7 @@ mod tests {
             source: subset_records[2].source,
             bytes: forged_bytes,
         };
-        let forged_subset = encode_container(&subset_records);
+        let forged_subset = encode_container(&subset_records).expect("encode forged subset");
 
         // Re-emit the manifest exactly as the attack did: honest
         // container hashes, but entry list [0 from 0, 1 from 1, 0 from 0]
@@ -494,7 +627,7 @@ mod tests {
         // no longer preserves capture order — must be refused.
         let mut records = decode_container(&s.subset_container).expect("parses");
         records.swap(0, 1);
-        let swapped_subset = encode_container(&records);
+        let swapped_subset = encode_container(&records).expect("encode swapped subset");
         let mut swapped_manifest = s.manifest.clone();
         swapped_manifest.subset_sha256 = hex(&sha256(&swapped_subset));
         swapped_manifest.entries.swap(0, 1);
@@ -507,8 +640,9 @@ mod tests {
 
         // Duplicate: subset presents full packet 0 twice.
         let first = decode_container(&s.subset_container).expect("parses")[0].clone();
-        let dup_subset = encode_container(&[first.clone(), first.clone()]);
-        let dup_hash = hex(&sha256(&first.encode()));
+        let dup_subset =
+            encode_container(&[first.clone(), first.clone()]).expect("encode duplicate subset");
+        let dup_hash = hex(&sha256(&first.encode().expect("encode duplicate record")));
         let dup_manifest = Manifest {
             full_sha256: s.manifest.full_sha256.clone(),
             full_packet_count: s.manifest.full_packet_count,
@@ -543,5 +677,34 @@ mod tests {
         assert_eq!(kept.len(), 1);
         let peeked = crate::capture::frame::peek(&records[kept[0]].bytes).expect("frame");
         assert_eq!(peeked.message_id, crate::capture::frame::MSG_FRAME_OF_DATA);
+    }
+
+    #[test]
+    fn selection_keeps_command_replies_when_requested() {
+        let records = synthetic::unicast_fixture_records();
+        let kept = select_subset(
+            &records,
+            &SubsetRule {
+                first_frames: 1,
+                keep_command_replies: true,
+            },
+        );
+        let ids: Vec<_> = kept
+            .iter()
+            .map(|&index| {
+                crate::capture::frame::peek(&records[index].bytes)
+                    .expect("selected packet has a frame header")
+                    .message_id
+            })
+            .collect();
+        assert_eq!(
+            ids,
+            vec![
+                crate::capture::frame::MSG_SERVERINFO,
+                crate::capture::frame::MSG_RESPONSE,
+                crate::capture::frame::MSG_MODELDEF,
+                crate::capture::frame::MSG_FRAME_OF_DATA,
+            ]
+        );
     }
 }

@@ -258,6 +258,23 @@ mod tests {
     }
 
     #[test]
+    fn checked_ops_return_exact_values_without_overflow() {
+        let left = Duration::from_nanos(17);
+        let right = Duration::from_nanos(5);
+        assert_eq!(left.checked_add(right), Some(Duration::from_nanos(22)));
+        assert_eq!(left.checked_sub(right), Some(Duration::from_nanos(12)));
+        assert_eq!(left - right, Duration::from_nanos(12));
+
+        let later = Timestamp::from_nanos(17);
+        let earlier = Timestamp::from_nanos(5);
+        assert_eq!(later.checked_sub(right), Some(Timestamp::from_nanos(12)));
+        assert_eq!(
+            later.checked_duration_since(earlier),
+            Some(Duration::from_nanos(12))
+        );
+    }
+
+    #[test]
     fn unit_constructors_scale_correctly() {
         assert_eq!(Duration::from_secs(2).as_nanos(), 2_000_000_000);
         assert_eq!(Duration::from_millis(-3).as_nanos(), -3_000_000);

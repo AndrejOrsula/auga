@@ -98,8 +98,10 @@ impl NatNetDecoder {
         Self { source, protocol }
     }
 
-    /// Provisional session stamp for a frame: its software timestamp
-    /// (seconds) placed on the session timeline.
+    /// Provisional stamp used by the direct decoder helpers: the NatNet
+    /// software timestamp (seconds), without clock correction. The live
+    /// transport instead supplies the corrected session stamp derived from
+    /// camera mid-exposure ticks to `decode_parsed_frame`.
     fn stamp(frame: &FrameOfData) -> Result<Timestamp, SourceError> {
         let nanos = frame.timing.timestamp * 1.0e9;
         // `i64::MAX as f64` rounds up to 2^63, so that upper endpoint is
@@ -152,6 +154,11 @@ impl NatNetDecoder {
                     "tracked rigid-body position is not finite".to_owned(),
                 ));
             }
+            if !rb.mean_marker_error.is_finite() || rb.mean_marker_error < 0.0 {
+                return Err(SourceError::Decode(
+                    "tracked rigid-body residual is not finite and non-negative".to_owned(),
+                ));
+            }
             let pose = world_pose_from_rigid_body(rb, body)
                 .map_err(|e| SourceError::Decode(e.to_string()))?;
             poses.push(RigidBodySample {
@@ -197,13 +204,16 @@ impl NatNetDecoder {
     /// Decodes a FrameOfData datagram into a **tracking** [`Observation`]
     /// (a [`Payload::Poses`]). Tracking-invalid rigid bodies are omitted
     /// (a gap, not a stale repeat).
+    /// This direct helper uses the frame's provisional software timestamp;
+    /// the live transport uses corrected camera mid-exposure time.
     ///
     /// # Errors
     ///
     /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
     /// at this protocol version, its timestamp is non-finite or cannot be
     /// represented in nanoseconds, its frame number is negative, or a body's
-    /// orientation is degenerate.
+    /// orientation is degenerate, or a tracked body's position or reported
+    /// residual is non-finite (or its residual is negative).
     pub fn decode_frame(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
         let frame = self.parse_frame(datagram)?;
         let stamp = Self::stamp(&frame)?;
@@ -213,6 +223,8 @@ impl NatNetDecoder {
     /// Decodes a FrameOfData datagram into a **markers** [`Observation`]
     /// (a [`Payload::Markers`]): every marker-set point, re-expressed in the
     /// `World` frame. Markers are tracking diagnostics, never geometry.
+    /// This direct helper uses the frame's provisional software timestamp;
+    /// the live transport uses corrected camera mid-exposure time.
     ///
     /// # Errors
     ///
@@ -229,6 +241,53 @@ impl NatNetDecoder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn non_finite_reported_residual_is_rejected_without_fabricating_one() {
+        let frame = FrameOfData {
+            frame_number: 1,
+            marker_sets: Vec::new(),
+            other_markers: Vec::new(),
+            rigid_bodies: vec![RigidBody {
+                id: 7,
+                position: [1.0, 2.0, 3.0],
+                orientation: [0.0, 0.0, 0.0, 1.0],
+                mean_marker_error: f32::INFINITY,
+                params: 1,
+            }],
+            skeletons: natnet::RawSection {
+                count: 0,
+                payload: Vec::new(),
+            },
+            assets: natnet::RawSection {
+                count: 0,
+                payload: Vec::new(),
+            },
+            labeled_markers: Vec::new(),
+            force_plates: natnet::RawSection {
+                count: 0,
+                payload: Vec::new(),
+            },
+            devices: natnet::RawSection {
+                count: 0,
+                payload: Vec::new(),
+            },
+            timing: natnet::FrameTiming {
+                timecode: 0,
+                timecode_subframe: 0,
+                timestamp: 0.0,
+                camera_mid_exposure: 0,
+                camera_data_received: 0,
+                transmit: 0,
+                precision_timestamp_secs: 0,
+                precision_timestamp_fractional_secs: 0,
+            },
+            params: 0,
+        };
+        let decoder = NatNetDecoder::new(SourceId::new(1), Version::new(4, 1, 0, 0));
+        let result = decoder.decode_parsed_frame(&frame, Timestamp::from_nanos(0));
+        assert!(matches!(result, Err(SourceError::Decode(_))));
+    }
 
     /// Hand-worked right-handedness proof: convert the three Motive
     /// basis vectors and verify the converted triple is still a

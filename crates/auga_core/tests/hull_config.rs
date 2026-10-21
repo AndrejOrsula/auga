@@ -61,6 +61,21 @@ fn the_minimal_document_parses_validates_and_builds() {
     ));
 }
 
+#[test]
+fn repeated_body_ids_build_in_declaration_order() {
+    let second = MINIMAL.replace("label = \"probe\"", "label = \"second\"");
+    let document = format!("{MINIMAL}\n{second}");
+
+    let hulls = parse(&document).unwrap().build().unwrap();
+    assert_eq!(hulls.len(), 2);
+    assert_eq!(hulls[0].body().get(), 3);
+    assert_eq!(hulls[1].body().get(), 3);
+    assert_eq!(
+        hulls.iter().map(|hull| hull.label()).collect::<Vec<_>>(),
+        vec!["probe", "second"]
+    );
+}
+
 /// Every rejection below names the exact field path — nothing is defaulted,
 /// nothing is clamped, and the message points at the offending value.
 #[test]

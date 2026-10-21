@@ -16,8 +16,10 @@
 //!
 //! `scripts/try-auga.sh` runs the whole try-out.
 
+#![forbid(unsafe_code)]
+
 use std::f64::consts::TAU;
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4, UdpSocket};
 use std::path::PathBuf;
@@ -38,6 +40,7 @@ const SERVER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
 const BODY_ID: i32 = 1;
 /// Camera clock of the synthetic server, ticks per second (Motive's 10 MHz).
 const CLOCK_HZ: u64 = 10_000_000;
+const MAX_HULL_SUBSTEPS: u32 = 1_000_000;
 
 /// A synthetic Motive on loopback.
 #[derive(Parser, Debug)]
@@ -73,6 +76,17 @@ fn port(socket: &UdpSocket) -> Result<u16, String> {
     match socket.local_addr().map_err(|e| e.to_string())? {
         SocketAddr::V4(addr) => Ok(addr.port()),
         SocketAddr::V6(addr) => Err(format!("unexpected IPv6 address {addr}")),
+    }
+}
+
+fn checked_max_substeps(seconds: u32) -> Result<u32, String> {
+    let max_substeps = seconds.saturating_mul(100).saturating_add(1024);
+    if max_substeps > MAX_HULL_SUBSTEPS {
+        Err(format!(
+            "--seconds produces hull.max_substeps {max_substeps}, above the configuration maximum {MAX_HULL_SUBSTEPS}"
+        ))
+    } else {
+        Ok(max_substeps)
     }
 }
 
@@ -139,10 +153,39 @@ fn planned(t: f64) -> PlannedBody {
     body
 }
 
+fn write_new_config(path: &std::path::Path, contents: &[u8]) -> Result<(), String> {
+    write_new_config_with(path, contents, |file, contents| file.write_all(contents))
+}
+
+fn write_new_config_with(
+    path: &std::path::Path,
+    contents: &[u8],
+    write: impl FnOnce(&mut std::fs::File, &[u8]) -> std::io::Result<()>,
+) -> Result<(), String> {
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
+    let result = write(&mut file, contents);
+    drop(file);
+    if let Err(write_error) = result {
+        return match fs::remove_file(path) {
+            Ok(()) => Err(format!("cannot write {}: {write_error}", path.display())),
+            Err(cleanup_error) => Err(format!(
+                "cannot write {}: {write_error}; cannot remove partial config: {cleanup_error}",
+                path.display()
+            )),
+        };
+    }
+    Ok(())
+}
+
 fn run(args: &Args) -> Result<(), String> {
     if args.rate == 0 || args.seconds == 0 {
         return Err("--rate and --seconds must be positive".to_owned());
     }
+    checked_max_substeps(args.seconds)?;
     // Frame numbers are NatNet `i32`s; the tail adds two seconds.
     let frames = args
         .seconds
@@ -158,12 +201,7 @@ fn run(args: &Args) -> Result<(), String> {
     let (command_port, data_port) = (port(&command)?, port(&data)?);
     let config = deployment(args, command_port, data_port);
     let toml = config.canonical_toml().map_err(|e| e.to_string())?;
-    OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&args.config_out)
-        .and_then(|mut file| file.write_all(toml.as_bytes()))
-        .map_err(|e| format!("cannot write {}: {e}", args.config_out.display()))?;
+    write_new_config(&args.config_out, toml.as_bytes())?;
     println!(
         "loopback_motive: synthetic Motive on {SERVER}:{command_port}; config {}",
         args.config_out.display()
@@ -231,4 +269,33 @@ fn run(args: &Args) -> Result<(), String> {
     }
     println!("loopback_motive: sent {frames} frames (+{tail} tail)");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{checked_max_substeps, write_new_config_with};
+    use std::io;
+
+    #[test]
+    fn rejects_duration_that_exceeds_deployment_schema_max_substeps() {
+        assert_eq!(
+            checked_max_substeps(9_990).unwrap_err(),
+            "--seconds produces hull.max_substeps 1000024, above the configuration maximum 1000000"
+        );
+    }
+
+    #[test]
+    fn removes_partial_config_after_write_failure() {
+        let path =
+            std::env::temp_dir().join(format!("auga-loopback-config-{}.toml", std::process::id()));
+
+        let result = write_new_config_with(&path, b"complete config", |file, contents| {
+            use std::io::Write;
+            file.write_all(&contents[..4])?;
+            Err(io::Error::other("simulated write failure"))
+        });
+
+        assert!(result.is_err());
+        assert!(!path.exists());
+    }
 }

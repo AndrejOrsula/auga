@@ -71,6 +71,11 @@
 //! The header's state-hash field is
 //! additionally re-verified against the *reconstructed* map, so a layout
 //! drift between writer and reader cannot pass silently either.
+//! The checksum covers bytes; it does not replace header validation. `load`
+//! validates the magic, version and header fields before reading the records
+//! and checksum trailer, so an invalid header returns its specific error
+//! even when its changed bytes would also make the checksum differ. The
+//! checksum detects accidental corruption; it is not an authenticity check.
 //!
 //! # Loading behavior
 //!
@@ -540,6 +545,11 @@ impl Map {
         for c in &mut corners {
             *c = f32::from_bits(u32::from_le_bytes(take(&header, &mut at)));
         }
+        if bounds_flag == 0 && corners.iter().any(|corner| corner.to_bits() != 0) {
+            return Err(PersistError::InvalidHeader {
+                what: "unbounded bounds corners must be positive zero",
+            });
+        }
         let bounds = match bounds_flag {
             0 => None,
             1 => Some(
@@ -935,6 +945,25 @@ mod tests {
         ));
     }
 
+    #[test]
+    fn unbounded_header_nonzero_or_nonfinite_corner_bits_are_rejected() {
+        let baseline = saved(&fixture(params()));
+        for offset in (21..45).step_by(4) {
+            for bits in [1.0_f32.to_bits(), f32::NAN.to_bits(), (-0.0_f32).to_bits()] {
+                let mut bytes = baseline.clone();
+                bytes[offset..offset + 4].copy_from_slice(&bits.to_le_bytes());
+                refresh_checksum(&mut bytes);
+                assert!(
+                    matches!(
+                        Map::load(bytes.as_slice(), &params(), full()),
+                        Err(PersistError::InvalidHeader { .. })
+                    ),
+                    "corner at offset {offset} with bits {bits:#010x} must be rejected"
+                );
+            }
+        }
+    }
+
     // --- Version / magic / structure rejection ----------------------------
 
     #[test]
@@ -982,6 +1011,49 @@ mod tests {
             Map::load(bytes.as_slice(), &bounded_params(), full()),
             Err(PersistError::InvalidHeader { .. })
         ));
+    }
+
+    #[test]
+    fn nonpositive_geometry_header_values_are_rejected() {
+        let baseline = saved(&fixture(params()));
+        for (offset, name) in [(12, "voxel_size"), (16, "truncation_voxels")] {
+            for value in [0.0_f32, -1.0] {
+                let mut bytes = baseline.clone();
+                bytes[offset..offset + 4].copy_from_slice(&value.to_bits().to_le_bytes());
+                assert!(
+                    matches!(
+                        Map::load(bytes.as_slice(), &params(), full()),
+                        Err(PersistError::InvalidHeader { .. })
+                    ),
+                    "{name}={value} must be rejected as an invalid header"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn load_accepts_block_count_equal_to_capacity() {
+        let map = fixture(params());
+        let bytes = saved(&map);
+        let exact_capacity = MapParams {
+            block_capacity: map.len(),
+            ..params()
+        };
+
+        let (loaded, _) = Map::load(bytes.as_slice(), &exact_capacity, full())
+            .expect("a map that exactly fills capacity must load");
+        assert_eq!(loaded.len(), map.len());
+        assert_eq!(loaded.state_hash(), map.state_hash());
+    }
+
+    #[test]
+    fn attenuation_factor_get_returns_the_validated_value() {
+        for value in [0.0, 0.25, 1.0] {
+            assert_eq!(
+                AttenuationFactor::new(value).expect("in range").get(),
+                value
+            );
+        }
     }
 
     #[test]

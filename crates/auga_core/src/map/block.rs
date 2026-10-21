@@ -47,7 +47,13 @@ pub fn sdf_to_fixed(d: f32, truncation: f32) -> Option<i16> {
 /// distance.
 ///
 /// Inverse of [`sdf_to_fixed`] up to quantisation (one part in 32767 of the
-/// truncation band). The unused code point `i16::MIN` decodes to
+/// truncation band) plus the `f32` rounding of the result. For a normal
+/// `truncation` that rounding is far below one step. A subnormal
+/// `truncation`, which [`MapParams`](crate::map::MapParams) admits, leaves
+/// only the subnormal grid (2⁻¹⁴⁹ m apart), so a decoded value can differ
+/// from the encoded distance by more than one step: at
+/// `truncation = f32::from_bits(1)` every code decodes to `0` or
+/// `±truncation`. The unused code point `i16::MIN` decodes to
 /// `−truncation`, keeping the mapping total. Returns `None` when
 /// `truncation` is not finite and positive.
 ///
@@ -284,6 +290,28 @@ mod tests {
     #[test]
     fn i16_min_decodes_to_negative_truncation() {
         assert_eq!(sdf_from_fixed(i16::MIN, 0.08), Some(-0.08));
+    }
+
+    #[test]
+    fn fixed_point_decode_rejects_non_positive_or_non_finite_truncation() {
+        for truncation in [0.0, -0.08, f32::INFINITY, f32::NEG_INFINITY, f32::NAN] {
+            assert_eq!(
+                sdf_from_fixed(SDF_FIXED_ONE, truncation),
+                None,
+                "truncation must be finite and positive: {truncation}"
+            );
+        }
+    }
+
+    #[test]
+    fn subnormal_truncation_decodes_on_the_subnormal_grid() {
+        let truncation = f32::from_bits(1);
+        assert!(truncation.is_subnormal());
+        assert_eq!(sdf_to_fixed(0.0, truncation), Some(0));
+        assert_eq!(sdf_from_fixed(SDF_FIXED_ONE, truncation), Some(truncation));
+        // A quarter of the band lies below half the grid spacing: it decodes
+        // to zero, more than one quantisation step from the encoded value.
+        assert_eq!(sdf_from_fixed(SDF_FIXED_ONE / 4, truncation), Some(0.0));
     }
 
     #[test]

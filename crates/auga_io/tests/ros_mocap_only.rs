@@ -141,12 +141,19 @@ fn entity_poses() -> PoseBuffer {
         PositiveFinite::new(ENVELOPE[3]).unwrap(),
     );
     for ms in [0.0, 20.0, 40.0] {
-        poses.ingest(RigidBodySample {
-            body: ENTITY,
-            stamp: ts(ms),
-            pose: Pose::<Body, World>::from_parts(ENTITY, (), ENTITY_ORIGIN, Rotation::identity()),
-            mean_marker_error: MEAN_MARKER_ERROR_M,
-        });
+        poses
+            .ingest(RigidBodySample {
+                body: ENTITY,
+                stamp: ts(ms),
+                pose: Pose::<Body, World>::from_parts(
+                    ENTITY,
+                    (),
+                    ENTITY_ORIGIN,
+                    Rotation::identity(),
+                ),
+                mean_marker_error: MEAN_MARKER_ERROR_M,
+            })
+            .expect("valid pose sample");
     }
     poses
 }
@@ -294,7 +301,7 @@ fn a_mocap_only_run_publishes_no_positive_terrain_cell() {
     // --- what the compatibility view says -------------------------------
     assert_eq!(
         published.census.measured(),
-        0,
+        Some(0),
         "no cell in the published rectangle may carry a height"
     );
     assert_eq!(published.census.observed, 0);
@@ -324,7 +331,8 @@ fn a_mocap_only_run_publishes_no_positive_terrain_cell() {
     );
 
     // --- and the health message reports it, without calling it a fault ---
-    let status = dem_status("auga: dem window", published.census);
+    let status = dem_status("auga: dem window", published.census)
+        .expect("published census counts fit in usize");
     assert_eq!(
         status.level, DIAGNOSTIC_OK,
         "an honestly empty DEM is not an error"
@@ -405,7 +413,8 @@ fn provider_provenance_and_the_unobserved_reason_are_absent_from_the_topic() {
     assert_eq!(published.grid.layers.len(), 4);
 
     // The absence is stated on the topic itself.
-    let status = dem_status("auga: dem window", published.census);
+    let status = dem_status("auga: dem window", published.census)
+        .expect("published census counts fit in usize");
     let note = status
         .values
         .iter()
@@ -420,4 +429,60 @@ fn provider_provenance_and_the_unobserved_reason_are_absent_from_the_topic() {
          reasons; the topic publishes {:?} and nothing else, plus the note {:?}",
         published.grid.layers, note.value,
     );
+}
+
+/// Source provenance is not a compatibility-layer value. In particular,
+/// changing only the source mask must not alter the published `age` value.
+#[test]
+fn different_source_masks_encode_identical_grid_map_cells() {
+    use auga_core::{NonEmptySourceMask, SurfaceEstimate};
+
+    let window = DemWindow::new(auga_core::DemColumn::new(0, 0), 2, 1, 0.05).expect("valid window");
+    let age = Duration::from_nanos(250_000_000);
+    let cells = [
+        (
+            auga_core::DemColumn::new(0, 0),
+            DemCell::Observed {
+                estimate: SurfaceEstimate {
+                    height: 1.25,
+                    sigma: PositiveFinite::new(0.02).expect("positive sigma"),
+                    sources: NonEmptySourceMask::new(0b01).expect("non-empty sources"),
+                },
+                age,
+            },
+        ),
+        (
+            auga_core::DemColumn::new(1, 0),
+            DemCell::Observed {
+                estimate: SurfaceEstimate {
+                    height: 1.25,
+                    sigma: PositiveFinite::new(0.02).expect("positive sigma"),
+                    sources: NonEmptySourceMask::new(0b10).expect("non-empty sources"),
+                },
+                age,
+            },
+        ),
+    ];
+    let grid = grid_map(
+        &window,
+        &cells,
+        header(Timestamp::ORIGIN, "map").expect("valid header"),
+    )
+    .expect("encodes");
+
+    let first = window
+        .data_index(auga_core::DemColumn::new(0, 0))
+        .expect("covered");
+    let second = window
+        .data_index(auga_core::DemColumn::new(1, 0))
+        .expect("covered");
+    for (name, layer) in grid.layers.iter().zip(&grid.data) {
+        assert_eq!(
+            layer.data[first], layer.data[second],
+            "source mask must not affect encoded {name}"
+        );
+    }
+    let ages = layer(&grid, auga_io::ros::LAYER_AGE);
+    assert_eq!(ages[first], 0.25);
+    assert_eq!(ages[second], 0.25);
 }

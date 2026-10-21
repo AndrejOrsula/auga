@@ -96,10 +96,10 @@ impl SigmaModel {
     ///
     /// # Errors
     ///
-    /// Never in practice (a finite diagonal matrix is always a valid
-    /// covariance); propagated rather than unwrapped.
+    /// Returns an error if squaring the positive σ underflows to zero or
+    /// overflows to a non-finite variance.
     pub fn frame_uncertainty(&self) -> Result<FrameTransformUncertainty, InvalidValue> {
-        let var = self.frame_std.get() * self.frame_std.get();
+        let var = PositiveFinite::new(self.frame_std.get() * self.frame_std.get())?.get();
         let mut diag = [0.0_f64; 36];
         for i in 0..6 {
             diag[i * 6 + i] = var;
@@ -116,9 +116,10 @@ impl SigmaModel {
     ///
     /// # Errors
     ///
-    /// Never in practice; propagated rather than unwrapped.
+    /// Returns an error if squaring the positive σ underflows to zero or
+    /// overflows to a non-finite variance.
     pub fn position_covariance(&self) -> Result<Covariance3, InvalidValue> {
-        let var = self.position_std_m.get() * self.position_std_m.get();
+        let var = PositiveFinite::new(self.position_std_m.get() * self.position_std_m.get())?.get();
         Covariance3::from_row_major([var, 0.0, 0.0, 0.0, var, 0.0, 0.0, 0.0, var])
     }
 }
@@ -143,5 +144,21 @@ mod tests {
         assert_eq!(f.stamp_std_dev.get(), 1e-9);
         let c = m.position_covariance().expect("diagonal is a covariance");
         assert_eq!(c.diagonal(), [1e-18; 3]);
+    }
+
+    #[test]
+    fn underflowing_variance_is_rejected() {
+        let tiny = PositiveFinite::new(f64::from_bits(1)).expect("smallest positive f64");
+        let model = SigmaModel::synthetic(
+            PositiveFinite::new(1e-9_f32).expect("positive range sigma"),
+            tiny,
+            PositiveFinite::new(1e-9_f32).expect("positive angle sigma"),
+            Probability::new(1.0).expect("valid confidence"),
+            tiny,
+            tiny,
+        );
+
+        assert!(model.position_covariance().is_err());
+        assert!(model.frame_uncertainty().is_err());
     }
 }

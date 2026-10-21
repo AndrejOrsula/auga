@@ -73,7 +73,8 @@ fn interpolation_recovers_linear_path_and_constant_rate_slerp() {
     for i in 0..6 {
         let ms = f64::from(i) * 10.0;
         let secs = ms / 1000.0;
-        buf.ingest(sample(t_ms(ms), [v * secs, 0.0, 0.0], rot_z(omega * secs)));
+        buf.ingest(sample(t_ms(ms), [v * secs, 0.0, 0.0], rot_z(omega * secs)))
+            .expect("valid pose sample");
     }
 
     // Query strictly between samples (t = 25 ms).
@@ -105,7 +106,8 @@ fn exact_sample_instant_is_not_interpolated() {
             t_ms(ms),
             [f64::from(i), 0.0, 0.0],
             Rotation::identity(),
-        ));
+        ))
+        .expect("valid pose sample");
     }
     let ans = buf.at(body(), t_ms(20.0)).expect("exact hit answered");
     assert!(
@@ -113,6 +115,32 @@ fn exact_sample_instant_is_not_interpolated() {
         "an exact sample instant is not interpolated"
     );
     assert!((ans.pose.translation()[0] - 2.0).abs() < 1e-12);
+}
+
+#[test]
+fn out_of_order_samples_are_sorted_before_interpolation() {
+    let mut buf = PoseBuffer::new().with_motion_envelope(
+        PositiveFinite::new(0.5).unwrap(),
+        PositiveFinite::new(0.1).unwrap(),
+        PositiveFinite::new(50.0).unwrap(),
+        PositiveFinite::new(0.1).unwrap(),
+    );
+    // Deliver the middle sample late. Its insertion must preserve timestamp
+    // order so a query between it and the final sample uses the right bracket.
+    buf.ingest(sample(t_ms(0.0), [0.0, 0.0, 0.0], Rotation::identity()))
+        .expect("valid pose sample");
+    buf.ingest(sample(t_ms(20.0), [0.002, 0.0, 0.0], Rotation::identity()))
+        .expect("valid pose sample");
+    buf.ingest(sample(t_ms(10.0), [0.003, 0.0, 0.0], Rotation::identity()))
+        .expect("valid pose sample");
+
+    let ans = buf.at(body(), t_ms(15.0)).expect("interior query answered");
+    assert!(ans.interpolated);
+    assert!(
+        (ans.pose.translation()[0] - 0.0025).abs() < 1e-12,
+        "late sample must be inserted by timestamp, got {:?}",
+        ans.pose.translation(),
+    );
 }
 
 // --- Extrapolation past the bound returns Err ---
@@ -126,7 +154,8 @@ fn extrapolation_past_the_bound_is_refused() {
             t_ms(ms),
             [0.3 * ms / 1000.0, 0.0, 0.0],
             Rotation::identity(),
-        ));
+        ))
+        .expect("valid pose sample");
     }
     // 21 ms past the last sample (40 ms) exceeds the 20 ms bound.
     let err = buf
@@ -147,7 +176,8 @@ fn extrapolation_past_the_bound_is_refused() {
 #[test]
 fn unknown_body_is_reported_not_guessed() {
     let mut buf = PoseBuffer::new();
-    buf.ingest(sample(t_ms(0.0), [0.0; 3], Rotation::identity()));
+    buf.ingest(sample(t_ms(0.0), [0.0; 3], Rotation::identity()))
+        .expect("valid pose sample");
     let other = BodyId::new(99);
     assert_eq!(
         buf.at(other, t_ms(0.0)).expect_err("unknown body refused"),
@@ -182,7 +212,8 @@ fn reported_sigma_bounds_the_curvature_interpolation_error() {
             t_ms(ms),
             [r * theta.cos(), r * theta.sin(), 0.0],
             Rotation::identity(),
-        ));
+        ))
+        .expect("valid pose sample");
     }
 
     // Midpoint of the interval [100 ms, 200 ms] → t = 150 ms.
@@ -285,7 +316,8 @@ fn sweep_buffer(dtheta: f64, rotating: bool, envelope_margin: f64) -> PoseBuffer
             } else {
                 Rotation::identity()
             },
-        ));
+        ))
+        .expect("valid pose sample");
     }
     buf
 }
@@ -451,7 +483,8 @@ fn a_bracket_that_falsifies_a_declared_limit_is_refused_not_guessed() {
                 );
             for i in 0..4 {
                 let (p, r) = motion(which, i);
-                buf.ingest(sample(t_ms(f64::from(i) * SWEEP_H_S * 1000.0), p, r));
+                buf.ingest(sample(t_ms(f64::from(i) * SWEEP_H_S * 1000.0), p, r))
+                    .expect("valid pose sample");
             }
             buf
         };
@@ -510,7 +543,8 @@ fn a_gap_straddling_triple_neither_refuses_nor_understates() {
     };
     let stamps_ms = [0.0, 20.0, 40.0, 120.0, 140.0, 160.0];
     for &ms in &stamps_ms {
-        buf.ingest(sample(t_ms(ms), arc(ms / 1000.0), Rotation::identity()));
+        buf.ingest(sample(t_ms(ms), arc(ms / 1000.0), Rotation::identity()))
+            .expect("valid pose sample");
     }
     // Inside the dropout: refused.
     assert_eq!(
@@ -583,7 +617,8 @@ fn query_inside_a_dropout_is_a_gap_never_a_lerp() {
             t_ms(ms),
             [ms / 1000.0, 0.0, 0.0],
             Rotation::identity(),
-        ));
+        ))
+        .expect("valid pose sample");
     }
     for i in 0..3 {
         let ms = 100.0 + f64::from(i) * 10.0;
@@ -591,7 +626,8 @@ fn query_inside_a_dropout_is_a_gap_never_a_lerp() {
             t_ms(ms),
             [ms / 1000.0, 0.0, 0.0],
             Rotation::identity(),
-        ));
+        ))
+        .expect("valid pose sample");
     }
     // The 80 ms gap (20 ms → 100 ms) far exceeds the 20 ms bound → Gap.
     assert_eq!(
@@ -630,7 +666,7 @@ fn mount_composition_and_uncertainty_are_hand_verified() {
         ),
         mean_marker_error: 0.01,
     };
-    buf.ingest(s);
+    buf.ingest(s).expect("valid pose sample");
 
     // Mount: sensor 3 cm forward, 30 cm up, identity mount rotation.
     let sensor = SourceId::new(2);
@@ -727,7 +763,7 @@ fn calibration_covariance_rotates_with_the_body_orientation() {
         ),
         mean_marker_error: 0.001,
     };
-    buf.ingest(s);
+    buf.ingest(s).expect("valid pose sample");
     let sensor = SourceId::new(5);
     let mount = SensorMount {
         sensor,
@@ -774,7 +810,8 @@ fn lever_arm_couples_body_rotation_uncertainty_into_translation() {
         let ms = f64::from(i) * 100.0;
         let secs = ms / 1000.0;
         let yaw = 3.0 * secs * secs;
-        buf.ingest(sample(t_ms(ms), [0.0; 3], rot_z(yaw)));
+        buf.ingest(sample(t_ms(ms), [0.0; 3], rot_z(yaw)))
+            .expect("valid pose sample");
     }
     let query = t_ms(150.0);
     let ps: PoseSample = buf.at(body(), query).expect("answered");

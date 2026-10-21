@@ -8,7 +8,7 @@
 //! let hash = [7_u8; 32];
 //! // Same inputs, same seed — always, everywhere.
 //! assert_eq!(seed_for(&hash, "integrator"), seed_for(&hash, "integrator"));
-//! // Different streams of the same run never share randomness.
+//! // These example stream names derive different seeds for this hash.
 //! assert_ne!(seed_for(&hash, "integrator"), seed_for(&hash, "dynamics"));
 //! ```
 //!
@@ -71,6 +71,9 @@ const fn fnv1a(bytes: &[u8]) -> u64 {
 /// name and on nothing else — not on the order streams are derived in, nor
 /// on which other streams exist — so adding a consumer never silently
 /// reseeds another.
+/// The result is 64 bits, so distinct names are not guaranteed collision-free
+/// seeds; callers must not treat a different name as proof of a different
+/// output value.
 ///
 /// `hash` is normally
 /// [`ConfigHash::as_bytes`](crate::config::ConfigHash::as_bytes); [`MapStateHash::as_bytes`](crate::map::MapStateHash::as_bytes)

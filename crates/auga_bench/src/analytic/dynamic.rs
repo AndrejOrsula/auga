@@ -17,11 +17,14 @@ use super::AnalyticError;
 /// - orientation: yaw `θ + π/2` about `+z` (heading along the velocity
 ///   vector for `ω > 0`);
 /// - occupied volume at `t`: the ball of radius `hull_radius` at the
-///   position — [`occupies`](Self::occupies) is the exact membership test,
-///   [`occupied_aabb_at`](Self::occupied_aabb_at) its tight box;
-/// - swept bounds over `[from, until]`: the exact bounding box of the arc
-///   (extrema of cos/sin located analytically), dilated by the hull radius
-///   plus a caller-stated margin — see
+///   position — [`occupies`](Self::occupies) is the exact membership test;
+///   [`occupied_aabb_at`](Self::occupied_aabb_at) computes its tight bounds
+///   in `f64` before casting coordinates to `f32`, which can round either
+///   inward or outward;
+/// - swept bounds over `[from, until]`: the analytic bounding box of the arc
+///   (extrema of cos/sin located analytically), computed in `f64`, then
+///   cast to `f32` (which can round either inward or outward), and dilated by
+///   the hull radius plus a caller-stated margin — see
 ///   [`exclusion_between`](Self::exclusion_between).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CircleTrajectory {
@@ -128,15 +131,31 @@ impl CircleTrajectory {
     pub fn occupies(&self, p: [f64; 3], t: Timestamp) -> bool {
         let c = self.position_at(t);
         let d = [p[0] - c[0], p[1] - c[1], p[2] - c[2]];
-        d[0] * d[0] + d[1] * d[1] + d[2] * d[2] <= self.hull_radius * self.hull_radius
+        let distance_squared = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+        let radius_squared = self.hull_radius * self.hull_radius;
+        let ordinary_distance = distance_squared.is_normal()
+            || (distance_squared == 0.0 && d.iter().all(|component| *component == 0.0));
+        let ordinary_radius =
+            radius_squared.is_normal() || (radius_squared == 0.0 && self.hull_radius == 0.0);
+        if distance_squared.is_finite()
+            && radius_squared.is_finite()
+            && ordinary_distance
+            && ordinary_radius
+        {
+            distance_squared <= radius_squared
+        } else {
+            d[0].hypot(d[1]).hypot(d[2]) <= self.hull_radius
+        }
     }
 
-    /// The tight axis-aligned box of the occupied ball at `t`.
+    /// The axis-aligned bounds of the occupied ball at `t`, tight before
+    /// conversion to the `f32` coordinates used by [`Aabb`]. That conversion
+    /// can round either inward or outward.
     ///
     /// # Errors
     ///
-    /// Never in practice (finite centre ± finite radius); propagated from
-    /// [`Aabb::new`] rather than unwrapped.
+    /// [`AnalyticError::Map`] if the resulting `f32` bounds are non-finite
+    /// and [`Aabb::new`] rejects them.
     pub fn occupied_aabb_at(&self, t: Timestamp) -> Result<Aabb, AnalyticError> {
         let c = self.position_at(t);
         let r = self.hull_radius;
@@ -146,11 +165,12 @@ impl CircleTrajectory {
         )?)
     }
 
-    /// The exact time-indexed exclusion volume for `[from, until]`: the
-    /// analytic bounding box of the swept arc, dilated by the hull radius
-    /// plus `margin` (the pose/hull-uncertainty dilation, stated
-    /// by the caller — even an exact trajectory must state it, here
-    /// typically [`TRUTH_EPSILON`](super::TRUTH_EPSILON)).
+    /// The time-indexed exclusion volume for `[from, until]`: the analytic
+    /// bounding box of the swept arc, dilated by the hull radius plus
+    /// `margin` (the pose/hull-uncertainty dilation, stated by the
+    /// caller — even an exact trajectory must state it, here typically
+    /// [`TRUTH_EPSILON`](super::TRUTH_EPSILON)). Bounds are computed in `f64`
+    /// then converted to `f32`, which can round either inward or outward.
     ///
     /// # Errors
     ///
@@ -230,7 +250,8 @@ fn cos_bounds(a: f64, b: f64) -> (f64, f64) {
 
 #[cfg(test)]
 mod tests {
-    use super::cos_bounds;
+    use super::{CircleTrajectory, cos_bounds};
+    use auga_core::{BodyId, Timestamp};
 
     #[test]
     fn cos_bounds_matches_dense_sampling() {
@@ -256,5 +277,12 @@ mod tests {
             assert!((max - smax).abs() < 1e-6, "[{a}, {b}] max {max} vs {smax}");
             assert!(min <= smin + 1e-12 && max >= smax - 1e-12, "bounds enclose");
         }
+    }
+
+    #[test]
+    fn occupies_rejects_finite_points_outside_huge_hull_without_overflow() {
+        let trajectory = CircleTrajectory::new(BodyId::new(1), [0.0; 3], 0.0, 0.0, 0.0, 1.0e199)
+            .expect("finite trajectory");
+        assert!(!trajectory.occupies([1.0e200, 0.0, 0.0], Timestamp::ORIGIN));
     }
 }

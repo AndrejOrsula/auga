@@ -45,7 +45,9 @@ pub struct CalibrationInput {
     pub samples: Vec<CalibrationSample>,
     /// All cells without a usable estimate, including out-of-domain cells.
     pub unobserved: usize,
-    /// Out-of-domain cells, a subset of unobserved coverage.
+    /// Caller-supplied out-of-domain count. The subset relation to
+    /// `unobserved` is the caller's responsibility; this input is copied
+    /// without checking it.
     pub out_of_domain: usize,
 }
 
@@ -215,7 +217,7 @@ impl fmt::Display for SigmaCalibration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "σ calibration: {}", self.sigma_model)?;
         if self.sigma_scale != 1.0 {
-            writeln!(f, "σ scale applied before evaluation: {}", self.sigma_scale)?;
+            writeln!(f, "declared σ scale (not applied): {}", self.sigma_scale)?;
         }
         writeln!(
             f,
@@ -346,22 +348,34 @@ pub fn evaluate_sigma_calibration(
             .map_err(|_| CalibrationError::AllocationFailed)?;
         for edge in edges_m.windows(2) {
             let mut count = 0;
-            let mut error_norm = 0.0_f64;
-            let mut sigma_norm = 0.0_f64;
+            let mut max_error = 0.0_f64;
+            let mut max_sigma = 0.0_f64;
             for &(sample_sigma, error) in &samples {
                 if sample_sigma >= edge[0] && sample_sigma < edge[1] {
                     count += 1;
-                    error_norm = error_norm.hypot(error);
-                    sigma_norm = sigma_norm.hypot(sample_sigma);
+                    max_error = max_error.max(error.abs());
+                    max_sigma = max_sigma.max(sample_sigma);
                 }
             }
             let (rmse, sigma_rms, ratio, verdict) = if count < min_samples_per_bin {
                 (None, None, None, BinVerdict::Insufficient)
             } else {
                 let n = count as f64;
-                let root_n = n.sqrt();
-                let e = error_norm / root_n;
-                let s = sigma_norm / root_n;
+                let (mut error_squares, mut sigma_squares) = (0.0_f64, 0.0_f64);
+                if max_error > 0.0 || max_sigma > 0.0 {
+                    for &(sample_sigma, error) in &samples {
+                        if sample_sigma >= edge[0] && sample_sigma < edge[1] {
+                            if max_error > 0.0 {
+                                let normalized = error / max_error;
+                                error_squares += normalized * normalized;
+                            }
+                            let normalized = sample_sigma / max_sigma;
+                            sigma_squares += normalized * normalized;
+                        }
+                    }
+                }
+                let e = max_error * (error_squares / n).sqrt();
+                let s = max_sigma * (sigma_squares / n).sqrt();
                 if !(e.is_finite() && s.is_finite() && s > 0.0) {
                     return Err(CalibrationError::StatisticOverflow);
                 }
@@ -638,12 +652,12 @@ mod tests {
         assert_eq!(r.populations[0].verdict, PopulationVerdict::NoEvidence);
         assert_eq!(r.populations[0].bins[0].verdict, BinVerdict::Insufficient);
         let rendered = r.to_string();
-        assert!(rendered.contains("σ scale applied before evaluation: 1.25"));
+        assert!(rendered.contains("declared σ scale (not applied): 1.25"));
         let unit_scale = evaluate_sigma_calibration(&i, &[0.5, 1.5], 2, "model-v2", 1.0).unwrap();
         assert!(
             !unit_scale
                 .to_string()
-                .contains("σ scale applied before evaluation")
+                .contains("declared σ scale (not applied)")
         );
         for edges in [
             &[][..],
@@ -695,6 +709,23 @@ mod tests {
             evaluate_sigma_calibration(&input, &[1e-163, 1e-161], 1, "m", 1.0),
             Err(CalibrationError::StatisticOverflow)
         );
+    }
+
+    #[test]
+    fn finite_rms_does_not_overflow_when_squared_norm_does() {
+        let input = CalibrationInput {
+            samples: vec![
+                s(&[0], CalibrationVariant::Observed, 1.0e308, 1.0e308),
+                s(&[0], CalibrationVariant::Observed, 1.0e308, 1.0e308),
+            ],
+            ..Default::default()
+        };
+        let report = evaluate_sigma_calibration(&input, &[9.0e307, 1.1e308], 2, "m", 1.0)
+            .expect("finite RMS values must not overflow during accumulation");
+        let bin = &report.populations[0].bins[0];
+        assert_eq!(bin.rmse_m, Some(1.0e308));
+        assert_eq!(bin.sigma_rms_m, Some(1.0e308));
+        assert_eq!(bin.ratio, Some(1.0));
     }
     #[test]
     fn gt_points_adapter_runs_on_real_dem_and_preserves_fused_sources() {
@@ -755,18 +786,18 @@ body = 3
 penetration_sigma_m = 0.0
 
 [header.session]
-config_hash = "00"
-calibration_hash = "01"
-stream_hash = "02"
+config_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+calibration_hash = "1111111111111111111111111111111111111111111111111111111111111111"
+stream_hash = "2222222222222222222222222222222222222222222222222222222222222222"
 
 [header.pivot_artifact]
 tip_offset_m = [0.1, 0.0, 0.2]
 rms_m = 1e-6
 rotation_spread = 0.44
 sample_count = 60
-session_config_hash = "00"
-session_calibration_hash = "01"
-session_stream_hash = "03"
+session_config_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+session_calibration_hash = "1111111111111111111111111111111111111111111111111111111111111111"
+session_stream_hash = "3333333333333333333333333333333333333333333333333333333333333333"
 
 [header.config.dwell]
 radius_m = 0.005

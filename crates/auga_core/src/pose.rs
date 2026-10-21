@@ -340,3 +340,39 @@ impl<A: Frame, B: Frame> Pose<A, B> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn quaternion_rejects_each_non_finite_component_as_such() {
+        let inf = f64::INFINITY;
+        for [w, x, y, z] in [
+            [inf, 1.0, 0.0, 0.0],
+            [1.0, inf, 0.0, 0.0],
+            [1.0, 0.0, inf, 0.0],
+            [1.0, 0.0, 0.0, inf],
+        ] {
+            match Rotation::from_quaternion(w, x, y, z) {
+                Err(Error::InvalidRotation(reason)) => {
+                    assert_eq!(reason, "quaternion components are not finite");
+                }
+                result => panic!("expected a non-finite component error, got {result:?}"),
+            }
+        }
+    }
+
+    #[test]
+    fn axis_rejects_each_non_finite_component_as_such() {
+        let inf = f64::INFINITY;
+        for axis in [[inf, 1.0, 0.0], [1.0, inf, 0.0], [1.0, 0.0, inf]] {
+            match Rotation::from_axis_angle(axis, 1.0) {
+                Err(Error::InvalidRotation(reason)) => {
+                    assert_eq!(reason, "axis components are not finite");
+                }
+                result => panic!("expected a non-finite component error, got {result:?}"),
+            }
+        }
+    }
+}

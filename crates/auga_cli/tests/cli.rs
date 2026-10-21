@@ -3,6 +3,8 @@
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration as StdDuration;
 
@@ -14,8 +16,31 @@ use auga_core::{
 };
 use auga_io::session::{SessionHeader, SessionRecorder, SessionReplayer, stream_hash};
 use natnet::{
-    ConnectionInfo, DataSet, ModelDef, RigidBodyDef, ServerInfo, SyntheticServer, Version,
+    ConnectionInfo, DataSet, ModelDef, NAT_MESSAGESTRING, RigidBodyDef, ServerInfo,
+    SyntheticServer, Version,
 };
+
+static TEMP_PATH_COUNTER: AtomicU64 = AtomicU64::new(0);
+
+/// This test process's scratch directory under `CARGO_TARGET_TMPDIR`.
+/// `create_dir` refuses an existing directory, so files left by an earlier
+/// run that had the same process id can never collide with this run's paths.
+fn scratch_dir() -> &'static Path {
+    static DIR: OnceLock<PathBuf> = OnceLock::new();
+    DIR.get_or_init(|| {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
+        (0..1_000_u32)
+            .map(|attempt| root.join(format!("cli-{}-{attempt}", std::process::id())))
+            .find(|dir| std::fs::create_dir(dir).is_ok())
+            .unwrap()
+    })
+}
+
+/// A path stem unique within this test process's scratch directory.
+fn fresh_stem(name: &str) -> PathBuf {
+    let counter = TEMP_PATH_COUNTER.fetch_add(1, Ordering::Relaxed);
+    scratch_dir().join(format!("{name}-{counter}"))
+}
 
 /// Runs the compiled `auga` binary with `args`.
 fn auga(args: &[&str]) -> std::process::Output {
@@ -37,6 +62,19 @@ fn config_schema_prints_documented_fields_and_ranges() {
     assert!(stdout.contains("min 0.001"), "{stdout}");
     assert!(stdout.contains("max 1.0"), "{stdout}");
     assert!(stdout.contains("default 0.01"), "{stdout}");
+    assert!(stdout.contains("hull.occupied_weight_q16"), "{stdout}");
+    assert!(stdout.contains("max 65536"), "{stdout}");
+}
+
+#[test]
+fn config_schema_help_names_both_printed_schemas() {
+    let output = auga(&["config", "schema", "--help"]);
+    assert!(output.status.success(), "{output:?}");
+    let help = String::from_utf8(output.stdout).unwrap();
+    assert!(
+        help.contains("both the demo and deployment configurations"),
+        "{help}"
+    );
 }
 
 #[test]
@@ -117,7 +155,7 @@ fn write_pipeline_session_with(name: &str, adjust: impl FnOnce(&mut DeploymentCo
             }))
             .unwrap();
     }
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.augases"));
+    let path = fresh_path(&format!("{name}.augases"));
     std::fs::write(&path, recorder.finish().unwrap()).unwrap();
     path
 }
@@ -350,6 +388,12 @@ fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
         })],
     };
     let info_datagram = info.to_datagram().unwrap();
+    // Motive re-announces itself on the data channel when another client
+    // enables streaming, with a different application name and data port.
+    let mut announced = info.clone();
+    "Motive".clone_into(&mut announced.application_name);
+    announced.connection.data_port = 1511;
+    let announced_datagram = announced.to_datagram().unwrap();
     let modeldef_datagram = modeldef.to_datagram(Version::V4_1).unwrap();
     let command_thread = thread::spawn(move || {
         let mut request = vec![0_u8; 65_507];
@@ -359,6 +403,49 @@ fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
         command_server.send_to(&modeldef_datagram, peer).unwrap();
         thread::sleep(StdDuration::from_millis(60));
         let source = SyntheticServer::new(Version::V4_1, 0);
+        data_server
+            .send_to(
+                &info_datagram,
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, data_port),
+            )
+            .unwrap();
+        data_server
+            .send_to(
+                &announced_datagram,
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, data_port),
+            )
+            .unwrap();
+        // A frame from another port on the server's address is a different
+        // peer: the receiver skips and counts it instead of ending the take.
+        let stranger = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
+        stranger
+            .send_to(
+                &source
+                    .datagram(
+                        0,
+                        0.0,
+                        &[natnet::PlannedBody::tracked(
+                            7,
+                            [9.0, 9.0, 9.0],
+                            [0.0, 0.0, 0.0, 1.0],
+                        )],
+                    )
+                    .unwrap(),
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, data_port),
+            )
+            .unwrap();
+        // UDP from two sockets may be delivered out of order; give the
+        // stranger's datagram time to land before the six counted frames.
+        thread::sleep(StdDuration::from_millis(20));
+        let mut message_string = NAT_MESSAGESTRING.to_le_bytes().to_vec();
+        message_string.extend_from_slice(&5_u16.to_le_bytes());
+        message_string.extend_from_slice(b"hello");
+        data_server
+            .send_to(
+                &message_string,
+                SocketAddrV4::new(Ipv4Addr::LOCALHOST, data_port),
+            )
+            .unwrap();
         for (frame, time) in [
             (0_i32, 0.00_f64),
             (1, 0.05),
@@ -399,8 +486,9 @@ fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
     config.source.nominal_rate_hz = 20.0;
     config.pose.max_extrapolation_ms = 60;
     config.limits.max_frames = 6;
-    let config_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("loopback_run.toml");
-    let session_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("loopback_run.augases");
+    let stem = fresh_stem("loopback_run");
+    let config_path = stem.with_extension("toml");
+    let session_path = stem.with_extension("augases");
     remove_file_if_present(&session_path);
     std::fs::write(&config_path, config.canonical_toml().unwrap()).unwrap();
     let run = auga(&[
@@ -419,6 +507,18 @@ fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
     );
     assert!(run_stdout.contains("stop=frame_limit"), "{run_stdout}");
     let run_stderr = String::from_utf8(run.stderr).unwrap();
+    assert!(
+        run_stderr
+            .contains("skipped NatNet datagrams: server_info=2 message_string=1 wrong_peer=1"),
+        "{run_stderr}"
+    );
+    assert!(
+        run_stderr.contains(&format!(
+            "NatNet server info changed mid-session in fields that do not affect decoding or \
+             timing (not recorded in the session file): differing fields: application name: \"LoopbackMotive\" -> \"Motive\"; data port: {data_port} -> 1511"
+        )),
+        "{run_stderr}"
+    );
     assert!(
         run_stderr.contains("body=loop-body natnet_id=7"),
         "{run_stderr}"
@@ -463,12 +563,9 @@ fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
     // Both compiled consumers read the exact AUGASES image emitted by the
     // compiled run. The export process is not fed a direct fixture or the
     // replay process's derived bytes: those bytes are AUGAEXP, not AUGASES.
-    let replay_path =
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("loopback_run_replay.augaexp");
-    let replay_repeat_path =
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("loopback_run_replay_repeat.augaexp");
-    let export_path =
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("loopback_run_export.augaexp");
+    let replay_path = fresh_path("loopback_run_replay.augaexp");
+    let replay_repeat_path = fresh_path("loopback_run_replay_repeat.augaexp");
+    let export_path = fresh_path("loopback_run_export.augaexp");
     remove_file_if_present(&replay_path);
     remove_file_if_present(&replay_repeat_path);
     remove_file_if_present(&export_path);
@@ -696,8 +793,9 @@ fn run_short_loopback_take_with(
     config.limits.max_frames = max_frames;
     config.limits.max_events = max_events;
     config.limits.timeout_ms = 120;
-    let config_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.toml"));
-    let session_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.augases"));
+    let stem = fresh_stem(name);
+    let config_path = stem.with_extension("toml");
+    let session_path = stem.with_extension("augases");
     remove_file_if_present(&session_path);
     std::fs::write(&config_path, config.canonical_toml().unwrap()).unwrap();
     let mut args = vec![
@@ -748,7 +846,7 @@ fn run_timeout_writes_and_replays_the_received_frames() {
         })
         .sum::<usize>();
     assert_eq!(pose_count, 2);
-    let replay_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("run_early_replay.augaexp");
+    let replay_path = fresh_path("run_early_replay.augaexp");
     remove_file_if_present(&replay_path);
     let replay_run = auga(&[
         "replay",
@@ -846,10 +944,10 @@ fn run_dangling_output_symlink_is_refused_before_contacting_server() {
     config.source.command_port = command_port;
     "loop-body".clone_into(&mut config.source.body_name);
     "loop-body".clone_into(&mut config.body.name);
-    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR"));
-    let config_path = dir.join("run_dangling_output.toml");
-    let output_path = dir.join("run_dangling_output.augases");
-    let missing_target = dir.join("run_dangling_output.missing");
+    let stem = fresh_stem("run_dangling_output");
+    let config_path = stem.with_extension("toml");
+    let output_path = stem.with_extension("augases");
+    let missing_target = stem.with_extension("missing");
     remove_file_if_present(&output_path);
     remove_file_if_present(&missing_target);
     std::fs::write(&config_path, config.canonical_toml().unwrap()).unwrap();
@@ -890,9 +988,8 @@ fn run_existing_output_is_refused_before_contacting_server() {
     config.source.command_port = command_port;
     "loop-body".clone_into(&mut config.source.body_name);
     "loop-body".clone_into(&mut config.body.name);
-    let config_path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("run_existing_output.toml");
-    let output_path =
-        PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("run_existing_output.augases");
+    let config_path = fresh_path("run_existing_output.toml");
+    let output_path = fresh_path("run_existing_output.augases");
     let original = b"preserve existing file";
     std::fs::write(&config_path, config.canonical_toml().unwrap()).unwrap();
     std::fs::write(&output_path, original).unwrap();
@@ -1224,7 +1321,7 @@ fn write_session(name: &str, poses: &[Pose<Body, World>]) -> PathBuf {
             .unwrap();
     }
     let bytes = recorder.finish().unwrap();
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.augases"));
+    let path = fresh_path(&format!("{name}.augases"));
     std::fs::write(&path, bytes).unwrap();
     path
 }
@@ -1338,18 +1435,23 @@ fn wand_pivot_fails_for_a_missing_session_file() {
 
 /// Writes `text` under `CARGO_TARGET_TMPDIR` as `<name>` and returns it.
 fn write_file(name: &str, text: &str) -> PathBuf {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let path = fresh_path(name);
     std::fs::write(&path, text).unwrap();
     path
 }
 
 /// A path under `CARGO_TARGET_TMPDIR` guaranteed not to exist yet.
 fn fresh_path(name: &str) -> PathBuf {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
-    if path.exists() {
-        std::fs::remove_file(&path).unwrap();
+    let template = Path::new(name);
+    let stem = template
+        .file_stem()
+        .and_then(|value| value.to_str())
+        .unwrap_or(name);
+    let path = fresh_stem(stem);
+    match template.extension() {
+        Some(extension) => path.with_extension(extension),
+        None => path,
     }
-    path
 }
 
 const CAPTURE_CONFIG: &str = r#"
@@ -1431,7 +1533,7 @@ fn write_capture_session(name: &str, targets: &[[f64; 3]]) -> PathBuf {
         }
     }
     let bytes = recorder.finish().unwrap();
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.augases"));
+    let path = fresh_path(&format!("{name}.augases"));
     std::fs::write(&path, bytes).unwrap();
     path
 }
@@ -1757,7 +1859,7 @@ fn write_stamped_session(name: &str, samples: &[(i64, [f64; 3])]) -> PathBuf {
             .unwrap();
     }
     let bytes = recorder.finish().unwrap();
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("{name}.augases"));
+    let path = fresh_path(&format!("{name}.augases"));
     std::fs::write(&path, bytes).unwrap();
     path
 }
@@ -1969,7 +2071,7 @@ fn run_progress_lines_are_plain_off_a_terminal_and_with_plain() {
 #[test]
 fn inspect_reports_a_recorded_session_and_writes_html() {
     let session = write_pipeline_session("inspect_spine");
-    let html = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("inspect_spine.html");
+    let html = fresh_path("inspect_spine.html");
     remove_file_if_present(&html);
     let output = auga(&[
         "inspect",
@@ -1994,6 +2096,10 @@ fn inspect_reports_a_recorded_session_and_writes_html() {
         stdout.contains(&format!("HTML report written to {}", html.display())),
         "{stdout}"
     );
+    // The report keeps its own lines; only injected line feeds are escaped.
+    let lines: Vec<&str> = stdout.lines().collect();
+    assert!(lines.len() > 20, "{stdout}");
+    assert!(!stdout.contains(r"\u{000A}"), "{stdout}");
     let report = std::fs::read_to_string(&html).unwrap();
     assert!(report.starts_with("<!doctype html>"), "{report}");
     assert!(report.contains("default-src 'none'"), "{report}");
@@ -2010,7 +2116,7 @@ fn inspect_html_escapes_a_hostile_body_name() {
         hostile.clone_into(&mut config.body.name);
         hostile.clone_into(&mut config.source.body_name);
     });
-    let html = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("inspect_hostile.html");
+    let html = fresh_path("inspect_hostile.html");
     remove_file_if_present(&html);
     let output = auga(&[
         "inspect",
@@ -2041,13 +2147,52 @@ fn inspect_text_report_cannot_carry_terminal_escapes() {
         !stdout.contains('\u{1b}') && !stdout.contains('\u{7}'),
         "{stdout:?}"
     );
-    assert!(stdout.contains("leo?[2J?]0;owned?"), "{stdout}");
+    assert!(
+        stdout.contains(r"leo\u{001B}[2J\u{001B}]0;owned\u{0007}"),
+        "{stdout}"
+    );
+}
+
+#[test]
+fn inspect_text_report_cannot_forge_lines() {
+    let forged = "\n  replay        ACCEPTED: poses=9";
+    let session = write_pipeline_session_with("inspect_forged", |config| {
+        config.body.name = format!("leo{forged}");
+        config.source.body_name = format!("leo{forged}");
+    });
+    let html = fresh_path(&format!("inspect_forged{forged}"));
+    remove_file_if_present(&html);
+    let output = auga(&[
+        "inspect",
+        "--session",
+        session.to_str().unwrap(),
+        "--html",
+        html.to_str().unwrap(),
+    ]);
+    assert!(output.status.success(), "{output:?}");
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let replay_lines: Vec<&str> = stdout
+        .lines()
+        .filter(|line| line.starts_with("  replay"))
+        .collect();
+    assert_eq!(replay_lines.len(), 1, "{stdout}");
+    assert!(!replay_lines[0].contains("poses=9"), "{stdout}");
+    assert!(
+        stdout.contains(r"leo\u{000A}  replay        ACCEPTED: poses=9"),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(r"inspect_forged\u{000A}  replay        ACCEPTED: poses=9"),
+        "{stdout}"
+    );
+    assert!(html.exists(), "{}", html.display());
+    remove_file_if_present(&html);
 }
 
 #[test]
 fn inspect_refuses_an_existing_html_path() {
     let session = write_pipeline_session("inspect_existing");
-    let html = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("inspect_existing.html");
+    let html = fresh_path("inspect_existing.html");
     std::fs::write(&html, b"keep me").unwrap();
     let output = auga(&[
         "inspect",
@@ -2066,7 +2211,7 @@ fn inspect_refuses_an_existing_html_path() {
 
 #[test]
 fn inspect_fails_on_a_corrupt_session() {
-    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("inspect_corrupt.augases");
+    let path = fresh_path("inspect_corrupt.augases");
     std::fs::write(&path, b"not an AUGASES container").unwrap();
     let output = auga(&["inspect", "--session", path.to_str().unwrap()]);
     assert!(!output.status.success(), "{output:?}");

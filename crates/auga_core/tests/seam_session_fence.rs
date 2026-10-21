@@ -23,6 +23,12 @@
 //! `hull_code_never_names_a_terrain_or_evidence_type` and
 //! `scripts/check_core_purity.sh`.
 //!
+//! The compile-fail pair also needs the feature matrix: run
+//! `cargo test -p auga_core --doc --locked` and
+//! `cargo test -p auga_core --doc --no-default-features --locked`. The latter
+//! catches a `Calibration` variant gated out of the default feature set;
+//! `--all-targets` does not include doctests.
+//!
 //! If this public API changes, update the test in the same change. The
 //! token is pinned so accidental edits are caught.
 

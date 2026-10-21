@@ -31,7 +31,8 @@ use auga_core::{
 
 use crate::alloc::BlockAllocator;
 use crate::cpu::{
-    IntegrateError, IntegrateStats, IntegratorParams, MAX_MARK_SPAN_BLOCKS, source_bit,
+    IntegrateError, IntegrateStats, IntegratorParams, MARK_LATTICE_HALF_BLOCKS,
+    MAX_MARK_SPAN_BLOCKS, source_bit, validate_normals,
 };
 use crate::gpu::{geom, layout};
 
@@ -1056,7 +1057,7 @@ impl GpuIntegrator {
         obs: &GeometryObs,
         aabbs: &[f32],
         stats: &mut IntegrateStats,
-    ) -> Result<(), GpuError> {
+    ) -> Result<Vec<BlockId>, GpuError> {
         self.scratch_ids.clear();
         for slot in aabbs.chunks_exact(8) {
             if slot[0] == 0.0 {
@@ -1076,8 +1077,14 @@ impl GpuIntegrator {
         self.candidates.extend_from_slice(self.alloc.marks());
         self.candidates.sort_unstable();
         self.candidates.dedup();
+        let rollback_ids = self
+            .candidates
+            .iter()
+            .copied()
+            .filter(|&id| map.block(id).is_none())
+            .collect();
         self.alloc.compact(map, obs.stamp)?;
-        Ok(())
+        Ok(rollback_ids)
     }
 
     // -- update-phase host side ---------------------------------------------
@@ -1103,25 +1110,27 @@ impl GpuIntegrator {
     /// uploaded block into the map, sums per-thread counters into the
     /// stats and records per-block observations (exactly the CPU's
     /// per-observation metadata rule).
+    #[allow(clippy::too_many_arguments)] // separate GPU handles, ids and CPU metadata are distinct inputs
     fn commit_blocks(
         &self,
         map: &mut Map,
         obs: &GeometryObs,
         ids: &[BlockId],
+        rollback_ids: &[BlockId],
         blocks_handle: Handle,
         stats_handle: Handle,
         stats: &mut IntegrateStats,
     ) -> Result<(), GpuError> {
-        let words = self.ctx.read_words(blocks_handle)?;
-        let counters = self.ctx.read_words(stats_handle)?;
+        let words = match self.ctx.read_words(blocks_handle) {
+            Ok(words) => words,
+            Err(error) => return Err(rollback_failed_update(map, rollback_ids, error)),
+        };
+        let counters = match self.ctx.read_words(stats_handle) {
+            Ok(counters) => counters,
+            Err(error) => return Err(rollback_failed_update(map, rollback_ids, error)),
+        };
         let threads = geom::THREADS_PER_BLOCK_IMAGE as usize;
-        if words.len() != ids.len() * layout::WORDS_PER_BLOCK_IMAGE
-            || counters.len() != ids.len() * threads
-        {
-            return Err(GpuError::Device {
-                what: "readback size mismatch".into(),
-            });
-        }
+        validate_readback_sizes(map, ids, rollback_ids, &words, &counters)?;
         for (i, &id) in ids.iter().enumerate() {
             let mut image = [0_u32; layout::WORDS_PER_BLOCK_IMAGE];
             image.copy_from_slice(
@@ -1168,6 +1177,9 @@ impl GpuIntegrator {
             }
             .into());
         }
+        // The CPU rule, before any mark or allocation: an active point with a
+        // non-unit normal fails the whole observation on both paths.
+        validate_normals(normals.as_slice(), &obs.validity)?;
         let n = xyz.len();
         if n == 0 {
             return Ok(());
@@ -1198,7 +1210,7 @@ impl GpuIntegrator {
             trunc,
         );
         let aabbs = self.ctx.read_f32s(aabb_h)?;
-        self.marks_from_aabbs(map, obs, &aabbs, stats)?;
+        let rollback_ids = self.marks_from_aabbs(map, obs, &aabbs, stats)?;
 
         // Update kernel: one cube per allocated candidate block.
         let (ids, words, origins) = self.assemble_blocks(map);
@@ -1230,7 +1242,7 @@ impl GpuIntegrator {
             u32::from(self.params.w_max),
             u32::from(bit),
         );
-        self.commit_blocks(map, obs, &ids, blocks_h, stats_h, stats)
+        self.commit_blocks(map, obs, &ids, &rollback_ids, blocks_h, stats_h, stats)
     }
 
     fn integrate_rays(
@@ -1279,7 +1291,7 @@ impl GpuIntegrator {
             half_voxel,
         );
         let aabbs = self.ctx.read_f32s(aabb_h)?;
-        self.marks_from_aabbs(map, obs, &aabbs, stats)?;
+        let rollback_ids = self.marks_from_aabbs(map, obs, &aabbs, stats)?;
 
         let (ids, words, origins) = self.assemble_blocks(map);
         if ids.is_empty() {
@@ -1310,7 +1322,7 @@ impl GpuIntegrator {
             u32::from(self.params.w_max),
             u32::from(bit),
         );
-        self.commit_blocks(map, obs, &ids, blocks_h, stats_h, stats)
+        self.commit_blocks(map, obs, &ids, &rollback_ids, blocks_h, stats_h, stats)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1374,7 +1386,7 @@ impl GpuIntegrator {
             trunc,
         );
         let aabbs = self.ctx.read_f32s(aabb_h)?;
-        self.marks_from_aabbs(map, obs, &aabbs, stats)?;
+        let rollback_ids = self.marks_from_aabbs(map, obs, &aabbs, stats)?;
 
         let (ids, words, origins) = self.assemble_blocks(map);
         if ids.is_empty() {
@@ -1411,7 +1423,7 @@ impl GpuIntegrator {
             u32::from(self.params.w_max),
             u32::from(bit),
         );
-        self.commit_blocks(map, obs, &ids, blocks_h, stats_h, stats)
+        self.commit_blocks(map, obs, &ids, &rollback_ids, blocks_h, stats_h, stats)
     }
 
     /// Runs the i64 conformance kernel on `lanes` lanes and returns the
@@ -1449,10 +1461,41 @@ fn require_world_frame(frame: &FrameRef) -> Result<(), IntegrateError> {
     }
 }
 
+/// Removes only blocks created for the failed observation and returns its
+/// original failure. Existing map blocks remain untouched.
+fn rollback_failed_update(map: &mut Map, rollback_ids: &[BlockId], error: GpuError) -> GpuError {
+    for &id in rollback_ids {
+        map.remove(id);
+    }
+    error
+}
+
+fn validate_readback_sizes(
+    map: &mut Map,
+    ids: &[BlockId],
+    rollback_ids: &[BlockId],
+    words: &[u32],
+    counters: &[u32],
+) -> Result<(), GpuError> {
+    let expected_words = ids.len() * layout::WORDS_PER_BLOCK_IMAGE;
+    let expected_counters = ids.len() * geom::THREADS_PER_BLOCK_IMAGE as usize;
+    if words.len() != expected_words || counters.len() != expected_counters {
+        return Err(rollback_failed_update(
+            map,
+            rollback_ids,
+            GpuError::Device {
+                what: "readback size mismatch".into(),
+            },
+        ));
+    }
+    Ok(())
+}
+
 /// Enumerates every block overlapping the world AABB `[lo, hi]` into
 /// `out` — the host half of the mark phase, the same lattice arithmetic
-/// as the CPU mark pass (`⌊·/edge⌋` in `f64`, `i32` lattice bounds,
-/// [`MAX_MARK_SPAN_BLOCKS`] degeneracy). Returns `false` when the AABB is
+/// as the CPU mark pass (`⌊·/edge⌋` in `f64`, the
+/// [`MARK_LATTICE_HALF_BLOCKS`] mark lattice, [`MAX_MARK_SPAN_BLOCKS`] per
+/// axis and in total). Returns `false` when the AABB is
 /// degenerate (caller counts it). Bounds are NOT checked here — compact
 /// rejects and counts out-of-bounds ids, exactly the documented seam.
 fn enumerate_aabb_blocks(map: &Map, lo: [f64; 3], hi: [f64; 3], out: &mut Vec<BlockId>) -> bool {
@@ -1473,18 +1516,27 @@ fn enumerate_aabb_blocks(map: &Map, lo: [f64; 3], hi: [f64; 3], out: &mut Vec<Bl
             b_lo[axis] = l as i64;
             b_hi[axis] = h as i64;
         }
-        if b_lo[axis] > b_hi[axis]
+        // Lattice check first (the CPU mark lattice, inside i32), so the
+        // span subtraction below cannot overflow.
+        let lattice = -MARK_LATTICE_HALF_BLOCKS..MARK_LATTICE_HALF_BLOCKS;
+        if !lattice.contains(&b_lo[axis])
+            || !lattice.contains(&b_hi[axis])
+            || b_lo[axis] > b_hi[axis]
             || b_hi[axis] - b_lo[axis] >= MAX_MARK_SPAN_BLOCKS
-            || i32::try_from(b_lo[axis]).is_err()
-            || i32::try_from(b_hi[axis]).is_err()
         {
             return false;
         }
     }
+    // The CPU mark pass's total cap; the device path never carves, so the
+    // CPU's piecewise carved marking has no counterpart here.
+    let total: i64 = (0..3).map(|axis| b_hi[axis] - b_lo[axis] + 1).product();
+    if total > MAX_MARK_SPAN_BLOCKS {
+        return false;
+    }
     for bz in b_lo[2]..=b_hi[2] {
         for by in b_lo[1]..=b_hi[1] {
             for bx in b_lo[0]..=b_hi[0] {
-                #[allow(clippy::cast_possible_truncation)] // i32-checked above
+                #[allow(clippy::cast_possible_truncation)] // mark lattice ⊂ i32, checked above
                 out.push(BlockId::new(bx as i32, by as i32, bz as i32));
             }
         }
@@ -1495,3 +1547,71 @@ fn enumerate_aabb_blocks(map: &Map, lo: [f64; 3], hi: [f64; 3], out: &mut Vec<Bl
 // Compile-time guard: VOXELS_PER_BLOCK is the layout the kernels hardcode.
 const _: () = assert!(VOXELS_PER_BLOCK == 512);
 const _: () = assert!(VOXELS_PER_SIDE == 8);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use auga_core::map::MapParams;
+
+    #[test]
+    fn failed_update_readback_removes_only_new_candidate_blocks() {
+        let mut map = Map::new(MapParams {
+            voxel_size: 0.025,
+            truncation_voxels: 4.0,
+            block_capacity: 3,
+            bounds: None,
+        })
+        .expect("valid map params");
+        let stamp = auga_core::Timestamp::from_nanos(1);
+        let existing = BlockId::new(0, 0, 0);
+        let new_a = BlockId::new(1, 0, 0);
+        let new_b = BlockId::new(2, 0, 0);
+        map.allocate(existing, stamp).expect("existing block");
+        map.allocate(new_a, stamp).expect("new candidate");
+        map.allocate(new_b, stamp).expect("new candidate");
+
+        let error = rollback_failed_update(
+            &mut map,
+            &[new_a, new_b],
+            GpuError::Device {
+                what: "injected readback failure".into(),
+            },
+        );
+
+        assert!(matches!(error, GpuError::Device { .. }));
+        assert!(map.block(existing).is_some(), "pre-existing block survives");
+        assert!(map.block(new_a).is_none(), "first new candidate removed");
+        assert!(map.block(new_b).is_none(), "second new candidate removed");
+    }
+
+    #[test]
+    fn invalid_update_readback_size_removes_new_candidate_blocks() {
+        let mut map = Map::new(MapParams {
+            voxel_size: 0.025,
+            truncation_voxels: 4.0,
+            block_capacity: 2,
+            bounds: None,
+        })
+        .expect("valid map params");
+        let stamp = auga_core::Timestamp::from_nanos(1);
+        let existing = BlockId::new(0, 0, 0);
+        let new_candidate = BlockId::new(1, 0, 0);
+        map.allocate(existing, stamp).expect("existing block");
+        map.allocate(new_candidate, stamp).expect("new candidate");
+
+        let result = validate_readback_sizes(
+            &mut map,
+            &[existing, new_candidate],
+            &[new_candidate],
+            &[],
+            &[],
+        );
+
+        assert!(matches!(
+            result,
+            Err(GpuError::Device { what }) if what == "readback size mismatch"
+        ));
+        assert!(map.block(existing).is_some(), "pre-existing block survives");
+        assert!(map.block(new_candidate).is_none(), "new candidate removed");
+    }
+}

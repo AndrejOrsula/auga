@@ -8,14 +8,17 @@
 //!   fit passes the gate ([`crate::calibrate::MAX_RMS_M`]);
 //!   a rejected or refused fit writes nothing, and
 //!   [`PivotArtifact::from_accepted`] refuses a non-accepted fit even if a
-//!   caller tries.
+//!   caller tries. It also refuses a rotation spread above the 1.0 maximum,
+//!   with the loader's own check, so it never builds an artifact the loader
+//!   refuses on that ground.
 //! - **Loading re-verifies.** A load refuses, each **by name** in its
 //!   message — defence against a hand-edited file — an unknown format
 //!   version; a recorded residual that is non-finite, strictly negative, or
 //!   above the acceptance threshold; and the other acceptance-implied
 //!   invariants the format can represent: sample count below the solver's
-//!   minimum, rotation spread non-finite or below the degeneracy floor, and
-//!   a non-finite component in either fit vector. Beneath those, the schema
+//!   minimum, rotation spread non-finite, below the degeneracy floor or
+//!   above its mathematical maximum of 1.0, and a non-finite component in
+//!   either fit vector. Beneath those, the schema
 //!   itself refuses malformed TOML, a missing field and an unknown key
 //!   (every struct is `deny_unknown_fields`), so a typo is an error rather
 //!   than a silently defaulted value.
@@ -65,6 +68,7 @@
 //! session's canonical event encoding
 //! ([`auga_io::session::stream_hash`]) as the container's own identity.
 
+use std::io::Read;
 use std::path::Path;
 
 use auga_core::BodyId;
@@ -78,10 +82,90 @@ use crate::calibrate::{MAX_RMS_M, MIN_ROTATION_SPREAD, MIN_SAMPLES, PivotFit};
 /// reads. Loading refuses any other value by name.
 pub const ARTIFACT_FORMAT_VERSION: u32 = 1;
 
-/// A loaded-or-built pivot artifact. Constructible only from an accepted
-/// fit ([`Self::from_accepted`]) or a fully re-verified file
-/// ([`Self::load`] / [`Self::parse`]), so holding one implies the
-/// acceptance gate passed.
+/// Largest pivot-artifact file accepted by the loader (1 MiB).
+const MAX_ARTIFACT_BYTES: u64 = 1024 * 1024;
+
+/// Maximum possible value of `λ_min(I − S̄ᵀS̄)`.
+const MAX_ROTATION_SPREAD: f64 = 1.0;
+
+/// The rotation-spread ceiling, one of the invariants [`verify_fit`]
+/// applies on both the build and the load path.
+fn check_spread_ceiling(spread: f64, path: &str) -> Result<(), ArtifactError> {
+    if spread > MAX_ROTATION_SPREAD {
+        return Err(ArtifactError::InvariantViolated {
+            path: path.to_owned(),
+            reason: format!("rotation spread {spread} is above the 1.0 maximum"),
+        });
+    }
+    Ok(())
+}
+
+/// Every acceptance-implied invariant of a fit, shared by
+/// [`PivotArtifact::from_accepted`] and [`PivotArtifact::parse`] so the
+/// writer never builds an artifact the loader refuses. `path` names the
+/// artifact in the error (`"<accepted fit>"` when building).
+fn verify_fit(fit: &ArtifactFit, path: &str) -> Result<(), ArtifactError> {
+    if !fit.rms_m.is_finite() || fit.rms_m < 0.0 {
+        return Err(ArtifactError::InvariantViolated {
+            path: path.to_owned(),
+            reason: format!(
+                "RMS residual {} is not a finite non-negative number",
+                fit.rms_m
+            ),
+        });
+    }
+    if fit.rms_m > MAX_RMS_M {
+        return Err(ArtifactError::ResidualAboveThreshold {
+            path: path.to_owned(),
+            rms_m: fit.rms_m,
+        });
+    }
+    if fit.sample_count < MIN_SAMPLES {
+        return Err(ArtifactError::InvariantViolated {
+            path: path.to_owned(),
+            reason: format!(
+                "sample count {} is below the solver minimum {MIN_SAMPLES}",
+                fit.sample_count
+            ),
+        });
+    }
+    if !fit.rotation_spread.is_finite() {
+        return Err(ArtifactError::InvariantViolated {
+            path: path.to_owned(),
+            reason: format!(
+                "rotation spread {} is not a finite number",
+                fit.rotation_spread
+            ),
+        });
+    }
+    if fit.rotation_spread < MIN_ROTATION_SPREAD {
+        return Err(ArtifactError::InvariantViolated {
+            path: path.to_owned(),
+            reason: format!(
+                "rotation spread {} is below the {MIN_ROTATION_SPREAD} degeneracy floor",
+                fit.rotation_spread
+            ),
+        });
+    }
+    check_spread_ceiling(fit.rotation_spread, path)?;
+    let finite3 = |v: &[f64; 3]| v.iter().all(|x| x.is_finite());
+    if !finite3(&fit.tip_offset_m) || !finite3(&fit.pivot_world_m) {
+        return Err(ArtifactError::InvariantViolated {
+            path: path.to_owned(),
+            reason: "tip offset or pivot point carries a non-finite component".to_owned(),
+        });
+    }
+    Ok(())
+}
+
+/// A loaded-or-built pivot artifact. The production paths build one only
+/// from an accepted fit ([`Self::from_accepted`]) or a fully re-verified
+/// file ([`Self::load`] / [`Self::parse`]), so a value from those paths
+/// implies the acceptance gate passed. The type does not enforce
+/// that by itself: its fields are public inside this binary and it derives
+/// `Deserialize`, so a struct literal (the capture tests build fixtures that
+/// way) or a direct deserialisation skips every check. Code that needs the
+/// guarantee takes the value from one of those three functions.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PivotArtifact {
@@ -106,7 +190,8 @@ pub struct ArtifactFit {
     /// RMS pivot residual at the solution, metres. Necessarily
     /// ≤ [`MAX_RMS_M`]: written only on acceptance, re-checked on load.
     pub rms_m: f64,
-    /// The rotation-spread measure `λ_min(I − S̄ᵀS̄)` of the solve.
+    /// The rotation-spread measure `λ_min(I − S̄ᵀS̄)` of the solve, in
+    /// `[0, 1]`.
     pub rotation_spread: f64,
     /// Number of pose samples the fit used.
     pub sample_count: usize,
@@ -229,7 +314,10 @@ impl PivotArtifact {
     ///
     /// [`ArtifactError::NotAccepted`] if `fit` misses the acceptance gate —
     /// the write-only-on-acceptance rule enforced at the type's boundary —
-    /// or [`ArtifactError::SessionEncode`] if the session stream cannot be
+    /// [`ArtifactError::ResidualAboveThreshold`] or
+    /// [`ArtifactError::InvariantViolated`] (path `"<accepted fit>"`) if it
+    /// breaks any invariant [`Self::parse`] re-verifies on load, or
+    /// [`ArtifactError::SessionEncode`] if the session stream cannot be
     /// hashed.
     pub fn from_accepted(
         fit: &PivotFit,
@@ -239,16 +327,18 @@ impl PivotArtifact {
         if !fit.accepted() {
             return Err(ArtifactError::NotAccepted { rms_m: fit.rms_m });
         }
+        let artifact_fit = ArtifactFit {
+            body: body.get(),
+            tip_offset_m: fit.tip_offset_m,
+            pivot_world_m: fit.pivot_world_m,
+            rms_m: fit.rms_m,
+            rotation_spread: fit.rotation_spread,
+            sample_count: fit.sample_count,
+        };
+        verify_fit(&artifact_fit, "<accepted fit>")?;
         Ok(Self {
             format_version: ARTIFACT_FORMAT_VERSION,
-            fit: ArtifactFit {
-                body: body.get(),
-                tip_offset_m: fit.tip_offset_m,
-                pivot_world_m: fit.pivot_world_m,
-                rms_m: fit.rms_m,
-                rotation_spread: fit.rotation_spread,
-                sample_count: fit.sample_count,
-            },
+            fit: artifact_fit,
             session: session_identity(replayer)?,
         })
     }
@@ -287,56 +377,7 @@ impl PivotArtifact {
                 found: artifact.format_version,
             });
         }
-        let fit = &artifact.fit;
-        if !fit.rms_m.is_finite() || fit.rms_m < 0.0 {
-            return Err(ArtifactError::InvariantViolated {
-                path: path_str,
-                reason: format!(
-                    "RMS residual {} is not a finite non-negative number",
-                    fit.rms_m
-                ),
-            });
-        }
-        if fit.rms_m > MAX_RMS_M {
-            return Err(ArtifactError::ResidualAboveThreshold {
-                path: path_str,
-                rms_m: fit.rms_m,
-            });
-        }
-        if fit.sample_count < MIN_SAMPLES {
-            return Err(ArtifactError::InvariantViolated {
-                path: path_str,
-                reason: format!(
-                    "sample count {} is below the solver minimum {MIN_SAMPLES}",
-                    fit.sample_count
-                ),
-            });
-        }
-        if !fit.rotation_spread.is_finite() {
-            return Err(ArtifactError::InvariantViolated {
-                path: path_str,
-                reason: format!(
-                    "rotation spread {} is not a finite number",
-                    fit.rotation_spread
-                ),
-            });
-        }
-        if fit.rotation_spread < MIN_ROTATION_SPREAD {
-            return Err(ArtifactError::InvariantViolated {
-                path: path_str,
-                reason: format!(
-                    "rotation spread {} is below the {MIN_ROTATION_SPREAD} degeneracy floor",
-                    fit.rotation_spread
-                ),
-            });
-        }
-        let finite3 = |v: &[f64; 3]| v.iter().all(|x| x.is_finite());
-        if !finite3(&fit.tip_offset_m) || !finite3(&fit.pivot_world_m) {
-            return Err(ArtifactError::InvariantViolated {
-                path: path_str,
-                reason: "tip offset or pivot point carries a non-finite component".to_owned(),
-            });
-        }
+        verify_fit(&artifact.fit, &path_str)?;
         Ok(artifact)
     }
 
@@ -344,12 +385,28 @@ impl PivotArtifact {
     ///
     /// # Errors
     ///
-    /// [`ArtifactError::Read`] plus everything [`Self::parse`] refuses.
+    /// [`ArtifactError::Read`] if the file cannot be read or exceeds 1 MiB,
+    /// plus everything [`Self::parse`] refuses.
     pub fn load(path: &Path) -> Result<Self, ArtifactError> {
-        let text = std::fs::read_to_string(path).map_err(|e| ArtifactError::Read {
-            path: path.display().to_string(),
-            message: e.to_string(),
-        })?;
+        let path_str = path.display().to_string();
+        let mut text = String::new();
+        std::fs::File::open(path)
+            .map_err(|e| ArtifactError::Read {
+                path: path_str.clone(),
+                message: e.to_string(),
+            })?
+            .take(MAX_ARTIFACT_BYTES + 1)
+            .read_to_string(&mut text)
+            .map_err(|e| ArtifactError::Read {
+                path: path_str.clone(),
+                message: e.to_string(),
+            })?;
+        if text.len() > MAX_ARTIFACT_BYTES as usize {
+            return Err(ArtifactError::Read {
+                path: path_str,
+                message: format!("artifact exceeds the {MAX_ARTIFACT_BYTES}-byte limit"),
+            });
+        }
         Self::parse(&text, path)
     }
 }
@@ -461,6 +518,55 @@ mod tests {
         assert!(err.to_string().contains("non-accepted fit"), "{err}");
     }
 
+    /// The writer applies the loader's rotation-spread ceiling, so it never
+    /// builds an artifact that [`PivotArtifact::parse`] would refuse on it.
+    #[test]
+    fn rotation_spread_above_one_never_becomes_an_artifact() {
+        let bytes = session_bytes(10);
+        let replayer = SessionReplayer::open(&bytes).unwrap();
+        let mut fit = accepted_fit();
+        fit.rotation_spread = 1.01;
+        let err = PivotArtifact::from_accepted(&fit, BodyId::new(WAND), &replayer).unwrap_err();
+        assert!(
+            matches!(err, ArtifactError::InvariantViolated { .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("above the 1.0 maximum"), "{err}");
+
+        fit.rotation_spread = 1.0;
+        let text = PivotArtifact::from_accepted(&fit, BodyId::new(WAND), &replayer)
+            .expect("the maximum itself is accepted")
+            .to_toml()
+            .unwrap();
+        assert!(PivotArtifact::parse(&text, Path::new("maximum.toml")).is_ok());
+    }
+
+    /// Every invariant the loader re-verifies also gates the build: an
+    /// accepted fit carrying a value `parse` refuses never becomes an
+    /// artifact.
+    #[test]
+    fn fits_the_loader_would_refuse_never_become_artifacts() {
+        let bytes = session_bytes(10);
+        let replayer = SessionReplayer::open(&bytes).unwrap();
+        type Mutation = fn(&mut PivotFit);
+        let cases: [(&str, Mutation); 4] = [
+            ("NaN spread", |fit| fit.rotation_spread = f64::NAN),
+            ("spread below the floor", |fit| fit.rotation_spread = 0.0),
+            ("too few samples", |fit| fit.sample_count = 0),
+            ("non-finite tip", |fit| fit.tip_offset_m[0] = f64::INFINITY),
+        ];
+        for (label, mutate) in cases {
+            let mut fit = accepted_fit();
+            mutate(&mut fit);
+            match PivotArtifact::from_accepted(&fit, BodyId::new(WAND), &replayer) {
+                Err(ArtifactError::InvariantViolated { path, .. }) => {
+                    assert_eq!(path, "<accepted fit>", "{label}");
+                }
+                other => panic!("{label}: expected InvariantViolated, got {other:?}"),
+            }
+        }
+    }
+
     /// A hand-edited residual above the acceptance threshold is refused on
     /// load, by name — the artifact cannot be talked into an accepted fit
     /// after the fact.
@@ -483,6 +589,35 @@ mod tests {
             }
             other => panic!("expected ResidualAboveThreshold, got {other:?}"),
         }
+    }
+
+    /// The residual gate is inclusive: a fit exactly at the limit is
+    /// accepted when the artifact is loaded.
+    #[test]
+    fn residual_at_acceptance_limit_is_accepted_on_load() {
+        let bytes = session_bytes(20);
+        let replayer = SessionReplayer::open(&bytes).unwrap();
+        let mut artifact =
+            PivotArtifact::from_accepted(&accepted_fit(), BodyId::new(WAND), &replayer).unwrap();
+        artifact.fit.rms_m = MAX_RMS_M;
+        let text = artifact.to_toml().unwrap();
+
+        let loaded = PivotArtifact::parse(&text, Path::new("limit.toml")).unwrap();
+        assert_eq!(loaded.fit.rms_m, MAX_RMS_M);
+    }
+
+    /// The solver's minimum sample count itself satisfies the loader gate.
+    #[test]
+    fn minimum_sample_count_is_accepted_on_load() {
+        let bytes = session_bytes(20);
+        let replayer = SessionReplayer::open(&bytes).unwrap();
+        let mut artifact =
+            PivotArtifact::from_accepted(&accepted_fit(), BodyId::new(WAND), &replayer).unwrap();
+        artifact.fit.sample_count = MIN_SAMPLES;
+        let text = artifact.to_toml().unwrap();
+
+        let loaded = PivotArtifact::parse(&text, Path::new("minimum.toml")).unwrap();
+        assert_eq!(loaded.fit.sample_count, MIN_SAMPLES);
     }
 
     /// An unknown format version is refused by name — no guessing at a
@@ -624,6 +759,31 @@ mod tests {
         assert!(PivotArtifact::parse(&at_floor, Path::new("ok.toml")).is_ok());
     }
 
+    /// The rotation-spread metric is bounded by its definition to [0, 1].
+    #[test]
+    fn rotation_spread_above_one_is_refused_on_load() {
+        let bytes = session_bytes(20);
+        let replayer = SessionReplayer::open(&bytes).unwrap();
+        let text = PivotArtifact::from_accepted(&accepted_fit(), BodyId::new(WAND), &replayer)
+            .unwrap()
+            .to_toml()
+            .unwrap();
+        let at_maximum = text.replace("rotation_spread = 0.42", "rotation_spread = 1.0");
+        assert_ne!(at_maximum, text, "rotation spread field was not found");
+        assert!(PivotArtifact::parse(&at_maximum, Path::new("maximum.toml")).is_ok());
+
+        let tampered = text.replace("rotation_spread = 0.42", "rotation_spread = 1.01");
+        assert_ne!(tampered, text, "rotation spread field was not found");
+
+        let err = PivotArtifact::parse(&tampered, Path::new("invalid-spread.toml")).unwrap_err();
+        assert!(
+            matches!(err, ArtifactError::InvariantViolated { .. }),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("rotation spread"), "{err}");
+        assert!(err.to_string().contains("above the 1.0 maximum"), "{err}");
+    }
+
     /// A truncated or unknown-keyed artifact is a named parse error, never
     /// a partially trusted file.
     #[test]
@@ -641,10 +801,46 @@ mod tests {
         }
     }
 
+    /// Unknown keys inside the nested fit table are refused as parse errors.
+    #[test]
+    fn unknown_nested_fit_key_is_a_parse_error() {
+        let bytes = session_bytes(20);
+        let replayer = SessionReplayer::open(&bytes).unwrap();
+        let artifact =
+            PivotArtifact::from_accepted(&accepted_fit(), BodyId::new(WAND), &replayer).unwrap();
+        let text = artifact.to_toml().unwrap();
+        let tampered = text.replace("[fit]\n", "[fit]\nsurprise = 3\n");
+        assert_ne!(tampered, text, "fit table header was not found in TOML");
+
+        let err = PivotArtifact::parse(&tampered, Path::new("unknown-fit-key.toml")).unwrap_err();
+        assert!(matches!(err, ArtifactError::Parse { .. }), "{err:?}");
+    }
+
     /// A missing artifact file is a named read error, not a panic.
     #[test]
     fn missing_artifact_file_is_a_named_read_error() {
         let err = PivotArtifact::load(Path::new("/nonexistent/nowhere.toml")).unwrap_err();
         assert!(matches!(err, ArtifactError::Read { .. }), "{err:?}");
+    }
+
+    /// Loading reads at most one byte beyond the documented file limit.
+    #[test]
+    fn oversized_artifact_file_is_refused_before_parsing() {
+        let path = std::env::temp_dir().join(format!(
+            "auga-pivot-artifact-oversized-{}.toml",
+            std::process::id()
+        ));
+        let oversized = vec![b' '; 1024 * 1024 + 1];
+        std::fs::write(&path, oversized).unwrap();
+
+        let err = PivotArtifact::load(&path).unwrap_err();
+        std::fs::remove_file(&path).unwrap();
+        match err {
+            ArtifactError::Read { message, .. } => assert!(
+                message.contains("exceeds the 1048576-byte limit"),
+                "{message}"
+            ),
+            other => panic!("expected bounded-read error, got {other:?}"),
+        }
     }
 }

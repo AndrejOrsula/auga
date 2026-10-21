@@ -216,3 +216,23 @@ fn out_of_bounds_marks_are_rejected_and_counted() {
     assert_eq!(map.len(), 1, "no out-of-bounds block was allocated");
     assert!(map.handle(BlockId::new(100, 0, 0)).is_none());
 }
+
+/// Compaction records the caller-supplied session time on freshly allocated
+/// blocks instead of silently substituting the origin timestamp.
+#[test]
+fn fresh_block_metadata_uses_compaction_timestamp() {
+    let mut map = bounded_map();
+    let mut alloc = BlockAllocator::new();
+    let id = BlockId::new(0, 0, 0);
+    let requested_time = Timestamp::from_nanos(123_456_789);
+
+    alloc.mark_id(id);
+    let stats = alloc
+        .compact(&mut map, requested_time)
+        .expect("bounded map has capacity");
+
+    assert_eq!(stats.newly_allocated, 1);
+    let meta = map.meta(id).expect("compacted block has metadata");
+    assert_eq!(meta.last_update, requested_time);
+    assert_eq!(meta.obs_count, 0);
+}

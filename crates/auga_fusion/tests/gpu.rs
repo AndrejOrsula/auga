@@ -87,9 +87,10 @@ fn parity_tolerances_are_the_documented_golden_numbers() {
 #[test]
 fn pack_reuses_the_caller_buffer() {
     let b = fixture_block(3);
-    let mut words = [0_u32; layout::WORDS_PER_BLOCK_IMAGE];
+    let mut words = [0xDEAD_BEEF_u32; layout::WORDS_PER_BLOCK_IMAGE];
     layout::pack_block(&b, &mut words);
     let first = words[0];
+    assert_eq!(first, 0xDCDB_DCD8, "pack must overwrite the caller buffer");
     layout::pack_block(&b, &mut words);
     assert_eq!(words[0], first);
 }
@@ -198,6 +199,7 @@ mod device_suite {
         agreed_voxels: u64,
         max_sdf_delta: i64,
         max_m2_delta: i64,
+        rgb_mismatches: u64,
         max_weight: u16,
         /// Class B: block-set or visitation (weight/sources) divergence.
         boundary: u64,
@@ -227,6 +229,9 @@ mod device_suite {
                     continue;
                 }
                 r.agreed_voxels += 1;
+                if cv.rgb != gv.rgb {
+                    r.rgb_mismatches += 1;
+                }
                 r.max_sdf_delta = r
                     .max_sdf_delta
                     .max((i64::from(cv.sdf) - i64::from(gv.sdf)).abs());
@@ -239,6 +244,83 @@ mod device_suite {
         r
     }
 
+    /// Seed an allocated map with stable, nonzero RGB values. The fusion
+    /// paths currently preserve RGB, so parity must compare existing color
+    /// state instead of passing vacuously on the default zero value.
+    fn seed_rgb(map: &mut Map) {
+        let ids: Vec<_> = map.iter_sorted().map(|(id, _, _)| id).collect();
+        for id in ids {
+            if let Some(block) = map.block_mut(id) {
+                for linear in 0..auga_core::map::VOXELS_PER_BLOCK {
+                    let vi = auga_core::map::VoxelIndex::from_linear(linear).expect("linear < 512");
+                    let mut voxel = block.voxel(vi);
+                    voxel.rgb = [
+                        (linear as u8).wrapping_add(1),
+                        ((linear >> 2) as u8).wrapping_add(37),
+                        ((linear >> 4) as u8).wrapping_add(91),
+                    ];
+                    block.set_voxel(vi, voxel);
+                }
+            }
+        }
+    }
+
+    /// The RGB comparison must report a deliberately changed observed voxel.
+    fn assert_rgb_mismatch_is_detected(cpu: &Map, gpu: &mut Map) {
+        let observed = cpu.iter_sorted().find_map(|(id, _, block)| {
+            (0..auga_core::map::VOXELS_PER_BLOCK).find_map(|linear| {
+                let vi = auga_core::map::VoxelIndex::from_linear(linear)?;
+                (block.voxel(vi).weight > 0).then_some((id, vi))
+            })
+        });
+        let Some((id, vi)) = observed else {
+            panic!("parity fixture must contain an observed voxel");
+        };
+        let Some(block) = gpu.block_mut(id) else {
+            panic!("parity fixture block must exist in both maps");
+        };
+        let mut voxel = block.voxel(vi);
+        voxel.rgb[0] ^= 0xFF;
+        block.set_voxel(vi, voxel);
+        assert!(
+            compare_maps(cpu, gpu).rgb_mismatches > 0,
+            "RGB comparison must detect a changed observed voxel"
+        );
+    }
+
+    /// Integrates `obs` once into each map and checks parity with the
+    /// single-pass bound (`max_updates` per voxel). Then seeds the same
+    /// nonzero RGB into both maps, integrates `obs` again and checks the
+    /// accumulated state, RGB included: each voxel has now received up to
+    /// `2 * max_updates` agreed updates, which is the M2 bound's input.
+    fn assert_two_pass_parity(
+        cpu: &mut CpuIntegrator,
+        gpu: &mut GpuIntegrator,
+        cpu_map: &mut Map,
+        gpu_map: &mut Map,
+        obs: &GeometryObs,
+        max_updates: u64,
+        what: &str,
+    ) {
+        let cpu_stats = cpu.integrate(cpu_map, obs).expect("cpu ok");
+        let gpu_stats = gpu.integrate(gpu_map, obs).expect("gpu ok");
+        let r = compare_maps(cpu_map, gpu_map);
+        assert_parity(&r, &cpu_stats, &gpu_stats, max_updates, what);
+
+        seed_rgb(cpu_map);
+        seed_rgb(gpu_map);
+        let cpu_stats = cpu.integrate(cpu_map, obs).expect("cpu second pass ok");
+        let gpu_stats = gpu.integrate(gpu_map, obs).expect("gpu second pass ok");
+        let r = compare_maps(cpu_map, gpu_map);
+        assert_parity(
+            &r,
+            &cpu_stats,
+            &gpu_stats,
+            2 * max_updates,
+            &format!("{what} (second pass, seeded RGB)"),
+        );
+    }
+
     fn assert_parity(
         r: &ParityReport,
         cpu_stats: &IntegrateStats,
@@ -247,15 +329,16 @@ mod device_suite {
         what: &str,
     ) {
         println!(
-            "{what}: agreed={} max_sdf_delta={} max_m2_delta={} boundary={} \
+            "{what}: agreed={} max_sdf_delta={} max_m2_delta={} rgb_mismatches={} boundary={} \
              cpu_stats={cpu_stats:?} gpu_stats={gpu_stats:?}",
-            r.agreed_voxels, r.max_sdf_delta, r.max_m2_delta, r.boundary
+            r.agreed_voxels, r.max_sdf_delta, r.max_m2_delta, r.rgb_mismatches, r.boundary
         );
         assert!(r.agreed_voxels > 0, "{what}: nothing was fused on both");
         assert_eq!(
             r.boundary, 0,
             "{what}: committed scenes are built off-boundary; Class B must be 0"
         );
+        assert_eq!(r.rgb_mismatches, 0, "{what}: RGB state must agree");
         assert_eq!(
             (cpu_stats.skipped_invalid, cpu_stats.skipped_degenerate),
             (gpu_stats.skipped_invalid, gpu_stats.skipped_degenerate),
@@ -311,14 +394,20 @@ mod device_suite {
 
         let mut cpu_map = test_map(4096);
         let mut cpu = CpuIntegrator::new(PARAMS).expect("valid params");
-        let cpu_stats = cpu.integrate(&mut cpu_map, &obs).expect("cpu ok");
-
         let mut gpu_map = test_map(4096);
         let mut gpu = GpuIntegrator::new(ctx, PARAMS).expect("valid params");
-        let gpu_stats = gpu.integrate(&mut gpu_map, &obs).expect("gpu ok");
-
-        let r = compare_maps(&cpu_map, &gpu_map);
-        assert_parity(&r, &cpu_stats, &gpu_stats, 4, "points");
+        // The first pass allocates the shared scene blocks; the second
+        // checks that both paths preserve nonzero RGB while updating geometry.
+        assert_two_pass_parity(
+            &mut cpu,
+            &mut gpu,
+            &mut cpu_map,
+            &mut gpu_map,
+            &obs,
+            4,
+            "points",
+        );
+        assert_rgb_mismatch_is_detected(&cpu_map, &mut gpu_map);
     }
 
     /// Free-space rays: same scene through both integrators.
@@ -340,14 +429,17 @@ mod device_suite {
 
         let mut cpu_map = test_map(8192);
         let mut cpu = CpuIntegrator::new(PARAMS).expect("valid params");
-        let cpu_stats = cpu.integrate(&mut cpu_map, &obs).expect("cpu ok");
-
         let mut gpu_map = test_map(8192);
         let mut gpu = GpuIntegrator::new(ctx, PARAMS).expect("valid params");
-        let gpu_stats = gpu.integrate(&mut gpu_map, &obs).expect("gpu ok");
-
-        let r = compare_maps(&cpu_map, &gpu_map);
-        assert_parity(&r, &cpu_stats, &gpu_stats, 32, "rays");
+        assert_two_pass_parity(
+            &mut cpu,
+            &mut gpu,
+            &mut cpu_map,
+            &mut gpu_map,
+            &obs,
+            32,
+            "rays",
+        );
     }
 
     /// Depth map: the analytic inclined plane rendered through the same
@@ -372,14 +464,17 @@ mod device_suite {
 
         let mut cpu_map = test_map(8192);
         let mut cpu = CpuIntegrator::new(PARAMS).expect("valid params");
-        let cpu_stats = cpu.integrate(&mut cpu_map, &obs).expect("cpu ok");
-
         let mut gpu_map = test_map(8192);
         let mut gpu = GpuIntegrator::new(ctx, PARAMS).expect("valid params");
-        let gpu_stats = gpu.integrate(&mut gpu_map, &obs).expect("gpu ok");
-
-        let r = compare_maps(&cpu_map, &gpu_map);
-        assert_parity(&r, &cpu_stats, &gpu_stats, 1, "depth");
+        assert_two_pass_parity(
+            &mut cpu,
+            &mut gpu,
+            &mut cpu_map,
+            &mut gpu_map,
+            &obs,
+            1,
+            "depth",
+        );
     }
 
     #[test]
@@ -432,5 +527,60 @@ mod device_suite {
             "provider 8 must be rejected: {err:?}"
         );
         assert!(map.is_empty(), "rejection must leave the map untouched");
+
+        // A non-unit normal on an active point fails the whole observation
+        // on both paths, before any mark or allocation.
+        let obs = points_obs(2, 1, vec![[0.0, 0.0, 0.2]], vec![[0.0, 0.0, 2.0]]);
+        let mut cpu_map = test_map(64);
+        let mut cpu = CpuIntegrator::new(PARAMS).expect("valid params");
+        let cpu_err = cpu.integrate(&mut cpu_map, &obs);
+        let err = gpu.integrate(&mut map, &obs);
+        assert!(
+            matches!(
+                cpu_err,
+                Err(auga_fusion::cpu::IntegrateError::InvalidNormal { index: 0 })
+            ),
+            "cpu must reject the non-unit normal: {cpu_err:?}"
+        );
+        assert!(
+            matches!(
+                err,
+                Err(GpuError::Integrate(
+                    auga_fusion::cpu::IntegrateError::InvalidNormal { index: 0 }
+                ))
+            ),
+            "gpu must reject the non-unit normal: {err:?}"
+        );
+        assert!(
+            map.is_empty() && cpu_map.is_empty(),
+            "rejection marks nothing"
+        );
+    }
+
+    /// A point beyond the mark lattice is skipped as degenerate on both
+    /// paths: with 1 m voxels, `x = 2²⁹` lies in block `2²⁶`, far outside
+    /// `±2¹⁹`, where an `f32` voxel centre no longer resolves its voxel.
+    #[test]
+    fn mark_lattice_parity() {
+        let Some(ctx) = probe() else { return };
+        let far_map = || {
+            Map::new(MapParams {
+                voxel_size: 1.0,
+                truncation_voxels: 1.0,
+                block_capacity: 64,
+                bounds: None,
+            })
+            .expect("valid params")
+        };
+        let obs = points_obs(2, 1, vec![[536_870_912.0, 0.5, 0.5]], vec![[0.0, 0.0, 1.0]]);
+        let mut cpu_map = far_map();
+        let mut cpu = CpuIntegrator::new(PARAMS).expect("valid params");
+        let cpu_stats = cpu.integrate(&mut cpu_map, &obs).expect("cpu ok");
+        let mut gpu_map = far_map();
+        let mut gpu = GpuIntegrator::new(ctx, PARAMS).expect("valid params");
+        let gpu_stats = gpu.integrate(&mut gpu_map, &obs).expect("gpu ok");
+        assert_eq!(cpu_stats.skipped_degenerate, 1, "cpu: {cpu_stats:?}");
+        assert_eq!(gpu_stats.skipped_degenerate, 1, "gpu: {gpu_stats:?}");
+        assert!(cpu_map.is_empty() && gpu_map.is_empty(), "nothing marked");
     }
 }

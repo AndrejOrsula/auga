@@ -1,8 +1,10 @@
 //! Minimal honest support types for the seam currencies.
 //!
 //! Everything here validates its invariant at construction and offers **no
-//! optimistic default**: there is no zero covariance, no all-valid mask and
-//! no `Default` that would fabricate certainty.
+//! optimistic default**: there is no implicit/default zero covariance, no
+//! all-valid mask and no `Default` that would fabricate certainty.
+//! Explicit covariance matrices may contain zero entries, as validation
+//! requires only a non-negative diagonal.
 
 /// A value that failed a support-type invariant at construction.
 ///
@@ -331,9 +333,10 @@ macro_rules! covariance_impl {
         impl $name {
             /// Validates and wraps a row-major matrix.
             ///
-            /// There is no zero
-            /// constructor and no `Default`: a zero covariance claims
-            /// perfect certainty.
+            /// There is no implicit
+            /// or `Default` zero construction. Explicitly supplied zero
+            /// matrices pass this non-negative-diagonal validation and
+            /// claim perfect certainty.
             ///
             /// Symmetry and a non-negative diagonal are necessary, but not
             /// sufficient, for positive semidefiniteness; this constructor does
@@ -385,6 +388,7 @@ mod tests {
     #[test]
     fn positive_finite_rejects_dishonest_input() {
         assert_eq!(PositiveFinite::new(0.0_f64), Err(InvalidValue::NonPositive));
+        assert_eq!(PositiveFinite::new(0.0_f32), Err(InvalidValue::NonPositive));
         assert_eq!(
             PositiveFinite::new(-3.0_f32),
             Err(InvalidValue::NonPositive)
@@ -414,6 +418,21 @@ mod tests {
             Probability::new(f64::INFINITY),
             Err(InvalidValue::NonFinite)
         );
+        assert_eq!(Probability::new(0.25).unwrap().get(), 0.25);
+    }
+
+    #[test]
+    fn buffer_accessors_preserve_owned_samples() {
+        let samples = Buf::from_vec(vec![2, 5, 8]);
+        assert_eq!(samples.as_slice(), &[2, 5, 8]);
+        assert_eq!(samples.len(), 3);
+        assert!(!samples.is_empty());
+        assert_eq!(samples.into_vec(), vec![2, 5, 8]);
+
+        let empty = Buf::<u8>::from_vec(Vec::new());
+        assert!(empty.is_empty());
+        assert_eq!(empty.as_slice(), &[]);
+        assert_eq!(empty.len(), 0);
     }
 
     #[test]
@@ -427,6 +446,7 @@ mod tests {
         assert_eq!(mask.get(130), None);
         assert_eq!(mask.count_valid(), flags.iter().filter(|&&f| f).count());
         assert!(ValidityMask::from_bools(&[]).is_empty());
+        assert!(!mask.is_empty());
     }
 
     #[test]
@@ -467,5 +487,47 @@ mod tests {
             Covariance3::from_row_major(m).unwrap().diagonal(),
             [1.0, 1.0, 1.0]
         );
+    }
+
+    #[test]
+    fn covariance_symmetry_uses_scaled_tolerance_and_all_off_diagonals() {
+        let mut scaled = [0.0; 9];
+        scaled[0] = 1.0e12;
+        scaled[4] = 1.0e12;
+        scaled[8] = 1.0e12;
+        scaled[1] = 1.0;
+        assert!(Covariance3::from_row_major(scaled).is_ok());
+
+        let mut symmetric_off_diagonal = [0.0; 9];
+        symmetric_off_diagonal[0] = 1.0;
+        symmetric_off_diagonal[4] = 1.0;
+        symmetric_off_diagonal[8] = 1.0;
+        symmetric_off_diagonal[5] = 0.25;
+        symmetric_off_diagonal[7] = 0.25;
+        assert!(Covariance3::from_row_major(symmetric_off_diagonal).is_ok());
+
+        let mut later_row_asymmetry = [0.0; 9];
+        later_row_asymmetry[0] = 1.0;
+        later_row_asymmetry[4] = 1.0;
+        later_row_asymmetry[8] = 1.0;
+        later_row_asymmetry[5] = 0.25;
+        assert_eq!(
+            Covariance3::from_row_major(later_row_asymmetry),
+            Err(InvalidValue::NotSymmetric)
+        );
+
+        let mut negative_last_diagonal = [0.0; 9];
+        negative_last_diagonal[8] = -1.0;
+        assert_eq!(
+            Covariance3::from_row_major(negative_last_diagonal),
+            Err(InvalidValue::NegativeDiagonal)
+        );
+
+        let mut exact_tolerance = [0.0; 9];
+        exact_tolerance[0] = 1.0;
+        exact_tolerance[4] = 1.0;
+        exact_tolerance[8] = 1.0;
+        exact_tolerance[1] = 1e-9;
+        assert!(Covariance3::from_row_major(exact_tolerance).is_ok());
     }
 }

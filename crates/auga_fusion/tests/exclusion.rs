@@ -263,12 +263,19 @@ fn envelope_buffer() -> PoseBuffer {
 fn entity_poses() -> PoseBuffer {
     let mut poses = envelope_buffer();
     for ms in [0.0, 20.0, 40.0] {
-        poses.ingest(RigidBodySample {
-            body: ENTITY,
-            stamp: ts(ms),
-            pose: Pose::<Body, World>::from_parts(ENTITY, (), ENTITY_ORIGIN, Rotation::identity()),
-            mean_marker_error: MEAN_MARKER_ERROR_M,
-        });
+        poses
+            .ingest(RigidBodySample {
+                body: ENTITY,
+                stamp: ts(ms),
+                pose: Pose::<Body, World>::from_parts(
+                    ENTITY,
+                    (),
+                    ENTITY_ORIGIN,
+                    Rotation::identity(),
+                ),
+                mean_marker_error: MEAN_MARKER_ERROR_M,
+            })
+            .expect("valid pose sample");
     }
     poses
 }
@@ -1099,6 +1106,7 @@ fn the_gate_refuses_exactly_the_depth_pixels_that_landed_on_the_entity() {
     // mask directly.
     let pixels = depth.as_slice();
     let (mut expected_refusals, mut valid) = (0_usize, 0_usize);
+    let mut admitted_pixels = vec![false; pixels.len()];
     for v in 0..32_usize {
         for u in 0..32_usize {
             let idx = v * 32 + u;
@@ -1115,6 +1123,8 @@ fn the_gate_refuses_exactly_the_depth_pixels_that_landed_on_the_entity() {
             #[allow(clippy::cast_possible_truncation)]
             if mask.occupied([p[0] as f32, p[1] as f32, p[2] as f32], ts(ENTITY_MS)) {
                 expected_refusals += 1;
+            } else {
+                admitted_pixels[idx] = true;
             }
         }
     }
@@ -1135,6 +1145,26 @@ fn the_gate_refuses_exactly_the_depth_pixels_that_landed_on_the_entity() {
     assert!(
         stats.fused_updates > 0,
         "the admitted pixels must still fuse"
+    );
+
+    // Update-phase state proof: keep only pixels whose measured hit is
+    // admitted, then integrate that observation under the same mask. The
+    // mark phase is identical, while the reference cannot update from a
+    // refused pixel even if an admitted neighbour marked its block. This
+    // also checks that refused pixels do not leave depth state outside the
+    // exclusion volume through their truncation slabs.
+    let mut admitted_only = obs.clone();
+    admitted_only.validity = ValidityMask::from_bools(&admitted_pixels);
+    let mut reference = new_map();
+    let mut integrator = new_integrator();
+    integrator
+        .integrate_masked(&mut reference, &admitted_only, &mask)
+        .expect("admitted-pixel reference integrates");
+    assert_eq!(
+        masked.state_hash(),
+        reference.state_hash(),
+        "masked depth state must equal the same map with refused pixels removed, \
+         including voxels outside the volume in blocks marked by admitted pixels"
     );
 
     // The column through the entity's centre: entity terrain with the mask
@@ -1698,12 +1728,14 @@ fn rover_truth_hull() -> Hull {
 }
 
 fn ingest_rover(poses: &mut PoseBuffer, ms: f64, x: f64) {
-    poses.ingest(RigidBodySample {
-        body: ROVER,
-        stamp: ts(ms),
-        pose: Pose::<Body, World>::from_parts(ROVER, (), [x, 0.0, 0.30], Rotation::identity()),
-        mean_marker_error: MEAN_MARKER_ERROR_M,
-    });
+    poses
+        .ingest(RigidBodySample {
+            body: ROVER,
+            stamp: ts(ms),
+            pose: Pose::<Body, World>::from_parts(ROVER, (), [x, 0.0, 0.30], Rotation::identity()),
+            mean_marker_error: MEAN_MARKER_ERROR_M,
+        })
+        .expect("valid pose sample");
 }
 
 fn render_union(mask: &HullMask, poses: &PoseBuffer) -> ([f64; 3], [f64; 3]) {

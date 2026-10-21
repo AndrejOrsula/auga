@@ -12,7 +12,7 @@
 //! frame's minimum stamp; interval boundaries use first arrival. Repeated
 //! payloads use the last marker data, while bodies count once per frame.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use auga_core::{
     BodyId, CapabilitySet, Duration, HealthState, IngestPath, Observation, Payload, SessionEvent,
@@ -284,19 +284,28 @@ impl Residual {
 pub struct FrameContinuity {
     /// Tracking observations folded in (payloads, not frames).
     pub observations: u64,
-    /// Distinct frame numbers seen.
+    /// Frames that advanced the stream: the first tracking observation and
+    /// each later one whose frame number exceeds the highest seen so far. A
+    /// frame number below the highest counts in
+    /// [`out_of_order`](Self::out_of_order) and not here, even when it was
+    /// never seen before: frames `10, 14, 12` count two frames, three
+    /// dropped and one out of order.
     pub frames: u64,
     /// The first frame number seen, if any.
     pub first_seq: Option<u64>,
     /// The highest frame number seen, if any.
     pub last_seq: Option<u64>,
-    /// Frame numbers missing between consecutive observed frames.
+    /// Frame numbers skipped between consecutive frames that advanced the
+    /// stream. A skipped number that arrives later stays counted here and
+    /// also counts in [`out_of_order`](Self::out_of_order).
     pub dropped: u64,
     /// The largest single run of missing frame numbers.
     pub longest_drop_run: u64,
-    /// Observations whose frame number went backwards.
+    /// Observations whose frame number is below the highest seen so far.
     pub out_of_order: u64,
-    /// Additional observations carrying an already-seen frame number.
+    /// Additional observations carrying the highest frame number seen so far
+    /// (a frame's second payload). An earlier frame number, seen before or
+    /// not, counts in [`out_of_order`](Self::out_of_order) instead.
     pub repeated: u64,
     /// The largest interval between consecutive distinct frames; `None`
     /// until two frames have been seen.
@@ -903,6 +912,11 @@ pub struct MocapHealthMonitor {
     /// opens the frame here and is counted nowhere in `continuity` but
     /// `foreign_payloads`.
     frame_seq: Option<u64>,
+    /// The frame number of the latest poses payload folded into the body
+    /// table. A later poses payload naming this frame repeats it; once any
+    /// later frame is open — even one a foreign payload opened — that repeat
+    /// is stale and must not rewrite per-body state. See `observe`.
+    pose_seq: Option<u64>,
     /// The instant the **current frame** carries: the earliest stamp among the
     /// payloads seen for the current frame number. A state transition is
     /// stamped with this rather than with the stamp of whichever payload
@@ -961,6 +975,7 @@ impl MocapHealthMonitor {
             last_valid_pose: None,
             frame_facts: FrameFacts::default(),
             frame_seq: None,
+            pose_seq: None,
             frame_stamp: None,
             committed_state: None,
             state: None,
@@ -1026,16 +1041,43 @@ impl MocapHealthMonitor {
                 found: obs.source.get(),
             });
         }
-        // A payload can report a closed frame after a newer frame is open.
-        // Keep its continuity evidence, but never let its old body readings
-        // rewrite the current per-body state.
-        let closed_frame = matches!(self.frame_seq, Some(open) if obs.seq < open);
+        // A tracking payload can report a frame older than the latest frame
+        // that carried tracking evidence. Keep its continuity evidence, but
+        // never let its old body readings rewrite the current per-body state.
+        // A foreign payload may have opened a later frame without establishing
+        // that an intervening tracking frame is closed.
+        let closed_frame = matches!(self.continuity.last_seq, Some(last) if obs.seq < last);
+        // A poses payload naming the pose frame the body table already holds
+        // (or an earlier one) repeats it. While that frame is still the open
+        // one, the repeat is a second payload of one kind in one frame —
+        // escape 1 in the module docs, decided by the last arriving payload.
+        // Once any later frame has opened, a foreign payload's included, the
+        // held frame is over and its repeat carries only stale readings.
+        let stale_poses = closed_frame
+            || matches!(
+                (self.pose_seq, self.frame_seq),
+                (Some(held), Some(open)) if obs.seq <= held && obs.seq < open
+            );
+        // A foreign payload can open a later frame without advancing the
+        // tracking continuity counter. A repeated pose for the held frame is
+        // stale in that case, and its old stamp must not rewind the monitor's
+        // time or re-evaluate today's verdict.
+        let stale_pose_replay = stale_poses && !closed_frame;
         if let Payload::Poses(samples) = &obs.payload
-            && !closed_frame
+            && !stale_poses
         {
             self.check_body_budget(samples)?;
         }
-        self.latest_stamp = Some(obs.stamp);
+        // A payload of an already-closed frame is judged at the monitor's
+        // current instant: its older stamp never rewinds `latest_stamp`, so it
+        // cannot make stored evidence look fresher than it is.
+        let judged_at = match self.latest_stamp {
+            Some(latest) if closed_frame && obs.stamp < latest => latest,
+            _ => obs.stamp,
+        };
+        if !stale_pose_replay {
+            self.latest_stamp = Some(judged_at);
+        }
 
         // The frame a payload belongs to is the frame its own `seq` names,
         // whatever kind of payload it is. Crossing that boundary is the one
@@ -1046,7 +1088,7 @@ impl MocapHealthMonitor {
         match &obs.payload {
             Payload::Poses(samples) => {
                 self.fold_frame(obs);
-                if closed_frame {
+                if stale_poses {
                     self.count_duplicate_bodies(samples);
                 } else {
                     self.fold_poses(obs, samples);
@@ -1078,7 +1120,9 @@ impl MocapHealthMonitor {
             }
         }
 
-        self.reevaluate(obs.stamp);
+        if !stale_pose_replay {
+            self.reevaluate(judged_at);
+        }
         Ok(())
     }
 
@@ -1288,11 +1332,11 @@ impl MocapHealthMonitor {
     /// that it cannot leave the monitor half-updated.
     fn check_body_budget(&self, samples: &[auga_core::RigidBodySample]) -> Result<(), HealthError> {
         let mut new = 0_usize;
-        for (i, s) in samples.iter().enumerate() {
+        let mut seen = BTreeSet::new();
+        for s in samples {
             let key = s.body.get();
             // Already tabled, or already counted earlier in this observation.
-            if self.bodies.contains_key(&key) || samples.iter().take(i).any(|o| o.body.get() == key)
-            {
+            if self.bodies.contains_key(&key) || !seen.insert(key) {
                 continue;
             }
             new = new.saturating_add(1);
@@ -1307,18 +1351,26 @@ impl MocapHealthMonitor {
     }
 
     fn fold_poses(&mut self, obs: &Observation, samples: &[auga_core::RigidBodySample]) {
+        self.pose_seq = Some(match self.pose_seq {
+            Some(held) if held >= obs.seq => held,
+            _ => obs.seq,
+        });
         self.pose_frames = self.pose_frames.saturating_add(1);
-        self.count_duplicate_bodies(samples);
+        let mut seen = BTreeSet::new();
 
         // The bodies this frame delivered. `check_body_budget` has already
         // proved they fit, so nothing here can fail part-way.
-        for (i, s) in samples.iter().enumerate() {
+        for s in samples {
             let key = s.body.get();
             // One frame is one observation of a body. The repeat is counted in `continuity.duplicate_bodies`
             // and contributes its residual evidence like any other reading;
             // only the per-frame tally is taken once.
 
-            let repeat = samples.iter().take(i).any(|o| o.body.get() == key);
+            let repeat = !seen.insert(key);
+            if repeat {
+                self.continuity.duplicate_bodies =
+                    self.continuity.duplicate_bodies.saturating_add(1);
+            }
             let reading = Residual::from_reported(s.mean_marker_error);
             let accum = self.bodies.entry(key).or_insert(BodyAccum {
                 validity: TrackingValidity::Valid {
@@ -1361,7 +1413,7 @@ impl MocapHealthMonitor {
         // decoder omits tracking-invalid bodies, so absence here is
         // exactly "no valid pose this frame" — a gap, never a stale repeat.
         for (key, accum) in &mut self.bodies {
-            if samples.iter().any(|s| s.body.get() == *key) {
+            if seen.contains(key) {
                 continue;
             }
             accum.pose_frames = accum.pose_frames.saturating_add(1);
@@ -1380,12 +1432,9 @@ impl MocapHealthMonitor {
     }
 
     fn count_duplicate_bodies(&mut self, samples: &[auga_core::RigidBodySample]) {
-        for (i, sample) in samples.iter().enumerate() {
-            if samples
-                .iter()
-                .take(i)
-                .any(|previous| previous.body == sample.body)
-            {
+        let mut seen = BTreeSet::new();
+        for sample in samples {
+            if !seen.insert(sample.body) {
                 self.continuity.duplicate_bodies =
                     self.continuity.duplicate_bodies.saturating_add(1);
             }
@@ -1793,6 +1842,50 @@ mod tests {
                 found: 9
             })
         );
+    }
+
+    #[test]
+    fn event_folding_matches_direct_observation_and_clock_events_are_noops() {
+        let observations = [
+            poses(1, 0, vec![sample(ROVER, 0, 1e-3)]),
+            markers(
+                1,
+                0,
+                vec![MarkerSample {
+                    position: [0.0, 0.0, 0.0],
+                    label: None,
+                }],
+            ),
+            poses(2, 8_000_000, vec![sample(ROVER, 8_000_000, 2e-3)]),
+        ];
+        let mut direct = tracking();
+        let mut event_fed = tracking();
+
+        for observation in &observations {
+            direct.observe(observation).expect("folds directly");
+            event_fed
+                .observe_event(&SessionEvent::Observation(observation.clone()))
+                .expect("folds replay event");
+
+            let report_before_clock = event_fed.report();
+            let digest_before_clock = event_fed.digest();
+            event_fed
+                .observe_event(&SessionEvent::Clock {
+                    source: SourceId::new(1),
+                    model: auga_core::ClockModel {
+                        offset: Duration::from_nanos(17),
+                        drift_ppm: 2.0,
+                        confidence: auga_core::Probability::new(0.75).expect("valid probability"),
+                        updated: Timestamp::from_nanos(123),
+                    },
+                })
+                .expect("clock event is ignored");
+            assert_eq!(event_fed.report(), report_before_clock);
+            assert_eq!(event_fed.digest(), digest_before_clock);
+        }
+
+        assert_eq!(event_fed.report(), direct.report());
+        assert_eq!(event_fed.digest(), direct.digest());
     }
 
     #[test]
@@ -2685,6 +2778,135 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_foreign_frame_does_not_close_an_unseen_tracking_frame() {
+        let foreign = Observation {
+            source: SourceId::new(1),
+            seq: 3,
+            stamp: Timestamp::from_nanos(16_000_000),
+            payload: Payload::Illumination(auga_core::IlluminationSample::new()),
+        };
+        let mut m = tracking();
+        m.observe(&poses(1, 0, vec![sample(ROVER, 0, 1e-3)]))
+            .expect("folds");
+        m.observe(&foreign).expect("folds");
+        m.observe(&poses(2, 8_000_000, vec![sample(ROVER, 8_000_000, 1e-3)]))
+            .expect("folds");
+
+        let report = m.report();
+        let rover = report.body(BodyId::new(ROVER)).expect("body was seen");
+        assert_eq!(rover.pose_frames, 2);
+    }
+
+    /// The other half of the boundary the test above draws: a foreign payload
+    /// opening a later frame does not close an *unseen* tracking frame, but a
+    /// pose frame the body table already holds is over once any later frame
+    /// is open. Its repeat keeps its continuity evidence and never rewrites
+    /// per-body state.
+    #[test]
+    fn a_repeated_pose_frame_after_a_later_foreign_frame_does_not_rewrite_body_state() {
+        let foreign = Observation {
+            source: SourceId::new(1),
+            seq: 3,
+            stamp: Timestamp::from_nanos(16_000_000),
+            payload: Payload::Illumination(auga_core::IlluminationSample::new()),
+        };
+        let mut m = tracking();
+        m.observe(&poses(1, 0, vec![sample(ROVER, 0, 1e-3)]))
+            .expect("folds");
+        m.observe(&foreign).expect("folds");
+        m.observe(&poses(
+            1,
+            0,
+            vec![sample(ROVER, 0, 4e-3), sample(TOOL, 0, 1e-3)],
+        ))
+        .expect("folds");
+
+        let report = m.report();
+        let rover = report.body(BodyId::new(ROVER)).expect("body was seen");
+        assert_eq!(
+            rover.pose_frames, 1,
+            "the repeat is not a second pose frame"
+        );
+        assert_eq!(rover.valid_frames, 1);
+        assert_eq!(rover.residual, Residual::Reported(1e-3));
+        assert_eq!(rover.max_residual, Residual::Reported(1e-3));
+        assert!(
+            report.body(BodyId::new(TOOL)).is_none(),
+            "a stale repeat creates no body row"
+        );
+        assert_eq!(report.continuity.repeated, 1, "continuity still sees it");
+        assert_eq!(report.continuity.frames, 1);
+    }
+
+    #[test]
+    fn a_stale_pose_repeat_after_down_does_not_rewind_the_reported_state() {
+        let foreign = Observation {
+            source: SourceId::new(1),
+            seq: 2,
+            stamp: Timestamp::from_nanos(600_000_000),
+            payload: Payload::Illumination(auga_core::IlluminationSample::new()),
+        };
+        let mut m = tracking();
+        m.observe(&poses(1, 0, vec![sample(ROVER, 0, 1e-3)]))
+            .expect("folds");
+        m.observe(&markers(1, 0, Vec::new())).expect("folds");
+        m.observe(&foreign).expect("folds");
+
+        let before = m.report();
+        assert_eq!(before.state.expect("observed").state, HealthState::Down);
+        assert!(before.reasons.pose_evidence_stale);
+        assert!(before.reasons.marker_evidence_stale);
+        assert_eq!(m.latest_stamp, Some(Timestamp::from_nanos(600_000_000)));
+
+        // The foreign frame closed the held pose frame, although no later
+        // tracking frame advanced continuity.last_seq. This repeat carries
+        // an old stamp and must not re-evaluate the current verdict.
+        m.observe(&poses(1, 0, vec![sample(ROVER, 0, 4e-3)]))
+            .expect("folds");
+
+        let after = m.report();
+        assert_eq!(after.state, before.state);
+        assert_eq!(after.reasons, before.reasons);
+        assert_eq!(m.latest_stamp, Some(Timestamp::from_nanos(600_000_000)));
+        assert_eq!(
+            after.continuity.repeated, 2,
+            "continuity still sees the repeat"
+        );
+    }
+
+    /// A payload of an already-closed tracking frame carrying an older stamp
+    /// is judged at the monitor's current instant: it cannot rewind
+    /// `latest_stamp` and make stale evidence look fresh again.
+    #[test]
+    fn a_closed_frame_with_an_older_stamp_does_not_rewind_the_reported_state() {
+        let foreign = Observation {
+            source: SourceId::new(1),
+            seq: 3,
+            stamp: Timestamp::from_nanos(600_000_000),
+            payload: Payload::Illumination(auga_core::IlluminationSample::new()),
+        };
+        let mut m = tracking();
+        m.observe(&poses(2, 0, vec![sample(ROVER, 0, 1e-3)]))
+            .expect("folds");
+        m.observe(&markers(2, 0, Vec::new())).expect("folds");
+        m.observe(&foreign).expect("folds");
+
+        let before = m.report();
+        assert_eq!(before.state.expect("observed").state, HealthState::Down);
+        assert!(before.reasons.pose_evidence_stale);
+
+        // Frame 1 closed when frame 2 carried tracking evidence; its stamp
+        // predates everything the monitor holds.
+        m.observe(&poses(1, 0, vec![sample(ROVER, 0, 1e-3)]))
+            .expect("folds");
+
+        let after = m.report();
+        assert_eq!(m.latest_stamp, Some(Timestamp::from_nanos(600_000_000)));
+        assert_eq!(after.state.expect("observed").state, HealthState::Down);
+        assert!(after.reasons.pose_evidence_stale);
+    }
+
     /// The frame boundary is the same boundary for *every* payload kind, and
     /// that is what the fix rests on — not a special case for the
     /// `foreign_payload` flag.
@@ -3122,6 +3344,39 @@ mod tests {
                 r.continuity.repeated, 2,
                 "three tracking payloads, one frame"
             );
+        }
+    }
+
+    #[test]
+    fn pose_fold_counts_each_body_once_with_repeated_ids_in_a_wide_frame() {
+        let mut m = tracking();
+        let bodies = 128_u32;
+        m.observe(&poses(
+            1,
+            0,
+            (0..bodies).map(|body| sample(body, 0, 1e-3)).collect(),
+        ))
+        .expect("first frame folds");
+
+        let mut next = Vec::new();
+        for body in (0..bodies).step_by(2) {
+            next.push(sample(body, 10, 1e-3));
+            next.push(sample(body, 10, 2e-3));
+        }
+        m.observe(&poses(2, 10, next)).expect("second frame folds");
+
+        let report = m.report();
+        assert_eq!(report.continuity.duplicate_bodies, u64::from(bodies / 2));
+        for body in 0..bodies {
+            let health = report.body(BodyId::new(body)).expect("body was seen");
+            assert_eq!(health.pose_frames, 2, "body {body}");
+            if body % 2 == 0 {
+                assert_eq!(health.valid_frames, 2, "body {body}");
+                assert_eq!(health.gap_frames, 0, "body {body}");
+            } else {
+                assert_eq!(health.valid_frames, 1, "body {body}");
+                assert_eq!(health.gap_frames, 1, "body {body}");
+            }
         }
     }
 

@@ -25,6 +25,8 @@
 //!   the planar-depth convention closing to `f32` precision. See the
 //!   `tests/synthetic.rs` acceptance tests.
 
+use std::collections::HashSet;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use auga_core::{
@@ -48,6 +50,13 @@ pub enum SyntheticError {
     Invalid(auga_core::InvalidValue),
     /// A core error (camera rotation construction).
     Core(auga_core::Error),
+    /// A synthetic frame timestamp could not be represented in nanoseconds.
+    TimestampOverflow {
+        /// Zero-based frame whose timestamp cannot be represented.
+        frame_index: usize,
+    },
+    /// Synthetic frame cadence must be strictly positive.
+    InvalidFramePeriod,
 }
 
 impl core::fmt::Display for SyntheticError {
@@ -57,6 +66,10 @@ impl core::fmt::Display for SyntheticError {
             Self::Parse(m) => write!(f, "fixture parse error: {m}"),
             Self::Invalid(e) => write!(f, "invalid fixture value: {e}"),
             Self::Core(e) => write!(f, "core error: {e}"),
+            Self::TimestampOverflow { frame_index } => {
+                write!(f, "timestamp overflow at synthetic frame {frame_index}")
+            }
+            Self::InvalidFramePeriod => write!(f, "synthetic frame period must be positive"),
         }
     }
 }
@@ -100,6 +113,9 @@ impl Dem {
     /// the bed footprint `[−arena_x/2, arena_x/2] × [−arena_y/2, arena_y/2]`.
     #[must_use]
     pub fn height_at(&self, x: f64, y: f64) -> Option<f64> {
+        if !x.is_finite() || !y.is_finite() {
+            return None;
+        }
         let u = (x / self.arena_x + 0.5) * (self.cols as f64 - 1.0);
         let v = (y / self.arena_y + 0.5) * (self.rows as f64 - 1.0);
         if u < 0.0 || v < 0.0 || u > self.cols as f64 - 1.0 || v > self.rows as f64 - 1.0 {
@@ -176,10 +192,22 @@ impl FrameData {
     /// down, `+z` forward; pixel centre `(u+½, v+½)`; the stored depth is the
     /// **planar** optical `z` (perpendicular), so the back-projected point is
     /// `origin + depth · Rᵂₛ·((u+½−cx)/fx, (v+½−cy)/fy, 1)`.
+    /// Returns `None` when `(u, v)` is outside the frame, masked invalid, or
+    /// the backing depth/mask data does not contain that pixel.
     #[must_use]
-    pub fn reproject(&self, u: u32, v: u32) -> [f64; 3] {
-        let idx = (v as usize) * (self.width as usize) + u as usize;
-        let d = f64::from(self.depth[idx]);
+    pub fn reproject(&self, u: u32, v: u32) -> Option<[f64; 3]> {
+        let px = usize::try_from(u).ok()?;
+        let py = usize::try_from(v).ok()?;
+        let width = usize::try_from(self.width).ok()?;
+        let height = usize::try_from(self.height).ok()?;
+        if px >= width || py >= height {
+            return None;
+        }
+        let idx = py.checked_mul(width)?.checked_add(px)?;
+        if !self.valid.get(idx).copied()? {
+            return None;
+        }
+        let d = f64::from(*self.depth.get(idx)?);
         let dir_sensor = [
             (f64::from(u) + 0.5 - self.intrinsics.cx()) / self.intrinsics.fx(),
             (f64::from(v) + 0.5 - self.intrinsics.cy()) / self.intrinsics.fy(),
@@ -187,20 +215,28 @@ impl FrameData {
         ];
         let origin = self.view.transform_point([0.0, 0.0, 0.0]);
         let dir_world = self.view.transform_vector(dir_sensor);
-        [
+        Some([
             origin[0] + d * dir_world[0],
             origin[1] + d * dir_world[1],
             origin[2] + d * dir_world[2],
-        ]
+        ])
     }
 
     /// The exact rendered world-surface point at pixel `(u, v)` (Position
-    /// pass), as `f64`.
+    /// pass), as `f64`, or `None` when the pixel is outside the frame or the
+    /// backing position data does not contain it.
     #[must_use]
-    pub fn position_at(&self, u: u32, v: u32) -> [f64; 3] {
-        let idx = (v as usize) * (self.width as usize) + u as usize;
-        let p = self.position[idx];
-        [f64::from(p[0]), f64::from(p[1]), f64::from(p[2])]
+    pub fn position_at(&self, u: u32, v: u32) -> Option<[f64; 3]> {
+        let px = usize::try_from(u).ok()?;
+        let py = usize::try_from(v).ok()?;
+        let width = usize::try_from(self.width).ok()?;
+        let height = usize::try_from(self.height).ok()?;
+        if px >= width || py >= height {
+            return None;
+        }
+        let idx = py.checked_mul(width)?.checked_add(px)?;
+        let p = self.position.get(idx)?;
+        Some([f64::from(p[0]), f64::from(p[1]), f64::from(p[2])])
     }
 
     fn image_payload(&self) -> Result<Payload, SyntheticError> {
@@ -208,17 +244,19 @@ impl FrameData {
             self.width,
             self.height,
             PixelFormat::Rgb8,
-            Buf::from_vec(self.rgb.clone()),
+            Buf::from_vec(fallible_copy(&self.rgb, "RGB payload")?),
         )?;
         Ok(Payload::Image(buf))
     }
 
     fn depth_payload(&self) -> Result<Payload, SyntheticError> {
-        let mask = ValidityMask::from_bools(&self.valid);
+        let mask = ValidityMask::try_from_fn(self.valid.len(), |index| {
+            self.valid.get(index).copied().unwrap_or(false)
+        })?;
         let buf = DepthBuf::new(
             self.width,
             self.height,
-            Buf::from_vec(self.depth.clone()),
+            Buf::from_vec(fallible_copy(&self.depth, "depth payload")?),
             mask,
         )?;
         Ok(Payload::Depth(buf))
@@ -259,25 +297,26 @@ impl SessionFixture {
     ///
     /// [`SyntheticError`] on any I/O, parse, or validation failure.
     pub fn load(dir: &Path) -> Result<Self, SyntheticError> {
-        let manifest = std::fs::read_to_string(dir.join("session.manifest"))?;
+        let manifest = read_fixture_text(&dir.join("session.manifest"))?;
         let (resolution, frame_lines) = parse_manifest(&manifest)?;
         let (w, h) = resolution;
-        let n = (w as usize) * (h as usize);
+        let n = checked_image_pixels(w, h)?;
+        let rgb_len = checked_fixture_product(n, 3, "RGB byte size")?;
+        let _position_len = checked_fixture_product(n, 3, "position element count")?;
 
         let dem = load_dem(dir)?;
-        let mut frames = Vec::with_capacity(frame_lines.len());
+        let mut frames = fallible_vec(frame_lines.len(), "frame list")?;
         for fl in frame_lines {
-            let rgb = read_bytes(&dir.join(format!("frame_{}.rgb_u8", fl.index)))?;
-            if rgb.len() != 3 * n {
+            let rgb = read_bounded(&dir.join(format!("frame_{}.rgb_u8", fl.index)), rgb_len)?;
+            if rgb.len() != rgb_len {
                 return Err(SyntheticError::Parse(format!(
-                    "frame {} rgb: expected {} bytes, found {}",
+                    "frame {} rgb: expected {rgb_len} bytes, found {}",
                     fl.index,
-                    3 * n,
                     rgb.len()
                 )));
             }
             let depth = read_f32(&dir.join(format!("frame_{}.depth_f32", fl.index)), n)?;
-            let valid_bytes = read_bytes(&dir.join(format!("frame_{}.valid_u8", fl.index)))?;
+            let valid_bytes = read_bounded(&dir.join(format!("frame_{}.valid_u8", fl.index)), n)?;
             if valid_bytes.len() != n {
                 return Err(SyntheticError::Parse(format!(
                     "frame {} validity: expected {n} bytes, found {}",
@@ -285,7 +324,7 @@ impl SessionFixture {
                     valid_bytes.len()
                 )));
             }
-            let valid: Vec<bool> = valid_bytes.iter().map(|&b| b != 0).collect();
+            let valid = validity_flags(&valid_bytes)?;
             let position = read_vec3(&dir.join(format!("frame_{}.position_f32", fl.index)), n)?;
 
             let f = PositiveFinite::new(fl.fx)?;
@@ -358,9 +397,20 @@ pub struct SyntheticSource {
 
 impl SyntheticSource {
     /// Builds a source over `fixture` with stated session `params`.
-    #[must_use]
-    pub fn new(fixture: SessionFixture, params: SessionParams) -> Self {
-        Self {
+    ///
+    /// Cadence must be positive and every frame timestamp must fit in `i64`.
+    /// A decode error degrades health until a later emission decodes
+    /// cleanly, which restores it (as mocap health recovers on a clean
+    /// frame); a frame whose timestamp overflows degrades it too.
+    #[must_use = "the synthetic source result must be handled"]
+    pub fn new(fixture: SessionFixture, params: SessionParams) -> Result<Self, SyntheticError> {
+        if params.frame_period_nanos <= 0 {
+            return Err(SyntheticError::InvalidFramePeriod);
+        }
+        if let Some(index) = fixture.frames.len().checked_sub(1) {
+            checked_stamp(params, index)?;
+        }
+        Ok(Self {
             fixture,
             params,
             cursor: 0,
@@ -369,12 +419,12 @@ impl SyntheticSource {
                 state: HealthState::Ok,
                 since: params.first_stamp,
             },
-        }
+        })
     }
 
     /// Builds a source over `fixture` with parameters derived from `seed`.
-    #[must_use]
-    pub fn from_seed(fixture: SessionFixture, seed: &[u8; 32]) -> Self {
+    #[must_use = "the synthetic source result must be handled"]
+    pub fn from_seed(fixture: SessionFixture, seed: &[u8; 32]) -> Result<Self, SyntheticError> {
         Self::new(fixture, SessionParams::from_seed(seed))
     }
 
@@ -385,13 +435,8 @@ impl SyntheticSource {
     }
 
     /// The stamp of frame `index`.
-    fn stamp_of(&self, index: usize) -> Timestamp {
-        Timestamp::from_nanos(
-            self.params
-                .first_stamp
-                .as_nanos()
-                .saturating_add((index as i64).saturating_mul(self.params.frame_period_nanos)),
-        )
+    fn stamp_of(&self, index: usize) -> Result<Timestamp, SyntheticError> {
+        checked_stamp(self.params, index)
     }
 
     /// The number of observations a full replay emits (two per frame).
@@ -399,6 +444,21 @@ impl SyntheticSource {
     pub fn observation_count(&self) -> usize {
         self.fixture.frames.len() * 2
     }
+}
+
+fn checked_stamp(params: SessionParams, index: usize) -> Result<Timestamp, SyntheticError> {
+    let frame_index = index;
+    let index =
+        i64::try_from(index).map_err(|_| SyntheticError::TimestampOverflow { frame_index })?;
+    let offset = index
+        .checked_mul(params.frame_period_nanos)
+        .ok_or(SyntheticError::TimestampOverflow { frame_index })?;
+    let stamp = params
+        .first_stamp
+        .as_nanos()
+        .checked_add(offset)
+        .ok_or(SyntheticError::TimestampOverflow { frame_index })?;
+    Ok(Timestamp::from_nanos(stamp))
 }
 
 impl StreamSource for SyntheticSource {
@@ -432,20 +492,47 @@ impl StreamSource for SyntheticSource {
         }
         let is_depth = self.cursor % 2 == 1;
         let frame = &self.fixture.frames[frame_idx];
-        let stamp = self.stamp_of(frame_idx);
+        let stamp = match self.stamp_of(frame_idx) {
+            Ok(stamp) => stamp,
+            Err(error) => {
+                self.health = SourceHealth {
+                    state: HealthState::Degraded,
+                    since: self.params.first_stamp,
+                };
+                self.cursor += 1;
+                self.seq += 1;
+                return Poll::Ready(Err(SourceError::Decode(error.to_string())));
+            }
+        };
         let payload = if is_depth {
             frame.depth_payload()
         } else {
             frame.image_payload()
         };
         let result = match payload {
-            Ok(payload) => Ok(Observation {
-                source: self.params.source,
-                seq: self.seq,
-                stamp,
-                payload,
-            }),
-            Err(e) => Err(SourceError::Decode(e.to_string())),
+            Ok(payload) => {
+                if self.health.state == HealthState::Degraded {
+                    self.health = SourceHealth {
+                        state: HealthState::Ok,
+                        since: stamp,
+                    };
+                }
+                Ok(Observation {
+                    source: self.params.source,
+                    seq: self.seq,
+                    stamp,
+                    payload,
+                })
+            }
+            Err(e) => {
+                if self.health.state == HealthState::Ok {
+                    self.health = SourceHealth {
+                        state: HealthState::Degraded,
+                        since: stamp,
+                    };
+                }
+                Err(SourceError::Decode(e.to_string()))
+            }
         };
         self.cursor += 1;
         self.seq += 1;
@@ -462,17 +549,20 @@ impl StreamSource for SyntheticSource {
 /// pixels for an image; dimensions + `f32` depth bits + validity words for
 /// depth). Nothing reads a clock; the stream is a pure function of the
 /// fixture and [`SessionParams`].
-#[must_use]
-pub fn hash_stream(source: &mut SyntheticSource) -> [u8; 32] {
+///
+/// # Errors
+///
+/// Returns a source error if any observation fails to decode.
+pub fn hash_stream(source: &mut SyntheticSource) -> Result<[u8; 32], SourceError> {
     let mut h = Sha256::new();
     loop {
         match source.poll() {
             Poll::Ready(Ok(obs)) => absorb_observation(&mut h, &obs),
-            Poll::Ready(Err(_)) => unreachable!("committed fixture never fails to decode"),
+            Poll::Ready(Err(error)) => return Err(error),
             Poll::Pending => break,
         }
     }
-    h.finalize()
+    Ok(h.finalize())
 }
 
 fn absorb_observation(h: &mut Sha256, obs: &Observation) {
@@ -524,21 +614,39 @@ struct FrameLine {
 
 fn parse_manifest(text: &str) -> Result<((u32, u32), Vec<FrameLine>), SyntheticError> {
     let mut resolution: Option<(u32, u32)> = None;
+    let mut declared_frames: Option<usize> = None;
     let mut frames = Vec::new();
+    let mut frame_indexes = HashSet::new();
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        let tok: Vec<&str> = line.split_whitespace().collect();
+        let tok = line_tokens(line)?;
         match tok.first().copied() {
             Some("resolution") => {
                 let w = parse_at::<u32>(&tok, 1)?;
                 let h = parse_at::<u32>(&tok, 2)?;
                 resolution = Some((w, h));
             }
-            Some("frames") => {}
+            Some("frames") => {
+                let count = parse_at::<usize>(&tok, 1)?;
+                check_frame_count(count)?;
+                if declared_frames.replace(count).is_some() {
+                    return Err(SyntheticError::Parse(
+                        "duplicate frames declaration".to_owned(),
+                    ));
+                }
+            }
             Some("frame") => {
+                let index = parse_at::<usize>(&tok, 1)?;
+                check_frame_count(frames.len().saturating_add(1))?;
+                reserve_frame_line(&mut frames, &mut frame_indexes)?;
+                if !frame_indexes.insert(index) {
+                    return Err(SyntheticError::Parse(format!(
+                        "duplicate frame index {index}"
+                    )));
+                }
                 let get = |key: &str| -> Result<f64, SyntheticError> {
                     let p = tok
                         .iter()
@@ -547,7 +655,7 @@ fn parse_manifest(text: &str) -> Result<((u32, u32), Vec<FrameLine>), SyntheticE
                     parse_at::<f64>(&tok, p + 1)
                 };
                 frames.push(FrameLine {
-                    index: parse_at::<usize>(&tok, 1)?,
+                    index,
                     fx: get("fx")?,
                     fy: get("fy")?,
                     cx: get("cx")?,
@@ -566,6 +674,14 @@ fn parse_manifest(text: &str) -> Result<((u32, u32), Vec<FrameLine>), SyntheticE
     }
     let resolution =
         resolution.ok_or_else(|| SyntheticError::Parse("manifest has no resolution".to_owned()))?;
+    let declared_frames = declared_frames
+        .ok_or_else(|| SyntheticError::Parse("manifest has no frames declaration".to_owned()))?;
+    if declared_frames != frames.len() {
+        return Err(SyntheticError::Parse(format!(
+            "manifest declares {declared_frames} frames but contains {}",
+            frames.len()
+        )));
+    }
     if frames.is_empty() {
         return Err(SyntheticError::Parse("manifest lists no frame".to_owned()));
     }
@@ -579,40 +695,151 @@ pub(crate) fn parse_at<T: core::str::FromStr>(tok: &[&str], i: usize) -> Result<
         .map_err(|_| SyntheticError::Parse(format!("unparseable token at index {i}")))
 }
 
-pub(crate) fn read_bytes(path: &Path) -> Result<Vec<u8>, SyntheticError> {
-    Ok(std::fs::read(path)?)
+/// Largest `session.manifest` or `dem.meta` the fixture loaders read. The
+/// committed fixtures' text files are under 1 KiB.
+pub(crate) const MAX_FIXTURE_TEXT_BYTES: usize = 1 << 20;
+
+/// Most frames a fixture manifest may declare or list. The committed
+/// fixtures hold 3.
+pub(crate) const MAX_FIXTURE_FRAMES: usize = 4096;
+
+/// Most whitespace-separated tokens a manifest or metadata line may hold;
+/// a committed frame line holds 26.
+pub(crate) const MAX_LINE_TOKENS: usize = 64;
+
+/// The whitespace-separated tokens of one fixture text line, refused past
+/// [`MAX_LINE_TOKENS`]. The buffer is reserved once, fallibly, so no push
+/// reallocates.
+pub(crate) fn line_tokens(line: &str) -> Result<Vec<&str>, SyntheticError> {
+    let mut tokens = fallible_vec(MAX_LINE_TOKENS, "line tokens")?;
+    for token in line.split_whitespace() {
+        if tokens.len() == MAX_LINE_TOKENS {
+            return Err(SyntheticError::Parse(format!(
+                "a fixture line holds more than {MAX_LINE_TOKENS} tokens"
+            )));
+        }
+        tokens.push(token);
+    }
+    Ok(tokens)
+}
+
+/// Reserves room for one more manifest frame line and its index, or a named
+/// refusal when the allocator cannot provide it.
+pub(crate) fn reserve_frame_line<T>(
+    frames: &mut Vec<T>,
+    indexes: &mut HashSet<usize>,
+) -> Result<(), SyntheticError> {
+    frames
+        .try_reserve(1)
+        .map_err(|_| SyntheticError::Parse("manifest frame list allocation failed".to_owned()))?;
+    indexes
+        .try_reserve(1)
+        .map_err(|_| SyntheticError::Parse("manifest frame index allocation failed".to_owned()))
+}
+
+/// A copy of `values` in a fallibly reserved buffer.
+pub(crate) fn fallible_copy<T: Copy>(values: &[T], what: &str) -> Result<Vec<T>, SyntheticError> {
+    let mut copy = fallible_vec(values.len(), what)?;
+    copy.extend_from_slice(values);
+    Ok(copy)
+}
+
+/// Refuses a declared or listed frame count above [`MAX_FIXTURE_FRAMES`].
+pub(crate) fn check_frame_count(count: usize) -> Result<(), SyntheticError> {
+    if count > MAX_FIXTURE_FRAMES {
+        return Err(SyntheticError::Parse(format!(
+            "manifest frame count exceeds the {MAX_FIXTURE_FRAMES}-frame limit"
+        )));
+    }
+    Ok(())
+}
+
+/// Reads at most `expected + 1` bytes of `path` into a fallibly reserved
+/// buffer. A caller comparing the length with `expected` therefore refuses
+/// an oversized file without reading or allocating past one extra byte.
+pub(crate) fn read_bounded(path: &Path, expected: usize) -> Result<Vec<u8>, SyntheticError> {
+    let capacity = expected
+        .checked_add(1)
+        .ok_or_else(|| SyntheticError::Parse(format!("{}: read limit overflow", path.display())))?;
+    let limit = u64::try_from(capacity)
+        .map_err(|_| SyntheticError::Parse(format!("{}: read limit overflow", path.display())))?;
+    let mut bytes = fallible_vec(capacity, "fixture read buffer")?;
+    std::fs::File::open(path)?
+        .take(limit)
+        .read_to_end(&mut bytes)?;
+    Ok(bytes)
+}
+
+/// Reads a fixture text file, refusing one longer than
+/// [`MAX_FIXTURE_TEXT_BYTES`] after reading at most one byte past the limit.
+pub(crate) fn read_fixture_text(path: &Path) -> Result<String, SyntheticError> {
+    let bytes = read_bounded(path, MAX_FIXTURE_TEXT_BYTES)?;
+    if bytes.len() > MAX_FIXTURE_TEXT_BYTES {
+        return Err(SyntheticError::Parse(format!(
+            "{}: exceeds the {MAX_FIXTURE_TEXT_BYTES}-byte limit",
+            path.display()
+        )));
+    }
+    String::from_utf8(bytes)
+        .map_err(|_| SyntheticError::Parse(format!("{}: not UTF-8", path.display())))
+}
+
+/// An empty vector with room for `len` elements, or a named refusal when
+/// the allocator cannot provide it.
+pub(crate) fn fallible_vec<T>(len: usize, what: &str) -> Result<Vec<T>, SyntheticError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| SyntheticError::Parse(format!("{what} allocation failed")))?;
+    Ok(out)
+}
+
+/// The per-pixel validity flags of a `valid_u8` payload (nonzero = valid).
+pub(crate) fn validity_flags(bytes: &[u8]) -> Result<Vec<bool>, SyntheticError> {
+    let mut valid = fallible_vec(bytes.len(), "validity mask")?;
+    valid.extend(bytes.iter().map(|&b| b != 0));
+    Ok(valid)
 }
 
 pub(crate) fn read_f32(path: &Path, n: usize) -> Result<Vec<f32>, SyntheticError> {
-    let bytes = read_bytes(path)?;
-    if bytes.len() != 4 * n {
+    let expected_bytes = checked_fixture_product(n, 4, "f32 byte size")?;
+    let bytes = read_bounded(path, expected_bytes)?;
+    if bytes.len() != expected_bytes {
         return Err(SyntheticError::Parse(format!(
             "{}: expected {} f32 ({} bytes), found {} bytes",
             path.display(),
             n,
-            4 * n,
+            expected_bytes,
             bytes.len()
         )));
     }
-    Ok(bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect())
+    let mut values = fallible_vec(n, "f32 payload")?;
+    values.extend(
+        bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+    );
+    Ok(values)
 }
 
 fn read_vec3(path: &Path, n: usize) -> Result<Vec<[f32; 3]>, SyntheticError> {
-    let flat = read_f32(path, n * 3)?;
-    Ok(flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]).collect())
+    let count = checked_fixture_product(n, 3, "position element count")?;
+    let flat = read_f32(path, count)?;
+    let mut positions = fallible_vec(n, "position payload")?;
+    positions.extend(flat.chunks_exact(3).map(|c| [c[0], c[1], c[2]]));
+    Ok(positions)
 }
 
 fn load_dem(dir: &Path) -> Result<Dem, SyntheticError> {
-    let meta = std::fs::read_to_string(dir.join("dem.meta"))?;
+    let meta = read_fixture_text(&dir.join("dem.meta"))?;
     let mut rows = 0usize;
     let mut cols = 0usize;
     let mut arena_x = 0.0f64;
     let mut arena_y = 0.0f64;
     for line in meta.lines() {
-        let tok: Vec<&str> = line.split_whitespace().collect();
+        if line.trim_start().starts_with('#') {
+            continue;
+        }
+        let tok = line_tokens(line)?;
         match tok.first().copied() {
             Some("rows") => rows = parse_at::<usize>(&tok, 1)?,
             Some("cols") => cols = parse_at::<usize>(&tok, 1)?,
@@ -624,18 +851,23 @@ fn load_dem(dir: &Path) -> Result<Dem, SyntheticError> {
     if rows == 0 || cols == 0 || !(arena_x > 0.0 && arena_y > 0.0) {
         return Err(SyntheticError::Parse("dem.meta incomplete".to_owned()));
     }
-    let bytes = read_bytes(&dir.join("dem.f64"))?;
-    if bytes.len() != 8 * rows * cols {
+    let elements = rows
+        .checked_mul(cols)
+        .ok_or_else(|| SyntheticError::Parse("DEM element count overflow".to_owned()))?;
+    let expected_bytes = checked_fixture_product(elements, 8, "DEM byte size")?;
+    let bytes = read_bounded(&dir.join("dem.f64"), expected_bytes)?;
+    if bytes.len() != expected_bytes {
         return Err(SyntheticError::Parse(format!(
-            "dem.f64: expected {} bytes, found {}",
-            8 * rows * cols,
+            "dem.f64: expected {expected_bytes} bytes, found {}",
             bytes.len()
         )));
     }
-    let data: Vec<f64> = bytes
-        .chunks_exact(8)
-        .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
-        .collect();
+    let mut data = fallible_vec(elements, "DEM payload")?;
+    data.extend(
+        bytes
+            .chunks_exact(8)
+            .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])),
+    );
     Ok(Dem {
         rows,
         cols,
@@ -645,9 +877,249 @@ fn load_dem(dir: &Path) -> Result<Dem, SyntheticError> {
     })
 }
 
+pub(crate) fn checked_image_pixels(width: u32, height: u32) -> Result<usize, SyntheticError> {
+    if width == 0 || height == 0 {
+        return Err(SyntheticError::Parse(
+            "fixture dimensions must be nonzero".to_owned(),
+        ));
+    }
+    let width = usize::try_from(width)
+        .map_err(|_| SyntheticError::Parse("fixture width exceeds platform size".to_owned()))?;
+    let height = usize::try_from(height)
+        .map_err(|_| SyntheticError::Parse("fixture height exceeds platform size".to_owned()))?;
+    width
+        .checked_mul(height)
+        .ok_or_else(|| SyntheticError::Parse("fixture dimension product overflow".to_owned()))
+}
+
+pub(crate) fn checked_fixture_product(
+    value: usize,
+    factor: usize,
+    label: &str,
+) -> Result<usize, SyntheticError> {
+    value
+        .checked_mul(factor)
+        .ok_or_else(|| SyntheticError::Parse(format!("fixture {label} overflow")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct TempFixture(PathBuf);
+
+    impl TempFixture {
+        fn copy_committed(label: &str) -> Self {
+            let path =
+                std::env::temp_dir().join(format!("auga-synthetic-{label}-{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).expect("create temporary fixture directory");
+            for entry in std::fs::read_dir(SessionFixture::committed_dir()).expect("read fixture") {
+                let entry = entry.expect("read fixture entry");
+                std::fs::copy(entry.path(), path.join(entry.file_name()))
+                    .expect("copy fixture file");
+            }
+            Self(path)
+        }
+    }
+
+    impl Drop for TempFixture {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn loader_rejects_duplicate_frame_indexes() {
+        let fixture = TempFixture::copy_committed("duplicate-index");
+        let manifest_path = fixture.0.join("session.manifest");
+        let manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
+        let first_frame = manifest.find("frame 0 ").expect("frame 0 entry");
+        let manifest = format!(
+            "{}{}",
+            &manifest[..first_frame],
+            manifest[first_frame..].replacen("frame 0 ", "frame 1 ", 1)
+        );
+        std::fs::write(&manifest_path, manifest).expect("write duplicate manifest");
+
+        let result = SessionFixture::load(&fixture.0);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("duplicate frame index 1")),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn loader_rejects_declared_frame_count_mismatch() {
+        let fixture = TempFixture::copy_committed("frame-count-mismatch");
+        let manifest_path = fixture.0.join("session.manifest");
+        let manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
+        let manifest = manifest
+            .lines()
+            .filter(|line| !line.starts_with("frame 2 "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        std::fs::write(&manifest_path, manifest).expect("write short manifest");
+
+        let result = SessionFixture::load(&fixture.0);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("declares 3 frames but contains 2")),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn loader_reads_only_expected_frame_bytes_plus_one() {
+        let fixture = TempFixture::copy_committed("frame-bound");
+        // 128 x 72 RGB = 27_648 bytes; the oversized blob must be refused
+        // having read one byte past that, not its full 1 MB.
+        std::fs::write(fixture.0.join("frame_0.rgb_u8"), vec![0_u8; 1_000_000])
+            .expect("write oversized RGB");
+        let result = SessionFixture::load(&fixture.0);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("expected 27648 bytes, found 27649")),
+            "got {result:?}"
+        );
+
+        let fixture = TempFixture::copy_committed("depth-bound");
+        std::fs::write(fixture.0.join("frame_0.depth_f32"), vec![0_u8; 1_000_000])
+            .expect("write oversized depth");
+        let result = SessionFixture::load(&fixture.0);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("(36864 bytes), found 36865 bytes")),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn loader_rejects_a_manifest_over_the_text_limit() {
+        let fixture = TempFixture::copy_committed("manifest-bound");
+        let manifest_path = fixture.0.join("session.manifest");
+        let mut manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
+        manifest.push('#');
+        manifest.push_str(&" ".repeat(MAX_FIXTURE_TEXT_BYTES));
+        std::fs::write(&manifest_path, manifest).expect("write oversized manifest");
+
+        let result = SessionFixture::load(&fixture.0);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("exceeds the 1048576-byte limit")),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn loader_rejects_a_line_over_the_token_limit() {
+        let fixture = TempFixture::copy_committed("line-tokens");
+        let manifest_path = fixture.0.join("session.manifest");
+        let mut manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
+        manifest.push_str(&"x ".repeat(MAX_LINE_TOKENS + 1));
+        manifest.push('\n');
+        std::fs::write(&manifest_path, manifest).expect("write long line");
+        let result = SessionFixture::load(&fixture.0);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("more than 64 tokens")),
+            "got {result:?}"
+        );
+        assert!(line_tokens(&"x ".repeat(MAX_LINE_TOKENS)).is_ok());
+    }
+
+    #[test]
+    fn loader_rejects_frame_counts_over_the_limit() {
+        let fixture = TempFixture::copy_committed("declared-frames-bound");
+        let manifest_path = fixture.0.join("session.manifest");
+        let manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
+        std::fs::write(&manifest_path, manifest.replace("frames 3", "frames 4097"))
+            .expect("write oversized frame declaration");
+        let result = SessionFixture::load(&fixture.0);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("exceeds the 4096-frame limit")),
+            "got {result:?}"
+        );
+
+        let mut listed = String::from("resolution 128 72\n");
+        for index in 0..=MAX_FIXTURE_FRAMES {
+            listed.push_str(&format!(
+                "frame {index} fx 1 fy 1 cx 0 cy 0 tx 0 ty 0 tz 0 qw 1 qx 0 qy 0 qz 0\n"
+            ));
+        }
+        let error = parse_manifest(&listed).err();
+        assert!(
+            matches!(error, Some(SyntheticError::Parse(ref message)) if message.contains("exceeds the 4096-frame limit")),
+            "got {error:?}"
+        );
+    }
+
+    #[test]
+    fn loader_rejects_fixture_product_overflow() {
+        let fixture = TempFixture::copy_committed("product-overflow");
+        let manifest_path = fixture.0.join("session.manifest");
+        let manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
+        std::fs::write(
+            &manifest_path,
+            manifest.replace("resolution 128 72", "resolution 4294967295 4294967295"),
+        )
+        .expect("write oversized dimensions");
+
+        let result = SessionFixture::load(&fixture.0);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("RGB byte size overflow")),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn loader_rejects_zero_dimensions() {
+        let fixture = TempFixture::copy_committed("zero-dimensions");
+        let manifest_path = fixture.0.join("session.manifest");
+        let manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
+        std::fs::write(
+            &manifest_path,
+            manifest.replace("resolution 128 72", "resolution 0 72"),
+        )
+        .expect("write zero dimensions");
+
+        let result = SessionFixture::load(&fixture.0);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("dimensions must be nonzero")),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn loader_rejects_dem_byte_size_overflow() {
+        let fixture = TempFixture::copy_committed("dem-size-overflow");
+        let meta_path = fixture.0.join("dem.meta");
+        let meta = std::fs::read_to_string(&meta_path).expect("read DEM metadata");
+        let rows = (usize::MAX / 8 + 1).to_string();
+        let lines = meta
+            .lines()
+            .map(|line| {
+                if line.starts_with("rows ") {
+                    format!("rows {rows}")
+                } else if line.starts_with("cols ") {
+                    "cols 1".to_owned()
+                } else {
+                    line.to_owned()
+                }
+            })
+            .collect::<Vec<_>>();
+        std::fs::write(&meta_path, lines.join("\n")).expect("write overflowing DEM dimensions");
+
+        let result = Dem::load(&fixture.0);
+        assert!(
+            matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("DEM byte size overflow")),
+            "got {result:?}"
+        );
+    }
+
+    #[test]
+    fn dem_height_rejects_nonfinite_coordinates() {
+        let dem = Dem::load(&SessionFixture::committed_dir()).expect("load DEM");
+        for coordinate in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            assert_eq!(dem.height_at(coordinate, 0.0), None);
+            assert_eq!(dem.height_at(0.0, coordinate), None);
+        }
+    }
 
     #[test]
     fn committed_fixture_loads_with_expected_shape() {
@@ -660,14 +1132,53 @@ mod tests {
             assert_eq!(f.rgb.len(), 3 * 128 * 72);
             assert_eq!(f.depth.len(), 128 * 72);
             assert_eq!(f.position.len(), 128 * 72);
-            assert!(f.valid.iter().any(|&v| v), "some pixels hit geometry");
+            let expected_valid = [8658, 8779, 8806][i];
+            assert_eq!(
+                f.valid.iter().filter(|&&valid| valid).count(),
+                expected_valid,
+                "frame {i} valid-pixel count"
+            );
         }
+    }
+
+    #[test]
+    fn source_preserves_rendered_rgb_depth_and_validity() {
+        let fx = SessionFixture::load_committed().expect("committed fixture loads");
+        let expected_rgb = fx.frames[0].rgb.clone();
+        let expected_depth = fx.frames[0].depth.clone();
+        let mut src = SyntheticSource::from_seed(fx, &[0x5A; 32]).expect("valid source");
+
+        let image = match src.poll() {
+            Poll::Ready(Ok(Observation {
+                payload: Payload::Image(image),
+                ..
+            })) => image,
+            other => panic!("expected image observation, got {other:?}"),
+        };
+        assert_eq!(image.data(), expected_rgb);
+        let sample = 36 * 128;
+        assert_eq!(&image.data()[3 * sample..3 * sample + 3], &[18, 17, 15]);
+
+        let depth = match src.poll() {
+            Poll::Ready(Ok(Observation {
+                payload: Payload::Depth(depth),
+                ..
+            })) => depth,
+            other => panic!("expected depth observation, got {other:?}"),
+        };
+        assert_eq!(depth.depth(), expected_depth);
+        let validity = depth.validity();
+        assert_eq!(validity.len(), 128 * 72);
+        assert!(!validity.get(0).expect("corner validity exists"));
+        assert!(validity.get(sample).expect("sample validity exists"));
+        assert_eq!(depth.depth()[0], 0.0);
+        assert_eq!(depth.depth()[sample], 9.840743);
     }
 
     #[test]
     fn source_emits_two_payloads_per_frame_with_monotone_seq() {
         let fx = SessionFixture::load_committed().expect("load");
-        let mut src = SyntheticSource::from_seed(fx, &[0x5A; 32]);
+        let mut src = SyntheticSource::from_seed(fx, &[0x5A; 32]).expect("valid source");
         let mut seqs = Vec::new();
         let mut kinds = Vec::new();
         loop {
@@ -683,5 +1194,25 @@ mod tests {
         assert_eq!(seqs.len(), 6, "3 frames x (image + depth)");
         assert!(seqs.windows(2).all(|w| w[1] == w[0] + 1), "monotone seq");
         assert_eq!(kinds, vec![false, true, false, true, false, true]);
+    }
+
+    #[test]
+    fn hash_stream_returns_decode_errors_for_malformed_constructible_fixture() {
+        let mut fixture = SessionFixture::load_committed().expect("load");
+        fixture.frames[0].rgb.pop();
+
+        let mut poll_source =
+            SyntheticSource::from_seed(fixture.clone(), &[0x5A; 32]).expect("valid source");
+        assert!(matches!(
+            poll_source.poll(),
+            Poll::Ready(Err(SourceError::Decode(_)))
+        ));
+
+        let mut hash_source =
+            SyntheticSource::from_seed(fixture, &[0x5A; 32]).expect("valid source");
+        assert!(matches!(
+            hash_stream(&mut hash_source),
+            Err(SourceError::Decode(_))
+        ));
     }
 }

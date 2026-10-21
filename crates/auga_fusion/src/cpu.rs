@@ -200,10 +200,22 @@
 //!
 //! Marked AABBs enumerate whole blocks (`⌊lo/edge⌋..= ⌊hi/edge⌋` per
 //! axis, `edge = 8·voxel_size`). An element whose AABB is non-finite,
-//! leaves the `i32` block lattice, or spans more than
-//! [`MAX_MARK_SPAN_BLOCKS`] blocks along any axis is rejected as
+//! leaves the mark lattice ([`MARK_LATTICE_HALF_BLOCKS`]: blocks `−2¹⁹..<
+//! 2¹⁹` per axis, where `f32` voxel centres stay inside their voxels), or
+//! spans more than
+//! [`MAX_MARK_SPAN_BLOCKS`] blocks along any axis or in total is rejected as
 //! degenerate and counted ([`IntegrateStats::skipped_degenerate`]) — a
-//! legitimate band footprint is a handful of blocks. Bounds are enforced
+//! legitimate band footprint is a handful of blocks. A carved sight-line
+//! slab or ray is long and thin, so off-axis its AABB's block total can run
+//! into the thousands although it touches few blocks. Such a carved element
+//! (still within the per-axis bound) is split along its length into as many
+//! equal pieces as its AABB spans blocks on its longest axis; each piece's
+//! corner AABB contains that section of the convex element and must pass
+//! both bounds, and the pieces together may mark at most
+//! [`MAX_CARVED_MARKS`] blocks — about the element's length times its
+//! cross-section, at most 16 times what one whole AABB may mark. Elements
+//! within the total are marked whole, so the band-only path is unchanged
+//! and matches the GPU host enumeration. Bounds are enforced
 //! at **block granularity** by [`BlockAllocator::compact`] with exactly
 //! [`Map::allocate`]'s acceptance rule: a block straddling the boundary is
 //! allocatable and all its voxels are updatable; a fully-outside block is
@@ -283,6 +295,7 @@ use auga_core::map::{
     BlockId, Map, MapError, VOXELS_PER_BLOCK, VOXELS_PER_SIDE, Voxel, VoxelIndex, sdf_to_fixed,
     voxel_center,
 };
+use auga_core::seam::geometry::is_unit_normal;
 use auga_core::{
     Buf, FrameInstance, FrameRef, GeometryEvidence, GeometryObs, Intrinsics, Pose, ProviderId,
     RaySegment, Sensor, Timestamp, ValidityMask, World,
@@ -305,14 +318,39 @@ pub const M2_FIXED_ONE: u32 = 256;
 /// bitmask (bit = raw id; 8 bits → ids `0 ..= 7`).
 pub const MAX_PROVIDER_BIT: u32 = 7;
 
-/// Largest number of blocks a single element's marked AABB may span along
-/// any axis before the element is rejected as degenerate (and counted).
+/// Largest number of blocks one marked AABB may span along any axis or in
+/// total before its element is rejected as degenerate and counted. A carved
+/// element longer than the total is marked piecewise (module docs, "Mark
+/// phase").
 ///
 /// A legitimate truncation-band footprint spans on the order of
 /// `2·truncation_voxels/8 + 2` blocks; 1024 blocks (8192 voxels) is far
 /// beyond any sane configuration and exists only to keep a corrupt
 /// (finite but absurd) input from turning the mark loop into a hang.
 pub const MAX_MARK_SPAN_BLOCKS: i64 = 1024;
+
+/// Most blocks one carved element may mark when it is split into pieces
+/// (module docs, "Mark phase"): 16 × [`MAX_MARK_SPAN_BLOCKS`]. A thin
+/// sight-line marks at most 27 blocks per piece, so this admits one about
+/// 600 blocks long; a longer or wider element is rejected as degenerate and
+/// counted.
+pub const MAX_CARVED_MARKS: i64 = 16 * MAX_MARK_SPAN_BLOCKS;
+
+/// Half-extent of the mark lattice, in blocks per axis: the mark phase
+/// touches only blocks `−2¹⁹ ..< 2¹⁹` on every axis, and an element whose
+/// marked AABB leaves that range is rejected as degenerate and counted.
+///
+/// Every voxel of such a block has a global index `g` of at most 2²² in
+/// magnitude, so `|g + ½| < 2²²` and, for any normal `f32` voxel size, its
+/// `f32` centre ([`voxel_center`],
+/// `(g + ½)·voxel_size`, one rounding) lands less than a quarter voxel from
+/// the exact centre, inside the voxel. A subnormal voxel size, which
+/// [`MapParams`](auga_core::map::MapParams) admits, carries no such bound.
+/// Farther out the rounding can exceed half a voxel and an update would
+/// classify a voxel by a centre lying in another voxel. The bound does not
+/// depend on the (normal) voxel size, since 2¹⁹ blocks are 2²² voxels: about
+/// 105 km from the origin at 2.5 cm voxels, 4,194 km at 1 m.
+pub const MARK_LATTICE_HALF_BLOCKS: i64 = 1 << 19;
 
 /// `32767²` — the fixed-point denominator of the m2 increment
 /// (`d̂ = d_fixed/32767`, so the product of two residuals carries
@@ -471,8 +509,11 @@ pub struct IntegrateStats {
     /// non-positive measured values.
     pub skipped_invalid: usize,
     /// Elements rejected as geometrically degenerate: zero-length rays,
-    /// non-finite geometry, or a marked AABB leaving the block lattice or
-    /// exceeding [`MAX_MARK_SPAN_BLOCKS`].
+    /// non-finite geometry, or a marked AABB leaving the mark lattice
+    /// ([`MARK_LATTICE_HALF_BLOCKS`]) or
+    /// exceeding [`MAX_MARK_SPAN_BLOCKS`] along any axis or in total (for a
+    /// carved element: along any axis, in total in any of its pieces, or
+    /// [`MAX_CARVED_MARKS`] over all its pieces).
     pub skipped_degenerate: usize,
     /// Blocks skipped because their timestamps fail the recency limit.
     pub rejected_stale_blocks: usize,
@@ -523,6 +564,12 @@ pub enum IntegrateError {
         /// Which lengths disagree.
         what: &'static str,
     },
+    /// A supplied normal is not finite and unit length within the geometry
+    /// seam's f32 tolerance.
+    InvalidNormal {
+        /// Index of the invalid normal in the evidence buffer.
+        index: usize,
+    },
     /// A map-model error (pool exhaustion is the only one reachable —
     /// bounds rejections are counted, not errors).
     Map(MapError),
@@ -539,6 +586,12 @@ impl core::fmt::Display for IntegrateError {
                 "provider id {provider} exceeds sources-bitmask bit {MAX_PROVIDER_BIT}"
             ),
             Self::MalformedEvidence { what } => write!(f, "malformed evidence: {what}"),
+            Self::InvalidNormal { index } => {
+                write!(
+                    f,
+                    "invalid normal at evidence index {index}: expected unit length"
+                )
+            }
             Self::Map(e) => write!(f, "map error: {e}"),
             Self::Response(e) => write!(f, "response parameter error: {e}"),
         }
@@ -700,6 +753,8 @@ impl CpuIntegrator {
     /// a non-`World` evidence frame;
     /// [`IntegrateError::MalformedEvidence`] for inconsistent buffer
     /// lengths;
+    /// [`IntegrateError::InvalidNormal`] when an active oriented point has a
+    /// non-finite or non-unit normal;
     /// [`IntegrateError::Map`] when block allocation exhausts the pool
     /// (checked before any mutation — the map is untouched). Bounds
     /// rejections are **counted**, never errors.
@@ -881,26 +936,37 @@ impl CpuIntegrator {
                 // AABB contains every centre the projective rule accepts).
                 // Carving extends the slab to the apex: the whole
                 // sight-line updates, not just the band (module docs).
-                let z0 = if self.response.carve {
-                    0.0
-                } else {
-                    (d_pix - trunc).max(0.0)
-                };
+                let carve = self.response.carve;
+                let z0 = if carve { 0.0 } else { (d_pix - trunc).max(0.0) };
                 let z1 = d_pix + trunc;
-                let mut lo = [f64::INFINITY; 3];
-                let mut hi = [f64::NEG_INFINITY; 3];
-                for z in [z0, z1] {
-                    for (du, dv) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
-                        let x = (u as f64 + du - intrinsics.cx()) / intrinsics.fx() * z;
-                        let y = (v as f64 + dv - intrinsics.cy()) / intrinsics.fy() * z;
-                        let p = view.transform_point([x, y, z]);
-                        for axis in 0..3 {
-                            lo[axis] = lo[axis].min(p[axis]);
-                            hi[axis] = hi[axis].max(p[axis]);
+                // The slab between depths `z(ta)` and `z(tb)`, `t ∈ [0, 1]`
+                // spanning `z0 ..= z1` (exact at both ends): a z-section of
+                // the convex slab is convex, so its corner AABB contains it.
+                let slab = |ta: f64, tb: f64| {
+                    let za = z0 + ta * (z1 - z0);
+                    let zb = if tb >= 1.0 { z1 } else { z0 + tb * (z1 - z0) };
+                    let mut lo = [f64::INFINITY; 3];
+                    let mut hi = [f64::NEG_INFINITY; 3];
+                    for z in [za, zb] {
+                        for (du, dv) in [(0.0, 0.0), (1.0, 0.0), (0.0, 1.0), (1.0, 1.0)] {
+                            let x = (u as f64 + du - intrinsics.cx()) / intrinsics.fx() * z;
+                            let y = (v as f64 + dv - intrinsics.cy()) / intrinsics.fy() * z;
+                            let p = view.transform_point([x, y, z]);
+                            for axis in 0..3 {
+                                lo[axis] = lo[axis].min(p[axis]);
+                                hi[axis] = hi[axis].max(p[axis]);
+                            }
                         }
                     }
-                }
-                if !self.mark_aabb(map, lo, hi) {
+                    (lo, hi)
+                };
+                let marked = if carve {
+                    self.mark_carved(map, slab)
+                } else {
+                    let (lo, hi) = slab(0.0, 1.0);
+                    self.mark_aabb(map, lo, hi)
+                };
+                if !marked {
                     stats.skipped_degenerate += 1;
                 }
             }
@@ -1005,6 +1071,10 @@ impl CpuIntegrator {
         let points = xyz.as_slice();
         let norms = normals.as_slice();
         let gating = mask_is_gating(mask);
+
+        // Validate every contributing normal before marking or allocating any
+        // block, so malformed oriented evidence cannot partially mutate map.
+        validate_normals(norms, &obs.validity)?;
 
         // ---- Mark phase: influence-ball AABBs, point index order.
         for i in 0..points.len() {
@@ -1120,32 +1190,38 @@ impl CpuIntegrator {
             }
             // Band-only at the far end or the whole observed-free
             // segment when carving — module docs, "FreeSpaceRays".
-            let s_near = if self.response.carve {
-                0.0
-            } else {
-                (len - trunc).max(0.0)
+            let carve = self.response.carve;
+            let s_near = if carve { 0.0 } else { (len - trunc).max(0.0) };
+            // The inflated sub-segment between `s(ta)` and `s(tb)`,
+            // `t ∈ [0, 1]` spanning `s_near ..= len` (exact at both ends).
+            let piece = |ta: f64, tb: f64| {
+                let sa = s_near + ta * (len - s_near);
+                let sb = if tb >= 1.0 {
+                    len
+                } else {
+                    s_near + tb * (len - s_near)
+                };
+                let a = [o[0] + sa * dir[0], o[1] + sa * dir[1], o[2] + sa * dir[2]];
+                let b = [o[0] + sb * dir[0], o[1] + sb * dir[1], o[2] + sb * dir[2]];
+                let lo = [
+                    a[0].min(b[0]) - half_voxel,
+                    a[1].min(b[1]) - half_voxel,
+                    a[2].min(b[2]) - half_voxel,
+                ];
+                let hi = [
+                    a[0].max(b[0]) + half_voxel,
+                    a[1].max(b[1]) + half_voxel,
+                    a[2].max(b[2]) + half_voxel,
+                ];
+                (lo, hi)
             };
-            let a = [
-                o[0] + s_near * dir[0],
-                o[1] + s_near * dir[1],
-                o[2] + s_near * dir[2],
-            ];
-            let b = [
-                o[0] + len * dir[0],
-                o[1] + len * dir[1],
-                o[2] + len * dir[2],
-            ];
-            let lo = [
-                a[0].min(b[0]) - half_voxel,
-                a[1].min(b[1]) - half_voxel,
-                a[2].min(b[2]) - half_voxel,
-            ];
-            let hi = [
-                a[0].max(b[0]) + half_voxel,
-                a[1].max(b[1]) + half_voxel,
-                a[2].max(b[2]) + half_voxel,
-            ];
-            if !self.mark_aabb(map, lo, hi) {
+            let marked = if carve {
+                self.mark_carved(map, piece)
+            } else {
+                let (lo, hi) = piece(0.0, 1.0);
+                self.mark_aabb(map, lo, hi)
+            };
+            if !marked {
                 stats.skipped_degenerate += 1;
             }
         }
@@ -1216,50 +1292,152 @@ impl CpuIntegrator {
 
     /// Marks every block overlapping the world AABB `[lo, hi]`. Returns
     /// `false` (element degenerate, caller counts it) when the AABB is
-    /// non-finite, leaves the `i32` block lattice, or spans more than
-    /// [`MAX_MARK_SPAN_BLOCKS`] blocks along any axis. Bounds are NOT
-    /// checked here — [`BlockAllocator::compact`] rejects and counts
+    /// non-finite, leaves the mark lattice ([`MARK_LATTICE_HALF_BLOCKS`]),
+    /// or spans more than
+    /// [`MAX_MARK_SPAN_BLOCKS`] blocks along any axis or in total. Bounds are
+    /// NOT checked here — [`BlockAllocator::compact`] rejects and counts
     /// out-of-bounds blocks with [`Map::allocate`]'s own acceptance rule.
     ///
     /// [`Map::allocate`]: auga_core::map::Map::allocate
     fn mark_aabb(&mut self, map: &Map, lo: [f64; 3], hi: [f64; 3]) -> bool {
         let edge = f64::from(map.voxel_size()) * f64::from(VOXELS_PER_SIDE);
-        let mut b_lo = [0_i64; 3];
-        let mut b_hi = [0_i64; 3];
-        for axis in 0..3 {
-            let l = (lo[axis] / edge).floor();
-            let h = (hi[axis] / edge).floor();
-            if !(l.is_finite() && h.is_finite()) {
+        let Some((b_lo, b_hi)) = capped_block_aabb(lo, hi, edge) else {
+            return false;
+        };
+        self.mark_blocks(b_lo, b_hi);
+        true
+    }
+
+    /// Marks a carved element — a depth sight-line slab or a free-space ray
+    /// — whose AABB over the parameter interval `[ta, tb] ⊆ [0, 1]` along
+    /// its length is `aabb(ta, tb)`. Within the total cap the whole AABB is
+    /// marked, exactly as [`Self::mark_aabb`]. A longer element is split
+    /// into as many equal pieces as its AABB spans blocks along its longest
+    /// axis (module docs, "Mark phase"); each piece must pass the
+    /// [`Self::mark_aabb`] rule and the pieces together may mark at most
+    /// [`MAX_CARVED_MARKS`] blocks. Every piece is checked before any is
+    /// marked, so a rejected element marks nothing.
+    fn mark_carved(&mut self, map: &Map, aabb: impl Fn(f64, f64) -> ([f64; 3], [f64; 3])) -> bool {
+        let edge = f64::from(map.voxel_size()) * f64::from(VOXELS_PER_SIDE);
+        let (lo, hi) = aabb(0.0, 1.0);
+        let Some((b_lo, b_hi)) = checked_block_aabb(lo, hi, edge) else {
+            return false;
+        };
+        let spans = [0, 1, 2].map(|axis| b_hi[axis] - b_lo[axis] + 1);
+        if spans.iter().product::<i64>() <= MAX_MARK_SPAN_BLOCKS {
+            self.mark_blocks(b_lo, b_hi);
+            return true;
+        }
+        // At most MAX_MARK_SPAN_BLOCKS pieces: each span passed that bound.
+        let Ok(pieces) = u32::try_from(spans.into_iter().max().unwrap_or(1)) else {
+            return false;
+        };
+        let piece = |i: u32| {
+            let ta = f64::from(i) / f64::from(pieces);
+            let tb = f64::from(i + 1) / f64::from(pieces);
+            let (lo, hi) = aabb(ta, tb);
+            capped_block_aabb(lo, hi, edge)
+        };
+        // Validate every piece and the element's mark budget before marking.
+        let mut marks = 0_i64;
+        for i in 0..pieces {
+            let Some((p_lo, p_hi)) = piece(i) else {
                 return false;
-            }
-            // Outside f64→i64-exact range ⇒ far outside i32 anyway.
-            if !(-9.0e18..=9.0e18).contains(&l) || !(-9.0e18..=9.0e18).contains(&h) {
-                return false;
-            }
-            #[allow(clippy::cast_possible_truncation)] // range-checked above
-            {
-                b_lo[axis] = l as i64;
-                b_hi[axis] = h as i64;
-            }
-            if b_lo[axis] > b_hi[axis]
-                || b_hi[axis] - b_lo[axis] >= MAX_MARK_SPAN_BLOCKS
-                || i32::try_from(b_lo[axis]).is_err()
-                || i32::try_from(b_hi[axis]).is_err()
-            {
+            };
+            // Each piece holds at most MAX_MARK_SPAN_BLOCKS blocks and there
+            // are at most that many pieces, so the sum fits i64.
+            marks += (0..3)
+                .map(|axis| p_hi[axis] - p_lo[axis] + 1)
+                .product::<i64>();
+            if marks > MAX_CARVED_MARKS {
                 return false;
             }
         }
+        for i in 0..pieces {
+            if let Some((p_lo, p_hi)) = piece(i) {
+                self.mark_blocks(p_lo, p_hi);
+            }
+        }
+        true
+    }
+
+    /// Marks every block of a checked block AABB.
+    fn mark_blocks(&mut self, b_lo: [i64; 3], b_hi: [i64; 3]) {
         for bz in b_lo[2]..=b_hi[2] {
             for by in b_lo[1]..=b_hi[1] {
                 for bx in b_lo[0]..=b_hi[0] {
-                    #[allow(clippy::cast_possible_truncation)] // i32-checked above
+                    #[allow(clippy::cast_possible_truncation)]
+                    // mark lattice ⊂ i32, checked in helper
                     self.alloc
                         .mark_id(BlockId::new(bx as i32, by as i32, bz as i32));
                 }
             }
         }
-        true
     }
+}
+
+/// Converts a finite world AABB into a block AABB inside the mark lattice
+/// ([`MARK_LATTICE_HALF_BLOCKS`]) whose span on each axis is at most
+/// [`MAX_MARK_SPAN_BLOCKS`] (module docs, "Mark phase"). The lattice check
+/// precedes the span subtraction, so extreme but finite coordinates are
+/// rejected instead of overflowing.
+fn checked_block_aabb(lo: [f64; 3], hi: [f64; 3], edge: f64) -> Option<([i64; 3], [i64; 3])> {
+    let mut b_lo = [0_i64; 3];
+    let mut b_hi = [0_i64; 3];
+    for axis in 0..3 {
+        let l = (lo[axis] / edge).floor();
+        let h = (hi[axis] / edge).floor();
+        if !(l.is_finite() && h.is_finite()) {
+            return None;
+        }
+        // Outside f64→i64-exact range ⇒ far outside i32 anyway.
+        if !(-9.0e18..=9.0e18).contains(&l) || !(-9.0e18..=9.0e18).contains(&h) {
+            return None;
+        }
+        #[allow(clippy::cast_possible_truncation)] // range-checked above
+        {
+            b_lo[axis] = l as i64;
+            b_hi[axis] = h as i64;
+        }
+        // Reject outside the mark lattice before calculating a span.
+        let lattice = -MARK_LATTICE_HALF_BLOCKS..MARK_LATTICE_HALF_BLOCKS;
+        if !lattice.contains(&b_lo[axis]) || !lattice.contains(&b_hi[axis]) {
+            return None;
+        }
+        let span = b_hi[axis]
+            .checked_sub(b_lo[axis])
+            .and_then(|delta| delta.checked_add(1))?;
+        if span <= 0 || span > MAX_MARK_SPAN_BLOCKS {
+            return None;
+        }
+    }
+    Some((b_lo, b_hi))
+}
+
+/// [`checked_block_aabb`] that also caps the block total at
+/// [`MAX_MARK_SPAN_BLOCKS`], the bound on what one marked AABB may enumerate.
+fn capped_block_aabb(lo: [f64; 3], hi: [f64; 3], edge: f64) -> Option<([i64; 3], [i64; 3])> {
+    let (b_lo, b_hi) = checked_block_aabb(lo, hi, edge)?;
+    let mut total = 1_i64;
+    for axis in 0..3 {
+        // Spans are 1..=MAX_MARK_SPAN_BLOCKS, so the product fits i64.
+        total = total.checked_mul(b_hi[axis] - b_lo[axis] + 1)?;
+    }
+    (total <= MAX_MARK_SPAN_BLOCKS).then_some((b_lo, b_hi))
+}
+
+/// Rejects malformed normals before the mark phase can mutate the map. The
+/// GPU host applies the same rule before its mark kernel.
+pub(crate) fn validate_normals(
+    normals: &[[f32; 3]],
+    validity: &ValidityMask,
+) -> Result<(), IntegrateError> {
+    for (index, normal) in normals.iter().copied().enumerate() {
+        if validity.get(index) == Some(true) && !is_unit_normal(normal) {
+            return Err(IntegrateError::InvalidNormal { index });
+        }
+    }
+    Ok(())
 }
 
 /// Rejects evidence whose coordinates are not already `World`-frame:
@@ -1462,5 +1640,122 @@ mod tests {
     fn degenerate_ray_is_rejected() {
         let seg = RaySegment::new([1.0, 2.0, 3.0], [1.0, 2.0, 3.0]).expect("finite");
         assert!(ray_geometry(&seg).is_none());
+    }
+
+    #[test]
+    fn invalid_normals_are_rejected_before_integration() {
+        let validity = ValidityMask::try_from_fn(2, |_| true).expect("small mask");
+        assert_eq!(
+            validate_normals(&[[0.0, 0.0, 1.0], [0.0, 0.0, 2.0]], &validity),
+            Err(IntegrateError::InvalidNormal { index: 1 })
+        );
+    }
+
+    #[test]
+    fn carved_elements_are_marked_piecewise_within_their_budget() {
+        let mut cpu = CpuIntegrator::new(IntegratorParams {
+            w_max: 64,
+            w_provider: 1,
+        })
+        .expect("valid params");
+        // Block edge 1 m. Both elements run 1000 m along x, so their AABBs
+        // exceed the total cap and are split into 1001 pieces.
+        let map = Map::new(auga_core::map::MapParams {
+            voxel_size: 0.125,
+            truncation_voxels: 4.0,
+            block_capacity: 16,
+            bounds: None,
+        })
+        .expect("valid map");
+        let thin = |ta: f64, tb: f64| ([ta * 1000.0, 0.0, 0.0], [tb * 1000.0, 0.5, 0.5]);
+        assert!(cpu.mark_carved(&map, thin));
+        let marked = cpu.alloc.marks().len();
+        assert!(
+            (1001..=2002).contains(&marked),
+            "a thin element marks its length, got {marked}"
+        );
+        // 10 × 10 blocks across: about 1001 × 150 marks, over the budget.
+        let wide = |ta: f64, tb: f64| ([ta * 1000.0, 0.0, 0.0], [tb * 1000.0, 9.5, 9.5]);
+        assert!(!cpu.mark_carved(&map, wide));
+        assert_eq!(
+            cpu.alloc.marks().len(),
+            marked,
+            "a rejected element marks nothing"
+        );
+    }
+
+    #[test]
+    fn block_aabb_checks_subtraction_and_mark_bounds() {
+        assert!(checked_block_aabb([-9.0e18, 0.0, 0.0], [9.0e18, 0.0, 0.0], 1.0).is_none());
+        // `checked_block_aabb` bounds each axis; `capped_block_aabb` also
+        // bounds the total: 11³ = 1331 blocks pass the first only.
+        assert_eq!(
+            checked_block_aabb([0.0; 3], [10.0, 10.0, 10.0], 1.0),
+            Some(([0; 3], [10; 3]))
+        );
+        assert!(capped_block_aabb([0.0; 3], [10.0, 10.0, 10.0], 1.0).is_none());
+        assert_eq!(
+            capped_block_aabb([0.0; 3], [9.0, 9.0, 9.0], 1.0),
+            Some(([0; 3], [9; 3]))
+        );
+        assert!(capped_block_aabb([-9.0e18, 0.0, 0.0], [9.0e18, 0.0, 0.0], 1.0).is_none());
+        assert!(checked_block_aabb([0.0; 3], [1024.0, 0.0, 0.0], 1.0).is_none());
+        assert!(checked_block_aabb([0.0; 3], [0.0, 0.0, 1024.0], 1.0).is_none());
+        assert!(checked_block_aabb([0.0; 3], [9.0, 9.0, 9.0], 1.0).is_some());
+        assert_eq!(
+            checked_block_aabb([0.0; 3], [1023.0, 0.0, 0.0], 1.0),
+            Some(([0, 0, 0], [1023, 0, 0]))
+        );
+    }
+
+    #[test]
+    #[allow(clippy::cast_precision_loss)] // 2¹⁹ and 2²² are exact in f64
+    fn block_aabb_stays_inside_the_mark_lattice() {
+        let half = MARK_LATTICE_HALF_BLOCKS;
+        let last = half as f64 - 0.5; // inside block 2¹⁹ − 1 at edge 1
+        let first = -(half as f64) + 0.5; // inside block −2¹⁹
+        for axis in 0..3 {
+            let at = |c: f64| {
+                let mut p = [0.5; 3];
+                p[axis] = c;
+                checked_block_aabb(p, p, 1.0).map(|(lo, _)| lo[axis])
+            };
+            assert_eq!(at(last), Some(half - 1));
+            assert_eq!(at(last + 1.0), None);
+            assert_eq!(at(first), Some(-half));
+            assert_eq!(at(first - 1.0), None);
+        }
+        // An AABB straddling the edge is rejected whole.
+        assert!(checked_block_aabb([last, 0.5, 0.5], [last + 1.0, 0.5, 0.5], 1.0).is_none());
+
+        // Why the edge is there: every voxel of an accepted block has an
+        // `f32` centre at least a quarter voxel inside its own voxel, for any
+        // normal voxel size; far beyond it the centre lands on a voxel face.
+        let side = i32::try_from(VOXELS_PER_SIDE).expect("8");
+        let edge_blocks = [
+            (i32::try_from(half - 1).expect("2¹⁹ − 1"), side - 1),
+            (i32::try_from(-half).expect("−2¹⁹"), 0),
+        ];
+        for voxel_size in [0.01_f32, 0.025, 0.05, 1.0, 3.7] {
+            let v = f64::from(voxel_size);
+            for (block, index) in edge_blocks {
+                let id = BlockId::new(block, 0, 0);
+                let vi =
+                    VoxelIndex::new(u8::try_from(index).expect("0..8"), 0, 0).expect("in block");
+                let g = f64::from(block) * f64::from(side) + f64::from(index);
+                let c = f64::from(voxel_center(id, vi, voxel_size)[0]);
+                assert!(
+                    c >= (g + 0.25) * v && c <= (g + 0.75) * v,
+                    "voxel {g} at {voxel_size} m: centre {c}"
+                );
+            }
+        }
+        let beyond = BlockId::new(1 << 21, 0, 0); // voxel 2²⁴ + 3, centre 2²⁴ + 3.5
+        let vi = VoxelIndex::new(3, 0, 0).expect("in block");
+        assert_eq!(
+            voxel_center(beyond, vi, 1.0)[0],
+            16_777_220.0,
+            "on the voxel's upper face"
+        );
     }
 }

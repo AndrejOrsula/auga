@@ -140,8 +140,8 @@ fn descriptor() -> SourceDescriptor {
 fn policy() -> HealthPolicy {
     HealthPolicy::new(
         SPIKE_THRESHOLD,
-        // Two consecutive missed pose frames degrade the source: at 120 Hz
-        // that is ~17 ms of unexplained absence.
+        // Two consecutive missed pose frames degrade the source: at the
+        // fixture's 120 Hz cadence that is ~17 ms of unexplained absence.
         2,
         // Half a second with no evidence of a claimed kind is "down".
         Duration::from_nanos(500_000_000),
@@ -1025,7 +1025,8 @@ fn the_health_gap_and_the_pose_seam_agree_about_the_dropout() {
     // interpolation uncertainty nontrivial; they describe no real rover.
     //
     // Extrapolation/bridging bound: 20 ms, which is 2.4 frames at the
-    // synthetic 120 Hz. The tool's dropout leaves a 4-period (33.3 ms)
+    // synthetic fixture's 120 Hz cadence.
+    // The tool's dropout leaves a 4-period (33.3 ms)
     // hole, so the bound must be under it for the seam to call the hole a
     // gap — and 2.4 frames is the operational meaning of "the tracker missed
     // more than a couple of frames", not a number reverse-engineered from
@@ -1045,7 +1046,7 @@ fn the_health_gap_and_the_pose_seam_agree_about_the_dropout() {
                     // Only tracking-valid samples exist here: the decoder
                     // omitted the dropouts, which is exactly what makes the
                     // hole a gap rather than a stale repeat.
-                    buffer.ingest(*sample);
+                    buffer.ingest(*sample).expect("valid pose sample");
                 }
             }
         }

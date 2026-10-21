@@ -58,10 +58,11 @@
 //! value `√(n·λ_min)`), i.e. ≤ ~7 ε at `λ_min = 0.02` — bounded, and small
 //! against the centimetres a single-axis pivot can silently hide.
 
-use std::io::Write;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Write};
 use std::path::Path;
 
-use auga_core::{Body, BodyId, Pose, SessionEvent, World};
+use auga_core::{Body, BodyId, Pose, RigidBodySample, SessionEvent, Timestamp, World};
 use auga_io::session::SessionReplayer;
 use nalgebra::{Matrix3, SymmetricEigen, Vector3};
 
@@ -164,8 +165,17 @@ pub enum CalibrateError {
     BodyNotFound {
         /// The body that was requested.
         body: BodyId,
-        /// Comma-separated ids of the bodies that do appear, or `"none"`.
+        /// Comma-separated ids of the bodies that do appear, or `"none"`;
+        /// at most 32 ids, then `…`.
         seen: String,
+    },
+    /// The allocator could not hold a session-sized working set.
+    #[error("refused: cannot allocate {count} {what}")]
+    AllocationFailed {
+        /// What was being allocated.
+        what: &'static str,
+        /// How many elements were requested.
+        count: usize,
     },
     /// The fit solved but misses the acceptance gate. The CLI reports and rejects it; it is
     /// never accepted.
@@ -208,8 +218,9 @@ pub enum CalibrateError {
 /// # Errors
 ///
 /// [`CalibrateError::TooFewSamples`], [`CalibrateError::NonFiniteSample`],
-/// [`CalibrateError::DegenerateRotations`] or
-/// [`CalibrateError::NumericalFailure`]. The residual gate is deliberately
+/// [`CalibrateError::DegenerateRotations`],
+/// [`CalibrateError::NumericalFailure`] or
+/// [`CalibrateError::AllocationFailed`]. The residual gate is deliberately
 /// **not** applied here — the solve reports the fit, the caller applies
 /// [`MAX_RMS_M`] — so a rejected fit can still be inspected.
 pub fn solve_pivot(poses: &[Pose<Body, World>]) -> Result<PivotFit, CalibrateError> {
@@ -223,7 +234,13 @@ pub fn solve_pivot(poses: &[Pose<Body, World>]) -> Result<PivotFit, CalibrateErr
     )]
     let n_f = n as f64;
 
-    let mut samples: Vec<(Matrix3<f64>, Vector3<f64>)> = Vec::with_capacity(n);
+    let mut samples: Vec<(Matrix3<f64>, Vector3<f64>)> = Vec::new();
+    samples
+        .try_reserve_exact(n)
+        .map_err(|_| CalibrateError::AllocationFailed {
+            what: "pivot sample(s)",
+            count: n,
+        })?;
     let mut s_bar = Matrix3::zeros();
     let mut t_bar = Vector3::zeros();
     for (index, pose) in poses.iter().enumerate() {
@@ -304,37 +321,85 @@ fn rotation_matrix(pose: &Pose<Body, World>) -> Matrix3<f64> {
 ///
 /// [`CalibrateError::BodyNotFound`] when the session replays no pose sample
 /// for `body` at all; the error names the bodies that do appear so a wrong
-/// `--body` is a one-look fix.
+/// `--body` is a one-look fix. [`CalibrateError::AllocationFailed`] when the
+/// allocator cannot hold the body's samples.
 pub fn wand_poses(
     replayer: &SessionReplayer,
     body: BodyId,
 ) -> Result<Vec<Pose<Body, World>>, CalibrateError> {
+    let samples = body_samples(replayer, body).count();
+    if samples == 0 {
+        return Err(CalibrateError::BodyNotFound {
+            body,
+            seen: bodies_present(replayer),
+        });
+    }
     let mut poses = Vec::new();
+    poses
+        .try_reserve_exact(samples)
+        .map_err(|_| CalibrateError::AllocationFailed {
+            what: "pose sample(s) for the chosen body",
+            count: samples,
+        })?;
+    poses.extend(body_samples(replayer, body).map(|(_, sample)| sample.pose));
+    Ok(poses)
+}
+
+/// Every pose sample of `body` in replay order, with the stamp of the
+/// observation record that carries it.
+pub(crate) fn body_samples(
+    replayer: &SessionReplayer,
+    body: BodyId,
+) -> impl Iterator<Item = (Timestamp, &RigidBodySample)> + '_ {
+    replayer
+        .events()
+        .iter()
+        .filter_map(|event| match event {
+            SessionEvent::Observation(obs) => match &obs.payload {
+                auga_core::Payload::Poses(samples) => Some((obs.stamp, samples)),
+                _ => None,
+            },
+            _ => None,
+        })
+        .flat_map(|(stamp, samples)| samples.iter().map(move |sample| (stamp, sample)))
+        .filter(move |(_, sample)| sample.body == body)
+}
+
+/// Most body ids a body-not-found refusal lists.
+pub(crate) const MAX_LISTED_BODIES: usize = 32;
+
+/// The ids of the bodies the session carries pose samples for, ascending
+/// and comma-separated: `"none"` when there are none, and the smallest
+/// [`MAX_LISTED_BODIES`] followed by `…` when there are more, so the
+/// refusal's size does not grow with the session.
+pub(crate) fn bodies_present(replayer: &SessionReplayer) -> String {
     let mut seen = std::collections::BTreeSet::new();
+    let mut more = false;
     for event in replayer.events() {
         if let SessionEvent::Observation(obs) = event
             && let auga_core::Payload::Poses(samples) = &obs.payload
         {
             for sample in samples {
                 seen.insert(sample.body.get());
-                if sample.body == body {
-                    poses.push(sample.pose);
+                if seen.len() > MAX_LISTED_BODIES {
+                    seen.pop_last();
+                    more = true;
                 }
             }
         }
     }
-    if poses.is_empty() {
-        let seen = if seen.is_empty() {
-            "none".to_owned()
-        } else {
-            seen.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        };
-        return Err(CalibrateError::BodyNotFound { body, seen });
+    if seen.is_empty() {
+        return "none".to_owned();
     }
-    Ok(poses)
+    let mut listed = seen
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if more {
+        listed.push_str(", …");
+    }
+    listed
 }
 
 /// Solves the wand pivot from raw session bytes and applies the acceptance
@@ -410,9 +475,12 @@ pub fn run_wand_pivot(
         let artifact = crate::pivot_artifact::PivotArtifact::from_accepted(&fit, body, &replayer)
             .map_err(|e| e.to_string())?;
         let text = artifact.to_toml().map_err(|e| e.to_string())?;
-        let mut file = crate::create_new_output(path, "pivot artifact")?;
-        file.write_all(text.as_bytes())
-            .map_err(|e| format!("cannot write pivot artifact {}: {e}", path.display()))?;
+        write_or_remove(path, |file| {
+            file.write_all(text.as_bytes())?;
+            file.flush()?;
+            file.sync_all()
+        })
+        .map_err(|e| format!("cannot write pivot artifact {}: {e}", path.display()))?;
     }
     let [px, py, pz] = fit.tip_offset_m;
     let [cx, cy, cz] = fit.pivot_world_m;
@@ -454,6 +522,51 @@ pub fn run_wand_pivot(
             }
         })
         .map_err(|e| e.to_string())
+}
+
+/// Write a newly-created artifact and remove it if any durability step fails.
+fn write_or_remove(path: &Path, write: impl FnOnce(&mut File) -> io::Result<()>) -> io::Result<()> {
+    let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
+    if let Err(original) = write(&mut file) {
+        return match fs::remove_file(path) {
+            Ok(()) => Err(original),
+            Err(removal) => Err(io::Error::other(format!(
+                "{original}; failed to remove incomplete output {}: {removal}",
+                path.display()
+            ))),
+        };
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod output_cleanup_tests {
+    use std::io;
+
+    #[test]
+    fn failed_pivot_write_removes_partial_file_and_keeps_original_error() {
+        let path = std::env::temp_dir().join(format!(
+            "auga-pivot-write-failure-{}-{}.toml",
+            std::process::id(),
+            std::thread::current().name().unwrap_or("test")
+        ));
+        let result = super::write_or_remove(&path, |file| {
+            use std::io::Write;
+            file.write_all(b"partial")?;
+            Err(io::Error::other("injected writer failure"))
+        });
+        assert!(
+            result
+                .unwrap_err()
+                .to_string()
+                .contains("injected writer failure")
+        );
+        assert!(
+            !path.exists(),
+            "partial artifact remains at {}",
+            path.display()
+        );
+    }
 }
 
 #[cfg(test)]
@@ -570,6 +683,21 @@ mod tests {
         // The well-spread configuration sits far above the refusal floor —
         // the degeneracy gate is not riding the edge on good data.
         assert!(fit.rotation_spread > 0.3, "{fit:?}");
+    }
+
+    /// The RMS acceptance boundary is inclusive: a fit exactly at the
+    /// documented threshold is accepted.
+    #[test]
+    fn fit_at_residual_threshold_is_accepted() {
+        let fit = PivotFit {
+            tip_offset_m: P_TRUE,
+            pivot_world_m: C_TRUE,
+            sample_count: MIN_SAMPLES,
+            rms_m: MAX_RMS_M,
+            rotation_spread: MIN_ROTATION_SPREAD,
+        };
+
+        assert!(fit.accepted());
     }
 
     /// The reduced 3×3 solve equals the joint 6-unknown least squares: the
@@ -748,6 +876,19 @@ mod tests {
         }
     }
 
+    /// The minimum accepted sample count succeeds when its three rotations
+    /// are well-conditioned; the count floor is inclusive.
+    #[test]
+    fn exactly_minimum_well_conditioned_samples_are_accepted() {
+        let poses = pivot_poses(P_TRUE, C_TRUE, MIN_SAMPLES, 0.0);
+
+        let fit = solve_pivot(&poses).unwrap();
+
+        assert_eq!(fit.sample_count, MIN_SAMPLES);
+        assert!(fit.rotation_spread >= MIN_ROTATION_SPREAD, "{fit:?}");
+        assert!(fit.rms_m < 1e-12, "{fit:?}");
+    }
+
     /// 3d. All-identical rotations (a static wand) are refused as
     ///     degenerate even with plenty of samples.
     #[test]
@@ -865,6 +1006,43 @@ mod tests {
             assert!((via_session.pivot_world_m[axis] - C_TRUE[axis]).abs() < 1e-10);
         }
         assert!(via_session.accepted());
+    }
+
+    /// 4c. The refusal lists at most `MAX_LISTED_BODIES` ids — the smallest,
+    ///     whatever order they arrive in — so its size does not grow with
+    ///     the session.
+    #[test]
+    fn absent_body_refusal_lists_a_bounded_number_of_bodies() {
+        let header = SessionHeader::new(ConfigHash::from_bytes([0; 32]), String::new());
+        let mut recorder = SessionRecorder::new(header).unwrap();
+        let samples = (100..141_u32)
+            .rev()
+            .map(|id| RigidBodySample {
+                body: BodyId::new(id),
+                stamp: Timestamp::from_nanos(0),
+                pose: Pose::from_parts(BodyId::new(id), (), [0.0; 3], Rotation::identity()),
+                mean_marker_error: 1.0e-4,
+            })
+            .collect();
+        recorder
+            .record(&SessionEvent::Observation(Observation {
+                source: SourceId::new(1),
+                seq: 0,
+                stamp: Timestamp::from_nanos(0),
+                payload: Payload::Poses(samples),
+            }))
+            .unwrap();
+        let bytes = recorder.finish().unwrap();
+        let replayer = SessionReplayer::open(&bytes).unwrap();
+        let expected = (100..132_u32)
+            .map(|id| id.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+            + ", …";
+        match wand_poses(&replayer, BodyId::new(7)).unwrap_err() {
+            CalibrateError::BodyNotFound { seen, .. } => assert_eq!(seen, expected),
+            other => panic!("expected BodyNotFound, got {other:?}"),
+        }
     }
 
     /// 4b. An absent body id is an error naming the bodies that exist —

@@ -594,5 +594,65 @@ impl Hull {
 
 /// Euclidean norm of a 3-vector, metres.
 fn norm(v: [f64; 3]) -> f64 {
-    v.iter().map(|c| c * c).sum::<f64>().sqrt()
+    let squared_norm = v.iter().map(|c| c * c).sum::<f64>();
+    if squared_norm.is_normal()
+        || squared_norm.is_nan()
+        || (squared_norm.is_infinite() && v.iter().any(|c| !c.is_finite()))
+        || (squared_norm == 0.0 && v.iter().all(|c| *c == 0.0))
+    {
+        return squared_norm.sqrt();
+    }
+
+    // Preserve the ordinary path's exact rounding. Scale only when squaring
+    // underflows, produces a subnormal sum, or overflows.
+    let scale = v.iter().map(|c| c.abs()).fold(0.0, f64::max);
+    let scaled_sum = v.iter().map(|c| (c / scale) * (c / scale)).sum::<f64>();
+    scale * scaled_sum.sqrt()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::InflationPolicy;
+
+    #[test]
+    fn inflation_policy_exposes_both_configured_fixed_terms() {
+        let policy = InflationPolicy::new(0.25, 0.75, 2.0).unwrap();
+        assert_eq!(policy.margin_m(), 0.25);
+        assert_eq!(policy.hull_error_m(), 0.75);
+    }
+
+    #[test]
+    fn reach_preserves_tiny_offset_for_large_rotational_sigma() {
+        let policy = InflationPolicy::new(0.0, 0.0, 1.0).unwrap();
+        let part = super::HullPart::new(
+            "tiny-offset",
+            super::Primitive::Sphere(super::SphereShape::new(0.0).unwrap()),
+            [1.0e-200, 0.0, 0.0],
+            crate::Rotation::identity(),
+            super::GeometryProvenance::Assumed,
+        )
+        .unwrap();
+        let reach = part.reach();
+
+        assert_eq!(reach, 1.0e-200);
+        assert_eq!(policy.inflation_for(reach, 0.0, 1.0e200), 1.0);
+    }
+
+    #[test]
+    fn reach_preserves_finite_multi_axis_offset_when_squared_norm_overflows() {
+        let part = super::HullPart::new(
+            "large-offset",
+            super::Primitive::Sphere(super::SphereShape::new(0.0).unwrap()),
+            [1.0e200, 1.0e200, 0.0],
+            crate::Rotation::identity(),
+            super::GeometryProvenance::Assumed,
+        )
+        .unwrap();
+
+        let reach = part.reach();
+        let expected = 2.0_f64.sqrt() * 1.0e200;
+
+        assert!(reach.is_finite());
+        assert!((reach - expected).abs() / expected < 1.0e-15);
+    }
 }

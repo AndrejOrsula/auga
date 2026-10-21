@@ -160,4 +160,22 @@ mod tests {
         assert_eq!(h.remove(id), Some("c"));
         assert_eq!(h.len(), 0);
     }
+
+    #[test]
+    fn with_capacity_reserves_requested_slots() {
+        let h: BlockHash<()> = BlockHash::with_capacity(32);
+        assert!(h.map.capacity() >= 32);
+    }
+
+    #[test]
+    fn contains_distinguishes_absent_and_present_ids() {
+        let mut h = BlockHash::default();
+        let present = BlockId::new(-2, 4, 9);
+        let absent = BlockId::new(-2, 4, 10);
+
+        assert!(!h.contains(present));
+        h.insert(present, ());
+        assert!(h.contains(present));
+        assert!(!h.contains(absent));
+    }
 }

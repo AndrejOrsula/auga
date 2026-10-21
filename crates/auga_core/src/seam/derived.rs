@@ -67,9 +67,11 @@ impl DirtySet {
 
 /// The derived-view seam.
 ///
-/// Incremental extraction processes only output regions of dirtied blocks.
-/// Its work scales with change rather than map size; locating dirty regions may
-/// still scan allocated block metadata.
+/// Incremental-by-dirty-set extraction processes only dirty blocks' output
+/// regions, so DEM, cloud, mesh, and occupancy work scales with change rather
+/// than map size. Locating dirty footprints may scan allocated block metadata:
+/// [`Map`] has no footprint index, and DEM scans voxel columns only within dirty
+/// footprints. Views should document their traversal cost.
 ///
 /// Contract:
 ///
@@ -88,4 +90,18 @@ pub trait DerivedView {
 
     /// Incrementally re-extracts the view over the blocks in `dirty`.
     fn update(&mut self, map: &Map, dirty: &DirtySet) -> Self::Output;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::DirtySet;
+    use crate::map::BlockId;
+
+    #[test]
+    fn is_empty_tracks_whether_dirty_blocks_exist() {
+        assert!(DirtySet::empty().is_empty());
+
+        let populated = DirtySet::from_blocks(vec![BlockId::new(1, 2, 3)]);
+        assert!(!populated.is_empty());
+    }
 }

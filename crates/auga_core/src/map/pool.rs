@@ -1,16 +1,42 @@
 //! Pre-sized slab pool: all block storage allocated up front, none on the
 //! hot path.
 
+use core::sync::atomic::{AtomicU64, Ordering};
+
+/// Source of [`SlabPool`] identities. Every new pool takes the next value,
+/// so a handle never resolves in a pool that did not issue it or its
+/// ancestor (see the clone note on [`SlabPool`]). Persisted maps and the
+/// canonical state hash exclude the identity, so the process-wide counter
+/// does not change them. It does appear in the derived `Debug` text of a
+/// handle or pool, and in a handle's derived `Hash` and `Ord`; handles of
+/// one pool share it, so it never reorders or distinguishes handles of the
+/// same pool. The counter is 64-bit: at one pool per nanosecond it would
+/// take over 500 years to repeat an identity.
+static NEXT_POOL: AtomicU64 = AtomicU64::new(0);
+
+fn next_pool_identity() -> u64 {
+    NEXT_POOL.fetch_add(1, Ordering::Relaxed)
+}
+
 /// Handle to a slot in a [`SlabPool`]. Opaque; valid only for the pool
 /// that issued it and only until released.
+///
+/// The handle carries its slot, the slot's generation at acquisition and
+/// the issuing pool's identity, and the pool checks all three: a released
+/// handle stays stale after its slot is reused, and a handle from another
+/// pool resolves to nothing there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
-pub struct BlockHandle(u32);
+pub struct BlockHandle {
+    slot: u32,
+    generation: u64,
+    pool: u64,
+}
 
 impl BlockHandle {
     /// The slot index this handle refers to.
     #[must_use]
     pub const fn index(self) -> usize {
-        self.0 as usize
+        self.slot as usize
     }
 }
 
@@ -25,7 +51,12 @@ impl BlockHandle {
 /// Slot reuse is LIFO over releases (deterministic for a given operation
 /// sequence); on a fresh pool, handles are issued in ascending slot order.
 /// Released slots are reset to `T::default()` before reuse, so an acquired
-/// slot is always in the default state.
+/// slot is always in the default state. Each release advances the slot's
+/// generation, so a released handle never reaches the slot's next
+/// occupant. A clone keeps the identity and generations, so the handles a
+/// map stores keep resolving in its clone; a handle issued by one copy
+/// after the split can therefore resolve in the other copy when that copy
+/// reached the same slot generation independently.
 ///
 /// ```
 /// use auga_core::map::SlabPool;
@@ -37,15 +68,18 @@ impl BlockHandle {
 /// assert_eq!(pool.get(a), Some(&7));
 /// assert!(pool.release(a));
 /// let c = pool.acquire().unwrap();
-/// assert_eq!(c, a, "LIFO reuse");
+/// assert_eq!(c.index(), a.index(), "LIFO reuse");
 /// assert_eq!(pool.get(c), Some(&0), "reset to default on release");
+/// assert_eq!(pool.get(a), None, "the released handle stays stale");
 /// # let _ = b;
 /// ```
 #[derive(Debug, Clone)]
 pub struct SlabPool<T> {
     slots: Vec<T>,
     live: Vec<bool>,
+    generations: Vec<u64>,
     free: Vec<u32>,
+    identity: u64,
 }
 
 impl<T: Default> SlabPool<T> {
@@ -58,8 +92,10 @@ impl<T: Default> SlabPool<T> {
         u32::try_from(capacity).ok().map(|cap| Self {
             slots: (0..capacity).map(|_| T::default()).collect(),
             live: vec![false; capacity],
+            generations: vec![0; capacity],
             // Reverse order so pops issue slot 0 first.
             free: (0..cap).rev().collect(),
+            identity: next_pool_identity(),
         })
     }
 
@@ -90,19 +126,34 @@ impl<T: Default> SlabPool<T> {
         if let Some(l) = self.live.get_mut(slot as usize) {
             *l = true;
         }
-        Some(BlockHandle(slot))
+        let generation = self.generations.get(slot as usize).copied().unwrap_or(0);
+        Some(BlockHandle {
+            slot,
+            generation,
+            pool: self.identity,
+        })
     }
 
     /// Releases an acquired slot back to the pool, resetting it to
-    /// `T::default()`. Returns `false` (and does nothing) when the handle
-    /// is not currently live — double release is checked, not undefined.
+    /// `T::default()` and advancing its generation. Returns `false` (and
+    /// does nothing) when the handle is not currently live — double
+    /// release, a stale handle and a foreign handle are checked, not
+    /// undefined.
     pub fn release(&mut self, handle: BlockHandle) -> bool {
         let i = handle.index();
-        match (self.slots.get_mut(i), self.live.get_mut(i)) {
-            (Some(slot), Some(live @ true)) => {
+        if !self.issued(handle) {
+            return false;
+        }
+        match (
+            self.slots.get_mut(i),
+            self.live.get_mut(i),
+            self.generations.get_mut(i),
+        ) {
+            (Some(slot), Some(live @ true), Some(generation)) => {
                 *live = false;
                 *slot = T::default();
-                self.free.push(handle.0);
+                *generation = generation.wrapping_add(1);
+                self.free.push(handle.slot);
                 true
             }
             _ => false,
@@ -114,7 +165,7 @@ impl<T: Default> SlabPool<T> {
     #[must_use]
     pub fn get(&self, handle: BlockHandle) -> Option<&T> {
         let i = handle.index();
-        if *self.live.get(i)? {
+        if self.issued(handle) && *self.live.get(i)? {
             self.slots.get(i)
         } else {
             None
@@ -126,11 +177,19 @@ impl<T: Default> SlabPool<T> {
     #[must_use]
     pub fn get_mut(&mut self, handle: BlockHandle) -> Option<&mut T> {
         let i = handle.index();
-        if *self.live.get(i)? {
+        if self.issued(handle) && *self.live.get(i)? {
             self.slots.get_mut(i)
         } else {
             None
         }
+    }
+
+    /// Whether `handle` came from this pool for its slot's current
+    /// generation. Generations are 64-bit, so one slot would need 2^64
+    /// releases to repeat one.
+    fn issued(&self, handle: BlockHandle) -> bool {
+        handle.pool == self.identity
+            && self.generations.get(handle.index()) == Some(&handle.generation)
     }
 }
 
@@ -163,6 +222,22 @@ mod tests {
     }
 
     #[test]
+    fn in_use_tracks_acquire_and_release() {
+        let mut pool: SlabPool<u8> = SlabPool::new(4).expect("small capacity fits u32");
+        assert_eq!(pool.in_use(), 0);
+
+        let first = pool.acquire().expect("under capacity");
+        assert_eq!(pool.in_use(), 1);
+        let second = pool.acquire().expect("under capacity");
+        assert_eq!(pool.in_use(), 2);
+
+        assert!(pool.release(first));
+        assert_eq!(pool.in_use(), 1);
+        assert!(pool.release(second));
+        assert_eq!(pool.in_use(), 0);
+    }
+
+    #[test]
     fn double_release_and_stale_access_are_checked() {
         let mut pool: SlabPool<u8> = SlabPool::new(1).expect("small capacity fits u32");
         let h = pool.acquire().expect("under capacity");
@@ -178,6 +253,53 @@ mod tests {
             "zero-capacity pool is born exhausted"
         );
         assert_eq!(other.get(foreign), None);
+    }
+
+    #[test]
+    fn a_released_handle_stays_stale_after_its_slot_is_reused() {
+        let mut pool: SlabPool<u32> = SlabPool::new(1).expect("small capacity fits u32");
+        let old = pool.acquire().expect("under capacity");
+        assert!(pool.release(old));
+        let new = pool.acquire().expect("slot was released");
+        assert_eq!(new.index(), old.index(), "the slot is reused");
+        *pool.get_mut(new).expect("live handle") = 5;
+        assert_eq!(pool.get(old), None, "the old handle reads nothing");
+        assert!(pool.get_mut(old).is_none());
+        assert!(
+            !pool.release(old),
+            "the old handle cannot free the new occupant"
+        );
+        assert_eq!(pool.get(new), Some(&5), "the new occupant is untouched");
+    }
+
+    #[test]
+    fn a_handle_from_another_pool_resolves_to_nothing() {
+        let mut first: SlabPool<u32> = SlabPool::new(2).expect("small capacity fits u32");
+        let mut second: SlabPool<u32> = SlabPool::new(2).expect("small capacity fits u32");
+        let foreign = first.acquire().expect("under capacity");
+        let own = second.acquire().expect("under capacity");
+        assert_eq!(foreign.index(), own.index(), "same slot in both pools");
+        *second.get_mut(own).expect("live handle") = 9;
+        assert_eq!(second.get(foreign), None);
+        assert!(second.get_mut(foreign).is_none());
+        assert!(!second.release(foreign));
+        assert_eq!(second.get(own), Some(&9));
+    }
+
+    #[test]
+    fn a_clone_resolves_the_handles_issued_before_it() {
+        let mut pool: SlabPool<u32> = SlabPool::new(2).expect("small capacity fits u32");
+        let h = pool.acquire().expect("under capacity");
+        *pool.get_mut(h).expect("live handle") = 3;
+        let mut copy = pool.clone();
+        assert_eq!(copy.get(h), Some(&3), "stored handles survive a clone");
+        assert!(copy.release(h));
+        assert_eq!(
+            copy.get(h),
+            None,
+            "and go stale in the copy that releases them"
+        );
+        assert_eq!(pool.get(h), Some(&3), "without touching the original");
     }
 
     #[test]

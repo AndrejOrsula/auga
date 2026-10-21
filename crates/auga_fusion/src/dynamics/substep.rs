@@ -62,9 +62,10 @@ impl SubStepPlan {
         max_substeps: u32,
     ) -> Self {
         let from = if until < from { until } else { from };
-        // Non-negative by construction, so unsigned arithmetic is exact.
+        // Widen before subtracting: two valid timestamps can be farther
+        // apart than Duration's signed nanosecond range.
         #[allow(clippy::cast_sign_loss)]
-        let span_ns = (until - from).as_nanos().max(0) as u128;
+        let span_ns = (i128::from(until.as_nanos()) - i128::from(from.as_nanos())) as u128;
         #[allow(clippy::cast_sign_loss)]
         let step_ns = max_substep.as_nanos().max(1) as u128;
         let cap = u128::from(max_substeps.max(1));
@@ -122,11 +123,13 @@ impl SubStepPlan {
     #[must_use]
     pub fn boundary(&self, i: u32) -> Timestamp {
         let i = i128::from(i.min(self.count));
-        let span = i128::from((self.until - self.from).as_nanos());
+        let span = i128::from(self.until.as_nanos()) - i128::from(self.from.as_nanos());
         let offset = span * i / i128::from(self.count);
-        // `offset ≤ span`, which came from an `i64`, so this is exact.
+        // Add in the widened domain too: the full timestamp span can exceed
+        // i64 even though every interpolated boundary remains in range.
+        let boundary = i128::from(self.from.as_nanos()) + offset;
         #[allow(clippy::cast_possible_truncation)]
-        Timestamp::from_nanos(self.from.as_nanos() + offset as i64)
+        Timestamp::from_nanos(boundary as i64)
     }
 
     /// Sub-step `i`'s half-open-in-spirit interval `[boundary(i),
@@ -162,6 +165,15 @@ mod tests {
     }
 
     #[test]
+    fn out_of_range_indices_clamp_to_the_window_end() {
+        let plan = SubStepPlan::new(ts(10), ts(17), Duration::from_nanos(2), 64);
+        assert_eq!(plan.boundary(plan.count() + 1), plan.until());
+        assert_eq!(plan.boundary(u32::MAX), plan.until());
+        assert_eq!(plan.substep(plan.count()), (ts(15), ts(17)));
+        assert_eq!(plan.substep(u32::MAX), (ts(15), ts(17)));
+    }
+
+    #[test]
     fn degenerate_window_is_one_zero_length_substep() {
         let plan = SubStepPlan::new(ts(42), ts(42), Duration::from_millis(10), 64);
         assert_eq!(plan.count(), 1);
@@ -189,6 +201,17 @@ mod tests {
         let roomy = SubStepPlan::new(ts(0), ts(1_000_000_000), Duration::from_millis(1), 4096);
         assert_eq!(roomy.count(), 1_000);
         assert!(!roomy.clamped());
+    }
+
+    #[test]
+    fn full_timestamp_domain_span_reaches_until() {
+        let plan = SubStepPlan::new(
+            ts(i64::MIN),
+            ts(i64::MAX),
+            Duration::from_nanos(i64::MAX),
+            4,
+        );
+        assert_eq!(plan.boundary(plan.count()), ts(i64::MAX));
     }
 
     #[test]

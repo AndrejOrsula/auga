@@ -99,3 +99,21 @@ pub trait DynamicsPolicy: Send {
     /// fusion at the context's instant.
     fn mask(&mut self, ctx: &DynCtx) -> DynamicsMask;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mask_exposes_its_explicit_exclusion_volumes() {
+        let exclusion = ExclusionVolume {
+            volume: Aabb::new([-1.0, -2.0, -3.0], [1.0, 2.0, 3.0]).expect("valid bounds"),
+            from: Timestamp::from_nanos(100),
+            until: Timestamp::from_nanos(200),
+        };
+        let mask = DynamicsMask::new(vec![exclusion]);
+
+        assert_eq!(mask.exclusions(), &[exclusion]);
+        assert!(DynamicsMask::empty().exclusions().is_empty());
+    }
+}

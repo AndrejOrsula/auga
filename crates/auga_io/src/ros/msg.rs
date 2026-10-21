@@ -15,9 +15,10 @@ use std::vec::Vec;
 
 /// `builtin_interfaces/msg/Time`.
 ///
-/// `nanosec` is always in `0..1_000_000_000`; a negative session instant is
-/// carried as a negative `sec` with a non-negative `nanosec`, which is the
-/// upstream convention.
+/// Valid values have `nanosec` in `0..1_000_000_000`; CDR encoding rejects
+/// values outside that range. A negative session instant is carried as a
+/// negative `sec` with a non-negative `nanosec`, which is the upstream
+/// convention.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Time {
     /// Whole seconds.

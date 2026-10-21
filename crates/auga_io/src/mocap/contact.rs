@@ -78,6 +78,12 @@ pub enum ContactError {
     /// refused rather than emitted as an empty measurement.
     #[error("contact set carries no samples")]
     NoSamples,
+    /// The protocol's name or its tip-calibration reference is empty or
+    /// only whitespace. The contact API admits contact geometry only under a
+    /// recorded protocol and an explicitly calibrated tip, so unnamed
+    /// provenance is refused rather than recorded as an empty string.
+    #[error("contact protocol is unnamed or names no tip calibration")]
+    UnnamedProtocol,
     /// A core support type rejected a value.
     #[error("invalid contact value: {0}")]
     Invalid(#[from] InvalidValue),
@@ -86,8 +92,11 @@ pub enum ContactError {
 /// The recorded protocol a contact was taken under.
 ///
 /// Both fields are mandatory: the contact API admits contact geometry only from "an
-/// explicitly calibrated tip **plus** a recorded contact protocol", so a
-/// contact whose provenance is unnamed cannot be built at all.
+/// explicitly calibrated tip **plus** a recorded contact protocol", so
+/// [`CalibratedContactSet::new`] refuses a protocol whose name or
+/// tip-calibration reference is empty or only whitespace
+/// ([`ContactError::UnnamedProtocol`]). The fields stay public, so a value
+/// of this type alone does not prove it is named; the contact set does.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ContactProtocol {
     /// Human-readable name of the contact procedure (a value, never
@@ -203,7 +212,9 @@ impl CalibratedContactSet {
     ///
     /// # Errors
     ///
-    /// [`ContactError::NoSamples`] for an empty batch.
+    /// [`ContactError::NoSamples`] for an empty batch;
+    /// [`ContactError::UnnamedProtocol`] when the protocol's name or
+    /// tip-calibration reference is empty or only whitespace.
     pub fn new(
         provider: ProviderId,
         stamp: Timestamp,
@@ -214,6 +225,9 @@ impl CalibratedContactSet {
     ) -> Result<Self, ContactError> {
         if samples.is_empty() {
             return Err(ContactError::NoSamples);
+        }
+        if protocol.name.trim().is_empty() || protocol.tip_calibration.as_str().trim().is_empty() {
+            return Err(ContactError::UnnamedProtocol);
         }
         Ok(Self {
             provider,
@@ -442,9 +456,15 @@ mod tests {
             GeometryEvidence::OrientedSurfacePoints {
                 xyz,
                 normals,
+                frame,
                 uncertainty,
-                ..
             } => {
+                assert_eq!(
+                    frame,
+                    FrameRef {
+                        instance: FrameInstance::Sensor(SourceId::new(1))
+                    }
+                );
                 assert_eq!(xyz.as_slice(), [[0.0, 0.0, 0.0], [0.1, 0.0, 0.0]]);
                 assert_eq!(normals.as_slice(), [[0.0, 0.0, 1.0], [0.0, 0.0, 1.0]]);
                 assert_eq!(uncertainty.position_covariance.len(), 2);
@@ -508,6 +528,29 @@ mod tests {
         )
         .expect_err("an observation with no evidence is not an observation");
         assert_eq!(err, ContactError::NoSamples);
+    }
+
+    #[test]
+    fn an_unnamed_protocol_is_refused() {
+        for (name, tip) in [
+            ("", "tip"),
+            (" \t", "tip"),
+            ("wand tip touch", ""),
+            ("wand", "  "),
+        ] {
+            let err = CalibratedContactSet::new(
+                ProviderId::new(1),
+                Timestamp::ORIGIN,
+                FrameRef {
+                    instance: FrameInstance::World,
+                },
+                frame_uncertainty(),
+                ContactProtocol::new(name, CalibrationRef::new(tip)),
+                vec![contact([0.0, 0.0, 0.0], [0.0, 0.0, 1.0])],
+            )
+            .expect_err("unnamed provenance is not recorded provenance");
+            assert_eq!(err, ContactError::UnnamedProtocol, "{name:?} / {tip:?}");
+        }
     }
 
     /// The probe answers, restated where a reader of the test suite will look

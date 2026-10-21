@@ -14,6 +14,8 @@ pub struct EnvLabel {
     /// (e.g. `"CPU tier-1 (hand-written CpuIntegrator)"` — never
     /// guessed).
     pub device: String,
+    /// CPU model read from `/proc/cpuinfo` on Linux, or `unknown`.
+    pub cpu_model: String,
     /// Compile-target operating system (`std::env::consts::OS`).
     pub os: &'static str,
     /// Compile-target architecture (`std::env::consts::ARCH`).
@@ -26,6 +28,7 @@ impl EnvLabel {
     pub fn host(device: impl Into<String>) -> Self {
         Self {
             device: device.into(),
+            cpu_model: cpu_model(),
             os: std::env::consts::OS,
             arch: std::env::consts::ARCH,
         }
@@ -34,8 +37,31 @@ impl EnvLabel {
 
 impl fmt::Display for EnvLabel {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "device={}, host={}/{}", self.device, self.os, self.arch)
+        write!(
+            f,
+            "device={}, cpu={}, host={}/{}",
+            self.device, self.cpu_model, self.os, self.arch
+        )
     }
+}
+
+fn cpu_model() -> String {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(info) = std::fs::read_to_string("/proc/cpuinfo") {
+            for line in info.lines() {
+                if let Some((key, value)) = line.split_once(':')
+                    && matches!(key.trim(), "model name" | "Hardware")
+                {
+                    let value = value.trim();
+                    if !value.is_empty() {
+                        return value.to_owned();
+                    }
+                }
+            }
+        }
+    }
+    "unknown".to_owned()
 }
 
 /// Times one call — the harness's latency hook. Returns the closure's
@@ -92,5 +118,7 @@ mod tests {
         let text = label.to_string();
         assert!(text.contains("CPU tier-1 test"));
         assert!(text.contains(std::env::consts::ARCH));
+        assert!(text.contains("cpu="));
+        assert!(!label.cpu_model.is_empty());
     }
 }

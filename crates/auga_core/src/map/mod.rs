@@ -45,8 +45,9 @@ pub enum MapError {
         /// What was wrong.
         what: &'static str,
     },
-    /// A point or block lies outside the configured bounds. Bounds
-    /// hard-reject — nothing is clipped into range.
+    /// A point lies outside the configured bounds, or a block's volume does
+    /// not intersect them. Points are hard-rejected and blocks are not
+    /// clipped; a block that straddles the bounds is accepted.
     #[error("out of bounds: ({0}, {1}, {2})", point[0], point[1], point[2])]
     OutOfBounds {
         /// The rejected world point (a block's minimum corner when a block
@@ -214,6 +215,9 @@ impl Map {
     /// [`MapError::UnmappablePoint`] for non-finite coordinates or points
     /// beyond the `i32` block lattice.
     pub fn locate(&self, p: [f32; 3]) -> Result<(BlockId, VoxelIndex), MapError> {
+        if !p.iter().all(|coordinate| coordinate.is_finite()) {
+            return Err(MapError::UnmappablePoint { point: p });
+        }
         if let Some(b) = &self.bounds
             && !b.contains(p)
         {
@@ -345,5 +349,136 @@ impl Map {
                 b.intersects(min, max)
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn map_with_bounds(voxel_size: f32, bounds: Aabb) -> Map {
+        Map::new(MapParams {
+            voxel_size,
+            truncation_voxels: 4.0,
+            block_capacity: 8,
+            bounds: Some(bounds),
+        })
+        .expect("valid map parameters")
+    }
+
+    #[test]
+    fn accessors_return_configured_map_parameters() {
+        let bounds = Aabb::new([-1.0, -2.0, -3.0], [4.0, 5.0, 6.0]).expect("valid bounds");
+        let map = map_with_bounds(0.125, bounds);
+
+        assert_eq!(map.voxel_size(), 0.125);
+        assert_eq!(map.bounds(), Some(&bounds));
+
+        let unbounded = Map::new(MapParams {
+            voxel_size: 0.125,
+            truncation_voxels: 4.0,
+            block_capacity: 1,
+            bounds: None,
+        })
+        .expect("valid unbounded map");
+        assert_eq!(unbounded.bounds(), None);
+    }
+
+    #[test]
+    fn extreme_voxel_size_lookup_and_bounded_allocation_agree() {
+        let mut map = Map::new(MapParams {
+            voxel_size: f32::MAX,
+            truncation_voxels: 1.0,
+            block_capacity: 1,
+            bounds: Some(Aabb::new([0.0; 3], [1.0; 3]).expect("bounds")),
+        })
+        .expect("existing parameter pin allows f32::MAX voxels");
+        let (id, _) = map.locate([0.5; 3]).expect("finite point maps");
+        assert!(map.allocate(id, Timestamp::ORIGIN).is_ok());
+    }
+
+    #[test]
+    fn locate_rejects_non_finite_points_as_unmappable_before_bounds() {
+        let bounds = Aabb::new([-1.0; 3], [1.0; 3]).expect("valid bounds");
+        let map = map_with_bounds(0.1, bounds);
+
+        assert!(
+            matches!(
+                map.locate([f32::NAN, 0.0, 0.0]),
+                Err(MapError::UnmappablePoint { point })
+                    if point[0].is_nan() && point[1] == 0.0 && point[2] == 0.0
+            ),
+            "got {:?}",
+            map.locate([f32::NAN, 0.0, 0.0])
+        );
+    }
+
+    #[test]
+    fn handle_reports_allocated_and_missing_blocks() {
+        let mut map = Map::new(MapParams {
+            voxel_size: 0.1,
+            truncation_voxels: 4.0,
+            block_capacity: 1,
+            bounds: None,
+        })
+        .expect("valid map parameters");
+        let id = BlockId::new(2, -1, 3);
+
+        assert_eq!(map.handle(id), None);
+        map.allocate(id, Timestamp::ORIGIN).expect("allocate block");
+        assert!(map.handle(id).is_some());
+        assert_eq!(map.handle(BlockId::new(9, 9, 9)), None);
+    }
+
+    #[test]
+    fn block_in_bounds_uses_voxel_size_times_block_width() {
+        let id = BlockId::new(1, 1, 1);
+        let near_min = Aabb::new([2.1; 3], [2.2; 3]).expect("valid bounds");
+        let map = map_with_bounds(0.25, near_min);
+        assert!(map.block_in_bounds(id));
+
+        let beyond_block = Aabb::new([7.0; 3], [7.5; 3]).expect("valid bounds");
+        let map = map_with_bounds(0.25, beyond_block);
+        assert!(!map.block_in_bounds(id));
+    }
+
+    #[test]
+    fn block_in_bounds_uses_each_axis_block_maximum() {
+        let id = BlockId::new(1, 1, 1);
+        for axis in 0..3 {
+            // At voxel size 0.5, this block spans [4, 8] on each axis.
+            // A maximum computed as min * edge would be 16, so this box
+            // must remain outside.
+            let mut min = [0.0; 3];
+            let mut max = [9.0; 3];
+            min[axis] = 10.0;
+            max[axis] = 10.5;
+            let bounds = Aabb::new(min, max).expect("valid bounds");
+            assert!(!map_with_bounds(0.5, bounds).block_in_bounds(id));
+
+            // A maximum computed as min - edge would be zero, so this
+            // box must intersect the actual block.
+            min[axis] = 7.0;
+            max[axis] = 7.5;
+            let bounds = Aabb::new(min, max).expect("valid bounds");
+            assert!(map_with_bounds(0.5, bounds).block_in_bounds(id));
+        }
+    }
+
+    #[test]
+    fn allocate_accepts_blocks_straddling_bounds_and_rejects_disjoint_blocks() {
+        let bounds = Aabb::new([0.5; 3], [1.0; 3]).expect("valid bounds");
+        let mut map = map_with_bounds(0.25, bounds);
+
+        // Block (0, 0, 0) spans [0, 2] on each axis and intersects bounds.
+        assert!(
+            map.allocate(BlockId::new(0, 0, 0), Timestamp::ORIGIN)
+                .is_ok()
+        );
+        // Block (2, 0, 0) starts at x=4 and is disjoint.
+        assert!(matches!(
+            map.allocate(BlockId::new(2, 0, 0), Timestamp::ORIGIN),
+            Err(MapError::OutOfBounds { .. })
+        ));
     }
 }

@@ -53,6 +53,18 @@ pub const LAYER_STATE: &str = "state";
 /// The `age` layer name.
 pub const LAYER_AGE: &str = "age";
 
+/// Maximum bytes in the four dense `f32` GridMap layers.
+pub const MAX_GRID_MAP_DATA_BYTES: usize = 16 * 1024 * 1024;
+
+/// Largest dense grid accepted by the ROS GridMap encoder.
+///
+/// Four `f32` layers use 16 MiB at this limit; temporary cell placement adds
+/// at most another 8 MiB on 64-bit targets. [`DemWindow::new`] checks this
+/// aggregate cell-count cap when constructing the window, before any
+/// input-sized allocation. ROS sink configuration validates its dimensions
+/// separately; those per-dimension checks do not replace this aggregate cap.
+pub const MAX_GRID_MAP_CELLS: usize = MAX_GRID_MAP_DATA_BYTES / (4 * std::mem::size_of::<f32>());
+
 /// Exactly these, no more: a fifth
 /// layer would be an `auga` extension a stock consumer has no contract for.
 pub const LAYERS: [&str; 4] = [LAYER_ELEVATION, LAYER_VARIANCE, LAYER_STATE, LAYER_AGE];
@@ -160,8 +172,9 @@ impl DemWindow {
     /// that leaves the `i64` column lattice;
     /// [`RosEncodeError::InvalidResolution`] for a non-finite or
     /// non-positive resolution;
-    /// [`RosEncodeError::WindowTooLarge`] when the cell count exceeds what a
-    /// `Float32MultiArray` layout can describe (`u32` sizes and strides).
+    /// [`RosEncodeError::WindowTooLarge`] when the cell count exceeds the
+    /// practical dense-grid limit or what a `Float32MultiArray` layout can
+    /// describe (`u32` sizes and strides).
     pub fn new(
         min: DemColumn,
         size_x: usize,
@@ -189,7 +202,10 @@ impl DemWindow {
         let cells = size_x
             .checked_mul(size_y)
             .ok_or(RosEncodeError::WindowTooLarge { cells: usize::MAX })?;
-        if u32::try_from(cells).is_err() {
+        let layer_bytes = cells.checked_mul(4 * std::mem::size_of::<f32>());
+        if layer_bytes.is_none_or(|bytes| bytes > MAX_GRID_MAP_DATA_BYTES)
+            || u32::try_from(cells).is_err()
+        {
             return Err(RosEncodeError::WindowTooLarge { cells });
         }
         Ok(Self {
@@ -342,9 +358,10 @@ impl DemWindow {
 /// What one window's worth of DEM actually contains, by state.
 ///
 /// This is the instrument the "no positive terrain cells" claim is made
-/// with: `measured() == 0` says no cell in the published rectangle carries a
-/// height. It counts the **grid**, not the input, so a duplicated input
-/// column cannot inflate a count.
+/// with: `measured() == Some(0)` says no cell in the published rectangle
+/// carries a height. It counts the **grid**, not the input, so a duplicated
+/// input column cannot inflate a count. `None` reports overflow for a
+/// manually constructed census.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct DemCensus {
     /// Cells in the window (`size_x · size_y`).
@@ -363,11 +380,11 @@ pub struct DemCensus {
 
 impl DemCensus {
     /// Cells carrying a height in the `elevation` layer — `observed +
-    /// stale`. Zero means the published rectangle asserts no terrain
-    /// anywhere.
+    /// stale`. `None` means the count overflowed. Zero means the published
+    /// rectangle asserts no terrain anywhere.
     #[must_use]
-    pub const fn measured(&self) -> usize {
-        self.observed + self.stale
+    pub const fn measured(&self) -> Option<usize> {
+        self.observed.checked_add(self.stale)
     }
 }
 
@@ -611,6 +628,15 @@ mod tests {
             Err(RosEncodeError::InvalidWindow {
                 what: "extent leaves the i64 column lattice"
             })
+        );
+    }
+
+    #[test]
+    fn window_refuses_practical_dense_grid_limit_before_allocation() {
+        let cells = MAX_GRID_MAP_CELLS + 1;
+        assert_eq!(
+            DemWindow::new(DemColumn::new(0, 0), cells, 1, 0.05),
+            Err(RosEncodeError::WindowTooLarge { cells })
         );
     }
 

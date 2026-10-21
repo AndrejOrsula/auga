@@ -103,6 +103,17 @@ fn reference_video_is_diagnostic_only_never_geometry_bearing() {
     }
 }
 
+/// Optical tracking alone is a mocap role; Pose and Markers must not mask a
+/// missing `OpticalTracking` entry in the tracking-role partition.
+#[test]
+fn optical_tracking_alone_routes_to_mocap() {
+    let optical_tracking = CapabilitySet::from_slice(&[Capability::OpticalTracking]);
+    assert_eq!(
+        optical_tracking.ingest_path(),
+        Ok(IngestPath::MocapTracking)
+    );
+}
+
 /// One descriptor claiming both tracking and scene-geometry roles is
 /// rejected: a device serving both is two sources.
 #[test]

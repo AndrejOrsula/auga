@@ -102,10 +102,11 @@ const EVENT_COUNT_OFFSET: usize = 8 + 4 + 4 + 32 + 32 + 4 + 4;
 /// Default bound on the number of events one [`SessionRecorder`] accepts
 /// before it refuses further writes.
 ///
-/// A recorder that reorders into canonical order must hold the session, so
-/// the buffer is **explicitly bounded** rather than unbounded:
-/// 4 Mi events is over nine hours of a 120 Hz mocap stream, and exceeding it
-/// is reported as [`SessionError::Storage`], never silently dropped.
+/// The recorder buffers accepted, encoded events until `finish` sorts them
+/// into canonical order, so the buffer is **explicitly bounded** rather than
+/// unbounded: 4 Mi events is over eleven hours of a 100 Hz mocap
+/// stream, and exceeding it is reported as [`SessionError::Storage`], never
+/// silently dropped.
 pub const DEFAULT_MAX_EVENTS: usize = 4 << 20;
 
 /// Default bound on the total encoded event bytes one [`SessionRecorder`]
@@ -155,8 +156,10 @@ impl fmt::Display for SessionHash {
 pub struct SessionHeader {
     /// Hash of the config the session ran under.
     pub config_hash: ConfigHash,
-    /// The **full** config as canonical TOML — the config itself, not a
-    /// summary of it, so a replay never has to guess what a hash stood for.
+    /// The **full** config as caller-supplied canonical TOML — the config
+    /// itself, not a summary of it, so a replay never has to guess what a hash
+    /// stood for. Its UTF-8 bytes are preserved verbatim; construction does
+    /// not canonicalize the text or verify that `config_hash` describes it.
     pub config_toml: String,
     /// The session's calibration: one [`SensorMount`] per mounted sensor.
     /// Recorded verbatim, covariance included; never inferred from a pose.
@@ -164,8 +167,9 @@ pub struct SessionHeader {
 }
 
 impl SessionHeader {
-    /// A header for a session running under `config_hash` and `config_toml`
-    /// with no mounted sensors.
+    /// A header for a session running under the caller-supplied `config_hash`
+    /// and canonical `config_toml`, with no mounted sensors. Both are stored
+    /// as supplied; the hash-to-text match is not checked here.
     #[must_use]
     pub fn new(config_hash: ConfigHash, config_toml: String) -> Self {
         Self {
@@ -292,6 +296,25 @@ pub enum SessionFormatError {
         /// Zero-based index of the offending record.
         index: usize,
     },
+    /// Calibration records are not in canonical `(sensor, body, bytes)` order.
+    #[error("non-canonical calibration order at record {index}")]
+    NonCanonicalCalibrationOrder {
+        /// Zero-based index of the offending record.
+        index: usize,
+    },
+    /// A record decodes, but this writer would encode the decoded value as
+    /// different bytes: a noncanonical quaternion representative, padding
+    /// bits set in a validity mask, or another encoding the canonical
+    /// writer never produces. Refused so that `encode(decode(bytes)) ==
+    /// bytes` holds for every accepted stream, not only for streams this
+    /// writer produced.
+    #[error("non-canonical encoding of {what} {index}")]
+    NonCanonicalRecord {
+        /// Which section the record belongs to.
+        what: &'static str,
+        /// Zero-based index of the offending record in its section.
+        index: usize,
+    },
     /// A record carries a kind tag this format version does not define.
     #[error("unknown event record kind {found}")]
     UnknownRecordKind {
@@ -367,8 +390,8 @@ impl From<SessionFormatError> for SessionError {
 ///
 /// The replay contract delivers events in `(stamp, source_id, seq)` order "on one
 /// logical clock", and also requires "ties broken by that tuple, **never
-/// by arrival**". This recorder therefore holds the encoded records and sorts
-/// them when the container is finished, so the *bytes* — not merely the
+/// by arrival**". This recorder therefore buffers the encoded records until
+/// `finish` sorts them, so the *bytes* — not merely the
 /// replayed sequence — are a pure function of the multiset of recorded
 /// events:
 ///
@@ -388,11 +411,12 @@ impl From<SessionFormatError> for SessionError {
 ///
 /// # Bounded, not unbounded
 ///
-/// Reordering needs the session in hand, so the buffer is explicitly capped
-/// ([`DEFAULT_MAX_EVENTS`], [`DEFAULT_MAX_BYTES`]) and a write past the cap is
-/// reported as [`SessionError::Storage`]. A caller that needs an unbounded
-/// session splits it into segments; this type never grows without limit and
-/// never drops an event it accepted.
+/// Reordering requires the encoded events to remain buffered until `finish`,
+/// so the buffer is explicitly capped ([`DEFAULT_MAX_EVENTS`],
+/// [`DEFAULT_MAX_BYTES`]) and a write past the cap is reported as
+/// [`SessionError::Storage`]. A caller that needs an unbounded session splits
+/// it into segments; this type never grows without limit and never drops an
+/// event it accepted.
 ///
 /// # No clock, no RNG, no `HashMap`
 ///
@@ -679,12 +703,37 @@ impl SessionReplayer {
         }
         let mut calibration_cursor = Cursor::new(calibration_section);
         let mut calibration = Vec::with_capacity(calibration_count.min(1 << 12));
-        for _ in 0..calibration_count {
-            calibration.push(codec::decode_mount(&mut calibration_cursor)?);
+        let mut canonical = Vec::with_capacity(CALIBRATION_RECORD_LEN);
+        let mut previous_calibration: Option<((u32, u32), &[u8])> = None;
+        for index in 0..calibration_count {
+            let start = calibration_cursor.position();
+            let mount = codec::decode_mount(&mut calibration_cursor)?;
+            let record = calibration_section
+                .get(start..calibration_cursor.position())
+                .ok_or(SessionFormatError::Truncated {
+                    what: "calibration record",
+                })?;
+            canonical.clear();
+            codec::encode_mount(&mut canonical, &mount);
+            if record != canonical {
+                return Err(SessionFormatError::NonCanonicalRecord {
+                    what: "calibration record",
+                    index,
+                });
+            }
+            let key = (mount.sensor.get(), mount.body.get());
+            if let Some((previous_key, previous_record)) = previous_calibration
+                && (key, record) < (previous_key, previous_record)
+            {
+                return Err(SessionFormatError::NonCanonicalCalibrationOrder { index });
+            }
+            previous_calibration = Some((key, record));
+            calibration.push(mount);
         }
 
         let mut events = Vec::with_capacity(event_count.min(1 << 16));
-        let mut previous: Option<(RecordKey, Vec<u8>)> = None;
+        let mut previous: Option<(RecordKey, &[u8])> = None;
+        let (mut reencoded, mut scratch) = (Vec::new(), Vec::new());
         for index in 0..event_count {
             // Peek the fixed prefix for the payload length, then take the
             // whole record in one slice so the canonical-order check compares
@@ -704,15 +753,23 @@ impl SessionReplayer {
                     what: "event payload",
                 },
             )?;
-            let record = cur.take("event record", len)?.to_vec();
+            let record = cur.take("event record", len)?;
 
-            let key = RecordKey::of(&record)?;
-            if let Some((prev_key, prev_bytes)) = &previous
-                && (key, &record) < (*prev_key, prev_bytes)
+            let key = RecordKey::of(record)?;
+            if let Some((prev_key, prev_bytes)) = previous
+                && (key, record) < (prev_key, prev_bytes)
             {
                 return Err(SessionFormatError::NonCanonicalOrder { index });
             }
-            events.push(codec::decode_event(&record)?);
+            let event = codec::decode_event(record)?;
+            codec::encode_event_into(&mut reencoded, &mut scratch, &event)?;
+            if reencoded != record {
+                return Err(SessionFormatError::NonCanonicalRecord {
+                    what: "event record",
+                    index,
+                });
+            }
+            events.push(event);
             previous = Some((key, record));
         }
         if cur.remaining() != 0 {
@@ -847,4 +904,51 @@ fn read_digest(cur: &mut Cursor<'_>, what: &'static str) -> Result<[u8; 32], Ses
 
 fn read_count(cur: &mut Cursor<'_>, what: &'static str) -> Result<usize, SessionFormatError> {
     usize::try_from(cur.u32(what)?).map_err(|_| SessionFormatError::CountOverflow { what })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use auga_core::{BodyId, Covariance6, Pose, Rotation, Sensor, SourceId};
+
+    fn mount(sensor: u32) -> SensorMount {
+        SensorMount {
+            sensor: SourceId::new(sensor),
+            body: BodyId::new(1),
+            body_from_sensor: Pose::<Sensor, auga_core::Body>::from_parts(
+                SourceId::new(sensor),
+                BodyId::new(1),
+                [0.0; 3],
+                Rotation::identity(),
+            ),
+            covariance: Covariance6::from_row_major([0.0; 36]).expect("valid covariance"),
+        }
+    }
+
+    #[test]
+    fn reader_rejects_reordered_calibration_with_repaired_hashes() {
+        let recorder = SessionRecorder::new(
+            SessionHeader::new(ConfigHash::from_bytes([7; 32]), String::new())
+                .with_calibration(vec![mount(1), mount(2)]),
+        )
+        .expect("header encodes");
+        let mut bytes = recorder.finish().expect("empty session finishes");
+        let first = HEADER_LEN;
+        let second = first + CALIBRATION_RECORD_LEN;
+        let mut reordered = bytes[first..second + CALIBRATION_RECORD_LEN].to_vec();
+        reordered.rotate_left(CALIBRATION_RECORD_LEN);
+        bytes[first..second + CALIBRATION_RECORD_LEN].copy_from_slice(&reordered);
+
+        let calibration_hash =
+            *blake3::hash(&bytes[first..second + CALIBRATION_RECORD_LEN]).as_bytes();
+        bytes[48..80].copy_from_slice(&calibration_hash);
+        let checksum_offset = bytes.len() - CHECKSUM_LEN;
+        let checksum = *blake3::hash(&bytes[..checksum_offset]).as_bytes();
+        bytes[checksum_offset..].copy_from_slice(&checksum);
+
+        assert!(matches!(
+            SessionReplayer::open(&bytes),
+            Err(SessionFormatError::NonCanonicalCalibrationOrder { index: 1 })
+        ));
+    }
 }

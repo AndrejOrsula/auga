@@ -9,6 +9,7 @@
 //! # Running it
 //!
 //! ```text
+//! # The GridMap mode publishes a hand-authored DEM fixture, not measured terrain.
 //! # one terminal: the router (no workspace files are written)
 //! rmw_zenohd
 //!
@@ -73,6 +74,8 @@ use zenoh::Wait;
 const USAGE: &str = "\
 usage: cargo run --example ros_publish --features ros -- [options]
 
+  GridMap mode publishes a hand-authored DEM fixture; values are not measurements.
+
   --kind      gridmap | cloud | health          (default: health)
   --mode      publish | nopub | malformed | badattach | noattach
                                                 (default: publish)
@@ -83,15 +86,17 @@ usage: cargo run --example ros_publish --features ros -- [options]
   --domain    ROS domain id                     (default: 0)
   --fixed-timestamp NANOS
               pin the attachment's source_timestamp instead of reading the
-              host clock, so the emitted bytes are reproducible
+              host clock; this does not pin timestamps or other bytes in
+              the ROS message body
 ";
 
 fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The four cells the demonstration publishes, in strictly ascending
-/// [`DemColumn`] order, which is what [`DemProduct::new`] requires.
+/// Hand-authored DEM fixture; its fixed values are illustrative, not terrain
+/// measurements. The four cells are in strictly ascending [`DemColumn`]
+/// order, which is what [`DemProduct::new`] requires.
 fn cells() -> Vec<(DemColumn, DemCell)> {
     let sigma = PositiveFinite::new(0.05_f32).expect("0.05 is positive and finite");
     let sources = NonEmptySourceMask::new(0b1).expect("one source bit is non-empty");
@@ -149,7 +154,8 @@ fn window() -> DemWindow {
 /// `sink_status` is generic over publishers and reports what *this sink*
 /// counted; `dropped: 0` and `accounting_closed: true` therefore mean *"no
 /// refusal was reported to me"*, which on `ZenohRosPublisher` is not *"nothing
-/// was lost"* — that publisher cannot report a congestion drop. A caller that
+/// was lost"* — that publisher cannot report zenoh's internal congestion drops.
+/// Hand-off queue refusals are counted. A caller that
 /// knows its publisher's type can read
 /// `ZenohRosPublisher::reports_congestion_drops` and say so **on the wire**,
 /// and this function does. Making `sink_status` itself say it would need the
@@ -189,12 +195,17 @@ fn health(t: Timestamp, rate_hz: f64, stats: SinkStats, reports_drops: Option<bo
     {
         sink.values.push(msg::KeyValue::new(
             "congestion_drops_uncounted",
+            // Pinned byte for byte by the stock-subscriber gate. "Congestion
+            // drop" here is zenoh's transport discard; hand-off refusals are
+            // counted as `dropped` under backpressure.
             "true: this publisher cannot report a congestion drop, so `dropped` \
              and `accounting_closed` are silent about transport loss \
              (auga_io::ros::transport)",
         ));
     }
-    let statuses = vec![diagnostics::dem_status("auga_dem", census(&w, &cs)), sink];
+    let dem_status = diagnostics::dem_status("auga_dem", census(&w, &cs))
+        .expect("bounded DEM census counts fit in usize");
+    let statuses = vec![dem_status, sink];
     RosMessage::DiagnosticArray(diagnostics::diagnostic_array(head, statuses))
 }
 
@@ -386,6 +397,10 @@ fn main() {
     println!("[ros_publish] TYPE = {}", support.type_name);
 
     let mut publisher = session.declare(&topic).expect("declare a publisher");
+    println!(
+        "[ros_publish] publisher_gid={}",
+        hex(&publisher.source_gid())
+    );
     if let Some(nanos) = opt.fixed_timestamp {
         publisher.set_source_timestamp(SourceTimestamp::Fixed(nanos));
     }
@@ -510,6 +525,16 @@ fn main() {
         std::thread::sleep(period);
     }
 
+    let publisher = match &route {
+        Route::Seam(sink) => sink.publisher(),
+        Route::Counted(sink) => sink.publisher(),
+        Route::Direct(p) => p,
+    };
+    if !publisher.drain(Duration::from_secs(2)) {
+        errors += 1;
+        println!("[ros_publish] publish error: publisher did not drain within 2 s");
+    }
+
     println!(
         "[ros_publish] PUBLISHED={published} ERRORS={errors} elapsed_s={:.4}",
         started.elapsed().as_secs_f64()
@@ -533,7 +558,13 @@ fn main() {
             refused
         );
     }
+    // The attachment controls put through `raw`, so the route's publisher is
+    // idle there; every `Ok` outcome counted in `published` is a raw put zenoh
+    // accepted.
     match &route {
+        _ if matches!(opt.mode.as_str(), "badattach" | "noattach") => {
+            println!("[ros_publish] publisher accepted puts: {published}");
+        }
         Route::Seam(sink) => println!(
             "[ros_publish] publisher accepted puts: {}",
             sink.publisher().published()
