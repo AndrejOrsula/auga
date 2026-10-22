@@ -13,8 +13,11 @@
 //! 2. an **attenuation currency** — [`HullMask::weight_factor_q16`], the
 //!    Q0.16 factor an incoming static observation's weight is multiplied
 //!    by, in the same fixed-point arithmetic as [`crate::response`];
+//! 3. **uncertainty-bearing render geometry** ([`HullRender`]) for a later
+//!    consumer; [`render::render_hulls`] takes `&[Hull]`, places them itself,
+//!    and adds no sweep dilation.
 //!
-//! A further output is a *non*-product and is deliberately visible: the
+//! A fourth output is a *non*-product and is deliberately visible: the
 //! windows this policy could not honestly cover
 //! ([`HullMask::uncovered`]).
 //!
@@ -173,6 +176,7 @@
 
 mod mask;
 mod policy;
+pub mod render;
 mod substep;
 
 pub use mask::{HullExclusion, HullMask, HullRender, UncoveredReason, UncoveredWindow};

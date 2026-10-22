@@ -440,8 +440,8 @@ fn clean_holdout_returns_the_unchanged_accuracy_and_manifest_identity() {
     ]);
     let file = gt_file("holdout", vec![point()]);
     let evaluated_view = bound(&["reconstruction"]);
-    let expected = evaluate_gt_points(&file, evaluated_view.view(), 0.1).unwrap();
-    let outcome = evaluate_holdout(&manifest, &file, &evaluated_view, 0.1).unwrap();
+    let expected = evaluate_gt_points(&file, evaluated_view.view(), 0.05).unwrap();
+    let outcome = evaluate_holdout(&manifest, &file, &evaluated_view, 0.05).unwrap();
     assert_eq!(outcome.accuracy, expected);
     assert_eq!(outcome.manifest_identity.manifest(), &manifest);
 }
@@ -455,8 +455,8 @@ fn bound_multi_session_view_matches_all_map_roles() {
     ]);
     let file = gt_file("holdout", vec![point()]);
     let evaluated_view = bound(&["reconstruction", "reconstruction-2"]);
-    let expected = evaluate_gt_points(&file, evaluated_view.view(), 0.1).unwrap();
-    let outcome = evaluate_holdout(&manifest, &file, &evaluated_view, 0.1).unwrap();
+    let expected = evaluate_gt_points(&file, evaluated_view.view(), 0.05).unwrap();
+    let outcome = evaluate_holdout(&manifest, &file, &evaluated_view, 0.05).unwrap();
     assert_eq!(outcome.accuracy, expected);
 }
 

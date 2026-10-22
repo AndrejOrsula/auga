@@ -115,24 +115,62 @@ pub fn unpack_block(words: &[u32; WORDS_PER_BLOCK_IMAGE]) -> VoxelBlock {
 
 /// Serialises words to the little-endian byte stream a device buffer
 /// holds (upload direction). Inverse of [`words_from_le_bytes`].
-#[must_use]
-pub fn words_to_le_bytes(words: &[u32]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(words.len() * 4);
+///
+/// # Errors
+///
+/// Returns [`LayoutAllocationError::Allocation`] if the byte count
+/// overflows or the output buffer cannot be reserved.
+pub fn words_to_le_bytes(words: &[u32]) -> Result<Vec<u8>, LayoutAllocationError> {
+    let byte_len = checked_layout_len(words.len(), 4, "word byte stream")?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(byte_len)
+        .map_err(|_| LayoutAllocationError::Allocation {
+            what: "word byte stream",
+        })?;
     for w in words {
         out.extend_from_slice(&w.to_le_bytes());
     }
-    out
+    Ok(out)
 }
 
 /// Deserialises a device byte stream back to words (readback direction).
 /// Trailing bytes that do not fill a word are ignored (a well-formed
 /// readback never has any; tolerating them keeps the function total).
-#[must_use]
-pub fn words_from_le_bytes(bytes: &[u8]) -> Vec<u32> {
-    bytes
-        .chunks_exact(4)
-        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-        .collect()
+///
+/// # Errors
+///
+/// Returns [`LayoutAllocationError::Allocation`] if the output buffer
+/// cannot be reserved.
+pub fn words_from_le_bytes(bytes: &[u8]) -> Result<Vec<u32>, LayoutAllocationError> {
+    let words = bytes.chunks_exact(4);
+    let mut out = Vec::new();
+    out.try_reserve_exact(words.len())
+        .map_err(|_| LayoutAllocationError::Allocation {
+            what: "word readback",
+        })?;
+    out.extend(words.map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])));
+    Ok(out)
+}
+
+/// A failure while allocating a host-side device-layout conversion buffer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum LayoutAllocationError {
+    /// The output length overflowed or the buffer reservation failed.
+    #[error("could not reserve {what}")]
+    Allocation {
+        /// The buffer or size calculation that failed.
+        what: &'static str,
+    },
+}
+
+fn checked_layout_len(
+    len: usize,
+    factor: usize,
+    what: &'static str,
+) -> Result<usize, LayoutAllocationError> {
+    len.checked_mul(factor)
+        .ok_or(LayoutAllocationError::Allocation { what })
 }
 
 /// Maximum source exclusions accepted by one GPU integration call.
@@ -250,7 +288,7 @@ mod tests {
             3.0f32.to_bits(),
         ];
         let upload = MaskUpload::encode(&mask, Timestamp::from_nanos(20)).unwrap();
-        assert_eq!(words_from_le_bytes(upload.bytes()), expected);
+        assert_eq!(words_from_le_bytes(upload.bytes()).unwrap(), expected);
         assert_eq!(
             MaskUpload::encode(&mask, Timestamp::from_nanos(9))
                 .unwrap()
@@ -265,7 +303,8 @@ mod tests {
                 )
                 .unwrap()
                 .bytes()
-            ),
+            )
+            .unwrap(),
             [0, 65536]
         );
     }
@@ -280,7 +319,7 @@ mod tests {
             let active = if stamp == 15 { MAX_MASK_VOLUMES } else { 0 };
             assert_eq!(upload.bytes().len(), 8 + active * 24);
             assert_eq!(
-                words_from_le_bytes(upload.bytes())[0],
+                words_from_le_bytes(upload.bytes()).unwrap()[0],
                 u32::try_from(active).unwrap()
             );
             let too_many = mask(vec![volume(10, 20); MAX_MASK_VOLUMES + 1], &[], 0);
@@ -371,11 +410,33 @@ mod tests {
         assert_eq!(words[RGB_WORD_OFFSET], 0xDDCC_BBAA);
         // sources: voxel 1's 0x7F sits in byte 1 of the first word.
         assert_eq!(words[SOURCES_WORD_OFFSET], 0x0000_7F00);
-        assert_eq!(&words_to_le_bytes(&words[..1]), &[0x01, 0x02, 0x03, 0x04]);
         assert_eq!(
-            words_from_le_bytes(&[0x01, 0x02, 0x03, 0x04]),
+            &words_to_le_bytes(&words[..1]).unwrap(),
+            &[0x01, 0x02, 0x03, 0x04]
+        );
+        assert_eq!(
+            words_from_le_bytes(&[0x01, 0x02, 0x03, 0x04]).unwrap(),
             vec![0x0403_0201]
         );
+    }
+
+    #[test]
+    fn layout_byte_size_rejects_overflow() {
+        assert_eq!(
+            checked_layout_len(usize::MAX, 4, "test word byte stream"),
+            Err(LayoutAllocationError::Allocation {
+                what: "test word byte stream"
+            })
+        );
+        assert_eq!(checked_layout_len(7, 4, "test word byte stream"), Ok(28));
+    }
+
+    #[test]
+    fn layout_allocation_error_names_the_buffer() {
+        let error = LayoutAllocationError::Allocation {
+            what: "word byte stream",
+        };
+        assert_eq!(error.to_string(), "could not reserve word byte stream");
     }
 
     #[test]

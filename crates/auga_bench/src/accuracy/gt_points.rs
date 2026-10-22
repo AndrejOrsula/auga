@@ -590,7 +590,9 @@ fn column_containing(x: f64, y: f64, voxel_size: f64) -> Option<DemColumn> {
 /// # Errors
 ///
 /// [`AccuracyError::InvalidParams`] when `voxel_size` is not finite and
-/// positive; [`AccuracyError::UnscorablePoint`] naming the offending point's
+/// positive; [`AccuracyError::VoxelSizeMismatch`] when the size is not
+/// bit-equal to the map recorded by `view`, or the view is unpopulated;
+/// [`AccuracyError::UnscorablePoint`] naming the offending point's
 /// index when its position is not finite or lies outside the representable
 /// column range, or when its `sigma_gt_m` is negative or not finite. The
 /// same variant also carries `error_of`'s refusal of a non-finite DEM
@@ -608,6 +610,15 @@ pub fn evaluate_gt_points(
     if !(v.is_finite() && v > 0.0) {
         return Err(AccuracyError::InvalidParams {
             what: "voxel_size must be finite and > 0",
+        });
+    }
+    let view_voxel_size = view.voxel_size();
+    if !view_voxel_size
+        .is_some_and(|map_voxel_size| map_voxel_size.to_bits() == voxel_size.to_bits())
+    {
+        return Err(AccuracyError::VoxelSizeMismatch {
+            requested: voxel_size,
+            view: view_voxel_size,
         });
     }
     let mut observed: Vec<Scored> = Vec::new();

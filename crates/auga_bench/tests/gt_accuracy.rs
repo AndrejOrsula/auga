@@ -27,7 +27,7 @@ use auga_bench::accuracy::{
 use auga_bench::analytic::{AnalyticScene, InclinedPlane};
 use auga_bench::ground_truth::load;
 use auga_core::{DemColumn, Duration, ProviderId, Timestamp};
-use auga_fusion::dem::DemView;
+use auga_fusion::dem::{DemSigmaInputs, DemView, DemViewParams};
 
 /// The committed miniature session for this file. Deliberately **not** the
 /// tier-1 golden's session (`tests/golden.rs` owns that one and nothing
@@ -519,6 +519,56 @@ fn an_unusable_voxel_size_is_refused_before_anything_is_scored() {
     // produce a figure, so the refusals above are the voxel size.
     let accuracy = evaluate_gt_points(&file, &view, VOXEL_M).unwrap();
     assert_eq!(accuracy.total(), Some(1));
+}
+
+#[test]
+fn evaluator_requires_the_view_map_voxel_size_bit_for_bit() {
+    let view = session(STAMP_NANOS, Duration::from_secs(60));
+    let points = [truth_point(0.0, 0.0, 0.003, "grid:r0:c0")];
+    let text = artifact(&points, &[("grid:r0:c0", 1, 1)], 0);
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gt_voxel_binding.toml");
+    std::fs::write(&path, text).unwrap();
+    let file = load(&path).unwrap();
+
+    let scored = evaluate_gt_points(&file, &view, VOXEL_M).unwrap();
+    assert_eq!(scored.total(), Some(1));
+
+    let error =
+        evaluate_gt_points(&file, &view, f32::from_bits(VOXEL_M.to_bits() + 1)).unwrap_err();
+    assert!(matches!(
+        error,
+        auga_bench::accuracy::AccuracyError::VoxelSizeMismatch { requested, view: Some(actual) }
+            if requested.to_bits() == f32::from_bits(VOXEL_M.to_bits() + 1).to_bits()
+                && actual.to_bits() == VOXEL_M.to_bits()
+    ));
+    assert!(error.to_string().contains("requested"));
+    assert!(error.to_string().contains("DEM view"));
+}
+
+#[test]
+fn evaluator_rejects_a_view_that_has_not_been_populated_from_a_map() {
+    let view = DemView::new(
+        DemViewParams {
+            stale_after: Duration::ZERO,
+            sigma: DemSigmaInputs::new(0.0, 0.0, 0.0).unwrap(),
+        },
+        Timestamp::ORIGIN,
+    )
+    .unwrap();
+    assert_eq!(view.voxel_size(), None);
+    let points = [truth_point(0.0, 0.0, 0.003, "grid:r0:c0")];
+    let text = artifact(&points, &[("grid:r0:c0", 1, 1)], 0);
+    let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gt_unpopulated_view.toml");
+    std::fs::write(&path, text).unwrap();
+    let file = load(&path).unwrap();
+    let error = evaluate_gt_points(&file, &view, VOXEL_M).unwrap_err();
+    assert!(matches!(
+        error,
+        auga_bench::accuracy::AccuracyError::VoxelSizeMismatch { requested, view: None }
+            if requested.to_bits() == VOXEL_M.to_bits()
+    ));
+    assert!(error.to_string().contains("requested"));
+    assert!(error.to_string().contains("None"));
 }
 
 /// Two strata short by the same amount: the worst-shortfall report keeps the

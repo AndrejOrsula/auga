@@ -38,9 +38,9 @@ fn device_words_round_trip_through_block_state() {
     let b = fixture_block(101);
     let mut words = [0_u32; layout::WORDS_PER_BLOCK_IMAGE];
     layout::pack_block(&b, &mut words);
-    let bytes = layout::words_to_le_bytes(&words);
+    let bytes = layout::words_to_le_bytes(&words).unwrap();
     assert_eq!(bytes.len(), 5120, "block image is 5120 device bytes");
-    let back = layout::words_from_le_bytes(&bytes);
+    let back = layout::words_from_le_bytes(&bytes).unwrap();
     let mut image = [0_u32; layout::WORDS_PER_BLOCK_IMAGE];
     image.copy_from_slice(&back);
     let mut repacked = [0_u32; layout::WORDS_PER_BLOCK_IMAGE];

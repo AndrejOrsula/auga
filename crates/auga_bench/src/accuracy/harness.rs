@@ -552,11 +552,29 @@ pub fn evaluate_dem(
     view: &DemView,
     scene: &impl AnalyticScene,
     region: &EvalRegion,
-    _voxel_size: f32,
+    voxel_size: f32,
 ) -> Result<DemAccuracy, AccuracyError> {
-    // The region owns the voxel size used to derive its columns. Keep the
-    // legacy argument for API compatibility; it cannot change truth lookup.
-    let v = f64::from(region.voxel_size());
+    // The region owns the voxel size used to derive its columns. Check both
+    // it and the API argument against the map that populated the view.
+    let requested_voxel_size = region.voxel_size();
+    let view_voxel_size = view.voxel_size();
+    if !view_voxel_size
+        .is_some_and(|map_voxel_size| map_voxel_size.to_bits() == requested_voxel_size.to_bits())
+    {
+        return Err(AccuracyError::VoxelSizeMismatch {
+            requested: requested_voxel_size,
+            view: view_voxel_size,
+        });
+    }
+    if !view_voxel_size
+        .is_some_and(|map_voxel_size| map_voxel_size.to_bits() == voxel_size.to_bits())
+    {
+        return Err(AccuracyError::VoxelSizeMismatch {
+            requested: voxel_size,
+            view: view_voxel_size,
+        });
+    }
+    let v = f64::from(requested_voxel_size);
     let mut signed: Vec<f64> = Vec::new();
     signed
         .try_reserve_exact(region.len())
@@ -788,16 +806,32 @@ mod tests {
         .expect("view");
         view.rebuild(&map);
         let scene = InclinedPlane::new(1.0, 2.0, 1.0).expect("non-vacuous plane");
-        let region = EvalRegion::from_metres(0.0, 0.01, 0.0, 0.01, 0.01).expect("valid region");
+        let mismatched_region =
+            EvalRegion::from_metres(0.0, 0.01, 0.0, 0.01, 0.01).expect("valid mismatched region");
+        assert!(matches!(
+            evaluate_dem(&view, &scene, &mismatched_region, 0.01),
+            Err(AccuracyError::VoxelSizeMismatch {
+                requested,
+                view: Some(actual),
+            }) if requested.to_bits() == 0.01_f32.to_bits()
+                && actual.to_bits() == voxel_size.to_bits()
+        ));
+        let region = EvalRegion::from_metres(0.0, 0.1, 0.0, 0.1, voxel_size).expect("valid region");
 
-        let matching = evaluate_dem(&view, &scene, &region, 0.01).expect("evaluation succeeds");
-        let mismatched_legacy_argument =
-            evaluate_dem(&view, &scene, &region, 0.1).expect("evaluation succeeds");
+        assert!(matches!(
+            evaluate_dem(&view, &scene, &region, 0.01),
+            Err(AccuracyError::VoxelSizeMismatch {
+                requested,
+                view: Some(actual),
+            }) if requested.to_bits() == 0.01_f32.to_bits()
+                && actual.to_bits() == voxel_size.to_bits()
+        ));
+        let matching =
+            evaluate_dem(&view, &scene, &region, voxel_size).expect("evaluation succeeds");
         assert!(
             matching.observed > 0,
             "fixture must contain an observed cell"
         );
-        assert_eq!(matching.errors, mismatched_legacy_argument.errors);
     }
 
     #[test]

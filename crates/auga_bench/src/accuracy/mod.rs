@@ -59,6 +59,14 @@ pub enum AccuracyError {
         /// What was wrong.
         what: &'static str,
     },
+    /// The requested accuracy grid differs from the map that populated the
+    /// DEM view, or that view has not been populated yet.
+    VoxelSizeMismatch {
+        /// Voxel size supplied to the evaluator.
+        requested: f32,
+        /// Voxel size recorded by the view (`None` means unpopulated).
+        view: Option<f32>,
+    },
     /// An analytic scene or generator rejected its input.
     Analytic(AnalyticError),
     /// The integrator rejected an observation.
@@ -89,6 +97,10 @@ impl core::fmt::Display for AccuracyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
             Self::InvalidParams { what } => write!(f, "invalid harness parameter: {what}"),
+            Self::VoxelSizeMismatch { requested, view } => write!(
+                f,
+                "ground-truth voxel size mismatch: requested {requested:?}, DEM view {view:?}"
+            ),
             Self::Analytic(e) => write!(f, "analytic error: {e}"),
             Self::Integrate(e) => write!(f, "integrator error: {e}"),
             Self::Dem(e) => write!(f, "DEM view error: {e}"),
@@ -106,7 +118,9 @@ impl core::fmt::Display for AccuracyError {
 impl core::error::Error for AccuracyError {
     fn source(&self) -> Option<&(dyn core::error::Error + 'static)> {
         match self {
-            Self::InvalidParams { .. } | Self::UnscorablePoint { .. } => None,
+            Self::InvalidParams { .. }
+            | Self::VoxelSizeMismatch { .. }
+            | Self::UnscorablePoint { .. } => None,
             Self::Analytic(e) => Some(e),
             Self::Integrate(e) => Some(e),
             Self::Dem(e) => Some(e),

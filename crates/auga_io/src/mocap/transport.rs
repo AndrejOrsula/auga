@@ -237,6 +237,10 @@ pub enum TransportError {
     /// clock frequency, which fix the frame layout and timestamp conversion.
     #[error("NatNet SERVERINFO changed during the session: {0}")]
     ServerInfoChanged(String),
+    /// The session was invalidated by a mid-session SERVERINFO change and
+    /// must be rebuilt with a fresh CONNECT/MODELDEF negotiation.
+    #[error("NatNet session is invalidated; reconnect required: {0}")]
+    SessionInvalidated(String),
     /// MODELDEF identity is not safe to resolve.
     #[error("invalid NatNet MODELDEF identity: {0}")]
     Identity(String),
@@ -274,6 +278,7 @@ pub struct NatNetSession {
     skipped_wrong_peers: u64,
     skipped_oversized_datagrams: u64,
     last_server_info_change: Option<String>,
+    invalidation_reason: Option<String>,
     previous_clock_state: Option<(ClockTier, bool)>,
 }
 
@@ -359,6 +364,7 @@ impl NatNetSession {
             skipped_wrong_peers: 0,
             skipped_oversized_datagrams: 0,
             last_server_info_change: None,
+            invalidation_reason: None,
             previous_clock_state: None,
         })
     }
@@ -474,6 +480,9 @@ impl NatNetSession {
     where
         F: FnMut(Timestamp),
     {
+        if let Some(reason) = &self.invalidation_reason {
+            return Err(TransportError::SessionInvalidated(reason.clone()));
+        }
         let call_started = Instant::now();
         let mut skipped = 0_u64;
         let (frame, local_receive, peer) = loop {
@@ -559,10 +568,9 @@ impl NatNetSession {
                         || info.high_res_clock_frequency
                             != self.server_info.high_res_clock_frequency
                     {
-                        return Err(TransportError::ServerInfoChanged(server_info_difference(
-                            &self.server_info,
-                            &info,
-                        )));
+                        let reason = server_info_difference(&self.server_info, &info);
+                        self.invalidation_reason = Some(reason.clone());
+                        return Err(TransportError::ServerInfoChanged(reason));
                     }
                     if info != self.server_info {
                         self.last_server_info_change =
@@ -1039,6 +1047,7 @@ mod tests {
             skipped_wrong_peers: 0,
             skipped_oversized_datagrams: 0,
             last_server_info_change: None,
+            invalidation_reason: None,
             previous_clock_state: None,
         };
         (session, sender, receiver_addr, receiver_probe)
@@ -1273,6 +1282,16 @@ mod tests {
         assert!(
             error.to_string().contains("clock frequency: 0 -> 42"),
             "{error}"
+        );
+        sender
+            .send_to(&test_frame(), receiver_addr)
+            .expect("send frame after session invalidation");
+        let retry = session
+            .recv()
+            .expect_err("invalidated session must reject later receives");
+        assert!(
+            matches!(retry, TransportError::SessionInvalidated(_)),
+            "{retry:?}"
         );
     }
 

@@ -68,11 +68,28 @@ pub enum GpuError {
     /// The dynamics mask exceeds the upload bound or its reservation failed.
     #[error("{0}")]
     Mask(#[from] layout::MaskUploadError),
+    /// A host-side GPU input, staging, or readback allocation failed or its
+    /// required size overflowed.
+    #[error("GPU host allocation failed for {what}")]
+    Allocation {
+        /// The input-sized buffer or size calculation that failed.
+        what: &'static str,
+    },
 }
 
 impl From<auga_core::map::MapError> for GpuError {
     fn from(e: auga_core::map::MapError) -> Self {
         Self::Integrate(IntegrateError::Map(e))
+    }
+}
+
+/// Maps byte-layout reservation failures to the general GPU host allocation
+/// error while preserving the affected buffer name.
+impl From<layout::LayoutAllocationError> for GpuError {
+    fn from(error: layout::LayoutAllocationError) -> Self {
+        match error {
+            layout::LayoutAllocationError::Allocation { what } => Self::Allocation { what },
+        }
     }
 }
 
@@ -140,45 +157,69 @@ impl GpuContext {
         &self.adapter
     }
 
-    fn upload_words(&self, words: &[u32]) -> Handle {
-        self.client.create(cubecl::bytes::Bytes::from_bytes_vec(
-            layout::words_to_le_bytes(words),
-        ))
+    fn upload_words(&self, words: &[u32]) -> Result<Handle, GpuError> {
+        let mut bytes = reserved_vec(
+            checked_len(words.len(), 4, "word upload bytes")?,
+            "word upload bytes",
+        )?;
+        for word in words {
+            bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        Ok(self
+            .client
+            .create(cubecl::bytes::Bytes::from_bytes_vec(bytes)))
     }
 
-    fn upload_f32s(&self, values: &[f32]) -> Handle {
-        let mut bytes = Vec::with_capacity(values.len() * 4);
+    fn upload_f32s(&self, values: &[f32]) -> Result<Handle, GpuError> {
+        let mut bytes = reserved_vec(
+            checked_len(values.len(), 4, "float upload bytes")?,
+            "float upload bytes",
+        )?;
         for v in values {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        self.client
-            .create(cubecl::bytes::Bytes::from_bytes_vec(bytes))
+        Ok(self
+            .client
+            .create(cubecl::bytes::Bytes::from_bytes_vec(bytes)))
     }
 
-    fn upload_i32s(&self, values: &[i32]) -> Handle {
-        let mut bytes = Vec::with_capacity(values.len() * 4);
+    fn upload_i32s(&self, values: &[i32]) -> Result<Handle, GpuError> {
+        let mut bytes = reserved_vec(
+            checked_len(values.len(), 4, "integer upload bytes")?,
+            "integer upload bytes",
+        )?;
         for v in values {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
-        self.client
-            .create(cubecl::bytes::Bytes::from_bytes_vec(bytes))
+        Ok(self
+            .client
+            .create(cubecl::bytes::Bytes::from_bytes_vec(bytes)))
     }
 
     fn read_words(&self, handle: Handle) -> Result<Vec<u32>, GpuError> {
         let bytes = self.client.read_one(handle).map_err(|e| GpuError::Device {
             what: format!("{e:?}"),
         })?;
-        Ok(layout::words_from_le_bytes(&bytes))
+        let mut words = reserved_vec(bytes.len() / 4, "word readback")?;
+        words.extend(
+            bytes
+                .chunks_exact(4)
+                .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+        );
+        Ok(words)
     }
 
     fn read_f32s(&self, handle: Handle) -> Result<Vec<f32>, GpuError> {
         let bytes = self.client.read_one(handle).map_err(|e| GpuError::Device {
             what: format!("{e:?}"),
         })?;
-        Ok(bytes
-            .chunks_exact(4)
-            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
-            .collect())
+        let mut values = reserved_vec(bytes.len() / 4, "float readback")?;
+        values.extend(
+            bytes
+                .chunks_exact(4)
+                .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])),
+        );
+        Ok(values)
     }
 }
 
@@ -222,14 +263,41 @@ fn pose_matrix<A: Frame, B: Frame>(pose: &Pose<A, B>) -> [f32; 12] {
 }
 
 /// The validity mask as a device bitset (LSB-first within each word).
-fn validity_words(mask: &ValidityMask, len: usize) -> Vec<u32> {
-    let mut words = vec![0_u32; len.div_ceil(32).max(1)];
+fn validity_words(mask: &ValidityMask, len: usize) -> Result<Vec<u32>, GpuError> {
+    let mut words = zeroed_vec(len.div_ceil(32).max(1), 0_u32, "validity bitset")?;
     for i in 0..len {
         if mask.get(i) == Some(true) {
             words[i / 32] |= 1 << (i % 32);
         }
     }
-    words
+    Ok(words)
+}
+
+fn checked_len(len: usize, factor: usize, what: &'static str) -> Result<usize, GpuError> {
+    len.checked_mul(factor).ok_or(GpuError::Allocation { what })
+}
+
+fn reserved_vec<T>(len: usize, what: &'static str) -> Result<Vec<T>, GpuError> {
+    let mut values = Vec::new();
+    values
+        .try_reserve_exact(len)
+        .map_err(|_| GpuError::Allocation { what })?;
+    Ok(values)
+}
+
+fn zeroed_vec<T: Clone>(len: usize, value: T, what: &'static str) -> Result<Vec<T>, GpuError> {
+    let mut values = reserved_vec(len, what)?;
+    values.resize(len, value);
+    Ok(values)
+}
+
+fn flatten_vec3(values: &[[f32; 3]]) -> Result<Vec<f32>, GpuError> {
+    let mut flat = reserved_vec(
+        checked_len(values.len(), 3, "flattened point coordinates")?,
+        "flattened point coordinates",
+    )?;
+    flat.extend(values.iter().flatten().copied());
+    Ok(flat)
 }
 
 // Device functions (#[cube]) — shared numeric helpers
@@ -1004,6 +1072,8 @@ pub fn i64_conformance_reference(lane: u32) -> u32 {
 
 // Host orchestration
 
+type AssembledBlocks = (Vec<BlockId>, Vec<u32>, Vec<i32>);
+
 /// The GPU integrator: the tier-2 backend implementing the exact
 /// [`crate::cpu`] observation contract (same errors, same counters, same
 /// allocator seam) with the kernels above.
@@ -1174,7 +1244,7 @@ impl GpuIntegrator {
             } else if slot[0] == 1.0 {
                 let lo = [f64::from(slot[1]), f64::from(slot[2]), f64::from(slot[3])];
                 let hi = [f64::from(slot[4]), f64::from(slot[5]), f64::from(slot[6])];
-                if !enumerate_aabb_blocks(map, lo, hi, &mut self.scratch_ids) {
+                if !enumerate_aabb_blocks(map, lo, hi, &mut self.scratch_ids)? {
                     stats.skipped_degenerate += 1;
                 }
             } else if slot[0] == 3.0 {
@@ -1185,25 +1255,41 @@ impl GpuIntegrator {
         }
         self.alloc.mark_ids(&self.scratch_ids);
         self.candidates.clear();
+        self.candidates
+            .try_reserve(self.alloc.marks().len())
+            .map_err(|_| GpuError::Allocation {
+                what: "candidate block ids",
+            })?;
         self.candidates.extend_from_slice(self.alloc.marks());
         self.candidates.sort_unstable();
         self.candidates.dedup();
-        let rollback_ids = self
-            .candidates
-            .iter()
-            .copied()
-            .filter(|&id| map.block(id).is_none())
-            .collect();
+        let mut rollback_ids = reserved_vec(self.candidates.len(), "rollback block ids")?;
+        rollback_ids.extend(
+            self.candidates
+                .iter()
+                .copied()
+                .filter(|&id| map.block(id).is_none()),
+        );
         self.alloc.compact(map, obs.stamp)?;
         Ok(rollback_ids)
     }
 
     // -- update-phase host side ---------------------------------------------
 
-    fn assemble_blocks(&self, map: &Map) -> (Vec<BlockId>, Vec<u32>, Vec<i32>) {
-        let mut ids = Vec::with_capacity(self.candidates.len());
-        let mut words = Vec::new();
-        let mut origins = Vec::with_capacity(self.candidates.len() * 3);
+    fn assemble_blocks(&self, map: &Map) -> Result<AssembledBlocks, GpuError> {
+        let mut ids = reserved_vec(self.candidates.len(), "assembled block ids")?;
+        let mut words = reserved_vec(
+            checked_len(
+                self.candidates.len(),
+                layout::WORDS_PER_BLOCK_IMAGE,
+                "block image words",
+            )?,
+            "block image words",
+        )?;
+        let mut origins = reserved_vec(
+            checked_len(self.candidates.len(), 3, "block origins")?,
+            "block origins",
+        )?;
         for &id in &self.candidates {
             let Some(block) = map.block(id) else {
                 continue;
@@ -1214,7 +1300,7 @@ impl GpuIntegrator {
             origins.extend_from_slice(&[id.x, id.y, id.z]);
             ids.push(id);
         }
-        (ids, words, origins)
+        Ok((ids, words, origins))
     }
 
     /// Reads back and commits the update-kernel results: unpacks every
@@ -1305,7 +1391,9 @@ impl GpuIntegrator {
         let mut mask_bytes = Vec::new();
         mask_bytes
             .try_reserve_exact(mask.bytes().len())
-            .map_err(|_| layout::MaskUploadError::Allocation)?;
+            .map_err(|_| GpuError::Allocation {
+                what: "mask staging bytes",
+            })?;
         mask_bytes.extend_from_slice(mask.bytes());
         let mask_h = self
             .ctx
@@ -1314,22 +1402,24 @@ impl GpuIntegrator {
         let mask_words = mask.bytes().len() / 4;
         let trunc = map.truncation_distance();
         let voxel_size = map.voxel_size();
-        let flat_xyz: Vec<f32> = xyz.as_slice().iter().flatten().copied().collect();
-        let flat_normals: Vec<f32> = normals.as_slice().iter().flatten().copied().collect();
-        let validity = validity_words(&obs.validity, n);
-        let xyz_h = self.ctx.upload_f32s(&flat_xyz);
-        let normals_h = self.ctx.upload_f32s(&flat_normals);
-        let validity_h = self.ctx.upload_words(&validity);
+        let flat_xyz = flatten_vec3(xyz.as_slice())?;
+        let flat_normals = flatten_vec3(normals.as_slice())?;
+        let validity = validity_words(&obs.validity, n)?;
+        let xyz_h = self.ctx.upload_f32s(&flat_xyz)?;
+        let normals_h = self.ctx.upload_f32s(&flat_normals)?;
+        let validity_h = self.ctx.upload_words(&validity)?;
 
         // Mark kernel: one thread per point, fixed slots.
-        let aabb_h = self.ctx.upload_f32s(&vec![0.0_f32; n * 8]);
+        let aabb_len = checked_len(n, 8, "point AABB slots")?;
+        let aabb = zeroed_vec(aabb_len, 0.0_f32, "point AABB slots")?;
+        let aabb_h = self.ctx.upload_f32s(&aabb)?;
         let cubes = u32::try_from(n.div_ceil(geom::ELEMENT_CUBE_DIM as usize)).unwrap_or(u32::MAX);
         let (gx, gy) = geom::cube_grid(cubes);
         mark_points_kernel::launch::<WgpuRuntime>(
             &self.ctx.client,
             CubeCount::Static(gx, gy, 1),
             CubeDim::new_1d(geom::ELEMENT_CUBE_DIM),
-            array_arg(&aabb_h, n * 8),
+            array_arg(&aabb_h, aabb_len),
             array_arg(&xyz_h, flat_xyz.len()),
             array_arg(&normals_h, flat_normals.len()),
             array_arg(&validity_h, validity.len()),
@@ -1342,14 +1432,22 @@ impl GpuIntegrator {
         let rollback_ids = self.marks_from_aabbs(map, obs, &aabbs, stats)?;
 
         // Update kernel: one cube per allocated candidate block.
-        let (ids, words, origins) = self.assemble_blocks(map);
+        let (ids, words, origins) = self.assemble_blocks(map)?;
         if ids.is_empty() {
             return Ok(());
         }
-        let blocks_h = self.ctx.upload_words(&words);
-        let ids_h = self.ctx.upload_i32s(&origins);
-        let stats_words = vec![0_u32; ids.len() * geom::THREADS_PER_BLOCK_IMAGE as usize * 2];
-        let stats_h = self.ctx.upload_words(&stats_words);
+        let blocks_h = self.ctx.upload_words(&words)?;
+        let ids_h = self.ctx.upload_i32s(&origins)?;
+        let stats_words = zeroed_vec(
+            checked_len(
+                ids.len(),
+                geom::THREADS_PER_BLOCK_IMAGE as usize * 2,
+                "point update counters",
+            )?,
+            0_u32,
+            "point update counters",
+        )?;
+        let stats_h = self.ctx.upload_words(&stats_words)?;
         let n_blocks = u32::try_from(ids.len()).unwrap_or(u32::MAX);
         let (gx, gy) = geom::cube_grid(n_blocks);
         update_points_kernel::launch::<WgpuRuntime>(
@@ -1398,7 +1496,9 @@ impl GpuIntegrator {
         let mut mask_bytes = Vec::new();
         mask_bytes
             .try_reserve_exact(mask.bytes().len())
-            .map_err(|_| layout::MaskUploadError::Allocation)?;
+            .map_err(|_| GpuError::Allocation {
+                what: "mask staging bytes",
+            })?;
         mask_bytes.extend_from_slice(mask.bytes());
         let mask_h = self
             .ctx
@@ -1408,23 +1508,28 @@ impl GpuIntegrator {
         let trunc = map.truncation_distance();
         let voxel_size = map.voxel_size();
         let half_voxel = voxel_size / 2.0;
-        let mut flat_rays = Vec::with_capacity(n * 6);
+        let mut flat_rays = reserved_vec(
+            checked_len(n, 6, "flattened ray endpoints")?,
+            "flattened ray endpoints",
+        )?;
         for seg in rays.as_slice() {
             flat_rays.extend_from_slice(&seg.origin());
             flat_rays.extend_from_slice(&seg.end());
         }
-        let validity = validity_words(&obs.validity, n);
-        let rays_h = self.ctx.upload_f32s(&flat_rays);
-        let validity_h = self.ctx.upload_words(&validity);
+        let validity = validity_words(&obs.validity, n)?;
+        let rays_h = self.ctx.upload_f32s(&flat_rays)?;
+        let validity_h = self.ctx.upload_words(&validity)?;
 
-        let aabb_h = self.ctx.upload_f32s(&vec![0.0_f32; n * 8]);
+        let aabb_len = checked_len(n, 8, "ray AABB slots")?;
+        let aabb = zeroed_vec(aabb_len, 0.0_f32, "ray AABB slots")?;
+        let aabb_h = self.ctx.upload_f32s(&aabb)?;
         let cubes = u32::try_from(n.div_ceil(geom::ELEMENT_CUBE_DIM as usize)).unwrap_or(u32::MAX);
         let (gx, gy) = geom::cube_grid(cubes);
         mark_rays_kernel::launch::<WgpuRuntime>(
             &self.ctx.client,
             CubeCount::Static(gx, gy, 1),
             CubeDim::new_1d(geom::ELEMENT_CUBE_DIM),
-            array_arg(&aabb_h, n * 8),
+            array_arg(&aabb_h, aabb_len),
             array_arg(&rays_h, flat_rays.len()),
             array_arg(&validity_h, validity.len()),
             array_arg(&mask_h, mask_words),
@@ -1436,14 +1541,22 @@ impl GpuIntegrator {
         let aabbs = self.ctx.read_f32s(aabb_h)?;
         let rollback_ids = self.marks_from_aabbs(map, obs, &aabbs, stats)?;
 
-        let (ids, words, origins) = self.assemble_blocks(map);
+        let (ids, words, origins) = self.assemble_blocks(map)?;
         if ids.is_empty() {
             return Ok(());
         }
-        let blocks_h = self.ctx.upload_words(&words);
-        let ids_h = self.ctx.upload_i32s(&origins);
-        let stats_words = vec![0_u32; ids.len() * geom::THREADS_PER_BLOCK_IMAGE as usize * 2];
-        let stats_h = self.ctx.upload_words(&stats_words);
+        let blocks_h = self.ctx.upload_words(&words)?;
+        let ids_h = self.ctx.upload_i32s(&origins)?;
+        let stats_words = zeroed_vec(
+            checked_len(
+                ids.len(),
+                geom::THREADS_PER_BLOCK_IMAGE as usize * 2,
+                "ray update counters",
+            )?,
+            0_u32,
+            "ray update counters",
+        )?;
+        let stats_h = self.ctx.upload_words(&stats_words)?;
         let n_blocks = u32::try_from(ids.len()).unwrap_or(u32::MAX);
         let (gx, gy) = geom::cube_grid(n_blocks);
         update_rays_kernel::launch::<WgpuRuntime>(
@@ -1483,7 +1596,10 @@ impl GpuIntegrator {
     ) -> Result<(), GpuError> {
         let width = intrinsics.width() as usize;
         let height = intrinsics.height() as usize;
-        if depth.len() != width * height {
+        let expected_depth = width.checked_mul(height).ok_or(GpuError::Allocation {
+            what: "depth image elements",
+        })?;
+        if depth.len() != expected_depth {
             return Err(IntegrateError::MalformedEvidence {
                 what: "depth buffer length != width * height",
             }
@@ -1503,7 +1619,9 @@ impl GpuIntegrator {
         let mut mask_bytes = Vec::new();
         mask_bytes
             .try_reserve_exact(mask.bytes().len())
-            .map_err(|_| layout::MaskUploadError::Allocation)?;
+            .map_err(|_| GpuError::Allocation {
+                what: "mask staging bytes",
+            })?;
         mask_bytes.extend_from_slice(mask.bytes());
         let mask_h = self
             .ctx
@@ -1512,15 +1630,17 @@ impl GpuIntegrator {
         let mask_words = mask.bytes().len() / 4;
         let trunc = map.truncation_distance();
         let voxel_size = map.voxel_size();
-        let validity = validity_words(&obs.validity, n);
+        let validity = validity_words(&obs.validity, n)?;
         let s2w = pose_matrix(view);
         let w2s = pose_matrix(&view.inverse());
-        let depth_h = self.ctx.upload_f32s(depth.as_slice());
-        let validity_h = self.ctx.upload_words(&validity);
-        let s2w_h = self.ctx.upload_f32s(&s2w);
-        let w2s_h = self.ctx.upload_f32s(&w2s);
+        let depth_h = self.ctx.upload_f32s(depth.as_slice())?;
+        let validity_h = self.ctx.upload_words(&validity)?;
+        let s2w_h = self.ctx.upload_f32s(&s2w)?;
+        let w2s_h = self.ctx.upload_f32s(&w2s)?;
 
-        let aabb_h = self.ctx.upload_f32s(&vec![0.0_f32; n * 8]);
+        let aabb_len = checked_len(n, 8, "depth AABB slots")?;
+        let aabb = zeroed_vec(aabb_len, 0.0_f32, "depth AABB slots")?;
+        let aabb_h = self.ctx.upload_f32s(&aabb)?;
         let cubes = u32::try_from(n.div_ceil(geom::ELEMENT_CUBE_DIM as usize)).unwrap_or(u32::MAX);
         let (gx, gy) = geom::cube_grid(cubes);
         #[allow(clippy::cast_possible_truncation)] // intrinsics fit f32 for any real sensor
@@ -1528,7 +1648,7 @@ impl GpuIntegrator {
             &self.ctx.client,
             CubeCount::Static(gx, gy, 1),
             CubeDim::new_1d(geom::ELEMENT_CUBE_DIM),
-            array_arg(&aabb_h, n * 8),
+            array_arg(&aabb_h, aabb_len),
             array_arg(&depth_h, n),
             array_arg(&validity_h, validity.len()),
             array_arg(&s2w_h, 12),
@@ -1545,14 +1665,22 @@ impl GpuIntegrator {
         let aabbs = self.ctx.read_f32s(aabb_h)?;
         let rollback_ids = self.marks_from_aabbs(map, obs, &aabbs, stats)?;
 
-        let (ids, words, origins) = self.assemble_blocks(map);
+        let (ids, words, origins) = self.assemble_blocks(map)?;
         if ids.is_empty() {
             return Ok(());
         }
-        let blocks_h = self.ctx.upload_words(&words);
-        let ids_h = self.ctx.upload_i32s(&origins);
-        let stats_words = vec![0_u32; ids.len() * geom::THREADS_PER_BLOCK_IMAGE as usize * 2];
-        let stats_h = self.ctx.upload_words(&stats_words);
+        let blocks_h = self.ctx.upload_words(&words)?;
+        let ids_h = self.ctx.upload_i32s(&origins)?;
+        let stats_words = zeroed_vec(
+            checked_len(
+                ids.len(),
+                geom::THREADS_PER_BLOCK_IMAGE as usize * 2,
+                "depth update counters",
+            )?,
+            0_u32,
+            "depth update counters",
+        )?;
+        let stats_h = self.ctx.upload_words(&stats_words)?;
         let n_blocks = u32::try_from(ids.len()).unwrap_or(u32::MAX);
         let (gx, gy) = geom::cube_grid(n_blocks);
         #[allow(clippy::cast_possible_truncation)] // intrinsics fit f32 for any real sensor
@@ -1593,8 +1721,12 @@ impl GpuIntegrator {
     ///
     /// [`GpuError::Device`] when the readback fails.
     pub fn run_i64_conformance(&self, lanes: u32) -> Result<Vec<u32>, GpuError> {
-        let data: Vec<u32> = (0..lanes).collect();
-        let handle = self.ctx.upload_words(&data);
+        let lane_count = usize::try_from(lanes).map_err(|_| GpuError::Allocation {
+            what: "conformance input words",
+        })?;
+        let mut data = reserved_vec(lane_count, "conformance input words")?;
+        data.extend(0..lanes);
+        let handle = self.ctx.upload_words(&data)?;
         let cubes = lanes.div_ceil(geom::ELEMENT_CUBE_DIM);
         let (gx, gy) = geom::cube_grid(cubes.max(1));
         i64_conformance_kernel::launch::<WgpuRuntime>(
@@ -1636,8 +1768,27 @@ fn validate_readback_sizes(
     words: &[u32],
     counters: &[u32],
 ) -> Result<(), GpuError> {
-    let expected_words = ids.len() * layout::WORDS_PER_BLOCK_IMAGE;
-    let expected_counters = ids.len() * geom::THREADS_PER_BLOCK_IMAGE as usize * 2;
+    let Some(expected_words) = ids.len().checked_mul(layout::WORDS_PER_BLOCK_IMAGE) else {
+        return Err(rollback_failed_update(
+            map,
+            rollback_ids,
+            GpuError::Allocation {
+                what: "block image readback size",
+            },
+        ));
+    };
+    let Some(expected_counters) = ids
+        .len()
+        .checked_mul(geom::THREADS_PER_BLOCK_IMAGE as usize * 2)
+    else {
+        return Err(rollback_failed_update(
+            map,
+            rollback_ids,
+            GpuError::Allocation {
+                what: "update counter readback size",
+            },
+        ));
+    };
     if words.len() != expected_words || counters.len() != expected_counters {
         return Err(rollback_failed_update(
             map,
@@ -1657,7 +1808,12 @@ fn validate_readback_sizes(
 /// axis and in total). Returns `false` when the AABB is
 /// degenerate (caller counts it). Bounds are NOT checked here — compact
 /// rejects and counts out-of-bounds ids, exactly the documented seam.
-fn enumerate_aabb_blocks(map: &Map, lo: [f64; 3], hi: [f64; 3], out: &mut Vec<BlockId>) -> bool {
+fn enumerate_aabb_blocks(
+    map: &Map,
+    lo: [f64; 3],
+    hi: [f64; 3],
+    out: &mut Vec<BlockId>,
+) -> Result<bool, GpuError> {
     let edge = f64::from(map.voxel_size()) * f64::from(VOXELS_PER_SIDE);
     let mut b_lo = [0_i64; 3];
     let mut b_hi = [0_i64; 3];
@@ -1665,10 +1821,10 @@ fn enumerate_aabb_blocks(map: &Map, lo: [f64; 3], hi: [f64; 3], out: &mut Vec<Bl
         let l = (lo[axis] / edge).floor();
         let h = (hi[axis] / edge).floor();
         if !(l.is_finite() && h.is_finite()) {
-            return false;
+            return Ok(false);
         }
         if !(-9.0e18..=9.0e18).contains(&l) || !(-9.0e18..=9.0e18).contains(&h) {
-            return false;
+            return Ok(false);
         }
         #[allow(clippy::cast_possible_truncation)] // range-checked above
         {
@@ -1683,15 +1839,33 @@ fn enumerate_aabb_blocks(map: &Map, lo: [f64; 3], hi: [f64; 3], out: &mut Vec<Bl
             || b_lo[axis] > b_hi[axis]
             || b_hi[axis] - b_lo[axis] >= MAX_MARK_SPAN_BLOCKS
         {
-            return false;
+            return Ok(false);
         }
     }
     // The CPU mark pass's total cap; the device path never carves, so the
     // CPU's piecewise carved marking has no counterpart here.
-    let total: i64 = (0..3).map(|axis| b_hi[axis] - b_lo[axis] + 1).product();
-    if total > MAX_MARK_SPAN_BLOCKS {
-        return false;
+    let mut total = 1_i64;
+    for axis in 0..3 {
+        let Some(span) = b_hi[axis]
+            .checked_sub(b_lo[axis])
+            .and_then(|delta| delta.checked_add(1))
+        else {
+            return Ok(false);
+        };
+        let Some(product) = total.checked_mul(span) else {
+            return Ok(false);
+        };
+        total = product;
     }
+    if total > MAX_MARK_SPAN_BLOCKS {
+        return Ok(false);
+    }
+    let count = usize::try_from(total).map_err(|_| GpuError::Allocation {
+        what: "marked block ids",
+    })?;
+    out.try_reserve(count).map_err(|_| GpuError::Allocation {
+        what: "marked block ids",
+    })?;
     for bz in b_lo[2]..=b_hi[2] {
         for by in b_lo[1]..=b_hi[1] {
             for bx in b_lo[0]..=b_hi[0] {
@@ -1700,7 +1874,7 @@ fn enumerate_aabb_blocks(map: &Map, lo: [f64; 3], hi: [f64; 3], out: &mut Vec<Bl
             }
         }
     }
-    true
+    Ok(true)
 }
 
 // Compile-time guard: VOXELS_PER_BLOCK is the layout the kernels hardcode.
@@ -1711,6 +1885,26 @@ const _: () = assert!(VOXELS_PER_SIDE == 8);
 mod tests {
     use super::*;
     use auga_core::map::MapParams;
+
+    #[test]
+    fn checked_input_allocation_size_rejects_overflow() {
+        assert!(matches!(
+            checked_len(usize::MAX, 2, "test size"),
+            Err(GpuError::Allocation { what: "test size" })
+        ));
+        assert_eq!(checked_len(7, 3, "test size"), Ok(21));
+    }
+
+    #[test]
+    fn gpu_allocation_error_names_the_buffer() {
+        let error = GpuError::Allocation {
+            what: "point AABB slots",
+        };
+        assert_eq!(
+            error.to_string(),
+            "GPU host allocation failed for point AABB slots"
+        );
+    }
 
     #[test]
     fn failed_update_readback_removes_only_new_candidate_blocks() {

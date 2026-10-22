@@ -465,6 +465,9 @@ pub struct DemView {
     /// Every column ever extracted, sorted (BTreeMap — deterministic
     /// iteration, never hash order).
     records: BTreeMap<DemColumn, ColumnRecord>,
+    /// Voxel size of the map that populated `records`; absent before the
+    /// first non-empty update.
+    voxel_size: Option<f32>,
     /// Cumulative column *scans* (recomputations) — the incremental
     /// contract's proof handle: classification never increments this.
     columns_scanned: u64,
@@ -488,6 +491,7 @@ impl DemView {
             params,
             now,
             records: BTreeMap::new(),
+            voxel_size: None,
             columns_scanned: 0,
         })
     }
@@ -502,6 +506,13 @@ impl DemView {
     #[must_use]
     pub const fn now(&self) -> Timestamp {
         self.now
+    }
+
+    /// The voxel size of the map that populated this view, if it has been
+    /// populated by an update or rebuild.
+    #[must_use]
+    pub const fn voxel_size(&self) -> Option<f32> {
+        self.voxel_size
     }
 
     /// Advances the caller-supplied session time. Affects only
@@ -525,6 +536,7 @@ impl DemView {
     /// allocated block dirty on an empty view.
     pub fn rebuild(&mut self, map: &Map) -> DemPatch {
         self.records.clear();
+        self.voxel_size = None;
         let all = DirtySet::from_blocks(map.iter_sorted().map(|(id, _, _)| id).collect());
         self.update(map, &all)
     }
@@ -640,6 +652,7 @@ impl DemView {
     /// traverses all allocated map blocks because `Map` exposes only a full
     /// sorted iterator; voxel scans remain limited to these footprints.
     fn recompute_footprints(&mut self, map: &Map, footprints: &BTreeSet<(i32, i32)>) -> DemPatch {
+        self.voxel_size = Some(map.voxel_size());
         // `Map` exposes only a full sorted iterator, so candidate discovery
         // visits every allocated block. Keep only blocks whose (x, y)
         // footprint is dirty. `Map::iter_sorted` is lexicographic over
