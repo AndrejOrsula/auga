@@ -273,7 +273,8 @@ fn entity_poses() -> PoseBuffer {
                     (),
                     ENTITY_ORIGIN,
                     Rotation::identity(),
-                ),
+                )
+                .expect("finite pose"),
                 mean_marker_error: MEAN_MARKER_ERROR_M,
             })
             .expect("valid pose sample");
@@ -1095,7 +1096,8 @@ fn the_gate_refuses_exactly_the_depth_pixels_that_landed_on_the_entity() {
         (),
         [0.5, 0.4, 2.0],
         Rotation::from_axis_angle([1.0, 0.0, 0.0], core::f64::consts::PI).expect("unit axis"),
-    );
+    )
+    .expect("finite pose");
     let obs = depth_map(&plane, &ctx, &intrinsics, &view, 10.0).expect("depth map");
 
     let GeometryEvidence::DepthMap { depth, .. } = &obs.evidence else {
@@ -1733,7 +1735,8 @@ fn ingest_rover(poses: &mut PoseBuffer, ms: f64, x: f64) {
         .ingest(RigidBodySample {
             body: ROVER,
             stamp: ts(ms),
-            pose: Pose::<Body, World>::from_parts(ROVER, (), [x, 0.0, 0.30], Rotation::identity()),
+            pose: Pose::<Body, World>::from_parts(ROVER, (), [x, 0.0, 0.30], Rotation::identity())
+                .expect("finite pose"),
             mean_marker_error: MEAN_MARKER_ERROR_M,
         })
         .expect("valid pose sample");
@@ -1936,7 +1939,8 @@ fn an_observation_inside_a_reported_gap_window_is_suppressed() {
                 (),
                 [0.0, 0.0, 0.30],
                 Rotation::identity(),
-            ),
+            )
+            .expect("finite pose"),
             sigma_t: PositiveFinite::new(1e-9).unwrap(),
             sigma_r: PositiveFinite::new(1e-9).unwrap(),
             interpolated: false,
@@ -1980,7 +1984,8 @@ fn an_observation_inside_a_reported_gap_window_is_suppressed() {
         (),
         [0.5, 0.4, 2.0],
         Rotation::from_axis_angle([1.0, 0.0, 0.0], core::f64::consts::PI).expect("unit axis"),
-    );
+    )
+    .expect("finite pose");
     let depth = depth_map(&entity_top(), &ctx, &intrinsics, &view, 10.0).expect("depth map");
     let evidence_templates = [obs.clone(), rays, depth];
     for evidence_obs in evidence_templates.iter().cloned() {

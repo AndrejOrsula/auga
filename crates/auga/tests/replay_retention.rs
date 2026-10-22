@@ -57,7 +57,8 @@ impl Fixture {
                 (),
                 [0.1 * (i * self.step_ns) as f64 * 1.0e-9, 0.0, 0.0],
                 Rotation::identity(),
-            ),
+            )
+            .expect("finite pose"),
             mean_marker_error: 0.001,
         }
     }

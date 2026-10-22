@@ -158,6 +158,7 @@ fn monitor() -> MocapHealthMonitor {
 
 fn pose(body: u32, x: f64) -> Pose<Body, World> {
     Pose::<Body, World>::from_parts(BodyId::new(body), (), [x, 0.0, 0.5], Rotation::identity())
+        .expect("finite pose")
 }
 
 /// The observation pair one scripted frame produces: the poses payload and

@@ -501,8 +501,9 @@
 //!   header as
 //!   [`rotation_spread`](PivotArtifactIdentity::rotation_spread), so a
 //!   consumer can see it — this tool reports it and never acts on it.
-//!   The configured value is carried into every point and echoed in the
-//!   output header — the tool never invents it.
+//!   - **penetration** — taken from the validated characterisation selected by
+//!   `[material].material_id`; the config carries no σ value. The measured
+//!   material σ is copied into every point and format-2 material identity.
 //!
 //! Composition rule: **sum in quadrature**,
 //! `σ_gt = √(tracking² + pivot² + penetration²)`. Under the same stated model the tracking
@@ -589,9 +590,9 @@ use std::io::{self, Read, Write};
 use std::path::Path;
 
 use auga_core::ground_truth::{
-    ClusterPlan, ConfigEcho, CoverageRow, DwellEcho, DwellStats, GridPlan, GroundTruthFile,
-    GroundTruthHeader, GtPoint, OUTPUT_FORMAT_VERSION, PivotArtifactIdentity, PlanEcho,
-    SigmaComponents, SigmaEcho,
+    Characterisation, ClusterPlan, ConfigEcho, CoverageRow, DwellEcho, DwellStats, GridPlan,
+    GroundTruthFile, GroundTruthHeader, GtPoint, MaterialIdentity, OUTPUT_FORMAT_VERSION,
+    PivotArtifactIdentity, PlanEcho, ProtocolIdentity, SigmaComponents,
 };
 use auga_core::{BodyId, RigidBodySample, Timestamp};
 use auga_io::session::SessionReplayer;
@@ -659,22 +660,6 @@ pub enum CaptureError {
         path: String,
         /// The TOML error.
         message: String,
-    },
-    /// The penetration σ term is absent from the config.
-    #[error(
-        "refused: the capture config has no `[sigma] penetration_m` — the \
-         penetration sigma is required; it is measured per material and never assumed, so this tool \
-         never invents it"
-    )]
-    PenetrationSigmaMissing,
-    #[error(
-        "refused: `[sigma] penetration_m = {value}` is invalid — the \
-         penetration sigma must be a positive \
-         finite number; zero, negative, infinite and `nan` are refused; values are measured per material, never assumed"
-    )]
-    PenetrationSigmaNotPositive {
-        /// The offending value.
-        value: f64,
     },
     /// A non-σ config field violates its stated bound.
     #[error("invalid capture config {path}: {field}: {reason}")]
@@ -794,7 +779,7 @@ pub enum CaptureError {
 #[serde(deny_unknown_fields)]
 struct RawCaptureConfig {
     dwell: RawDwellConfig,
-    sigma: Option<RawSigmaConfig>,
+    material: RawMaterialConfig,
     plan: RawPlanConfig,
 }
 
@@ -809,12 +794,12 @@ struct RawDwellConfig {
     max_gap_s: f64,
 }
 
-/// Raw `[sigma]` section; the penetration term itself is optional **only**
-/// so its absence can be refused by name.
+/// Raw `[material]` section identifying a validated characterisation.
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct RawSigmaConfig {
-    penetration_m: Option<f64>,
+struct RawMaterialConfig {
+    characterisation: String,
+    material_id: String,
 }
 
 /// Raw `[plan]` section.
@@ -828,12 +813,12 @@ struct RawPlanConfig {
 
 //The output header echoes authored dwell values; derived nanosecond
 //thresholds are not serialized.
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct CaptureConfig {
     /// The dwell definition.
     pub dwell: DwellConfig,
-    /// The σ components that come from config: today only penetration.
-    pub sigma: SigmaConfig,
+    /// Validated protocol and material identity loaded from characterisation.
+    pub material: CapturedMaterial,
     /// The stratified sampling plan.
     pub plan: PlanConfig,
 }
@@ -910,17 +895,13 @@ fn threshold_ns(seconds: f64, tie: Tie) -> Option<i64> {
     Some(ns as i64)
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize)]
-pub struct SigmaConfig {
-    /// The probe-penetration σ, metres. Required, no default, > 0.
-    ///
-    /// The validation is **exactly** `is_finite() && > 0.0` — nothing more.
-    /// No plausibility band is imposed in either direction: a subnormal
-    /// `5e-324` and a nonsensical `3` (metres — TOML integers deserialise as
-    /// floats here) both pass. That is deliberate. The value used is echoed into the output header and into
-    /// every point, so an implausible one is visible to any reader of the
-    /// result rather than buried.
-    pub penetration_m: f64,
+/// Characterisation material values selected by capture config.
+#[derive(Debug, Clone, PartialEq)]
+pub struct CapturedMaterial {
+    /// Protocol identity.
+    pub protocol_identity: ProtocolIdentity,
+    /// Material identity and measured σ.
+    pub identity: MaterialIdentity,
 }
 
 /// The validated stratified plan.
@@ -991,24 +972,67 @@ impl CaptureConfig {
     /// Parses and validates a capture config from TOML text.
     ///
     /// # Errors
+    ///
+    /// [`CaptureError::ConfigParse`] for malformed TOML or unknown keys;
+    /// [`CaptureError::ConfigRead`] for unreadable characterisation;
+    /// [`CaptureError::ConfigInvalid`] for invalid material or config values.
     pub fn parse(text: &str, path: &Path) -> Result<Self, CaptureError> {
         let path_str = path.display().to_string();
-        let raw: RawCaptureConfig =
-            toml::from_str(text).map_err(|e| CaptureError::ConfigParse {
-                path: path_str.clone(),
-                message: e.to_string(),
-            })?;
-
-        // The load-bearing refusal first: the penetration σ (module docs).
-        let penetration_m = raw
-            .sigma
-            .and_then(|s| s.penetration_m)
-            .ok_or(CaptureError::PenetrationSigmaMissing)?;
-        if !(penetration_m.is_finite() && penetration_m > 0.0) {
-            return Err(CaptureError::PenetrationSigmaNotPositive {
-                value: penetration_m,
+        let parsed: toml::Value = toml::from_str(text).map_err(|e| CaptureError::ConfigParse {
+            path: path_str.clone(),
+            message: e.to_string(),
+        })?;
+        if parsed
+            .get("sigma")
+            .and_then(toml::Value::as_table)
+            .is_some_and(|sigma| sigma.contains_key("penetration_m"))
+        {
+            return Err(CaptureError::ConfigParse {
+                path: path_str,
+                message:
+                    "unknown key `sigma.penetration_m`; σ must come from material characterisation"
+                        .to_owned(),
             });
         }
+        let raw: RawCaptureConfig = parsed.try_into().map_err(|e| CaptureError::ConfigParse {
+            path: path_str.clone(),
+            message: e.to_string(),
+        })?;
+
+        let characterisation_path = Path::new(&raw.material.characterisation);
+        let characterisation_path = if characterisation_path.is_absolute() {
+            characterisation_path.to_path_buf()
+        } else {
+            path.parent()
+                .unwrap_or_else(|| Path::new("."))
+                .join(characterisation_path)
+        };
+        let characterisation_text = read_characterisation(&characterisation_path)?;
+        let characterisation =
+            Characterisation::parse(&characterisation_text).map_err(|error| {
+                CaptureError::ConfigInvalid {
+                    path: path_str.clone(),
+                    field: "material.characterisation".to_owned(),
+                    reason: error.to_string(),
+                }
+            })?;
+        let material = characterisation
+            .materials
+            .iter()
+            .find(|item| item.material_id == raw.material.material_id)
+            .ok_or_else(|| CaptureError::ConfigInvalid {
+                path: path_str.clone(),
+                field: "material.material_id".to_owned(),
+                reason: format!("unknown material `{}`", raw.material.material_id),
+            })?;
+        let (protocol_identity, characterisation_hash) =
+            characterisation
+                .hashes()
+                .map_err(|error| CaptureError::ConfigInvalid {
+                    path: path_str.clone(),
+                    field: "material.characterisation".to_owned(),
+                    reason: error.to_string(),
+                })?;
 
         let invalid = |field: &str, reason: String| CaptureError::ConfigInvalid {
             path: path_str.clone(),
@@ -1095,7 +1119,15 @@ impl CaptureConfig {
 
         Ok(Self {
             dwell,
-            sigma: SigmaConfig { penetration_m },
+            material: CapturedMaterial {
+                protocol_identity,
+                identity: MaterialIdentity {
+                    material_id: material.material_id.clone(),
+                    penetration_sigma_m: material.penetration_sigma_m,
+                    maturity: material.maturity,
+                    characterisation_hash,
+                },
+            },
             plan: PlanConfig {
                 grid,
                 cluster: raw.plan.cluster,
@@ -1128,6 +1160,33 @@ impl CaptureConfig {
         }
         Self::parse(&text, path)
     }
+}
+
+fn read_characterisation(path: &Path) -> Result<String, CaptureError> {
+    let path_string = path.display().to_string();
+    let limit = u64::try_from(auga_core::ground_truth::MAX_CHARACTERISATION_BYTES)
+        .map_err(|_| CaptureError::ConfigRead {
+            path: path_string.clone(),
+            message: "read limit overflow".to_owned(),
+        })?
+        .saturating_add(1);
+    let mut text = String::new();
+    std::fs::File::open(path)
+        .and_then(|file| file.take(limit).read_to_string(&mut text))
+        .map_err(|error| CaptureError::ConfigRead {
+            path: path_string.clone(),
+            message: error.to_string(),
+        })?;
+    if text.len() > auga_core::ground_truth::MAX_CHARACTERISATION_BYTES {
+        return Err(CaptureError::ConfigRead {
+            path: path_string,
+            message: format!(
+                "characterisation exceeds the {}-byte limit",
+                auga_core::ground_truth::MAX_CHARACTERISATION_BYTES
+            ),
+        });
+    }
+    Ok(text)
 }
 
 // Tip trajectory
@@ -1709,9 +1768,6 @@ impl From<&CaptureConfig> for ConfigEcho {
                 min_samples: config.dwell.min_samples,
                 max_gap_s: config.dwell.max_gap_s,
             },
-            sigma: SigmaEcho {
-                penetration_m: config.sigma.penetration_m,
-            },
             plan: PlanEcho {
                 grid: config.plan.grid,
                 cluster: config.plan.cluster.clone(),
@@ -1756,7 +1812,7 @@ pub fn capture_ground_truth(
             dwell.scatter_m,
             dwell.mean_marker_error_m,
             artifact.fit.rms_m,
-            config.sigma.penetration_m,
+            config.material.identity.penetration_sigma_m,
         );
         if !sigma_gt_m.is_finite() {
             return Err(CaptureError::SigmaNotFinite {
@@ -1792,7 +1848,8 @@ pub fn capture_ground_truth(
             tool: "auga capture ground-truth".to_owned(),
             tool_version: env!("CARGO_PKG_VERSION").to_owned(),
             body: artifact.fit.body,
-            penetration_sigma_m: config.sigma.penetration_m,
+            protocol_identity: config.material.protocol_identity.clone(),
+            material: config.material.identity.clone(),
             session: session_identity(replayer)?,
             pivot_artifact: PivotArtifactIdentity {
                 tip_offset_m: artifact.fit.tip_offset_m,
@@ -1814,9 +1871,10 @@ pub fn capture_ground_truth(
 /// The `auga capture ground-truth` entry point: loads the three inputs,
 /// captures, writes the output file, and prints the coverage summary.
 ///
-/// The config is validated first (so a missing penetration σ is refused
-/// before any other input is touched), then the artifact (re-verified on
-/// load), then the session.
+/// The config is validated first, with its characterisation file and
+/// selected material (so a missing or invalid characterisation, or a
+/// material it does not define, is refused before any other input is
+/// touched), then the artifact (re-verified on load), then the session.
 ///
 /// # Errors
 ///
@@ -1931,8 +1989,8 @@ fn render_summary(
     writeln!(out, "  body:                {}", file.header.body)?;
     writeln!(
         out,
-        "  penetration sigma:   {:.4} mm (config-sourced)",
-        file.header.penetration_sigma_m * 1e3
+        "  penetration sigma:   {:.4} mm (characterisation-sourced)",
+        file.header.material.penetration_sigma_m * 1e3
     )?;
     writeln!(out, "  output:              {}", output.display())?;
     writeln!(out, "  coverage vs plan:")?;
@@ -1958,6 +2016,9 @@ mod tests {
 
     use super::*;
     use auga_core::{Payload, SessionEvent};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    static NEXT_CHARACTERISATION_FIXTURE: AtomicUsize = AtomicUsize::new(0);
 
     /// [`super::detect_dwells`] for fixtures small enough that its
     /// allocation cannot fail; shadows the glob import above.
@@ -2095,8 +2156,9 @@ target = 20
     /// an integer nanosecond literal, so the two sides of the comparison
     /// have no arithmetic in common.
     fn dwell_from_toml(dwell_section: &str) -> DwellConfig {
+        let material_config = material_config_toml();
         CaptureConfig::parse(
-            &format!("{dwell_section}\n\n[sigma]\npenetration_m = 0.003\n{PLAN_TOML}"),
+            &format!("{dwell_section}\n\n{material_config}\n\n{PLAN_TOML}"),
             Path::new("capture.toml"),
         )
         .unwrap()
@@ -2465,8 +2527,36 @@ max_gap_s = 0.25",
     // -- config ------------------------------------------------------------
 
     /// A complete valid config for the parse tests.
-    fn config_toml(sigma_section: &str) -> String {
-        format!("{DWELL_TOML}\n\n{sigma_section}\n{PLAN_TOML}")
+    fn material_config_toml() -> String {
+        let id = NEXT_CHARACTERISATION_FIXTURE.fetch_add(1, Ordering::Relaxed);
+        let characterisation_path = std::env::temp_dir().join(format!(
+            "auga-characterisation-{}-{id}.toml",
+            std::process::id()
+        ));
+        std::fs::write(
+            &characterisation_path,
+            "\
+[protocol]\n\
+schema_version = 1\n\
+protocol_id = \"probe-v1\"\n\
+protocol_version = \"1\"\n\
+description = \"fixture protocol\"\n\
+contact_force_levels_n = [1.0, 2.0]\n\
+repeats_per_location = 3\n\
+[[materials]]\n\
+material_id = \"sand\"\n\
+penetration_sigma_m = 0.003\n\
+maturity = \"provisional\"\n",
+        )
+        .unwrap();
+        format!(
+            "[material]\ncharacterisation = {:?}\nmaterial_id = \"sand\"",
+            characterisation_path.display().to_string()
+        )
+    }
+
+    fn config_toml(_old_sigma_section: &str) -> String {
+        format!("{DWELL_TOML}\n\n{}\n\n{PLAN_TOML}", material_config_toml())
     }
 
     /// A valid config parses, with every field carried through.
@@ -2479,7 +2569,7 @@ max_gap_s = 0.25",
         .unwrap();
         assert_eq!(config.dwell.radius_m, 0.005);
         assert_eq!(config.dwell.min_samples, 5);
-        assert_eq!(config.sigma.penetration_m, 0.003);
+        assert_eq!(config.material.identity.penetration_sigma_m, 0.003);
         assert_eq!(config.plan.grid.rows, 2);
         assert_eq!(config.plan.cluster.len(), 1);
         assert_eq!(config.plan.cluster[0].label, "crater_rim");
@@ -2535,78 +2625,43 @@ max_gap_s = 0.25",
         }
     }
 
+    /// A legacy configured σ is refused explicitly by key; no config value
+    /// can override the characterisation measurement.
     #[test]
-    fn missing_penetration_sigma_refuses_by_name() {
-        for sigma_section in ["", "[sigma]"] {
-            let err = CaptureConfig::parse(&config_toml(sigma_section), Path::new("capture.toml"))
-                .unwrap_err();
-            assert_eq!(err, CaptureError::PenetrationSigmaMissing);
-            let message = err.to_string();
-            assert!(message.contains("penetration"), "{message}");
-            assert!(message.contains("never invents"), "{message}");
-            assert!(
-                message.contains("penetration sigma is required"),
-                "{message}"
-            );
-            assert!(!message.contains("is open"), "{message}");
-        }
+    fn configured_penetration_sigma_is_refused_by_name() {
+        let legacy =
+            config_toml("").replace("[material]", "[sigma]\npenetration_m = 0.003\n\n[material]");
+        let err = CaptureConfig::parse(&legacy, Path::new("capture.toml")).unwrap_err();
+        assert!(matches!(err, CaptureError::ConfigParse { .. }), "{err:?}");
+        assert!(err.to_string().contains("sigma.penetration_m"), "{err}");
     }
 
-    /// The message must describe what it refused. It refuses four
-    /// shapes and used to name two, saying "a zero or negative penetration
-    /// σ" while also refusing `nan` and `inf`, which are neither. What this
-    /// would fail on: any wording that drops one of the four, including a
-    /// regression to the old text.
     #[test]
-    fn non_positive_penetration_sigma_is_refused() {
-        for value in ["0.0", "-0.0", "-0.001", "nan", "inf", "-inf"] {
-            let err = CaptureConfig::parse(
-                &config_toml(&format!("[sigma]\npenetration_m = {value}")),
-                Path::new("capture.toml"),
-            )
-            .unwrap_err();
-            let message = err.to_string();
-            assert!(
-                matches!(err, CaptureError::PenetrationSigmaNotPositive { .. }),
-                "{value}: {err:?}"
-            );
-            assert!(message.contains("penetration"), "{message}");
-            assert!(
-                message.contains(
-                    "the penetration sigma must be a positive \
-                     finite number"
-                ),
-                "{message}"
-            );
-            assert!(!message.contains("is open"), "{message}");
-            for named in ["zero", "negative", "infinite", "`nan`"] {
-                assert!(
-                    message.contains(named),
-                    "the message must name `{named}` among what it refuses: {message}"
-                );
-            }
-        }
-        // NULL control: the three accepted values, to show the refusal is
-        // the value and not the fixture. `5e-324` and `3` are deliberate —
-        // no plausibility band is imposed in either direction.
-        for value in ["0.003", "5e-324", "3"] {
-            let config = CaptureConfig::parse(
-                &config_toml(&format!("[sigma]\npenetration_m = {value}")),
-                Path::new("capture.toml"),
-            )
-            .unwrap();
-            assert!(config.sigma.penetration_m > 0.0, "{value}");
-        }
+    fn comment_and_string_words_do_not_trigger_legacy_sigma_refusal() {
+        let text = config_toml("").replace(
+            "material_id = \"sand\"",
+            "material_id = \"sigma penetration_m\"",
+        ) + "\n# legacy example: [sigma] penetration_m = 0.003\n";
+        let error = CaptureConfig::parse(&text, Path::new("capture.toml")).unwrap_err();
+        assert!(
+            matches!(error, CaptureError::ConfigInvalid { .. }),
+            "{error:?}"
+        );
+        assert!(
+            !error
+                .to_string()
+                .contains("unknown key `sigma.penetration_m`")
+        );
     }
 
     /// A typo'd σ key is a parse error, not a silently-missing term.
     #[test]
     fn unknown_config_key_is_refused_not_ignored() {
-        let err = CaptureConfig::parse(
-            &config_toml("[sigma]\npenetraton_m = 0.003"),
-            Path::new("capture.toml"),
-        )
-        .unwrap_err();
+        let text = config_toml("").replace(
+            "material_id = \"sand\"",
+            "material_id = \"sand\"\nunknown_key = 1",
+        );
+        let err = CaptureConfig::parse(&text, Path::new("capture.toml")).unwrap_err();
         assert!(matches!(err, CaptureError::ConfigParse { .. }), "{err:?}");
     }
 
@@ -3457,7 +3512,8 @@ max_gap_s = 1e-6",
         let poses = vec![
             (
                 0i64,
-                Pose::<Body, World>::from_parts(BodyId::new(7), (), [10.0, 20.0, 30.0], quarter),
+                Pose::<Body, World>::from_parts(BodyId::new(7), (), [10.0, 20.0, 30.0], quarter)
+                    .expect("finite pose"),
                 1e-4,
             ),
             (
@@ -3467,7 +3523,8 @@ max_gap_s = 1e-6",
                     (),
                     [1.0, 2.0, 3.0],
                     Rotation::from_axis_angle([0.577, 0.577, 0.578], 1.1).unwrap(),
-                ),
+                )
+                .expect("finite pose"),
                 2e-4,
             ),
         ];
@@ -3500,7 +3557,8 @@ max_gap_s = 1e-6",
             (),
             [1.0, 2.0, 3.0],
             Rotation::identity(),
-        );
+        )
+        .expect("finite pose");
         let bytes = session_bytes_with_record_order(&[(1, pose, 0.0)], 7);
         let replayer = SessionReplayer::open(&bytes).unwrap();
         let error = tip_trajectory(&replayer, BodyId::new(7), [0.0; 3]).unwrap_err();
@@ -3518,7 +3576,8 @@ max_gap_s = 1e-6",
             (),
             [0.0, 0.0, 0.0],
             Rotation::identity(),
-        );
+        )
+        .expect("finite pose");
         let bytes = session_bytes(&[(0, pose, 1e-4)], 7);
         let replayer = SessionReplayer::open(&bytes).unwrap();
         let err = tip_trajectory(&replayer, BodyId::new(3), [0.0; 3]).unwrap_err();
@@ -3571,7 +3630,8 @@ max_gap_s = 1e-6",
             for i in 0..60i64 {
                 poses.push((
                     start_ms + 10 * i,
-                    Pose::from_parts(BodyId::new(wand), (), place(target), Rotation::identity()),
+                    Pose::from_parts(BodyId::new(wand), (), place(target), Rotation::identity())
+                        .expect("finite pose"),
                     2.0e-4,
                 ));
             }
@@ -3585,7 +3645,8 @@ max_gap_s = 1e-6",
                     (),
                     place([0.75 + 0.05 * (i as f64 + 1.0), 0.75, 0.1]),
                     Rotation::identity(),
-                ),
+                )
+                .expect("finite pose"),
                 2.0e-4,
             ));
         }
@@ -3641,7 +3702,7 @@ max_gap_s = 1e-6",
 
         // Header: identities and the σ terms used.
         assert_eq!(file.header.body, wand);
-        assert_eq!(file.header.penetration_sigma_m, 0.003);
+        assert_eq!(file.header.material.penetration_sigma_m, 0.003);
         assert_eq!(file.header.pivot_artifact.rms_m, 2.0e-4);
         assert_eq!(
             file.header.pivot_artifact.rotation_spread,
@@ -3656,7 +3717,6 @@ max_gap_s = 1e-6",
             file.header.session.config_hash,
             ConfigHash::from_bytes([0; 32]).to_hex()
         );
-        assert_eq!(file.header.config.sigma.penetration_m, 0.003);
         assert_eq!(file.header.config.dwell.radius_m, 0.005);
 
         // The file round-trips through its own TOML form.
@@ -5007,11 +5067,12 @@ scatter_m = 0.001
         // intervals, so no point can be inside it under both orders.
         let config = CaptureConfig::parse(
             &format!(
-                "{DWELL_TOML}\n\n[sigma]\npenetration_m = 0.003\n\
+                "{DWELL_TOML}\n\n{}\n\
                  \n[plan.grid]\nx_min_m = 0.0\nx_max_m = 2.0\ny_min_m = 0.0\n\
                  y_max_m = 2.0\nrows = 2\ncols = 2\ntarget_per_cell = 10\n\
                  \n[[plan.cluster]]\nlabel = \"rim\"\nx_min_m = 0.2\n\
-                 x_max_m = 0.4\ny_min_m = 1.2\ny_max_m = 1.8\ntarget = 5\n"
+                 x_max_m = 0.4\ny_min_m = 1.2\ny_max_m = 1.8\ntarget = 5\n",
+                material_config_toml()
             ),
             Path::new("capture.toml"),
         )
@@ -5031,7 +5092,8 @@ scatter_m = 0.001
                             (),
                             place([target[0], target[1], target[2] + lift]),
                             Rotation::identity(),
-                        ),
+                        )
+                        .expect("finite pose"),
                         2.0e-4,
                     ));
                 }
@@ -5081,41 +5143,50 @@ scatter_m = 0.001
         assert!((lifted.points[0].position_m[2] - 0.55).abs() < 1.0e-12);
     }
 
+    /// Finite poses and offsets can overflow the transformed tip on any axis.
+    /// Refuse those results, a NaN offset, and non-finite/negative residuals;
+    /// the finite, zero-residual control remains accepted.
     #[test]
     fn a_non_finite_sample_is_refused_on_every_axis() {
         let wand = 5;
         let pose_at = |t: [f64; 3]| {
             Pose::<Body, World>::from_parts(BodyId::new(wand), (), t, Rotation::identity())
+                .expect("finite pose")
         };
-        let run = |second: [f64; 3], mme: f64| {
+        let run = |second: [f64; 3], mme: f64, offset: [f64; 3]| {
             let poses = vec![
                 (0i64, pose_at([1.0, 1.0, 0.25]), 1.0e-4),
                 (10i64, pose_at(second), mme),
             ];
             let bytes = session_bytes(&poses, wand);
             let replayer = SessionReplayer::open(&bytes).unwrap();
-            tip_trajectory(&replayer, BodyId::new(wand), [0.0; 3])
+            tip_trajectory(&replayer, BodyId::new(wand), offset)
         };
         for axis in 0..3 {
-            for bad in [f64::INFINITY, f64::NEG_INFINITY, f64::NAN] {
+            for value in [f64::MAX, -f64::MAX] {
                 let mut position = [1.0, 1.0, 0.25];
-                position[axis] = bad;
-                match run(position, 1.0e-4).unwrap_err() {
+                position[axis] = value;
+                let mut offset = [0.0; 3];
+                offset[axis] = value;
+                match run(position, 1.0e-4, offset).unwrap_err() {
                     CaptureError::InvalidSample { index } => {
-                        assert_eq!(index, 1, "axis {axis}, {bad}");
+                        assert_eq!(index, 1, "axis {axis}, {value}");
                     }
-                    other => panic!("axis {axis}, {bad}: expected InvalidSample, got {other:?}"),
+                    other => panic!("axis {axis}, {value}: expected InvalidSample, got {other:?}"),
                 }
             }
         }
+        assert!(matches!(
+            run([1.0, 1.0, 0.25], 1.0e-4, [f64::NAN, 0.0, 0.0]),
+            Err(CaptureError::InvalidSample { index: 0 })
+        ));
         for bad in [f64::INFINITY, f64::NAN, -1.0e-9] {
-            match run([1.0, 1.0, 0.25], bad).unwrap_err() {
+            match run([1.0, 1.0, 0.25], bad, [0.0; 3]).unwrap_err() {
                 CaptureError::InvalidSample { index } => assert_eq!(index, 1, "mme {bad}"),
                 other => panic!("mme {bad}: expected InvalidSample, got {other:?}"),
             }
         }
-        // NULL control: finite everywhere, residual zero.
-        assert_eq!(run([1.0, 1.0, 0.25], 0.0).unwrap().len(), 2);
+        assert_eq!(run([1.0, 1.0, 0.25], 0.0, [0.0; 3]).unwrap().len(), 2);
     }
 
     // -- unrepresentable spans and ordering --------------------------------
@@ -5229,6 +5300,7 @@ max_gap_s = 9.0e6",
     fn a_non_monotonic_trajectory_is_refused_by_name() {
         let pose = |x: f64| {
             Pose::<Body, World>::from_parts(BodyId::new(9), (), [x, 0.0, 0.0], Rotation::identity())
+                .expect("finite pose")
         };
         // (name, stamps in ms, the index the refusal must name)
         let displaced_one: Vec<i64> = (0..60)
@@ -5355,7 +5427,8 @@ max_gap_s = 9.0e6",
                         (),
                         place([centre[0] + j[0], centre[1] + j[1], centre[2] + j[2]]),
                         Rotation::identity(),
-                    ),
+                    )
+                    .expect("finite pose"),
                     2.0e-4,
                 )
             })

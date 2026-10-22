@@ -4,7 +4,8 @@ use auga_bench::{
 };
 use auga_core::ground_truth::{
     ConfigEcho, DwellStats, GridPlan, GroundTruthFile, GroundTruthHeader, GtPoint,
-    PivotArtifactIdentity, PlanEcho, SessionIdentity, SigmaComponents, SigmaEcho,
+    MaterialIdentity, PivotArtifactIdentity, PlanEcho, ProtocolIdentity, SessionIdentity,
+    SigmaComponents, SigmaMaturity,
 };
 use auga_core::map::{
     AttenuationFactor, BlockId, Map, MapParams, MapSourceProvenance, PersistError, SessionSpan,
@@ -61,13 +62,24 @@ fn gt_file(label: &str, points: Vec<GtPoint>) -> GroundTruthFile {
     let stream_hash = hash(label);
     let identity = session(label);
     GroundTruthFile {
-        format_version: 1,
+        format_version: 2,
         unplanned_points: points.len() as u32,
         header: GroundTruthHeader {
             tool: "test".into(),
             tool_version: "0".into(),
             body: 1,
-            penetration_sigma_m: 0.1,
+            protocol_identity: ProtocolIdentity {
+                schema_version: 1,
+                protocol_id: "test-protocol".into(),
+                protocol_version: "1".into(),
+                definition_hash: hash("protocol-definition"),
+            },
+            material: MaterialIdentity {
+                material_id: "test-material".into(),
+                penetration_sigma_m: 0.1,
+                maturity: SigmaMaturity::Provisional,
+                characterisation_hash: hash("characterisation"),
+            },
             session: identity,
             pivot_artifact: PivotArtifactIdentity {
                 tip_offset_m: [0.0; 3],
@@ -85,7 +97,6 @@ fn gt_file(label: &str, points: Vec<GtPoint>) -> GroundTruthFile {
                     min_samples: 1,
                     max_gap_s: 1.0,
                 },
-                sigma: SigmaEcho { penetration_m: 0.1 },
                 plan: PlanEcho {
                     grid: GridPlan {
                         x_min_m: -1.0,

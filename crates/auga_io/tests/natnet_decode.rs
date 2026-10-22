@@ -167,6 +167,64 @@ fn decode_frame_with_stats_drops_negative_ids_before_validating_their_data() {
     ));
 }
 
+#[test]
+fn non_finite_translations_drop_only_that_body_and_count_each_frame() {
+    let server = server();
+    let decoder = NatNetDecoder::new(SourceId::new(SOURCE), Version::V4_1);
+    for axis in 0..3 {
+        for value in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let mut position = [1.0, 2.0, 3.0];
+            position[axis] = value;
+            let invalid = PlannedBody::tracked(7, position, [0.0, 0.0, 0.0, 1.0]);
+            let valid = PlannedBody::tracked(9, [4.0, 5.0, 6.0], [0.0, 0.0, 0.0, 1.0]);
+            let bytes = server
+                .datagram(12, 2.5, &[invalid, valid, PlannedBody::dropout(11)])
+                .expect("wire frame");
+            let mut frame = decoder.parse_frame(&bytes).expect("frame parses");
+            assert!(matches!(
+                auga_io::mocap::world_pose_from_rigid_body(
+                    &frame.rigid_bodies[0],
+                    auga_core::BodyId::new(7)
+                ),
+                Err(SourceError::Decode(_))
+            ));
+            // Like an untracked body, an invalid translation is omitted before
+            // its other data can fail the frame.
+            frame.rigid_bodies[0].mean_marker_error = f32::NAN;
+            frame.rigid_bodies[0].orientation = [0.0; 4];
+            let parsed = decoder
+                .decode_parsed_frame_with_stats(&frame, auga_core::Timestamp::from_nanos(123))
+                .expect("parsed frame continues");
+            assert_eq!(parsed.dropped_non_finite_translations, 1);
+            assert_eq!(parsed.observation.stamp.as_nanos(), 123);
+            let decoded = decoder
+                .decode_frame_with_stats(&bytes)
+                .expect("wire frame continues");
+            assert_eq!(decoded.dropped_non_finite_translations, 1);
+            assert_eq!(decoded.dropped_body_ids, 0);
+            assert_eq!(decoded.observation.seq, 12);
+            let Payload::Poses(poses) = decoded.observation.payload else {
+                panic!("poses payload");
+            };
+            assert_eq!(poses.len(), 1);
+            assert_eq!(poses[0].body.get(), 9);
+            assert_eq!(poses[0].pose.translation(), [4.0, -6.0, 5.0]);
+            assert_eq!(poses[0].stamp.as_nanos(), 2_500_000_000);
+        }
+    }
+    let valid = PlannedBody::tracked(7, [1.0, 2.0, 3.0], [0.0, 0.0, 0.0, 1.0]);
+    let bytes = server.datagram(13, 2.6, &[valid]).expect("next frame");
+    let next = decoder
+        .decode_frame_with_stats(&bytes)
+        .expect("next frame continues");
+    assert_eq!(next.dropped_non_finite_translations, 0);
+    let Payload::Poses(poses) = next.observation.payload else {
+        panic!("poses payload");
+    };
+    assert_eq!(poses.len(), 1);
+    assert_eq!(poses[0].body.get(), 7);
+}
+
 fn assert_vector_close(actual: [f64; 3], expected: [f64; 3]) {
     for axis in 0..3 {
         assert!(

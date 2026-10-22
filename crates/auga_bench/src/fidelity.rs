@@ -176,8 +176,12 @@ impl FidelitySession {
             let fy = PositiveFinite::new(fl.fy)?;
             let intrinsics = Intrinsics::new(w, h, f, fy, fl.cx, fl.cy)?;
             let rot = Rotation::from_quaternion(fl.qw, fl.qx, fl.qy, fl.qz)?;
-            let view =
-                Pose::<Sensor, World>::from_parts(SourceId::new(1), (), [fl.tx, fl.ty, fl.tz], rot);
+            let view = Pose::<Sensor, World>::from_parts(
+                SourceId::new(1),
+                (),
+                [fl.tx, fl.ty, fl.tz],
+                rot,
+            )?;
             frames.push(FidelityFrame {
                 index: fl.index,
                 intrinsics,
@@ -569,6 +573,42 @@ mod tests {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
+    }
+
+    #[test]
+    fn loader_rejects_non_finite_pose_translation() {
+        let fixture = TempFixture::copy_committed("non-finite-pose");
+        let manifest_path = fixture.0.join("session.manifest");
+        let manifest = std::fs::read_to_string(&manifest_path).expect("read manifest");
+        for (axis, key) in [(0_u8, "tx"), (1, "ty"), (2, "tz")] {
+            for value in ["NaN", "inf", "-inf"] {
+                let malformed = manifest
+                    .lines()
+                    .map(|line| {
+                        if !line.starts_with("frame 0 ") {
+                            return line.to_owned();
+                        }
+                        let mut tokens: Vec<_> = line.split_whitespace().collect();
+                        let at = tokens
+                            .iter()
+                            .position(|token| *token == key)
+                            .expect("translation key");
+                        tokens[at + 1] = value;
+                        tokens.join(" ")
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert_ne!(malformed, manifest);
+                std::fs::write(&manifest_path, malformed).expect("write malformed pose");
+                let error = FidelitySession::load(&fixture.0).err();
+                assert!(
+                    matches!(error, Some(SyntheticError::Pose(auga_core::PoseBuildError::NonFiniteTranslation { axis: found })) if found == axis),
+                    "{error:?}"
+                );
+            }
+        }
+        std::fs::write(&manifest_path, manifest).expect("restore manifest");
+        assert!(FidelitySession::load(&fixture.0).is_ok());
     }
 
     #[test]

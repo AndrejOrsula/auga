@@ -447,7 +447,8 @@ mod tests {
                             (),
                             [0.1 * i as f64, 0.0, 1.0],
                             Rotation::identity(),
-                        ),
+                        )
+                        .expect("finite pose"),
                         mean_marker_error: 1.0e-4,
                     }]),
                 }))

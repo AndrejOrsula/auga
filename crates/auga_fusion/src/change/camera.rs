@@ -252,6 +252,7 @@ mod tests {
     fn nadir_pose() -> Pose<Sensor, World> {
         let rot = Rotation::from_quaternion(0.0, 1.0, 0.0, 0.0).expect("rotation");
         Pose::<Sensor, World>::from_parts(SourceId::new(1), (), [0.0, 0.0, 2.0], rot)
+            .expect("finite pose")
     }
 
     fn nadir(band: GroundBand) -> FixedCameraModel {
@@ -332,7 +333,8 @@ mod tests {
             (),
             [0.0, 0.0, 2.0],
             Rotation::identity(),
-        );
+        )
+        .expect("finite pose");
         let cam = FixedCameraModel::new(
             intrinsics(100, 100, 100.0),
             pose,
@@ -385,7 +387,8 @@ mod tests {
     fn oblique_lift_matches_hand_computed_footprint() {
         let rot =
             Rotation::from_quaternion(0.1_f64.sqrt(), 0.9_f64.sqrt(), 0.0, 0.0).expect("rotation");
-        let pose = Pose::<Sensor, World>::from_parts(SourceId::new(1), (), [0.0, 0.0, 2.0], rot);
+        let pose = Pose::<Sensor, World>::from_parts(SourceId::new(1), (), [0.0, 0.0, 2.0], rot)
+            .expect("finite pose");
         let cam = FixedCameraModel::new(
             intrinsics(100, 100, 100.0),
             pose,

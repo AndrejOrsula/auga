@@ -37,7 +37,7 @@ fn integrator(w_max: u16, w_provider: u16) -> CpuIntegrator {
 /// (rotation by π about the x axis).
 fn nadir_view(source: SourceId, position: [f64; 3]) -> Pose<Sensor, World> {
     let rot = Rotation::from_axis_angle([1.0, 0.0, 0.0], core::f64::consts::PI).expect("unit axis");
-    Pose::from_parts(source, (), position, rot)
+    Pose::from_parts(source, (), position, rot).expect("finite pose")
 }
 
 fn truth_ctx(provider: u32, stamp_nanos: i64) -> EvidenceCtx {
@@ -930,7 +930,8 @@ fn depth_obs(intrinsics: Intrinsics, position: [f64; 3], depths: Vec<f32>) -> Ge
         evidence: GeometryEvidence::DepthMap {
             depth: Buf::from_vec(depths),
             intrinsics,
-            view: Pose::from_parts(SourceId::new(1), (), position, Rotation::identity()),
+            view: Pose::from_parts(SourceId::new(1), (), position, Rotation::identity())
+                .expect("finite pose"),
             uncertainty: auga_core::DepthUncertainty {
                 range_std_dev: Buf::from_vec(vec![ctx.sigma.range_std_m; n]),
                 view: ctx.frame,

@@ -3,7 +3,12 @@
 //! function of the panel state and the latest [`RunProgress`], so it is tested
 //! without a terminal. Run duration is stream time — recorded frames over the
 //! nominal rate — and health entry times use the session timeline; neither is
-//! a wall-clock reading.
+//! a wall-clock reading. Clock-corrected observation stamps are
+//! receive-equivalent: the one-way envelope fit cannot separate the clock
+//! offset from the minimum transport latency, so a corrected stamp lies near
+//! the acquisition instant plus that unknown minimum latency (capped at the
+//! receive stamp), and a health age measured from it carries that
+//! uncertainty.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -417,7 +422,8 @@ fn seconds(frames: usize, rate: f64) -> String {
 
 fn timestamp_seconds(nanos: i64) -> i64 {
     let seconds = nanos.div_euclid(1_000_000_000);
-    if nanos.rem_euclid(1_000_000_000) >= 500_000_000 {
+    let remainder = nanos.rem_euclid(1_000_000_000);
+    if remainder > 500_000_000 || (remainder == 500_000_000 && seconds % 2 != 0) {
         seconds.saturating_add(1)
     } else {
         seconds
@@ -522,6 +528,10 @@ mod tests {
                 .render(&progress, None)
                 .contains(" health    down for 8 s")
         );
+        for (nanos, expected) in [(2_500_000_000, 2), (3_500_000_000, 4), (8_500_000_000, 8)] {
+            assert_eq!(timestamp_seconds(nanos), expected);
+        }
+        assert_eq!(timestamp_seconds(i64::MAX), 9_223_372_037);
         progress.health_queried_at = Some(Timestamp::from_nanos(1_000_000_000));
         assert!(
             panel

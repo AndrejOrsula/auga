@@ -314,7 +314,8 @@ impl Fixture {
             (),
             [r.num("tx"), r.num("ty"), r.num("tz")],
             rotation,
-        );
+        )
+        .expect("finite pose");
         let camera = FixedCameraModel::new(
             intrinsics,
             pose,

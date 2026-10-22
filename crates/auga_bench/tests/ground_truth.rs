@@ -16,14 +16,25 @@ use auga_core::ground_truth::{GroundTruthError, OUTPUT_FORMAT_VERSION};
 /// stratum, with its σ_gt and its component breakdown, and the coverage row
 /// for that stratum. Written in the `auga capture ground-truth` output
 /// shape — scalars before sub-tables, flat `stratum` label.
-const ARTIFACT: &str = r#"format_version = 1
+const ARTIFACT: &str = r#"format_version = 2
 unplanned_points = 2
 
 [header]
 tool = "auga capture ground-truth"
 tool_version = "0.1.0"
 body = 3
+
+[header.protocol_identity]
+schema_version = 1
+protocol_id = "probe-contact"
+protocol_version = "1"
+definition_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[header.material]
+material_id = "loose-regolith"
 penetration_sigma_m = 0.003
+maturity = "provisional"
+characterisation_hash = "1111111111111111111111111111111111111111111111111111111111111111"
 
 [header.session]
 config_hash = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -44,9 +55,6 @@ radius_m = 0.005
 min_duration_s = 0.5
 min_samples = 5
 max_gap_s = 0.05
-
-[header.config.sigma]
-penetration_m = 0.003
 
 [header.config.plan.grid]
 x_min_m = 0.0
@@ -107,7 +115,9 @@ fn a_ground_truth_artifact_on_disk_is_readable_from_auga_bench() {
     assert_eq!(file.header.tool, "auga capture ground-truth");
     assert_eq!(file.header.tool_version, "0.1.0");
     assert_eq!(file.header.body, 3);
-    assert_eq!(file.header.penetration_sigma_m, 0.003);
+    assert_eq!(file.header.protocol_identity.protocol_id, "probe-contact");
+    assert_eq!(file.header.material.material_id, "loose-regolith");
+    assert_eq!(file.header.material.penetration_sigma_m, 0.003);
     assert_eq!(
         file.header.session.config_hash,
         "0000000000000000000000000000000000000000000000000000000000000000"
@@ -141,7 +151,6 @@ fn a_ground_truth_artifact_on_disk_is_readable_from_auga_bench() {
     assert_eq!(file.header.config.dwell.min_duration_s, 0.5);
     assert_eq!(file.header.config.dwell.min_samples, 5);
     assert_eq!(file.header.config.dwell.max_gap_s, 0.05);
-    assert_eq!(file.header.config.sigma.penetration_m, 0.003);
     let grid = &file.header.config.plan.grid;
     assert_eq!(grid.x_min_m, 0.0);
     assert_eq!(grid.x_max_m, 2.0);
@@ -241,14 +250,14 @@ fn a_file_that_is_not_a_ground_truth_artifact_is_refused() {
 fn a_format_version_this_build_does_not_read_is_refused() {
     let path = write_file(
         "gt_future_version.toml",
-        &ARTIFACT.replacen("format_version = 1", "format_version = 2", 1),
+        &ARTIFACT.replacen("format_version = 2", "format_version = 3", 1),
     );
     let error = load(&path).unwrap_err();
     match &error {
         LoadError::Format { source, .. } => assert_eq!(
             *source,
             GroundTruthError::UnsupportedVersion {
-                found: 2,
+                found: 3,
                 expected: OUTPUT_FORMAT_VERSION,
             }
         ),

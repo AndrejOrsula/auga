@@ -73,10 +73,11 @@ impl NadirCamera {
     ///
     /// [`AccuracyError::Core`] only if quaternion validation rejects the
     /// exact unit `(0, 1, 0, 0)` — unreachable in practice, propagated
-    /// rather than unwrapped.
+    /// rather than unwrapped; [`AccuracyError::Pose`] for a
+    /// non-finite camera position.
     pub fn view(&self, source: SourceId) -> Result<Pose<Sensor, World>, AccuracyError> {
         let rot = Rotation::from_quaternion(0.0, 1.0, 0.0, 0.0)?;
-        Ok(Pose::from_parts(source, (), self.position, rot))
+        Ok(Pose::from_parts(source, (), self.position, rot)?)
     }
 }
 
@@ -689,6 +690,22 @@ pub fn run_depth_session(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nadir_view_refuses_non_finite_translation() {
+        let camera = NadirCamera {
+            width: 1,
+            height: 1,
+            focal_px: 1.0,
+            position: [0.0, f64::NAN, 1.0],
+        };
+        assert!(matches!(
+            camera.view(SourceId::new(1)),
+            Err(AccuracyError::Pose(
+                auga_core::PoseBuildError::NonFiniteTranslation { axis: 1 }
+            ))
+        ));
+    }
 
     #[test]
     fn eval_region_columns_are_centre_inclusive() {

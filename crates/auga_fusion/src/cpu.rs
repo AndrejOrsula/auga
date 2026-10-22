@@ -791,7 +791,8 @@ impl CpuIntegrator {
     /// is inclusively inside the window. This conservatively over-excludes
     /// all bodies and evidence at that instant because the report has no
     /// spatial region. The frozen [`DynamicsMask`](auga_core::DynamicsMask)
-    /// and GPU integrator do not carry or apply this rule.
+    /// carries no uncovered windows; the GPU integrator's `integrate_masked`
+    /// applies this rule.
     ///
     /// # Errors
     ///
@@ -1158,10 +1159,6 @@ impl CpuIntegrator {
                     ]);
                     apply_factor_q16(w, factor)
                 };
-                if w == 0 {
-                    stats.faded_out_voxels = stats.faded_out_voxels.saturating_add(1);
-                    continue;
-                }
                 // The same element test the mark pass applied — one shared
                 // function, so acceptance cannot diverge (counted at mark).
                 if gating
@@ -1180,6 +1177,10 @@ impl CpuIntegrator {
                 if d > trunc && !carve {
                     continue; // far free side: untouched without carving;
                     // with carving the encode clamps d at +trunc
+                }
+                if w == 0 {
+                    stats.faded_out_voxels = stats.faded_out_voxels.saturating_add(1);
+                    continue;
                 }
                 if fuse_at(map, id, vi, d, w, w_max, bit, &self.response) {
                     stats.fused_updates += 1;
@@ -1309,10 +1310,6 @@ impl CpuIntegrator {
                         let factor = product_q16(&[pose_factor, geometry_factor]);
                         apply_factor_q16(w, factor)
                     };
-                    if w == 0 {
-                        stats.faded_out_voxels = stats.faded_out_voxels.saturating_add(1);
-                        continue;
-                    }
                     // The mark pass's element test, shared (counted there).
                     if gating && !element_admitted(mask, points[i], obs.stamp) {
                         continue;
@@ -1325,6 +1322,10 @@ impl CpuIntegrator {
                     // Signed distance to the local tangent plane, positive
                     // on the free side (n is the unit free-side normal).
                     let d = n[0] * rel[0] + n[1] * rel[1] + n[2] * rel[2];
+                    if w == 0 {
+                        stats.faded_out_voxels = stats.faded_out_voxels.saturating_add(1);
+                        continue;
+                    }
                     if fuse_at(map, id, vi, d, w, w_max, bit, &self.response) {
                         stats.fused_updates += 1;
                         updated_any = true;

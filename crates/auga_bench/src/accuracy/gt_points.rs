@@ -413,6 +413,9 @@ pub struct GtPointAccuracy {
     /// σ_gt over **every** evaluated point, scored or not; `None` iff the
     /// artifact carries no point at all.
     pub sigma_gt: Option<SigmaGtSummary>,
+    /// The artifact header's material σ
+    /// (`header.material.penetration_sigma_m`) — the characterised σ term
+    /// common to every point.
     pub penetration_sigma_m: f64,
     /// Coverage of the capture plan.
     pub coverage: CoverageSummary,
@@ -660,7 +663,7 @@ pub fn evaluate_gt_points(
         observed_errors: GtPointErrorStats::over(&observed),
         stale_errors: GtPointErrorStats::over(&stale),
         sigma_gt: SigmaGtSummary::over(&sigmas),
-        penetration_sigma_m: file.header.penetration_sigma_m,
+        penetration_sigma_m: file.header.material.penetration_sigma_m,
         coverage: CoverageSummary::of(file),
     })
 }
@@ -1075,11 +1078,11 @@ mod tests {
         assert_eq!(error_of(0, 2.5, 0.5), Ok(2.0));
     }
 
-    /// A minimal valid ground-truth artifact: one point at the origin,
-    /// σ_gt exactly zero, no coverage
-    /// plan. Used by the seam test above, where the only quantity that
+    /// A minimal valid ground-truth artifact: one point at the origin with
+    /// 1 mm material σ_gt, no coverage plan. Used by the seam test above,
+    /// where the only quantity that
     /// could have been non-finite is the DEM's own height.
-    const ONE_POINT_AT_THE_ORIGIN: &str = r#"format_version = 1
+    const ONE_POINT_AT_THE_ORIGIN: &str = r#"format_version = 2
 unplanned_points = 0
 coverage = []
 
@@ -1087,7 +1090,18 @@ coverage = []
 tool = "auga capture ground-truth"
 tool_version = "0.1.0"
 body = 3
-penetration_sigma_m = 0.0
+
+[header.protocol_identity]
+schema_version = 1
+protocol_id = "test-protocol"
+protocol_version = "1"
+definition_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[header.material]
+material_id = "test-material"
+penetration_sigma_m = 0.001
+maturity = "provisional"
+characterisation_hash = "1111111111111111111111111111111111111111111111111111111111111111"
 
 [header.session]
 config_hash = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -1109,9 +1123,6 @@ min_duration_s = 0.5
 min_samples = 5
 max_gap_s = 0.05
 
-[header.config.sigma]
-penetration_m = 0.0
-
 [header.config.plan.grid]
 x_min_m = 0.0
 x_max_m = 1.0
@@ -1123,7 +1134,7 @@ target_per_cell = 1
 
 [[points]]
 position_m = [0.0, 0.0, 0.0]
-sigma_gt_m = 0.0
+sigma_gt_m = 0.001
 stratum = "grid:r0:c0"
 t_start_ns = 0
 t_end_ns = 1
@@ -1133,7 +1144,7 @@ scatter_m = 0.0
 mean_marker_error_m = 0.0
 tracking_m = 0.0
 pivot_m = 0.0
-penetration_m = 0.0
+penetration_m = 0.001
 
 [points.dwell]
 samples = 60

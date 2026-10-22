@@ -8,9 +8,10 @@
 //! independence argument this file implements.
 
 use auga_core::{
-    Body, BodyId, Buf, ClockModel, Covariance6, DepthBuf, Duration, ImageBuf, MarkerSample,
-    Observation, Payload, PixelFormat, Pose, Probability, RigidBodySample, Rotation, Sensor,
-    SensorMount, SessionEvent, SourceId, Timestamp, ValidityMask, World,
+    Body, BodyId, BoundedText, Buf, CalibrationHash, ClockModel, Covariance6, DepthBuf, Duration,
+    ImageBuf, MarkerSample, MountProvenance, Observation, Payload, PixelFormat, Pose, Probability,
+    RigidBodySample, Rotation, Sensor, SensorMount, SessionEvent, SourceId, Timestamp,
+    ValidityMask, World,
 };
 
 use super::SessionFormatError;
@@ -26,7 +27,8 @@ pub(super) const RECORD_PREFIX_LEN: usize = 1 + 8 + 4 + 8 + 4;
 pub(super) const MIN_RECORD_LEN: usize = RECORD_PREFIX_LEN + 1;
 
 /// One encoded calibration ([`SensorMount`]) record, in bytes.
-pub(super) const CALIBRATION_RECORD_LEN: usize = 4 + 4 + 3 * 8 + 4 * 8 + 36 * 8;
+pub(super) const CALIBRATION_V2_PREFIX_LEN: usize = 4 + 4 + 3 * 8 + 4 * 8 + 36 * 8 + 32;
+pub(super) const CALIBRATION_RECORD_MAX_LEN: usize = CALIBRATION_V2_PREFIX_LEN + 1 + 4 + 2 * 256;
 
 /// One encoded pose sample ([`RigidBodySample`]), in bytes: see
 /// [`encode_pose_sample`].
@@ -104,6 +106,10 @@ pub(super) fn put_u8(out: &mut Vec<u8>, v: u8) {
     out.push(v);
 }
 
+pub(super) fn put_u16(out: &mut Vec<u8>, v: u16) {
+    out.extend_from_slice(&v.to_le_bytes());
+}
+
 pub(super) fn put_u32(out: &mut Vec<u8>, v: u32) {
     out.extend_from_slice(&v.to_le_bytes());
 }
@@ -177,6 +183,14 @@ impl<'a> Cursor<'a> {
 
     pub(super) fn u8(&mut self, what: &'static str) -> Result<u8, SessionFormatError> {
         Ok(self.take(what, 1)?[0])
+    }
+
+    pub(super) fn u16(&mut self, what: &'static str) -> Result<u16, SessionFormatError> {
+        let b: [u8; 2] = self
+            .take(what, 2)?
+            .try_into()
+            .map_err(|_| SessionFormatError::Truncated { what })?;
+        Ok(u16::from_le_bytes(b))
     }
 
     pub(super) fn u32(&mut self, what: &'static str) -> Result<u32, SessionFormatError> {
@@ -377,9 +391,11 @@ fn read_rotation(cur: &mut Cursor<'_>, what: &'static str) -> Result<Rotation, S
 // Calibration records
 
 /// Appends the canonical encoding of one [`SensorMount`]
-/// ([`CALIBRATION_RECORD_LEN`] bytes). Infallible: every field is written as
-/// a fixed-width bit pattern and [`canonical_quaternion`] refuses nothing.
-pub(super) fn encode_mount(out: &mut Vec<u8>, mount: &SensorMount) {
+/// (at most [`CALIBRATION_RECORD_MAX_LEN`] bytes).
+pub(super) fn encode_mount(
+    out: &mut Vec<u8>,
+    mount: &SensorMount,
+) -> Result<(), SessionFormatError> {
     put_u32(out, mount.sensor.get());
     put_u32(out, mount.body.get());
     for v in mount.body_from_sensor.translation() {
@@ -391,10 +407,35 @@ pub(super) fn encode_mount(out: &mut Vec<u8>, mount: &SensorMount) {
     for v in mount.covariance.as_row_major() {
         put_f64(out, *v);
     }
+    out.extend_from_slice(&mount.calibration.0);
+    match &mount.provenance {
+        MountProvenance::Calibrated { tool, tool_version } => {
+            out.push(1);
+            put_u16(out, tool.byte_len());
+            out.extend_from_slice(tool.as_str().as_bytes());
+            put_u16(out, tool_version.byte_len());
+            out.extend_from_slice(tool_version.as_str().as_bytes());
+        }
+        MountProvenance::StaticTransform {
+            parent_frame,
+            child_frame,
+        } => {
+            out.push(2);
+            put_u16(out, parent_frame.byte_len());
+            out.extend_from_slice(parent_frame.as_str().as_bytes());
+            put_u16(out, child_frame.byte_len());
+            out.extend_from_slice(child_frame.as_str().as_bytes());
+        }
+        _ => return Err(SessionFormatError::InvalidMountProvenance),
+    }
+    Ok(())
 }
 
 /// Reads one calibration record back.
-pub(super) fn decode_mount(cur: &mut Cursor<'_>) -> Result<SensorMount, SessionFormatError> {
+pub(super) fn decode_mount(
+    cur: &mut Cursor<'_>,
+    budget: &mut DecodeBudget,
+) -> Result<SensorMount, SessionFormatError> {
     const WHAT: &str = "calibration record";
     let sensor = SourceId::new(cur.u32(WHAT)?);
     let body = BodyId::new(cur.u32(WHAT)?);
@@ -406,11 +447,54 @@ pub(super) fn decode_mount(cur: &mut Cursor<'_>) -> Result<SensorMount, SessionF
     }
     let covariance =
         Covariance6::from_row_major(rows).map_err(|_| SessionFormatError::InvalidCovariance)?;
-    Ok(SensorMount {
+    let calibration = CalibrationHash(
+        cur.take(WHAT, 32)?
+            .try_into()
+            .map_err(|_| SessionFormatError::Truncated { what: WHAT })?,
+    );
+    let tag = cur.u8(WHAT)?;
+    let first = read_bounded_text(cur, WHAT, budget)?;
+    let second = read_bounded_text(cur, WHAT, budget)?;
+    let provenance = match tag {
+        1 => MountProvenance::Calibrated {
+            tool: first,
+            tool_version: second,
+        },
+        2 => MountProvenance::StaticTransform {
+            parent_frame: first,
+            child_frame: second,
+        },
+        _ => return Err(SessionFormatError::InvalidMountProvenance),
+    };
+    SensorMount::new(
         sensor,
         body,
-        body_from_sensor: Pose::<Sensor, Body>::from_parts(sensor, body, translation, rotation),
+        Pose::<Sensor, Body>::from_parts(sensor, body, translation, rotation)?,
         covariance,
+        calibration,
+        provenance,
+    )
+    .map_err(|_| SessionFormatError::InvalidMountProvenance)
+}
+
+fn read_bounded_text(
+    cur: &mut Cursor<'_>,
+    what: &'static str,
+    budget: &mut DecodeBudget,
+) -> Result<BoundedText, SessionFormatError> {
+    let len = usize::from(cur.u16(what)?);
+    if len == 0 || len > 256 {
+        return Err(SessionFormatError::InvalidMountProvenance);
+    }
+    budget.consume(len, "calibration records")?;
+    let bytes = cur.take(what, len)?;
+    let text =
+        core::str::from_utf8(bytes).map_err(|_| SessionFormatError::InvalidMountProvenance)?;
+    BoundedText::new(text).map_err(|error| match error {
+        auga_core::BoundedTextError::AllocationFailed => SessionFormatError::AllocationFailed {
+            what: "mount provenance text",
+        },
+        _ => SessionFormatError::InvalidMountProvenance,
     })
 }
 
@@ -795,7 +879,7 @@ fn decode_pose_sample(cur: &mut Cursor<'_>) -> Result<RigidBodySample, SessionFo
     Ok(RigidBodySample {
         body,
         stamp,
-        pose: Pose::<Body, World>::from_parts(body, (), translation, rotation),
+        pose: Pose::<Body, World>::from_parts(body, (), translation, rotation)?,
         mean_marker_error,
     })
 }
@@ -1155,7 +1239,7 @@ mod tests {
         assert_eq!(MARKER_SAMPLE_LEN, 29);
         // sensor u32 + body u32 + translation 3 × f64 + rotation 4 × f64 +
         // covariance 36 × f64 = 4 + 4 + 24 + 32 + 288.
-        assert_eq!(CALIBRATION_RECORD_LEN, 352);
+        assert_eq!(CALIBRATION_V2_PREFIX_LEN, 384);
         // record prefix (1 + 8 + 4 + 8 + 4) + payload tag 1.
         assert_eq!(MIN_RECORD_LEN, 26);
 
@@ -1167,7 +1251,8 @@ mod tests {
                 (),
                 [0.5, -0.25, 2.0],
                 Rotation::from_axis_angle([0.0, 0.0, 1.0], 0.5).expect("finite axis"),
-            ),
+            )
+            .expect("finite pose"),
             mean_marker_error: 0.001,
         };
         let mut out = Vec::new();
@@ -1197,20 +1282,27 @@ mod tests {
         assert_eq!(out.len(), 1 + 4 + 4 + 4 + DEPTH_SAMPLE_LEN + 4 + 1);
         assert_eq!(out.len(), 22);
 
-        let mount = SensorMount {
-            sensor: SourceId::new(1),
-            body: BodyId::new(2),
-            body_from_sensor: Pose::<Sensor, Body>::from_parts(
+        let mount = SensorMount::new(
+            SourceId::new(1),
+            BodyId::new(2),
+            Pose::<Sensor, Body>::from_parts(
                 SourceId::new(1),
                 BodyId::new(2),
                 [0.0; 3],
                 Rotation::identity(),
-            ),
-            covariance: Covariance6::from_row_major([0.0; 36]).expect("valid covariance"),
-        };
+            )
+            .expect("finite pose"),
+            Covariance6::from_row_major([0.0; 36]).expect("valid covariance"),
+            CalibrationHash([1; 32]),
+            MountProvenance::Calibrated {
+                tool: BoundedText::new("test").expect("valid fixture text"),
+                tool_version: BoundedText::new("0").expect("valid fixture text"),
+            },
+        )
+        .expect("valid mount");
         let mut out = Vec::new();
-        encode_mount(&mut out, &mount);
-        assert_eq!(out.len(), CALIBRATION_RECORD_LEN);
+        encode_mount(&mut out, &mount).expect("current provenance encodes");
+        assert_eq!(out.len(), CALIBRATION_V2_PREFIX_LEN + 1 + 2 + 4 + 2 + 1);
     }
 
     /// Rotations whose own components **and** one normalising pass are both

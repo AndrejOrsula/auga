@@ -8,17 +8,17 @@
 
 use auga_core::config::{ConfigHash, demo::DemoConfig, to_canonical_toml};
 use auga_core::{
-    Body, BodyId, Buf, Covariance6, DepthBuf, Duration, ImageBuf, MarkerSample, Observation,
-    Payload, PixelFormat, Pose, PoseBuffer, PoseError, PoseSource, PositiveFinite, Recorder,
-    Replayer, RigidBodySample, Rotation, Sensor, SensorMount, SessionError, SessionEvent, SourceId,
-    Timestamp, ValidityMask, World,
+    Body, BodyId, BoundedText, Buf, CalibrationHash, Covariance6, DepthBuf, Duration, ImageBuf,
+    MarkerSample, MountProvenance, Observation, Payload, PixelFormat, Pose, PoseBuffer, PoseError,
+    PoseSource, PositiveFinite, Recorder, Replayer, RigidBodySample, Rotation, Sensor, SensorMount,
+    SessionError, SessionEvent, SourceId, Timestamp, ValidityMask, World,
 };
 use auga_io::clock::{
     ClockDeclaration, ClockEstimator, natnet_delay_sample, natnet_stamp_evidence,
 };
 use auga_io::session::{
-    DEFAULT_MAX_EVENTS, FORMAT_VERSION, HEADER_LEN, MAGIC, SessionFinishError, SessionFormatError,
-    SessionHeader, SessionRecorder, SessionReplayer, stream_hash,
+    CHECKSUM_LEN, DEFAULT_MAX_EVENTS, FORMAT_VERSION, HEADER_LEN, MAGIC, SessionFinishError,
+    SessionFormatError, SessionHeader, SessionRecorder, SessionReplayer, stream_hash,
 };
 use auga_io::synthetic::SyntheticNatNetSource;
 use natnet::{Decoder, Message, Version};
@@ -32,10 +32,10 @@ const PINNED_STREAM_HASH: &str = "c1a05c64861b7fe5066c7bcaa22755b05dc7fbf31a1d99
 /// BLAKE3 over the whole container image (header, config, calibration,
 /// canonically ordered events, checksum) written from [`fixture_events`].
 const PINNED_CONTAINER_HASH: &str =
-    "5274520433c2768a7995a7adb6e5f9661246bb0c66df9291c6d213c3651923e5";
+    "0a1cdfdb05f7de759175d5136d3678eea23a84d0ba5902265ceb5cce06008a63";
 
 const PINNED_CALIBRATION_HASH: &str =
-    "4df9d398bf225bf0848bf93c26674fad31d20b33fd90a8ca621cd0376c597315";
+    "cbe49905739bcd0777bb5950a1e84b9f6c9dc3f363aec58a5205958d7c7d438d";
 
 // The session fixture
 
@@ -74,6 +74,7 @@ fn rover_pose(t: f64) -> Pose<Body, World> {
         [0.5 * (t - 1.0), -0.25, 0.75],
         rover_rotation(),
     )
+    .expect("finite pose")
 }
 
 /// The synthetic NatNet datagrams of the fixture session, in emission order.
@@ -106,6 +107,7 @@ fn mocap_datagrams() -> Vec<Vec<u8>> {
                                     [0.1, 0.2, 0.3],
                                     Rotation::identity(),
                                 )
+                                .expect("finite pose")
                             }),
                         ),
                     ],
@@ -242,7 +244,8 @@ fn diagnostic_pose_observation() -> SessionEvent {
                 // axis and an angle, the constructor whose output candidate
                 // axis and angle exercise canonicalization.
                 Rotation::from_axis_angle([0.25, -0.5, 0.75], 2.531).expect("finite, non-zero"),
-            ),
+            )
+            .expect("finite pose"),
             mean_marker_error: DIAGNOSTIC_MEAN_MARKER_ERROR,
         }]),
     })
@@ -322,17 +325,62 @@ fn fixture_calibration() -> Vec<SensorMount> {
     // A symmetric off-diagonal pair (row 0, column 1 and its mirror).
     rows[1] = 1e-7;
     rows[6] = 1e-7;
-    vec![SensorMount {
-        sensor: SourceId::new(SCENE_SOURCE),
-        body: BodyId::new(ROVER),
-        body_from_sensor: Pose::<Sensor, Body>::from_parts(
-            SourceId::new(SCENE_SOURCE),
+    let covariance = Covariance6::from_row_major(rows).expect("symmetric, non-negative diagonal");
+    let make = |sensor: u32, offset: [f64; 3], rotation, calibration, provenance| {
+        let id = SourceId::new(sensor);
+        SensorMount::new(
+            id,
             BodyId::new(ROVER),
+            Pose::<Sensor, Body>::from_parts(id, BodyId::new(ROVER), offset, rotation)
+                .expect("finite pose"),
+            covariance,
+            calibration,
+            provenance,
+        )
+        .expect("valid mount")
+    };
+    vec![
+        make(
+            SCENE_SOURCE,
             [0.125, 0.0, 0.375],
-            Rotation::from_quaternion(4.0, -1.0, 2.0, 0.5).expect("finite, non-zero norm"),
+            Rotation::identity(),
+            CalibrationHash([3; 32]),
+            MountProvenance::Calibrated {
+                tool: BoundedText::new("test-calibration").expect("valid fixture text"),
+                tool_version: BoundedText::new("1").expect("valid fixture text"),
+            },
         ),
-        covariance: Covariance6::from_row_major(rows).expect("symmetric, non-negative diagonal"),
-    }]
+        make(
+            SCENE_SOURCE + 1,
+            [0.0, 0.125, 0.375],
+            Rotation::identity(),
+            CalibrationHash([4; 32]),
+            MountProvenance::Calibrated {
+                tool: BoundedText::new("test-calibration").expect("valid fixture text"),
+                tool_version: BoundedText::new("2").expect("valid fixture text"),
+            },
+        ),
+        make(
+            SCENE_SOURCE + 2,
+            [0.0, 0.0, 0.125],
+            Rotation::identity(),
+            CalibrationHash([5; 32]),
+            MountProvenance::StaticTransform {
+                parent_frame: BoundedText::new("base_link").expect("valid fixture text"),
+                child_frame: BoundedText::new("camera_link").expect("valid fixture text"),
+            },
+        ),
+        make(
+            SCENE_SOURCE + 3,
+            [0.125, 0.125, 0.0],
+            Rotation::identity(),
+            CalibrationHash([6; 32]),
+            MountProvenance::StaticTransform {
+                parent_frame: BoundedText::new("odom").expect("valid fixture text"),
+                child_frame: BoundedText::new("depth_camera").expect("valid fixture text"),
+            },
+        ),
+    ]
 }
 
 /// The fixture header: the **full** config text, its hash and the
@@ -344,6 +392,102 @@ fn fixture_header() -> SessionHeader {
         to_canonical_toml(&config).expect("valid demo config"),
     )
     .with_calibration(fixture_calibration())
+}
+
+fn documented_v2_mount_bytes() -> Vec<u8> {
+    let mounts = fixture_calibration();
+    let mut expected = Vec::new();
+    for mount in &mounts {
+        expected.extend_from_slice(&mount.sensor.get().to_le_bytes());
+        expected.extend_from_slice(&mount.body.get().to_le_bytes());
+        for value in mount.body_from_sensor.translation() {
+            expected.extend_from_slice(&value.to_bits().to_le_bytes());
+        }
+        for value in mount.body_from_sensor.rotation().quaternion() {
+            expected.extend_from_slice(&value.to_bits().to_le_bytes());
+        }
+        for value in mount.covariance.as_row_major() {
+            expected.extend_from_slice(&value.to_bits().to_le_bytes());
+        }
+        expected.extend_from_slice(&mount.calibration.0);
+        let (tag, first, second): (u8, &str, &str) = match &mount.provenance {
+            MountProvenance::Calibrated { tool, tool_version } => {
+                (1, tool.as_str(), tool_version.as_str())
+            }
+            MountProvenance::StaticTransform {
+                parent_frame,
+                child_frame,
+            } => (2, parent_frame.as_str(), child_frame.as_str()),
+            _ => unreachable!("fixture provenance variants are exhaustive in this test"),
+        };
+        expected.push(tag);
+        for value in [first, second] {
+            expected.extend_from_slice(
+                &u16::try_from(value.len())
+                    .expect("≤256 bytes")
+                    .to_le_bytes(),
+            );
+            expected.extend_from_slice(value.as_bytes());
+        }
+    }
+    expected
+}
+
+#[test]
+fn v2_mount_bytes_match_the_documented_layout_independently() {
+    let expected = documented_v2_mount_bytes();
+    let actual = fixture_header().calibration_bytes().expect("encodes");
+    assert_eq!(actual, expected);
+    assert_eq!(
+        blake3::hash(&expected).to_hex().as_str(),
+        PINNED_CALIBRATION_HASH
+    );
+}
+
+#[test]
+fn v2_container_pin_reassembles_from_documented_sections() {
+    let events = fixture_events();
+    let actual = record(&events);
+    let header = fixture_header();
+    let config = header.config_toml.as_bytes();
+    let calibration = documented_v2_mount_bytes();
+    let actual_cal_start = HEADER_LEN + config.len();
+    let actual_events_start = actual_cal_start + calibration.len();
+    let checksum_start = actual.len() - CHECKSUM_LEN;
+    let event_bytes = &actual[actual_events_start..checksum_start];
+
+    // Assemble each fixed header field and section from the module table.
+    let mut expected = Vec::new();
+    expected.extend_from_slice(&MAGIC);
+    expected.extend_from_slice(&2_u32.to_le_bytes());
+    expected.extend_from_slice(&0_u32.to_le_bytes());
+    expected.extend_from_slice(header.config_hash.as_bytes());
+    expected.extend_from_slice(blake3::hash(&calibration).as_bytes());
+    expected.extend_from_slice(
+        &u32::try_from(config.len())
+            .expect("config length fits u32")
+            .to_le_bytes(),
+    );
+    expected.extend_from_slice(
+        &u32::try_from(header.calibration.len())
+            .expect("count fits u32")
+            .to_le_bytes(),
+    );
+    expected.extend_from_slice(
+        &u64::try_from(events.len())
+            .expect("event count fits u64")
+            .to_le_bytes(),
+    );
+    expected.extend_from_slice(config);
+    expected.extend_from_slice(&calibration);
+    expected.extend_from_slice(event_bytes);
+    let checksum = *blake3::hash(&expected).as_bytes();
+    expected.extend_from_slice(&checksum);
+    assert_eq!(actual, expected);
+    assert_eq!(
+        blake3::hash(&expected).to_hex().as_str(),
+        PINNED_CONTAINER_HASH
+    );
 }
 
 /// Records `events` in the given arrival order and returns the container.
@@ -393,6 +537,63 @@ fn reseal(container: &mut [u8]) {
     container[body_len..].copy_from_slice(&checksum);
 }
 
+fn fixture_calibration_start(container: &[u8]) -> usize {
+    let config_len =
+        u32::from_le_bytes(container[80..84].try_into().expect("header field")) as usize;
+    HEADER_LEN + config_len
+}
+
+// Byte lengths independently computed from the documented v2 record layout:
+// 352 fixed legacy bytes + 32 digest + tag + two u16 lengths + UTF-8 strings.
+const FIXTURE_CALIBRATION_SECTION_LEN: usize = 406 + 406 + 409 + 405;
+
+#[test]
+fn stored_pose_sample_refuses_non_finite_translation_on_load() {
+    let container = record(&[diagnostic_pose_observation()]);
+    let translation: Vec<u8> = [0.1_f64, 0.2, 0.3]
+        .iter()
+        .flat_map(|v| v.to_le_bytes())
+        .collect();
+    let at = find(&container, &translation);
+    assert!(SessionReplayer::open(&container).is_ok());
+    for axis in 0_u8..3 {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut broken = container.clone();
+            let offset = at + usize::from(axis) * 8;
+            broken[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            reseal(&mut broken);
+            assert!(
+                matches!(SessionReplayer::open(&broken), Err(SessionFormatError::InvalidPose(auga_core::PoseBuildError::NonFiniteTranslation { axis: found })) if found == axis)
+            );
+        }
+    }
+}
+
+#[test]
+fn stored_sensor_mount_refuses_non_finite_translation_on_load() {
+    let container = record(&[]);
+    let start = fixture_calibration_start(&container);
+    let at = start + 8;
+    let section_end = start + FIXTURE_CALIBRATION_SECTION_LEN;
+    let old_hash = *blake3::hash(&container[start..section_end]).as_bytes();
+    let hash_at = 48;
+    assert_eq!(&container[hash_at..hash_at + 32], &old_hash);
+    assert!(SessionReplayer::open(&container).is_ok());
+    for axis in 0_u8..3 {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut broken = container.clone();
+            let offset = at + usize::from(axis) * 8;
+            broken[offset..offset + 8].copy_from_slice(&value.to_le_bytes());
+            let hash = *blake3::hash(&broken[start..section_end]).as_bytes();
+            broken[hash_at..hash_at + 32].copy_from_slice(&hash);
+            reseal(&mut broken);
+            assert!(
+                matches!(SessionReplayer::open(&broken), Err(SessionFormatError::InvalidPose(auga_core::PoseBuildError::NonFiniteTranslation { axis: found })) if found == axis)
+            );
+        }
+    }
+}
+
 #[test]
 fn a_noncanonical_event_encoding_is_refused() {
     let container = record(&[diagnostic_pose_observation()]);
@@ -425,19 +626,16 @@ fn a_noncanonical_event_encoding_is_refused() {
 fn a_noncanonical_calibration_encoding_is_refused() {
     // One mount: sensor and body ids (8 bytes), translation, quaternion and
     // covariance, 352 bytes; its translation is unique in the container.
-    const RECORD_LEN: usize = 4 + 4 + 24 + 32 + 288;
     let container = record(&[]);
-    let translation: Vec<u8> = [0.125_f64, 0.0, 0.375]
-        .iter()
-        .flat_map(|v| v.to_le_bytes())
-        .collect();
-    let at = find(&container, &translation);
-    let start = at - 8;
-    let old_hash = *blake3::hash(&container[start..start + RECORD_LEN]).as_bytes();
+    let start = fixture_calibration_start(&container);
+    let at = start + 8;
+    let section_end = start + FIXTURE_CALIBRATION_SECTION_LEN;
+    let old_hash = *blake3::hash(&container[start..section_end]).as_bytes();
     let mut broken = container.clone();
     double_quaternion_after(&mut broken, at);
-    let new_hash = *blake3::hash(&broken[start..start + RECORD_LEN]).as_bytes();
-    let hash_at = find(&broken, &old_hash);
+    let new_hash = *blake3::hash(&broken[start..section_end]).as_bytes();
+    let hash_at = 48;
+    assert_eq!(&broken[hash_at..hash_at + 32], &old_hash);
     broken[hash_at..hash_at + 32].copy_from_slice(&new_hash);
     reseal(&mut broken);
     assert!(
@@ -541,7 +739,7 @@ fn container_is_version_stamped_with_config_and_calibration_hashes() {
     // Calibration survives verbatim, covariance included.
     let stored = &replayer.header().calibration;
     let expected = fixture_calibration();
-    assert_eq!(stored.len(), 1);
+    assert_eq!(stored.len(), 4);
     assert_eq!(stored[0].sensor, expected[0].sensor);
     assert_eq!(stored[0].body, expected[0].body);
     assert_eq!(
@@ -552,6 +750,11 @@ fn container_is_version_stamped_with_config_and_calibration_hashes() {
         stored[0].covariance.as_row_major(),
         expected[0].covariance.as_row_major()
     );
+    assert_eq!(stored[0].calibration, expected[0].calibration);
+    assert_eq!(stored[0].provenance, expected[0].provenance);
+    assert_eq!(stored[1].provenance, expected[1].provenance);
+    assert_eq!(stored[2].provenance, expected[2].provenance);
+    assert_eq!(stored[3].provenance, expected[3].provenance);
 }
 
 /// The low-level v1 reader remains able to inspect an older recorded image;
@@ -577,7 +780,7 @@ fn low_level_reader_keeps_legacy_v1_container_readable() {
 
     let replayer =
         SessionReplayer::open(&container).expect("low-level v1 reader opens legacy image");
-    assert_eq!(replayer.format_version(), FORMAT_VERSION);
+    assert_eq!(replayer.format_version(), 1);
     assert_eq!(
         replayer.header().config_toml,
         "[clock]\nstamp_provenance = \"auga-session-stamp-corrected-v1\"\n"
@@ -611,6 +814,74 @@ fn low_level_reader_keeps_legacy_v1_container_readable() {
         }
         other => panic!("unexpected legacy event {other:?}"),
     }
+}
+
+#[test]
+fn version_one_mount_is_refused_for_missing_calibration_identity() {
+    let v2 = record(&[]);
+    let start = fixture_calibration_start(&v2);
+    let old_record_len = 352usize;
+    let legacy_mount = &v2[start..start + old_record_len];
+    let section_end = start + FIXTURE_CALIBRATION_SECTION_LEN;
+    let mut v1 = Vec::new();
+    v1.extend_from_slice(&v2[..start]);
+    v1.extend_from_slice(legacy_mount);
+    v1.extend_from_slice(&v2[section_end..v2.len() - CHECKSUM_LEN]);
+    v1[8..12].copy_from_slice(&1_u32.to_le_bytes());
+    v1[48..80].copy_from_slice(blake3::hash(legacy_mount).as_bytes());
+    v1[84..88].copy_from_slice(&1_u32.to_le_bytes());
+    let checksum = *blake3::hash(&v1).as_bytes();
+    v1.extend_from_slice(&checksum);
+    assert!(matches!(
+        SessionReplayer::open(&v1),
+        Err(SessionFormatError::VersionOneMountLacksCalibrationProvenance)
+    ));
+}
+
+#[test]
+fn malformed_v2_provenance_is_refused_with_checked_lengths() {
+    let mount = fixture_calibration().remove(0);
+    let mut bytes = SessionRecorder::new(
+        SessionHeader::new(ConfigHash::from_bytes([1; 32]), String::new())
+            .with_calibration(vec![mount]),
+    )
+    .expect("header encodes")
+    .finish()
+    .expect("session finishes");
+    // The first string-length field follows 352 existing mount bytes, the
+    // 32-byte artifact hash and one provenance tag.
+    let section_start = HEADER_LEN;
+    let first_length = section_start + 352 + 32 + 1;
+    bytes[first_length..first_length + 2].copy_from_slice(&257_u16.to_le_bytes());
+    let section_end = bytes.len() - CHECKSUM_LEN;
+    let calibration_hash = *blake3::hash(&bytes[section_start..section_end]).as_bytes();
+    bytes[48..80].copy_from_slice(&calibration_hash);
+    reseal(&mut bytes);
+    assert!(matches!(
+        SessionReplayer::open(&bytes),
+        Err(SessionFormatError::InvalidMountProvenance)
+    ));
+
+    let mount = fixture_calibration().remove(0);
+    let mut truncated = SessionRecorder::new(
+        SessionHeader::new(ConfigHash::from_bytes([1; 32]), String::new())
+            .with_calibration(vec![mount]),
+    )
+    .expect("header encodes")
+    .finish()
+    .expect("session finishes");
+    let checksum_start = truncated.len() - CHECKSUM_LEN;
+    truncated.drain(checksum_start - 1..checksum_start);
+    let section_end = truncated.len() - CHECKSUM_LEN;
+    let calibration_hash = *blake3::hash(&truncated[section_start..section_end]).as_bytes();
+    truncated[48..80].copy_from_slice(&calibration_hash);
+    reseal(&mut truncated);
+    assert!(matches!(
+        SessionReplayer::open(&truncated),
+        Err(SessionFormatError::Truncated {
+            what: "calibration record"
+        })
+    ));
 }
 
 // Regression: `(stamp, source_id, seq)` order, no arrival dependence
@@ -1231,7 +1502,8 @@ fn record_accepts_every_rotation_and_replays_it_unchanged() {
             payload: Payload::Poses(vec![RigidBodySample {
                 body: BodyId::new(ROVER),
                 stamp: Timestamp::from_nanos(i as i64),
-                pose: Pose::<Body, World>::from_parts(BodyId::new(ROVER), (), [0.0; 3], *rotation),
+                pose: Pose::<Body, World>::from_parts(BodyId::new(ROVER), (), [0.0; 3], *rotation)
+                    .expect("finite pose"),
                 mean_marker_error: 0.0,
             }]),
         });
@@ -1309,7 +1581,8 @@ fn record_accepts_every_rotation_from_the_real_synthetic_source() {
             (),
             [0.5 * (t - 1.0), -0.25, 0.75],
             rotation,
-        );
+        )
+        .expect("finite pose");
         let datagram = source
             .datagram(1_000 + i, t, &[(BodyId::new(ROVER), Some(pose))])
             .expect("checked synthetic datagram");
@@ -1366,17 +1639,24 @@ fn calibration_hash_does_not_depend_on_the_callers_vec() {
         for i in 0..6 {
             rows[i * 6 + i] = diagonal;
         }
-        SensorMount {
-            sensor: SourceId::new(1),
-            body: BodyId::new(2),
-            body_from_sensor: Pose::<Sensor, Body>::from_parts(
+        SensorMount::new(
+            SourceId::new(1),
+            BodyId::new(2),
+            Pose::<Sensor, Body>::from_parts(
                 SourceId::new(1),
                 BodyId::new(2),
                 [x, 0.0, 0.0],
                 Rotation::identity(),
-            ),
-            covariance: Covariance6::from_row_major(rows).expect("valid"),
-        }
+            )
+            .expect("finite pose"),
+            Covariance6::from_row_major(rows).expect("valid"),
+            CalibrationHash([4; 32]),
+            MountProvenance::Calibrated {
+                tool: BoundedText::new("test-calibration").expect("valid fixture text"),
+                tool_version: BoundedText::new("1").expect("valid fixture text"),
+            },
+        )
+        .expect("valid mount")
     };
     // Two mounts sharing the whole `(sensor, body)` key, differing only in
     // the transform; and a third sharing it and differing only in the
@@ -1402,17 +1682,17 @@ fn calibration_hash_does_not_depend_on_the_callers_vec() {
     // do share the key a `(sensor, body)` sort would use.
     assert_eq!((a.sensor, a.body), (b.sensor, b.body));
     assert_eq!((a.sensor, a.body), (c.sensor, c.body));
-    assert_ne!(bytes(vec![a]), bytes(vec![b]));
-    assert_ne!(bytes(vec![a]), bytes(vec![c]));
+    assert_ne!(bytes(vec![a.clone()]), bytes(vec![b.clone()]));
+    assert_ne!(bytes(vec![a.clone()]), bytes(vec![c.clone()]));
 
-    let expected = bytes(vec![a, b, c]);
-    let expected_hash = hash(vec![a, b, c]);
+    let expected = bytes(vec![a.clone(), b.clone(), c.clone()]);
+    let expected_hash = hash(vec![a.clone(), b.clone(), c.clone()]);
     for order in [
-        vec![a, c, b],
-        vec![b, a, c],
-        vec![b, c, a],
-        vec![c, a, b],
-        vec![c, b, a],
+        vec![a.clone(), c.clone(), b.clone()],
+        vec![b.clone(), a.clone(), c.clone()],
+        vec![b.clone(), c.clone(), a.clone()],
+        vec![c.clone(), a.clone(), b.clone()],
+        vec![c.clone(), b.clone(), a.clone()],
     ] {
         assert_eq!(bytes(order.clone()), expected, "calibration bytes moved");
         assert_eq!(hash(order), expected_hash, "calibration hash moved");
@@ -1421,7 +1701,7 @@ fn calibration_hash_does_not_depend_on_the_callers_vec() {
     // …and the hash the container stamps is the same one.
     let mut recorder = SessionRecorder::new(
         SessionHeader::new(ConfigHash::from_bytes([7; 32]), "[map]\n".to_owned())
-            .with_calibration(vec![c, b, a]),
+            .with_calibration(vec![c.clone(), b.clone(), a.clone()]),
     )
     .expect("header encodes");
     let event = SessionEvent::Observation(Observation {
@@ -1843,7 +2123,7 @@ fn open_length_checks_are_exact_at_magic_and_header_boundaries() {
 fn duplicate_calibration_mounts_reopen() {
     let mount = fixture_calibration().remove(0);
     let header = SessionHeader::new(ConfigHash::from_bytes([1; 32]), String::new())
-        .with_calibration(vec![mount, mount]);
+        .with_calibration(vec![mount.clone(), mount]);
     let bytes = SessionRecorder::new(header)
         .expect("header encodes")
         .finish()

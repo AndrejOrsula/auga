@@ -298,7 +298,7 @@ mod tests {
 ///     poses.ingest(RigidBodySample {
 ///         body,
 ///         stamp: Timestamp::from_nanos(i * 10_000_000),
-///         pose: Pose::<Body, World>::from_parts(body, (), [x, 0.0, 0.0], Rotation::identity()),
+///         pose: Pose::<Body, World>::from_parts(body, (), [x, 0.0, 0.0], Rotation::identity()).expect("finite pose"),
 ///         mean_marker_error: 0.001,
 ///     }).expect("valid pose sample");
 /// }

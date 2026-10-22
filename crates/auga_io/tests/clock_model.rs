@@ -813,6 +813,7 @@ fn fiducial_alignment_recovers_offset_from_translation_only() {
             [0.3 * t.as_secs_f64(), 0.0, 0.0],
             Rotation::identity(),
         )
+        .expect("finite pose")
     };
     for i in 0..N_FRAMES {
         let t = Timestamp::from_nanos(i as i64 * DT_NS);
@@ -865,6 +866,7 @@ fn fiducial_alignment_recovers_offset_from_rotation_only() {
             [0.0; 3],
             Rotation::from_axis_angle([0.0, 0.0, 1.0], 0.5 * t.as_secs_f64()).unwrap(),
         )
+        .expect("finite pose")
     };
     for i in 0..N_FRAMES {
         let t = Timestamp::from_nanos(i as i64 * DT_NS);

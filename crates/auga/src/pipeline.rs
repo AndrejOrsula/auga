@@ -2941,9 +2941,13 @@ mod tests {
         for (seq, nanos) in stamps.into_iter().enumerate() {
             let include_pose = seq != 2 && !(final_gap && seq == 3);
             let payload = if include_pose {
-                let x = nonfinite_position
-                    .filter(|_| seq == 0)
-                    .unwrap_or(seq as f64 * 0.01);
+                // Malformed stored poses must be built at the byte boundary;
+                // the public pose constructor refuses non-finite components.
+                let x = if nonfinite_position.is_some() && seq == 0 {
+                    123.456
+                } else {
+                    seq as f64 * 0.01
+                };
                 Payload::Poses(vec![auga_core::RigidBodySample {
                     body: BodyId::new(if all_valid { 7 } else { 8 }),
                     stamp: Timestamp::from_nanos(nanos),
@@ -2952,7 +2956,8 @@ mod tests {
                         (),
                         [x, 0.0, 0.0],
                         Rotation::identity(),
-                    ),
+                    )
+                    .expect("finite pose"),
                     mean_marker_error: 0.001,
                 }])
             } else {
@@ -2974,7 +2979,25 @@ mod tests {
                 }))
                 .expect("markers");
         }
-        recorder.finish().expect("session")
+        let mut bytes = recorder.finish().expect("session");
+        if let Some(value) = nonfinite_position {
+            let needle: Vec<_> = [123.456_f64, 0.0, 0.0]
+                .into_iter()
+                .flat_map(f64::to_le_bytes)
+                .collect();
+            let hits: Vec<_> = bytes
+                .windows(needle.len())
+                .enumerate()
+                .filter(|(_, window)| *window == needle)
+                .map(|(i, _)| i)
+                .collect();
+            assert_eq!(hits.len(), 1, "unique encoded pose translation");
+            bytes[hits[0]..hits[0] + 8].copy_from_slice(&value.to_le_bytes());
+            let end = bytes.len() - 32;
+            let checksum = *blake3::hash(&bytes[..end]).as_bytes();
+            bytes[end..].copy_from_slice(&checksum);
+        }
+        bytes
     }
 
     // The affine no-double-mapping sentinel is intentionally ROS-scoped: it
@@ -3014,7 +3037,8 @@ mod tests {
                             (),
                             [seq as f64 * 0.01, 0.0, 0.0],
                             Rotation::identity(),
-                        ),
+                        )
+                        .expect("finite pose"),
                         mean_marker_error: 0.001,
                     }]),
                 }))
@@ -3060,7 +3084,8 @@ mod tests {
                             (),
                             [x, 0.0, 0.0],
                             Rotation::identity(),
-                        ),
+                        )
+                        .expect("finite pose"),
                         mean_marker_error: 0.001,
                     }]),
                 }))
@@ -3106,7 +3131,8 @@ mod tests {
                             (),
                             [seq as f64 * 0.01 + sample_index as f64, 0.0, 0.0],
                             Rotation::identity(),
-                        ),
+                        )
+                        .expect("finite pose"),
                         mean_marker_error,
                     },
                 )
@@ -3820,7 +3846,8 @@ mod tests {
                         (),
                         [x, 0.0, 0.0],
                         Rotation::identity(),
-                    ),
+                    )
+                    .expect("finite pose"),
                     mean_marker_error: 0.001,
                 })
                 .expect("sample");
@@ -3943,7 +3970,8 @@ mod tests {
                             (),
                             [x, 0.0, 0.0],
                             Rotation::identity(),
-                        ),
+                        )
+                        .expect("finite pose"),
                         mean_marker_error: 0.001,
                     })
                     .expect("sample");
@@ -3958,7 +3986,8 @@ mod tests {
                             (),
                             [0.0; 3],
                             Rotation::identity(),
-                        ),
+                        )
+                        .expect("finite pose"),
                         mean_marker_error: 0.001,
                     })
                     .expect("evicts zero");
@@ -4151,7 +4180,10 @@ mod tests {
         for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
             let error = replay_session(&fixture_with_nonfinite_position(value))
                 .expect_err("non-finite recorded position must refuse");
-            assert!(error.to_string().contains("finite"), "{error}");
+            assert!(
+                matches!(error, ExportError::Session(ref message) if message.contains("non-finite pose translation on axis 0")),
+                "{error}"
+            );
         }
     }
 

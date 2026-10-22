@@ -123,25 +123,42 @@ fn bottom_first_mirrors_top_first_rows() {
 
 #[test]
 fn symmetric_rows_remain_symmetric_across_readouts_and_heights() {
-    for readout in [1, 2, 17, i64::MAX] {
-        for height in [1, 2, 3, 8, 31, u32::MAX] {
-            let view = resolved_view(
-                Some(rolling(readout, RowOrder::TopFirst)),
-                Timestamp::ORIGIN,
-            )
-            .expect("declared rolling shutter");
+    for readout in [1, 2, 17, 101, i64::MAX] {
+        for order in [RowOrder::TopFirst, RowOrder::BottomFirst] {
+            let view = resolved_view(Some(rolling(readout, order)), Timestamp::ORIGIN)
+                .expect("declared rolling shutter");
+            for height in 1..=64 {
+                let last = height - 1;
+                for row in 0..height {
+                    let left = view.row_time(row, height).expect("valid row").as_nanos();
+                    let right = view
+                        .row_time(last - row, height)
+                        .expect("mirrored valid row")
+                        .as_nanos();
+                    assert_eq!(
+                        i128::from(left) + i128::from(right),
+                        0,
+                        "readout {readout} ns, order {order:?}, height {height}, row {row}"
+                    );
+                }
+            }
+
+            // Keep boundary samples at the largest representable image height.
+            let height = u32::MAX;
             let last = height - 1;
-            let rows = [0, 1.min(last), last / 2, last.saturating_sub(1), last];
-            for row in rows {
-                let left = view.row_time(row, height).expect("valid row").as_nanos();
+            for row in [0, 1, last / 2, last - 1, last] {
+                let left = view
+                    .row_time(row, height)
+                    .expect("valid extreme row")
+                    .as_nanos();
                 let right = view
                     .row_time(last - row, height)
-                    .expect("mirrored valid row")
+                    .expect("valid mirrored extreme row")
                     .as_nanos();
                 assert_eq!(
                     i128::from(left) + i128::from(right),
                     0,
-                    "readout {readout} ns, height {height}, row {row}"
+                    "readout {readout} ns, order {order:?}, height {height}, row {row}"
                 );
             }
         }

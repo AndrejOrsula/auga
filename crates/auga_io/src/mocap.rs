@@ -65,15 +65,17 @@ pub fn world_rotation_from_motive(q_xyzw: [f32; 4]) -> Result<Rotation, auga_cor
 ///
 /// # Errors
 ///
-/// Propagates [`world_rotation_from_motive`]'s error for a degenerate
+/// [`SourceError::Decode`] for a non-finite translation or a degenerate
 /// orientation.
 pub fn world_pose_from_rigid_body(
     rb: &RigidBody,
     body: BodyId,
-) -> Result<Pose<Body, World>, auga_core::Error> {
+) -> Result<Pose<Body, World>, SourceError> {
     let translation = world_point_from_motive(rb.position);
-    let rotation = world_rotation_from_motive(rb.orientation)?;
-    Ok(Pose::from_parts(body, (), translation, rotation))
+    let rotation = world_rotation_from_motive(rb.orientation)
+        .map_err(|error| SourceError::Decode(error.to_string()))?;
+    Pose::from_parts(body, (), translation, rotation)
+        .map_err(|error| SourceError::Decode(error.to_string()))
 }
 
 /// The adapter's wire-id → [`BodyId`] mapping. The core's ids need not equal
@@ -84,14 +86,15 @@ pub fn body_id_for(streaming_id: i32) -> Option<BodyId> {
     u32::try_from(streaming_id).ok().map(BodyId::new)
 }
 
-/// A decoded pose observation and the number of negative streaming IDs
-/// dropped while decoding its frame.
+/// A decoded pose observation and per-reason body drops in its frame.
 #[derive(Debug, Clone)]
 pub struct DecodedNatNetPoses {
-    /// The decoded frame's pose observation. Invalid negative IDs are absent.
+    /// The decoded frame's pose observation. Dropped bodies are absent.
     pub observation: Observation,
     /// Negative rigid-body IDs omitted from this frame.
     pub dropped_body_ids: usize,
+    /// Tracked bodies omitted because their translation was non-finite.
+    pub dropped_non_finite_translations: usize,
 }
 
 /// A sans-io NatNet → [`Observation`] decoder for one tracking source.
@@ -155,11 +158,11 @@ impl NatNetDecoder {
             .map(|decoded| decoded.observation)
     }
 
-    /// Decodes a parsed frame and reports bodies omitted for negative IDs.
+    /// Decodes a parsed frame and reports bodies omitted for negative IDs
+    /// or non-finite translations.
     ///
-    /// Unlike malformed tracked-body data, a negative streaming ID is local
-    /// to that body: it is counted and dropped while the other bodies remain
-    /// available in the returned observation.
+    /// Both refusals are local to the body: counted and omitted exactly as
+    /// an untracked body, while other bodies remain available in the frame.
     pub fn decode_parsed_frame_with_stats(
         &self,
         frame: &FrameOfData,
@@ -168,6 +171,7 @@ impl NatNetDecoder {
         Self::validate_frame_number(frame)?;
         let mut poses = Vec::new();
         let mut dropped_body_ids = 0;
+        let mut dropped_non_finite_translations = 0;
         for rb in &frame.rigid_bodies {
             let Some(body) = body_id_for(rb.id) else {
                 dropped_body_ids += 1;
@@ -178,17 +182,15 @@ impl NatNetDecoder {
             }
             let translation = world_point_from_motive(rb.position);
             if translation.iter().any(|value| !value.is_finite()) {
-                return Err(SourceError::Decode(
-                    "tracked rigid-body position is not finite".to_owned(),
-                ));
+                dropped_non_finite_translations += 1;
+                continue;
             }
             if !rb.mean_marker_error.is_finite() || rb.mean_marker_error < 0.0 {
                 return Err(SourceError::Decode(
                     "tracked rigid-body residual is not finite and non-negative".to_owned(),
                 ));
             }
-            let pose = world_pose_from_rigid_body(rb, body)
-                .map_err(|e| SourceError::Decode(e.to_string()))?;
+            let pose = world_pose_from_rigid_body(rb, body)?;
             poses.push(RigidBodySample {
                 body,
                 stamp,
@@ -204,6 +206,7 @@ impl NatNetDecoder {
                 payload: Payload::Poses(poses),
             },
             dropped_body_ids,
+            dropped_non_finite_translations,
         })
     }
 
@@ -234,7 +237,8 @@ impl NatNetDecoder {
 
     /// Decodes a FrameOfData datagram into a **tracking** [`Observation`]
     /// (a [`Payload::Poses`]). Tracking-invalid rigid bodies are omitted
-    /// (a gap, not a stale repeat).
+    /// (a gap, not a stale repeat), as are tracked bodies whose translations
+    /// are non-finite.
     /// This direct helper uses the frame's provisional software timestamp;
     /// the live transport uses corrected camera mid-exposure time.
     ///
@@ -243,7 +247,7 @@ impl NatNetDecoder {
     /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
     /// at this protocol version, its timestamp is non-finite or cannot be
     /// represented in nanoseconds, its frame number is negative, or a tracked
-    /// body with a non-negative streaming ID has a non-finite position, a
+    /// body with a non-negative streaming ID and finite translation has a
     /// non-finite or negative reported residual, or a degenerate orientation.
     /// A body whose streaming ID is negative is dropped before any of
     /// those per-body checks, so its data never fails the frame; the drop is
@@ -254,14 +258,16 @@ impl NatNetDecoder {
         self.decode_parsed_frame(&frame, stamp)
     }
 
-    /// Decodes one datagram and reports negative streaming IDs omitted from
-    /// its pose observation.
+    /// Decodes one datagram and reports negative streaming IDs and non-finite
+    /// translations omitted from its pose observation.
     ///
     /// # Errors
     ///
     /// As [`decode_frame`](Self::decode_frame). A negative-ID body never
     /// fails decoding: it is counted in
     /// [`DecodedNatNetPoses::dropped_body_ids`] instead.
+    /// Non-finite translations are counted in
+    /// [`DecodedNatNetPoses::dropped_non_finite_translations`].
     pub fn decode_frame_with_stats(
         &self,
         datagram: &[u8],

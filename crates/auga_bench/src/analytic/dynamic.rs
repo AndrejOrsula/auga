@@ -113,8 +113,9 @@ impl CircleTrajectory {
     ///
     /// # Errors
     ///
-    /// Never in practice (the yaw is always finite); propagated from
-    /// [`Rotation::from_axis_angle`] rather than unwrapped.
+    /// [`AnalyticError::Core`] if the computed yaw is non-finite;
+    /// [`AnalyticError::Pose`] if the computed translation is non-finite
+    /// (finite parameters can still overflow during evaluation).
     pub fn pose_at(&self, t: Timestamp) -> Result<Pose<Body, World>, AnalyticError> {
         let yaw = self.theta(t) + core::f64::consts::FRAC_PI_2;
         let rotation = Rotation::from_axis_angle([0.0, 0.0, 1.0], yaw)?;
@@ -123,7 +124,7 @@ impl CircleTrajectory {
             (),
             self.position_at(t),
             rotation,
-        ))
+        )?)
     }
 
     /// Exact occupied-volume membership: is `p` inside the hull at `t`?
@@ -252,6 +253,25 @@ fn cos_bounds(a: f64, b: f64) -> (f64, f64) {
 mod tests {
     use super::{CircleTrajectory, cos_bounds};
     use auga_core::{BodyId, Timestamp};
+
+    #[test]
+    fn pose_at_refuses_translation_overflow_from_finite_parameters() {
+        let trajectory = CircleTrajectory::new(
+            BodyId::new(1),
+            [f64::MAX, 0.0, 0.0],
+            f64::MAX,
+            0.0,
+            0.0,
+            1.0,
+        )
+        .expect("finite parameters");
+        assert!(matches!(
+            trajectory.pose_at(Timestamp::ORIGIN),
+            Err(super::AnalyticError::Pose(
+                auga_core::PoseBuildError::NonFiniteTranslation { axis: 0 }
+            ))
+        ));
+    }
 
     #[test]
     fn cos_bounds_matches_dense_sampling() {

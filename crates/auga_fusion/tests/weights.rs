@@ -84,7 +84,8 @@ fn depth_observation_with(sigma: f32, pose_variance: [f64; 3], depth: f32) -> Ge
             depth: Buf::from_vec(vec![depth]),
             intrinsics: Intrinsics::new(1, 1, scale(1.0), scale(1.0), 0.5, 0.5)
                 .expect("valid intrinsics"),
-            view: Pose::<Sensor, World>::from_parts(source, (), [0.0; 3], Rotation::identity()),
+            view: Pose::<Sensor, World>::from_parts(source, (), [0.0; 3], Rotation::identity())
+                .expect("finite pose"),
             uncertainty: DepthUncertainty {
                 range_std_dev: Buf::from_vec(vec![
                     PositiveFinite::new(sigma).expect("positive sigma"),
@@ -282,6 +283,69 @@ fn point_geometry_curve_projects_covariance_along_surface_normal() {
     assert_eq!(weight, 5);
 }
 
+fn point_observation_with_position_covariance(
+    covariances: Vec<auga_core::Covariance3>,
+) -> GeometryObs {
+    let frame_covariance = Covariance6::from_row_major([0.0; 36]).expect("zero covariance");
+    GeometryObs {
+        provider: ProviderId::new(0),
+        stamp: Timestamp::from_nanos(1),
+        evidence: GeometryEvidence::OrientedSurfacePoints {
+            xyz: Buf::from_vec(vec![[0.35, 0.35, 0.35]]),
+            normals: Buf::from_vec(vec![[0.0, 0.0, 1.0]]),
+            frame: FrameRef {
+                instance: FrameInstance::World,
+            },
+            uncertainty: OrientedPointUncertainty {
+                position_covariance: Buf::from_vec(covariances),
+                normal_angular_std_dev: Buf::from_vec(vec![
+                    PositiveFinite::new(0.01_f32).expect("positive"),
+                ]),
+                frame: FrameTransformUncertainty {
+                    pose_covariance: frame_covariance,
+                    calibration_covariance: frame_covariance,
+                    stamp_std_dev: PositiveFinite::new(1e-6).expect("positive"),
+                },
+            },
+        },
+        validity: ValidityMask::from_bools(&[true]),
+    }
+}
+
+#[test]
+fn faded_out_points_count_only_voxels_inside_the_influence_ball() {
+    let mut covariance_rows = [0.0; 9];
+    covariance_rows[8] = 1.0e6;
+    let covariance =
+        auga_core::Covariance3::from_row_major(covariance_rows).expect("position covariance");
+    let obs = point_observation_with_position_covariance(vec![covariance]);
+    let mut map = Map::new(MapParams {
+        voxel_size: 0.1,
+        truncation_voxels: 1.9,
+        block_capacity: 32,
+        bounds: None,
+    })
+    .expect("valid map");
+    let mut integrator = CpuIntegrator::new(IntegratorParams {
+        w_max: 64,
+        w_provider: 10,
+    })
+    .expect("valid integrator")
+    .with_weight_curves(WeightCurves {
+        geometry: LorentzCurve::Scale(scale(0.5)),
+        ..WeightCurves::NEUTRAL
+    });
+
+    let stats = integrator.integrate(&mut map, &obs).expect("integrates");
+
+    // The point is voxel center (3,3,3) in one block. The 1.9-voxel radius
+    // contains exactly the 3×3×3 centers with offsets in {-1,0,1}; even a
+    // corner is only sqrt(3) voxels away. All 27 have zero curve weight;
+    // every other block voxel lies outside the ball.
+    assert_eq!(stats.faded_out_voxels, 27);
+    assert_eq!(stats.fused_updates, 0);
+}
+
 #[test]
 fn curve_rounding_to_zero_is_counted() {
     let obs = depth_observation(1_000.0);
@@ -359,6 +423,39 @@ fn an_active_geometry_curve_refuses_a_mismatched_sigma_buffer() {
         .expect_err("geometry curve reads range σ");
     assert!(
         format!("{error:?}").contains("range uncertainty length != depth buffer length"),
+        "{error:?}"
+    );
+}
+
+#[test]
+fn point_geometry_curve_requires_matching_position_covariance_but_neutral_accepts() {
+    let obs = point_observation_with_position_covariance(Vec::new());
+    let mut neutral_map = integration_map();
+    let mut neutral = CpuIntegrator::new(IntegratorParams {
+        w_max: 64,
+        w_provider: 10,
+    })
+    .expect("valid integrator");
+    let stats = neutral
+        .integrate(&mut neutral_map, &obs)
+        .expect("neutral curve does not read position covariance");
+    assert!(stats.fused_updates > 0);
+
+    let mut active_map = integration_map();
+    let mut active = CpuIntegrator::new(IntegratorParams {
+        w_max: 64,
+        w_provider: 10,
+    })
+    .expect("valid integrator")
+    .with_weight_curves(WeightCurves {
+        geometry: LorentzCurve::Scale(scale(0.5)),
+        ..WeightCurves::NEUTRAL
+    });
+    let error = active
+        .integrate(&mut active_map, &obs)
+        .expect_err("active geometry curve reads point covariance");
+    assert!(
+        format!("{error:?}").contains("position uncertainty length != point count"),
         "{error:?}"
     );
 }

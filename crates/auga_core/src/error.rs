@@ -39,6 +39,12 @@ pub enum Error {
     /// (zero-norm or non-finite input).
     #[error("invalid rotation: {0}")]
     InvalidRotation(&'static str),
+
+    /// Composing two finite poses overflowed: a component of the composed
+    /// translation is not finite. Refused rather than returned, since a
+    /// pose with an infinite translation places geometry nowhere.
+    #[error("pose composition produced a non-finite translation")]
+    NonFiniteComposition,
 }
 
 /// Convenience alias: `auga_core` results default to [`Error`].

@@ -601,6 +601,7 @@ mod tests {
             t,
             Rotation::from_axis_angle(axis, angle).unwrap(),
         )
+        .expect("finite pose")
     }
 
     /// `n` well-spread rotations (Fibonacci-sphere axes, varying angles).
@@ -638,7 +639,7 @@ mod tests {
                         *value += noise * rng.next_unit();
                     }
                 }
-                Pose::from_parts(BodyId::new(WAND), (), t, rot)
+                Pose::from_parts(BodyId::new(WAND), (), t, rot).expect("finite pose")
             })
             .collect()
     }
@@ -845,6 +846,7 @@ mod tests {
                     [C_TRUE[0] - rp[0], C_TRUE[1] - rp[1], C_TRUE[2] - rp[2]],
                     rot,
                 )
+                .expect("finite pose")
             })
             .collect();
         assert!(matches!(
@@ -897,7 +899,27 @@ mod tests {
     #[test]
     fn non_finite_translation_is_refused() {
         let mut poses = pivot_poses(P_TRUE, C_TRUE, 10, 0.0);
-        poses[7] = pose([0.0, 1.0, 0.0], 0.5, [f64::NAN, 0.0, 0.0]);
+        // Constructors and composition refuse non-finite translations;
+        // inversion is still infallible, and rotating the finite
+        // translation (MAX, MAX, 0) by a quarter turn about z reaches
+        // (-MAX·sqrt 2, ...) — not finite. That is the remaining route to a
+        // non-finite pose sample, so the solver's own check stays tested.
+        let offset =
+            Pose::<World, World>::from_parts((), (), [f64::MAX, 0.0, 0.0], Rotation::identity())
+                .expect("finite offset");
+        assert!(matches!(
+            pose([0.0, 1.0, 0.0], 0.5, [f64::MAX, 0.0, 0.0]).then(&offset),
+            Err(auga_core::Error::NonFiniteComposition)
+        ));
+        let world_from_body = Pose::<World, Body>::from_parts(
+            (),
+            BodyId::new(WAND),
+            [f64::MAX, f64::MAX, 0.0],
+            Rotation::from_axis_angle([0.0, 0.0, 1.0], core::f64::consts::FRAC_PI_4).unwrap(),
+        )
+        .expect("finite pose");
+        poses[7] = world_from_body.inverse();
+        assert!(!poses[7].translation().iter().all(|c| c.is_finite()));
         assert_eq!(
             solve_pivot(&poses).unwrap_err(),
             CalibrateError::NonFiniteSample { index: 7 },
@@ -920,6 +942,7 @@ mod tests {
                     [t[0] + d[0], t[1] + d[1], t[2] + d[2]],
                     pose.rotation(),
                 )
+                .expect("finite pose")
             })
             .collect();
         let base = solve_pivot(&poses).unwrap();
@@ -952,7 +975,8 @@ mod tests {
             let decoy_sample = RigidBodySample {
                 body: BodyId::new(9),
                 stamp,
-                pose: Pose::from_parts(BodyId::new(9), (), [0.0, 0.0, 1.0], Rotation::identity()),
+                pose: Pose::from_parts(BodyId::new(9), (), [0.0, 0.0, 1.0], Rotation::identity())
+                    .expect("finite pose"),
                 mean_marker_error: 2.0e-4,
             };
             let payloads: Vec<Vec<RigidBodySample>> = if i % 2 == 0 {
@@ -1011,7 +1035,8 @@ mod tests {
             .map(|id| RigidBodySample {
                 body: BodyId::new(id),
                 stamp: Timestamp::from_nanos(0),
-                pose: Pose::from_parts(BodyId::new(id), (), [0.0; 3], Rotation::identity()),
+                pose: Pose::from_parts(BodyId::new(id), (), [0.0; 3], Rotation::identity())
+                    .expect("finite pose"),
                 mean_marker_error: 1.0e-4,
             })
             .collect();

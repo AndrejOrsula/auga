@@ -121,14 +121,25 @@ fn artifact(points: &[Point], coverage: &[(&str, u32, u32)], unplanned: u32) -> 
     };
     write!(
         out,
-        "format_version = 1
+        "format_version = 2
 unplanned_points = {unplanned}{empty_points}{empty_coverage}
 
 [header]
 tool = \"auga capture ground-truth\"
 tool_version = \"0.1.0\"
 body = 3
+
+[header.protocol_identity]
+schema_version = 1
+protocol_id = \"probe-contact\"
+protocol_version = \"1\"
+definition_hash = \"0000000000000000000000000000000000000000000000000000000000000000\"
+
+[header.material]
+material_id = \"loose-regolith\"
 penetration_sigma_m = 0.003
+maturity = \"provisional\"
+characterisation_hash = \"1111111111111111111111111111111111111111111111111111111111111111\"
 
 [header.session]
 config_hash = \"0000000000000000000000000000000000000000000000000000000000000000\"
@@ -149,9 +160,6 @@ radius_m = 0.005
 min_duration_s = 0.5
 min_samples = 5
 max_gap_s = 0.05
-
-[header.config.sigma]
-penetration_m = 0.003
 
 [header.config.plan.grid]
 x_min_m = -0.15
@@ -633,7 +641,10 @@ fn stale_cells_are_a_separate_population_from_observed_ones() {
 
 /// A point that cannot be placed or cannot carry an uncertainty is refused
 /// by index, and **nothing** is scored: a partial figure over a population
-/// nobody chose is worse than no figure.
+/// nobody chose is worse than no figure. A non-finite position is refused
+/// earlier, when the artifact is parsed, and the refusal names the same
+/// index; a finite but negative σ_gt parses and is refused by the
+/// evaluator.
 #[test]
 fn an_unscorable_point_refuses_the_whole_evaluation_by_index() {
     let view = session(STAMP_NANOS, Duration::from_secs(60));
@@ -651,26 +662,34 @@ fn an_unscorable_point_refuses_the_whole_evaluation_by_index() {
         &[("grid:r0:c0", 10, 2)],
         0,
     );
-    let cases = [
+    let parse_refusals = [
         (
             "gt_nan_xy.toml",
             "position_m = [0.0, 0.0, 0.2]",
             "position_m = [nan, 0.0, 0.2]",
-            "position x/y",
+            "points[1].position_m[0] must be finite",
         ),
         (
             "gt_inf_z.toml",
             "position_m = [0.0, 0.0, 0.2]",
             "position_m = [0.0, 0.0, inf]",
-            "position z",
-        ),
-        (
-            "gt_neg_sigma.toml",
-            "sigma_gt_m = 0.0035",
-            "sigma_gt_m = -0.0035",
-            "sigma_gt_m",
+            "points[1].position_m[2] must be finite",
         ),
     ];
+    for (name, needle, replacement, expected) in parse_refusals {
+        let text = base.replacen(needle, replacement, 1);
+        assert_ne!(text, base, "{name}: no anchor for `{needle}`");
+        let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
+        std::fs::write(&path, &text).unwrap();
+        let message = load(&path).unwrap_err().to_string();
+        assert!(message.contains(expected), "{name}: {message}");
+    }
+    let cases = [(
+        "gt_neg_sigma.toml",
+        "sigma_gt_m = 0.0035",
+        "sigma_gt_m = -0.0035",
+        "sigma_gt_m",
+    )];
     for (name, needle, replacement, expected) in cases {
         let text = base.replacen(needle, replacement, 1);
         assert_ne!(text, base, "{name}: no anchor for `{needle}`");

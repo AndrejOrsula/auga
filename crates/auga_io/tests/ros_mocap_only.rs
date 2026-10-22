@@ -150,7 +150,8 @@ fn entity_poses() -> PoseBuffer {
                     (),
                     ENTITY_ORIGIN,
                     Rotation::identity(),
-                ),
+                )
+                .expect("finite pose"),
                 mean_marker_error: MEAN_MARKER_ERROR_M,
             })
             .expect("valid pose sample");

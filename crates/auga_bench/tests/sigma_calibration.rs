@@ -410,7 +410,7 @@ fn ground_truth_coverage_counts_each_unmeasured_cell_once() {
     assert_eq!(report.coverage.observed_fraction(), 1.0 / 3.0);
 }
 
-const GT_POINT: &str = r#"format_version = 1
+const GT_POINT: &str = r#"format_version = 2
 unplanned_points = 0
 coverage = []
 
@@ -418,7 +418,18 @@ coverage = []
 tool = "auga capture ground-truth"
 tool_version = "0.1.0"
 body = 3
-penetration_sigma_m = 0.0
+
+[header.protocol_identity]
+schema_version = 1
+protocol_id = "test-protocol"
+protocol_version = "1"
+definition_hash = "0000000000000000000000000000000000000000000000000000000000000000"
+
+[header.material]
+material_id = "test-material"
+penetration_sigma_m = 0.001
+maturity = "provisional"
+characterisation_hash = "1111111111111111111111111111111111111111111111111111111111111111"
 
 [header.session]
 config_hash = "0000000000000000000000000000000000000000000000000000000000000000"
@@ -440,9 +451,6 @@ min_duration_s = 0.5
 min_samples = 5
 max_gap_s = 0.05
 
-[header.config.sigma]
-penetration_m = 0.0
-
 [header.config.plan.grid]
 x_min_m = 0.0
 x_max_m = 1.0
@@ -454,7 +462,7 @@ target_per_cell = 1
 
 [[points]]
 position_m = [0.0, 0.0, 0.0]
-sigma_gt_m = 0.0
+sigma_gt_m = 0.001
 stratum = "grid:r0:c0"
 t_start_ns = 0
 t_end_ns = 1
@@ -464,7 +472,7 @@ scatter_m = 0.0
 mean_marker_error_m = 0.0
 tracking_m = 0.0
 pivot_m = 0.0
-penetration_m = 0.0
+penetration_m = 0.001
 
 [points.dwell]
 samples = 60

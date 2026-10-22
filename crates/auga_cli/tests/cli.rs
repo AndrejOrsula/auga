@@ -134,7 +134,8 @@ fn write_pipeline_session_with(name: &str, adjust: impl FnOnce(&mut DeploymentCo
                     (),
                     [seq as f64 * 0.01, 0.0, 0.0],
                     Rotation::identity(),
-                ),
+                )
+                .expect("finite pose"),
                 mean_marker_error: 0.001,
             }])
         };
@@ -979,6 +980,68 @@ fn run_reports_bodies_dropped_for_a_negative_streaming_id() {
 }
 
 #[test]
+fn run_counts_non_finite_translations_and_records_tracking_gaps() {
+    let body = |id, position| natnet::PlannedBody::tracked(id, position, [0.0, 0.0, 0.0, 1.0]);
+    let (run, session_path) = run_loopback_take_with_bodies(
+        "run_non_finite_translations",
+        4,
+        4096,
+        &[
+            (
+                0,
+                0.00,
+                vec![body(7, [f32::NAN, 0.0, 0.0]), body(9, [0.0; 3])],
+            ),
+            (1, 0.05, vec![body(7, [0.0; 3])]),
+            (
+                2,
+                0.10,
+                vec![
+                    body(7, [f32::INFINITY, 0.0, 0.0]),
+                    body(9, [0.0, f32::NEG_INFINITY, 0.0]),
+                ],
+            ),
+            (3, 0.15, vec![body(7, [0.0; 3])]),
+        ],
+        &[],
+    );
+    assert!(run.status.success(), "{run:?}");
+    let stdout = String::from_utf8(run.stdout).unwrap();
+    assert!(
+        stdout.contains("recorded frames=4 valid_poses=2"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("stop=frame_limit"), "{stdout}");
+    let stderr = String::from_utf8(run.stderr).unwrap();
+    assert!(
+        stderr.contains("dropped NatNet rigid bodies: non_finite_translation=3\n"),
+        "{stderr}"
+    );
+    let bytes = std::fs::read(&session_path).unwrap();
+    let replay = SessionReplayer::open(&bytes).unwrap();
+    let frames: Vec<_> = replay
+        .events()
+        .iter()
+        .filter_map(|event| {
+            let SessionEvent::Observation(observation) = event else {
+                return None;
+            };
+            let Payload::Poses(poses) = &observation.payload else {
+                return None;
+            };
+            Some(
+                poses
+                    .iter()
+                    .map(|sample| sample.body.get())
+                    .collect::<Vec<_>>(),
+            )
+        })
+        .collect();
+    assert_eq!(frames, [vec![9], vec![7], vec![], vec![7]]);
+    remove_file_if_present(&session_path);
+}
+
+#[test]
 fn run_timeout_writes_and_replays_the_received_frames() {
     let (run, session_path) = run_short_loopback_take(
         "run_early_stop",
@@ -1462,7 +1525,7 @@ fn pivot_poses(n: usize, noise: f64, single_axis: bool) -> Vec<Pose<Body, World>
                     *value += noise * rng.next_unit();
                 }
             }
-            Pose::from_parts(BodyId::new(WAND), (), t, rot)
+            Pose::from_parts(BodyId::new(WAND), (), t, rot).expect("finite pose")
         })
         .collect()
 }
@@ -1621,6 +1684,9 @@ fn fresh_path(name: &str) -> PathBuf {
     }
 }
 
+/// The capture config the process tests share: a 2×2 grid over a 2 m × 2 m
+/// bed plus one named cluster, with measured material data loaded from a
+/// characterisation file.
 const CAPTURE_CONFIG: &str = r#"
 [dwell]
 radius_m = 0.005
@@ -1628,8 +1694,9 @@ min_duration_s = 0.5
 min_samples = 5
 max_gap_s = 0.05
 
-[sigma]
-penetration_m = 0.003
+[material]
+characterisation = "{characterisation}"
+material_id = "sand"
 
 [plan.grid]
 x_min_m = 0.0
@@ -1648,6 +1715,33 @@ y_min_m = 0.5
 y_max_m = 1.0
 target = 20
 "#;
+
+const CAPTURE_CHARACTERISATION: &str = r#"
+[protocol]
+schema_version = 1
+protocol_id = "repeated-contact"
+protocol_version = "1.0"
+description = "Repeated contact penetration measurement"
+contact_force_levels_n = [1.0, 2.0, 3.0]
+repeats_per_location = 10
+
+[[materials]]
+material_id = "sand"
+penetration_sigma_m = 0.003
+maturity = "accepted-measurement"
+"#;
+
+/// Writes a valid characterisation and returns capture config text pointing
+/// to it. Each caller gets a distinct file so process tests can run in parallel.
+fn capture_config_text() -> String {
+    let characterisation = fresh_path("capture_characterisation.toml");
+    std::fs::write(&characterisation, CAPTURE_CHARACTERISATION).unwrap();
+    CAPTURE_CONFIG.replace("{characterisation}", characterisation.to_str().unwrap())
+}
+
+fn write_capture_config(name: &str) -> PathBuf {
+    write_file(name, &capture_config_text())
+}
 
 /// Records a capture session: the wand dwells at each of `targets` for 60
 /// samples at 100 Hz, travelling between them. Identity rotations, so the
@@ -1673,7 +1767,8 @@ fn write_capture_session(name: &str, targets: &[[f64; 3]]) -> PathBuf {
                         (),
                         [tip[0] - P_TRUE[0], tip[1] - P_TRUE[1], tip[2] - P_TRUE[2]],
                         Rotation::identity(),
-                    ),
+                    )
+                    .expect("finite pose"),
                     mean_marker_error: 2.0e-4,
                 }]),
             }))
@@ -1849,7 +1944,7 @@ fn capture_ground_truth_runs_the_full_chain() {
         "chain_capture",
         &[[0.75, 0.75, 0.1], [1.5, 1.5, 0.05], [5.0, 5.0, 0.0]],
     );
-    let config = write_file("chain_capture.toml", CAPTURE_CONFIG);
+    let config = write_capture_config("chain_capture.toml");
     let output = fresh_path("chain_gt.toml");
     let run = auga(&[
         "capture",
@@ -1869,11 +1964,34 @@ fn capture_ground_truth_runs_the_full_chain() {
     assert!(stdout.contains("unplanned points:    1"), "{stdout}");
 
     let text = std::fs::read_to_string(&output).unwrap();
+    assert!(text.contains("format_version = 2\n"), "{text}");
+    assert!(text.contains("[header.protocol_identity]"), "{text}");
+    assert!(
+        text.contains("protocol_id = \"repeated-contact\""),
+        "{text}"
+    );
+    assert!(text.contains("[header.material]"), "{text}");
+    assert!(text.contains("material_id = \"sand\""), "{text}");
+    assert!(text.contains("penetration_sigma_m = 0.003"), "{text}");
+    assert!(
+        text.contains("maturity = \"accepted-measurement\""),
+        "{text}"
+    );
+    assert!(text.contains("characterisation_hash = "), "{text}");
+    assert!(!text.contains("[sigma]"), "{text}");
+    let header = text
+        .split_once("[header]\n")
+        .unwrap()
+        .1
+        .split_once("\n\n[header.")
+        .unwrap()
+        .0;
+    assert!(!header.contains("penetration_sigma_m"), "{header}");
+    assert!(!text.contains("[header.config.sigma]"), "{text}");
     // Every emitted point carries σ_gt.
     let points = text.matches("[[points]]").count();
     assert_eq!(points, 3, "{text}");
     assert_eq!(text.matches("sigma_gt_m").count(), 3, "{text}");
-    assert!(text.contains("penetration_sigma_m = 0.003"), "{text}");
     let artifact_text = std::fs::read_to_string(&artifact).unwrap();
     let spread = artifact_text
         .lines()
@@ -1918,7 +2036,7 @@ fn ground_truth_refuses_existing_output_and_session_alias() {
 
     let session = write_capture_session("capture_output_collision", &[[0.75, 0.75, 0.1]]);
     let session_bytes = std::fs::read(&session).unwrap();
-    let config = write_file("capture_output_collision.toml", CAPTURE_CONFIG);
+    let config = write_capture_config("capture_output_collision.toml");
     let sentinel = fresh_path("capture_output_collision_sentinel.toml");
     let original = b"keep this capture";
     std::fs::write(&sentinel, original).unwrap();
@@ -1947,8 +2065,10 @@ fn ground_truth_refuses_existing_output_and_session_alias() {
     assert_eq!(std::fs::read(&session).unwrap(), session_bytes);
 }
 
+/// A config using the retired `[sigma]` input is rejected rather than
+/// silently accepted alongside the material characterisation contract.
 #[test]
-fn capture_without_penetration_sigma_refuses_by_name() {
+fn capture_refuses_the_retired_sigma_config() {
     let session = write_capture_session("nosigma_capture", &[[0.75, 0.75, 0.1]]);
     let pivot_session = write_session("nosigma_pivot", &pivot_poses(60, 0.0, false));
     let artifact = fresh_path("nosigma_pivot.toml");
@@ -1967,50 +2087,45 @@ fn capture_without_penetration_sigma_refuses_by_name() {
         .success()
     );
 
-    for (name, config_text, requirement) in [
-        (
-            "nosigma_missing.toml",
-            CAPTURE_CONFIG.replace("[sigma]\npenetration_m = 0.003\n", ""),
-            "penetration sigma is required",
-        ),
-        (
-            "nosigma_zero.toml",
-            CAPTURE_CONFIG.replace("penetration_m = 0.003", "penetration_m = 0.0"),
-            "penetration sigma must be a positive finite number",
-        ),
-    ] {
-        let config = write_file(name, &config_text);
-        let output = fresh_path(&format!("{name}.gt"));
-        let run = auga(&[
-            "capture",
-            "ground-truth",
-            "--session",
-            session.to_str().unwrap(),
-            "--pivot",
-            artifact.to_str().unwrap(),
-            "--config",
-            config.to_str().unwrap(),
-            "--output",
-            output.to_str().unwrap(),
-        ]);
-        assert!(!run.status.success(), "{name}: {run:?}");
-        let stderr = String::from_utf8(run.stderr).unwrap();
-        assert!(stderr.contains("penetration"), "{name}: {stderr}");
-        assert!(stderr.contains(requirement), "{name}: {stderr}");
-        assert!(!stderr.contains("is open"), "{name}: {stderr}");
-        assert!(!output.exists(), "{name}: output written after a refusal");
-    }
+    let legacy_sigma_config = CAPTURE_CONFIG.replace(
+        "[material]\ncharacterisation = \"{characterisation}\"\nmaterial_id = \"sand\"",
+        "[sigma]\npenetration_m = 0.003",
+    );
+    let name = "legacy_penetration_config.toml";
+    let config = write_file(name, &legacy_sigma_config);
+    let output = fresh_path(&format!("{name}.gt"));
+    let run = auga(&[
+        "capture",
+        "ground-truth",
+        "--session",
+        session.to_str().unwrap(),
+        "--pivot",
+        artifact.to_str().unwrap(),
+        "--config",
+        config.to_str().unwrap(),
+        "--output",
+        output.to_str().unwrap(),
+    ]);
+    assert!(!run.status.success(), "{name}: {run:?}");
+    let stderr = String::from_utf8(run.stderr).unwrap();
+    assert!(stderr.contains("sigma"), "{name}: {stderr}");
+    assert!(!output.exists(), "{name}: output written after a refusal");
 }
 
+/// Ground-truth help reports the command's characterisation-backed material source.
 #[test]
-fn ground_truth_help_requires_the_measured_penetration_sigma() {
+fn ground_truth_help_documents_characterisation_material_source() {
     let output = auga(&["capture", "ground-truth", "--help"]);
     assert!(output.status.success(), "{output:?}");
     let help = String::from_utf8(output.stdout).unwrap();
     assert!(
         help.contains(
-            "a required config input with no default: penetration sigma, a positive finite number"
+            "the material's positive finite penetration σ and maturity are taken from that file"
         ),
+        "{help}"
+    );
+    assert!(
+        help.contains("resolved relative to the capture config's directory"),
         "{help}"
     );
     assert!(!help.contains("is open"), "{help}");
@@ -2037,7 +2152,8 @@ fn write_stamped_session(name: &str, samples: &[(i64, [f64; 3])]) -> PathBuf {
                         (),
                         [tip[0] - P_TRUE[0], tip[1] - P_TRUE[1], tip[2] - P_TRUE[2]],
                         Rotation::identity(),
-                    ),
+                    )
+                    .expect("finite pose"),
                     mean_marker_error: 2.0e-4,
                 }]),
             }))
@@ -2074,7 +2190,7 @@ fn run_capture_cli(
     session: &std::path::Path,
     artifact: &std::path::Path,
 ) -> (std::process::Output, PathBuf) {
-    let config = write_file(&format!("{name}_config.toml"), CAPTURE_CONFIG);
+    let config = write_capture_config(&format!("{name}_config.toml"));
     let output = fresh_path(&format!("{name}_gt.toml"));
     let run = auga(&[
         "capture",
@@ -2159,7 +2275,7 @@ fn capture_refuses_a_session_whose_sample_stamps_are_out_of_order() {
 #[test]
 fn capture_refuses_a_missing_or_tampered_artifact() {
     let session = write_capture_session("badartifact_capture", &[[0.75, 0.75, 0.1]]);
-    let config = write_file("badartifact_config.toml", CAPTURE_CONFIG);
+    let config = write_capture_config("badartifact_config.toml");
 
     let pivot_session = write_session("badartifact_pivot", &pivot_poses(60, 0.0, false));
     let good = fresh_path("badartifact_pivot.toml");

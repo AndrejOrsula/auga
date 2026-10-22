@@ -165,8 +165,11 @@ pub struct NatNetIdentity {
 }
 
 /// One accepted datagram and all products extracted from its shared parsed
-/// frame. The frame remains available for diagnostics and tests; no consumer
-/// needs to parse its bytes again.
+/// frame. Corrected observation stamps are receive-equivalent (see
+/// [`NatNetSession::session_time`]): near the acquisition instant plus an
+/// unknown minimum transport latency, capped at the receive stamp. The frame
+/// remains available for diagnostics and
+/// tests; no consumer needs to parse its bytes again.
 #[derive(Debug)]
 pub struct DecodedNatNetFrame {
     /// The one strict parse of the accepted datagram.
@@ -175,6 +178,8 @@ pub struct DecodedNatNetFrame {
     pub observation: Observation,
     /// Negative rigid-body streaming IDs dropped from the pose observation.
     pub dropped_body_ids: usize,
+    /// Tracked rigid bodies omitted for non-finite translations.
+    pub dropped_non_finite_translations: usize,
     /// Clock-corrected marker observation.
     pub markers: Observation,
     /// Clock snapshot at a deterministic model epoch boundary, if due.
@@ -420,8 +425,13 @@ impl NatNetSession {
     /// Returns monotonic elapsed time since this session's origin. The default
     /// [`Self::recv`] path uses the same elapsed-time timeline for receive
     /// stamps, and each corrected observation stamp is capped at its receive
-    /// stamp. Stamps supplied to [`Self::recv_at`] come from the caller and
-    /// need not be comparable to this value.
+    /// stamp. Corrected stamps are receive-equivalent: one-way data cannot
+    /// separate the clock offset from the minimum transport latency
+    /// ([`crate::clock::EnvelopeFit::min_delay_secs`]), so a corrected stamp
+    /// lies near the acquisition instant plus that unknown minimum latency,
+    /// and a health age measured from it at session time carries that
+    /// uncertainty. Stamps supplied to [`Self::recv_at`] come
+    /// from the caller and need not be comparable to this value.
     ///
     /// # Errors
     ///
@@ -432,6 +442,8 @@ impl NatNetSession {
     }
 
     /// Receives one frame using an explicit session-local delivery stamp.
+    /// Clock-corrected observation stamps are receive-equivalent, as
+    /// [`Self::session_time`] describes, and capped at `local_receive`.
     ///
     /// This is the injection seam for a platform clock owned by an outer
     /// adapter. The default [`Self::recv`] path measures monotonic elapsed
@@ -622,6 +634,7 @@ impl NatNetSession {
             .map_err(|e| TransportError::Decode(e.to_string()))?;
         let observation = decoded_poses.observation;
         let dropped_body_ids = decoded_poses.dropped_body_ids;
+        let dropped_non_finite_translations = decoded_poses.dropped_non_finite_translations;
         let markers = self
             .decoder
             .decode_markers_parsed_frame(&frame, corrected)
@@ -639,6 +652,7 @@ impl NatNetSession {
             frame,
             observation,
             dropped_body_ids,
+            dropped_non_finite_translations,
             markers,
             clock_event: epoch.then(|| report.session_event()),
             clock_report: report,
@@ -1168,6 +1182,36 @@ mod tests {
     }
 
     #[test]
+    fn non_finite_translation_is_a_counted_gap_and_receive_continues() {
+        let (mut session, sender, receiver_addr, _probe) = test_session();
+        let server = SyntheticServer::new(Version::V4_1, 0);
+        for (number, position, drops) in [(1, [f32::NAN, 0.0, 0.0], 1), (2, [1.0, 2.0, 3.0], 0)] {
+            let bytes = server
+                .datagram(
+                    number,
+                    f64::from(number) * 0.01,
+                    &[
+                        natnet::PlannedBody::tracked(7, position, [0.0, 0.0, 0.0, 1.0]),
+                        natnet::PlannedBody::tracked(9, [4.0, 5.0, 6.0], [0.0, 0.0, 0.0, 1.0]),
+                    ],
+                )
+                .expect("wire frame");
+            sender.send_to(&bytes, receiver_addr).expect("send frame");
+            let decoded = session.recv().expect("session continues");
+            assert_eq!(decoded.dropped_non_finite_translations, drops);
+            let auga_core::Payload::Poses(poses) = decoded.observation.payload else {
+                panic!("poses payload");
+            };
+            assert_eq!(
+                poses.iter().any(|sample| sample.body.get() == 7),
+                drops == 0
+            );
+            assert!(poses.iter().any(|sample| sample.body.get() == 9));
+        }
+        assert_eq!(session.received_frames, 2);
+    }
+
+    #[test]
     fn malformed_frame_is_refused_without_a_default() {
         let decoder = NatNetDecoder::new(SourceId::new(1), Version::V4_1);
         let error = decoder
@@ -1494,6 +1538,54 @@ mod tests {
         let injected = Timestamp::from_nanos(123_456_789);
         let decoded = session.recv_at(injected).expect("injected receive");
         assert_eq!(decoded.observation.stamp, injected);
+    }
+
+    #[test]
+    fn estimated_pose_and_marker_stamps_are_capped_at_receive_stamp() {
+        let frequency = 1_u64;
+        let (mut session, sender, receiver_addr, _probe) =
+            test_session_with_frequency_and_epoch(frequency, 32);
+        session.estimator = session.estimator.clone().with_window(8).expect("window");
+        let source = SyntheticServer::new(Version::V4_1, frequency);
+        let body = [natnet::PlannedBody::tracked(
+            7,
+            [1.0, 2.0, 3.0],
+            [0.0, 0.0, 0.0, 1.0],
+        )];
+        let mut decoded = None;
+        for index in 0..8_i32 {
+            let source_time = if index == 7 { 8.0 } else { f64::from(index) };
+            let wire = source
+                .datagram(index + 1, source_time, &body)
+                .expect("synthetic frame");
+            sender.send_to(&wire, receiver_addr).expect("send frame");
+            // Near the timestamp ceiling, f64 clock mapping rounds the final
+            // corrected stamp past its receive instant.
+            let local_receive = Timestamp::from_nanos(if index == 7 {
+                i64::MAX - 1_000_000
+            } else {
+                i64::MAX - 8_000_000_000 + i64::from(index) * 1_000_000_000
+            });
+            let frame = session.recv_at(local_receive).expect("receive frame");
+            if index == 7 {
+                decoded = Some((frame, local_receive));
+            }
+        }
+        let (decoded, receive) = decoded.expect("eighth frame");
+        assert!(decoded.clock_report.is_estimated());
+        let source_secs = decoded.frame.timing.camera_mid_exposure as f64 / frequency as f64;
+        let uncapped = decoded
+            .clock_report
+            .try_session_stamp(source_secs)
+            .expect("mapped source stamp");
+        assert!(uncapped > receive, "{uncapped:?} must exceed {receive:?}");
+        assert_eq!(decoded.observation.stamp, receive);
+        assert_eq!(decoded.markers.stamp, receive);
+        let auga_core::Payload::Poses(samples) = decoded.observation.payload else {
+            panic!("synthetic frame must carry poses");
+        };
+        assert_eq!(samples.len(), 1);
+        assert_eq!(samples[0].stamp, receive);
     }
 
     #[test]

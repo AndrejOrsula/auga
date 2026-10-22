@@ -93,7 +93,7 @@ pub use map::{
 pub use map::{AttenuationFactor, MapProvenance, PersistError};
 #[cfg(feature = "persist")]
 pub use map::{MapSourceProvenance, SessionSpan};
-pub use pose::{Pose, Rotation};
+pub use pose::{Pose, PoseBuildError, Rotation};
 pub use seam::change::{ChangeDetector, ChangeMask};
 pub use seam::dem::{
     DemCell, DemColumn, DemProduct, DemProductError, NonEmptySourceMask, SurfaceEstimate,
@@ -114,9 +114,13 @@ pub use seam::ingest::{
     DepthBuf, HealthState, IlluminationSample, ImageBuf, MarkerSample, Observation, Payload,
     PixelFormat, Poll, SourceError, SourceHealth, StreamSource,
 };
+pub use seam::odometry::{
+    CandidatePoseSource, ClockDomainId, OdometryFrameId, OdometryStamp, OdometryTwist,
+    WheelOdometrySample,
+};
 pub use seam::pose::{
-    GapReason, IntervalAssessment, PoseBuffer, PoseError, PoseSample, PoseSource, RigidBodySample,
-    SensorMount, sensor_pose_at,
+    BoundedText, BoundedTextError, CalibrationHash, GapReason, IntervalAssessment, MountProvenance,
+    PoseBuffer, PoseError, PoseSample, PoseSource, RigidBodySample, SensorMount, sensor_pose_at,
 };
 pub use seam::session::{ClockModel, Recorder, Replayer, SessionError, SessionEvent};
 pub use seam::sink::{Product, ProductKind, Rate, Sink, SinkError};

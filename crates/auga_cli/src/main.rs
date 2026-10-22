@@ -142,8 +142,11 @@ enum CaptureCommand {
     /// `auga calibrate wand-pivot --output`, and a capture config; detects
     /// dwells of the calibrated wand tip; and writes contact points, each
     /// carrying its composed σ_gt, plus coverage against the configured
-    /// stratified plan. These points are evaluation-only and never
-    /// feed the map.
+    /// stratified plan. The capture config selects a material and a validated
+    /// characterisation file; the material's positive finite penetration σ
+    /// and maturity are taken from that file. Characterisation paths are
+    /// resolved relative to the capture config's directory. These points are
+    /// evaluation-only and never feed the map.
     GroundTruth {
         /// Path to the recorded `AUGASES` capture session.
         #[arg(long)]
@@ -151,7 +154,7 @@ enum CaptureCommand {
         /// Path to the pivot artifact (from `calibrate wand-pivot --output`).
         #[arg(long)]
         pivot: PathBuf,
-        /// Path to the capture config (TOML: `[dwell]`, `[sigma]`, `[plan]`).
+        /// Path to the capture config (TOML: `[dwell]`, `[material]`, `[plan]`).
         #[arg(long)]
         config: PathBuf,
         /// Path for new ground-truth TOML output (must not already exist).
@@ -279,6 +282,12 @@ fn run(cli: &Cli) -> Result<(), String> {
                 eprintln!(
                     "dropped NatNet rigid bodies: negative_streaming_id={}",
                     summary.dropped_body_ids
+                );
+            }
+            if summary.dropped_non_finite_translations > 0 {
+                eprintln!(
+                    "dropped NatNet rigid bodies: non_finite_translation={}",
+                    summary.dropped_non_finite_translations
                 );
             }
             if let Some(change) = &summary.last_server_info_change {
@@ -797,6 +806,7 @@ mod tests {
             skipped_message_strings: 0,
             skipped_wrong_peers: 0,
             dropped_body_ids: 0,
+            dropped_non_finite_translations: 0,
             last_server_info_change: None,
             latest_position: None,
             health: None,
@@ -1072,6 +1082,7 @@ mod tests {
             skipped_message_strings: 0,
             skipped_wrong_peers: 0,
             dropped_body_ids: 0,
+            dropped_non_finite_translations: 0,
             last_server_info_change: None,
             latest_position: Some([1.0, 2.0, 0.3]),
             health: None,

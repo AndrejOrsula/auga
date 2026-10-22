@@ -520,7 +520,8 @@ label = "unsorted"
 
     let placed = hull
         .place_with(&PoseSample {
-            pose: Pose::<Body, World>::from_parts(hull.body(), (), [0.0; 3], Rotation::identity()),
+            pose: Pose::<Body, World>::from_parts(hull.body(), (), [0.0; 3], Rotation::identity())
+                .expect("finite pose"),
             sigma_t: PositiveFinite::new(2.0e-3).unwrap(),
             sigma_r: PositiveFinite::new(2.2e-2).unwrap(),
             interpolated: true,

@@ -100,7 +100,8 @@ fn synthetic_buffer(marker_error: f64) -> PoseBuffer {
             .ingest(RigidBodySample {
                 body: body(),
                 stamp: t_at(t),
-                pose: Pose::<Body, World>::from_parts(body(), (), translation, rotation),
+                pose: Pose::<Body, World>::from_parts(body(), (), translation, rotation)
+                    .expect("finite pose"),
                 mean_marker_error: marker_error,
             })
             .expect("valid pose sample");
@@ -520,7 +521,8 @@ fn hull_follows_its_body_through_the_volume() {
 
         // Every body-fixed corner is inside the placed hull.
         let world_from_body =
-            Pose::<Body, World>::from_parts(body(), (), expected_translation, expected_rotation);
+            Pose::<Body, World>::from_parts(body(), (), expected_translation, expected_rotation)
+                .expect("finite pose");
         for corner in box_corners() {
             assert!(placed.contains(world_from_body.transform_point(corner)));
         }
@@ -563,13 +565,39 @@ fn a_rigidly_offset_part_orbits_the_body() {
 
     let quarter = Rotation::from_axis_angle([0.0, 0.0, 1.0], core::f64::consts::FRAC_PI_2).unwrap();
     let sample = PoseSample {
-        pose: Pose::<Body, World>::from_parts(body(), (), [1.0, 2.0, 0.0], quarter),
+        pose: Pose::<Body, World>::from_parts(body(), (), [1.0, 2.0, 0.0], quarter)
+            .expect("finite pose"),
         sigma_t: pf(1.0e-9),
         sigma_r: pf(1.0e-9),
         interpolated: false,
     };
     let placed = hull.place_with(&sample).unwrap();
     assert!(dist(placed.parts()[0].center(), [1.0, 2.5, 0.0]) < 1.0e-12);
+}
+
+#[test]
+fn placement_refuses_a_finite_pose_and_offset_whose_center_overflows() {
+    let hull = one_part_hull(
+        Primitive::Sphere(SphereShape::new(0.05).unwrap()),
+        [1.0e308, 0.0, 0.0],
+        Rotation::identity(),
+        InflationPolicy::new(0.0, 0.0, 1.0).unwrap(),
+    );
+    let sample = PoseSample {
+        pose: Pose::<Body, World>::from_parts(
+            body(),
+            (),
+            [1.0e308, 0.0, 0.0],
+            Rotation::identity(),
+        )
+        .expect("finite pose components"),
+        sigma_t: pf(1.0e-9),
+        sigma_r: pf(1.0e-9),
+        interpolated: false,
+    };
+
+    let error = hull.place_with(&sample).unwrap_err();
+    assert!(error.to_string().contains("center"), "{error}");
 }
 
 /// **Rigid attachment has a rotational half, and this is it.**
@@ -599,7 +627,8 @@ fn a_rotated_part_composes_part_to_body_before_body_to_world() {
         InflationPolicy::new(0.0, 0.0, InflationPolicy::MIN_K_SIGMA).unwrap(),
     );
     let sample = PoseSample {
-        pose: Pose::<Body, World>::from_parts(body(), (), [1.0, 2.0, 0.5], yaw_about_world_z),
+        pose: Pose::<Body, World>::from_parts(body(), (), [1.0, 2.0, 0.5], yaw_about_world_z)
+            .expect("finite pose"),
         sigma_t: pf(1.0e-9),
         sigma_r: pf(1.0e-9),
         interpolated: false,
@@ -655,7 +684,8 @@ fn a_rotated_part_composes_part_to_body_before_body_to_world() {
         );
         for body_rotation in body_poses {
             let world_from_body =
-                Pose::<Body, World>::from_parts(body(), (), [-0.4, 1.7, 0.25], body_rotation);
+                Pose::<Body, World>::from_parts(body(), (), [-0.4, 1.7, 0.25], body_rotation)
+                    .expect("finite pose");
             let placed = hull
                 .place_with(&PoseSample {
                     pose: world_from_body,
@@ -710,7 +740,8 @@ fn a_rotated_part_follows_its_body_through_the_volume() {
 
         // Where the part *truly* is, from the closed-form trajectory.
         let (true_translation, true_rotation) = true_pose(t);
-        let truth = Pose::<Body, World>::from_parts(body(), (), true_translation, true_rotation);
+        let truth = Pose::<Body, World>::from_parts(body(), (), true_translation, true_rotation)
+            .expect("finite pose");
         let true_center = truth.transform_point(offset);
         // The part's own orientation in the world: part->body, then body->world.
         let true_part_rotation = part_rotation.then(&true_rotation);
@@ -761,7 +792,8 @@ fn inflation_grows_with_reported_sigma_and_with_reach() {
     let hull = box_hull(0.02, 0.05, 3.0);
     let placed = |sigma_t: f64, sigma_r: f64| -> PlacedHull {
         hull.place_with(&PoseSample {
-            pose: Pose::<Body, World>::from_parts(body(), (), [0.0; 3], Rotation::identity()),
+            pose: Pose::<Body, World>::from_parts(body(), (), [0.0; 3], Rotation::identity())
+                .expect("finite pose"),
             sigma_t: pf(sigma_t),
             sigma_r: pf(sigma_r),
             interpolated: true,
@@ -844,7 +876,8 @@ fn placed_hull_contains_the_true_body_and_inflation_is_what_saves_it() {
         let reported = buffer.at(body(), t_at(t)).unwrap();
         let (true_translation, true_rotation) = true_pose(t);
         let world_from_body =
-            Pose::<Body, World>::from_parts(body(), (), true_translation, true_rotation);
+            Pose::<Body, World>::from_parts(body(), (), true_translation, true_rotation)
+                .expect("finite pose");
 
         worst_translation_error =
             worst_translation_error.max(dist(reported.pose.translation(), true_translation));
@@ -908,6 +941,7 @@ fn point_placement_error_is_bounded_by_translation_plus_reach_times_angle() {
             let reach = (corner[0].powi(2) + corner[1].powi(2) + corner[2].powi(2)).sqrt();
             let truth =
                 Pose::<Body, World>::from_parts(body(), (), true_translation, true_rotation)
+                    .expect("finite pose")
                     .transform_point(corner);
             let as_reported = reported.pose.transform_point(corner);
             let bound = translation_error + reach * angle;
@@ -1008,7 +1042,8 @@ fn containment_holds_when_the_pose_error_saturates_the_inflation_budget() {
         (),
         [0.70, -0.30, 0.25],
         Rotation::from_axis_angle([0.2, -0.9, 0.35], 0.6).unwrap(),
-    );
+    )
+    .expect("finite pose");
 
     let mut probes = 0_usize;
     let mut escapes = 0_usize;
@@ -1065,7 +1100,8 @@ fn containment_holds_when_the_pose_error_saturates_the_inflation_budget() {
                             (),
                             true_translation,
                             true_rotation,
-                        );
+                        )
+                        .expect("finite pose");
                         let true_center = truth.transform_point(offset);
                         let true_part_rotation = part_rotation.then(&true_rotation);
 
@@ -1155,7 +1191,8 @@ fn axis_aligned_bound_rounds_outward_into_f32() {
             (),
             [1.234_567_890_123, -0.987_654_321_098, 0.135_791_113_151],
             Rotation::from_axis_angle([0.3, 0.5, 0.81], 0.7).unwrap(),
-        ),
+        )
+        .expect("finite pose"),
         sigma_t: pf(3.7e-4),
         sigma_r: pf(9.1e-4),
         interpolated: true,
@@ -1246,7 +1283,8 @@ fn axis_aligned_bound_is_exact_for_every_primitive_under_rotation() {
                         (),
                         [1.234_567_89, -0.987_654_32, 0.135_791_11],
                         body_rotation,
-                    ),
+                    )
+                    .expect("finite pose"),
                     sigma_t: pf(1.0e-9),
                     sigma_r: pf(1.0e-9),
                     interpolated: false,
@@ -1375,7 +1413,8 @@ fn a_hull_is_never_placed_on_a_pose_the_buffer_refuses() {
             .ingest(RigidBodySample {
                 body: body(),
                 stamp: t_at(t),
-                pose: Pose::<Body, World>::from_parts(body(), (), translation, rotation),
+                pose: Pose::<Body, World>::from_parts(body(), (), translation, rotation)
+                    .expect("finite pose"),
                 mean_marker_error: MARKER_ERROR_M,
             })
             .expect("valid pose sample");
@@ -1395,7 +1434,8 @@ fn a_hull_refuses_another_bodys_pose() {
             (),
             [0.0; 3],
             Rotation::identity(),
-        ),
+        )
+        .expect("finite pose"),
         sigma_t: pf(1.0e-3),
         sigma_r: pf(1.0e-3),
         interpolated: false,

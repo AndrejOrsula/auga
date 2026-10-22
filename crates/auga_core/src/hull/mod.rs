@@ -78,6 +78,14 @@ pub enum HullError {
         value: String,
     },
 
+    /// Placing a finite body pose and attachment produced a non-finite
+    /// transformed center or rotation.
+    #[error("hull placement produced non-finite `{what}`")]
+    NonFinitePlacement {
+        /// Which transformed quantity was non-finite (`center` or `rotation`).
+        what: &'static str,
+    },
+
     /// A hull was declared with no parts. An empty hull is not a small hull:
     /// it would silently exclude nothing at all.
     #[error("hull `{label}` has no parts")]
@@ -540,7 +548,9 @@ impl Hull {
     ///
     /// [`HullError::Core`] carrying [`Error::FrameInstanceMismatch`] if the
     /// sample is another body's pose; [`HullError::InvalidDimension`] if an
-    /// inflated dimension leaves the finite range.
+    /// inflated dimension leaves the finite range;
+    /// [`HullError::NonFinitePlacement`] if a part's transformed centre or
+    /// rotation is not finite (finite inputs whose composition overflows).
     pub fn place_with(&self, sample: &PoseSample) -> Result<PlacedHull, HullError> {
         let expected = <Body as Frame>::instance(self.body);
         let found = sample.pose.from_instance();
@@ -580,6 +590,16 @@ impl Hull {
         // body pose. Part→body then body→world.
         let center = world_from_body.transform_point(part.offset_translation);
         let rotation = part.offset_rotation.then(&world_from_body.rotation());
+        if !center.iter().all(|component| component.is_finite()) {
+            return Err(HullError::NonFinitePlacement { what: "center" });
+        }
+        if !rotation
+            .quaternion()
+            .iter()
+            .all(|component| component.is_finite())
+        {
+            return Err(HullError::NonFinitePlacement { what: "rotation" });
+        }
         Ok(PlacedPart::new(
             Arc::clone(&part.label),
             primitive,

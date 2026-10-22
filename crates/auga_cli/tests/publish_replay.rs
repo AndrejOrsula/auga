@@ -110,7 +110,8 @@ fn invalid_singleton_session() -> Vec<u8> {
                     (),
                     [0.0; 3],
                     Rotation::identity(),
-                ),
+                )
+                .expect("finite pose"),
                 mean_marker_error: 0.001,
             }]),
         }))
@@ -168,7 +169,8 @@ fn valid_replay_session() -> Vec<u8> {
                         (),
                         [nanos as f64 * 1.0e-11, 0.0, 0.0],
                         Rotation::identity(),
-                    ),
+                    )
+                    .expect("finite pose"),
                     mean_marker_error: 0.001,
                 }]),
             }))

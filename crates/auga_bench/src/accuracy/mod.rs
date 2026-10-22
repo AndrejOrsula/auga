@@ -69,6 +69,8 @@ pub enum AccuracyError {
     Invalid(auga_core::InvalidValue),
     /// A core error (pose/rotation construction).
     Core(auga_core::Error),
+    /// A pose translation was non-finite.
+    Pose(auga_core::PoseBuildError),
     /// A map-model error (construction/allocation).
     Map(auga_core::MapError),
     /// A ground-truth point cannot be scored, named by its index in the
@@ -92,6 +94,7 @@ impl core::fmt::Display for AccuracyError {
             Self::Dem(e) => write!(f, "DEM view error: {e}"),
             Self::Invalid(e) => write!(f, "invalid value: {e}"),
             Self::Core(e) => write!(f, "core error: {e}"),
+            Self::Pose(e) => write!(f, "pose error: {e}"),
             Self::Map(e) => write!(f, "map error: {e}"),
             Self::UnscorablePoint { index, what } => {
                 write!(f, "ground-truth point {index} cannot be scored: {what}")
@@ -109,6 +112,7 @@ impl core::error::Error for AccuracyError {
             Self::Dem(e) => Some(e),
             Self::Invalid(e) => Some(e),
             Self::Core(e) => Some(e),
+            Self::Pose(e) => Some(e),
             Self::Map(e) => Some(e),
         }
     }
@@ -147,5 +151,11 @@ impl From<auga_core::Error> for AccuracyError {
 impl From<auga_core::MapError> for AccuracyError {
     fn from(e: auga_core::MapError) -> Self {
         Self::Map(e)
+    }
+}
+
+impl From<auga_core::PoseBuildError> for AccuracyError {
+    fn from(error: auga_core::PoseBuildError) -> Self {
+        Self::Pose(error)
     }
 }

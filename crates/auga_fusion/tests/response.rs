@@ -650,7 +650,8 @@ fn depth_carving_frees_the_observed_sight_line() {
     let source = SourceId::new(1);
     // Nadir camera at z = 2.0 over the surface z = 0.5: pixel depth 1.5.
     let rot = Rotation::from_axis_angle([1.0, 0.0, 0.0], core::f64::consts::PI).expect("unit");
-    let view: Pose<Sensor, World> = Pose::from_parts(source, (), [0.0125, 0.0125, 2.0], rot);
+    let view: Pose<Sensor, World> =
+        Pose::from_parts(source, (), [0.0125, 0.0125, 2.0], rot).expect("finite pose");
     let intr = Intrinsics::new(
         1,
         1,
@@ -757,7 +758,7 @@ fn carving_cpu() -> CpuIntegrator {
 fn depth_carving_keeps_long_off_axis_sight_lines() {
     let source = SourceId::new(1);
     let view: Pose<Sensor, World> =
-        Pose::from_parts(source, (), [0.0, 0.0, 0.0], Rotation::identity());
+        Pose::from_parts(source, (), [0.0, 0.0, 0.0], Rotation::identity()).expect("finite pose");
     // Pixel 0 spans x/z, y/z ∈ [0.5, 1.5]; its centre ray is (1, 1, 1).
     let intr = Intrinsics::new(
         1,
@@ -918,7 +919,7 @@ fn baseline_stream(stamps: [i64; 5]) -> Vec<GeometryObs> {
         .enumerate()
     {
         let ctx = truth_ctx(1, Timestamp::from_nanos(stamps[i]));
-        let view = Pose::from_parts(source, (), cam, rot);
+        let view = Pose::from_parts(source, (), cam, rot).expect("finite pose");
         obs.push(generate::depth_map(&scene, &ctx, &intr, &view, 10.0).expect("valid render"));
     }
     let ctx = truth_ctx(2, Timestamp::from_nanos(stamps[3]));

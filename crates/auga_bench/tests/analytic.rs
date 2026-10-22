@@ -52,7 +52,7 @@ fn intrinsics() -> Intrinsics {
 fn oblique_view(source: SourceId) -> Pose<Sensor, World> {
     let rot = Rotation::from_axis_angle([1.0, 0.0, 0.0], core::f64::consts::PI - 0.3)
         .expect("finite axis-angle");
-    Pose::from_parts(source, (), [0.2, -0.1, 3.0], rot)
+    Pose::from_parts(source, (), [0.2, -0.1, 3.0], rot).expect("finite pose")
 }
 
 fn region() -> SampleRegion {

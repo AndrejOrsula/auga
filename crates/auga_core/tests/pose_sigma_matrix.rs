@@ -123,7 +123,7 @@ impl Family {
             buf.ingest(auga_core::RigidBodySample {
                 body: body(),
                 stamp: Timestamp::from_nanos(ns),
-                pose: Pose::<Body, World>::from_parts(body(), (), p, r),
+                pose: Pose::<Body, World>::from_parts(body(), (), p, r).expect("finite pose"),
                 mean_marker_error: 0.0,
             })
             .expect("valid pose sample");
@@ -575,7 +575,8 @@ fn default_envelope_answers_or_refuses_without_understating_sigma() {
                     (),
                     [0.5 * a * t * t, 0.0, 0.0],
                     Rotation::identity(),
-                ),
+                )
+                .expect("finite pose"),
                 mean_marker_error: 0.0,
             })
             .expect("valid pose sample");
@@ -689,7 +690,8 @@ fn the_sigma_formula_is_pinned_term_by_term() {
                 (),
                 [chord * i as f64, 0.0, 0.0],
                 rot_z(angle * i as f64),
-            ),
+            )
+            .expect("finite pose"),
             mean_marker_error: 0.0,
         })
         .expect("valid pose sample");
@@ -755,7 +757,8 @@ fn the_reachability_arm_governs_when_it_is_the_smaller_bound() {
                 (),
                 [0.001 * i as f64, 0.0, 0.0],
                 rot_z(0.001 * i as f64),
-            ),
+            )
+            .expect("finite pose"),
             mean_marker_error: 0.0,
         })
         .expect("valid pose sample");
@@ -800,7 +803,8 @@ fn sigma_is_monotone_in_every_declared_limit() {
                     (),
                     [0.05 * t, 0.0, 0.0],
                     rot_z(0.5 * t),
-                ),
+                )
+                .expect("finite pose"),
                 mean_marker_error: 0.0,
             })
             .expect("valid pose sample");
@@ -844,7 +848,8 @@ fn sigma_at_the_delivered_cadence_with_default_declaration() {
                 (),
                 [0.02 * i as f64, 0.0, 0.0],
                 rot_z(0.02 * i as f64),
-            ),
+            )
+            .expect("finite pose"),
             mean_marker_error: 0.0,
         })
         .expect("valid pose sample");

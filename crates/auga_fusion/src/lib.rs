@@ -30,6 +30,7 @@ pub mod cpu;
 pub mod dem;
 pub mod dynamics;
 pub mod gpu;
+pub mod observability;
 pub mod response;
 pub mod rgbd;
 pub mod weights;

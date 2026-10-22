@@ -31,6 +31,7 @@ pub mod derived;
 pub mod dynamics;
 pub mod geometry;
 pub mod ingest;
+pub mod odometry;
 pub mod pose;
 pub mod session;
 pub mod sink;

@@ -320,7 +320,8 @@ fn inherited_sigma_figures_re_measured() {
                         (),
                         [0.0; 3],
                         Rotation::from_axis_angle([0.0, 0.0, 1.0], yaw_rate_rad_s * secs).unwrap(),
-                    ),
+                    )
+                    .expect("finite pose"),
                     mean_marker_error: 0.0,
                 })
                 .expect("valid pose sample");
@@ -845,7 +846,8 @@ fn falsified_envelope_buffer() -> PoseBuffer {
                     (),
                     [x, 0.0, 0.30],
                     Rotation::identity(),
-                ),
+                )
+                .expect("finite pose"),
                 mean_marker_error: MEAN_MARKER_ERROR_M,
             })
             .expect("valid pose sample");
@@ -1295,7 +1297,8 @@ fn ingest_at(poses: &mut PoseBuffer, ms: f64, x: f64) {
         .ingest(RigidBodySample {
             body: ROVER,
             stamp: ts(ms),
-            pose: Pose::<Body, World>::from_parts(ROVER, (), [x, 0.0, 0.30], Rotation::identity()),
+            pose: Pose::<Body, World>::from_parts(ROVER, (), [x, 0.0, 0.30], Rotation::identity())
+                .expect("finite pose"),
             mean_marker_error: MEAN_MARKER_ERROR_M,
         })
         .expect("valid pose sample");
@@ -2334,7 +2337,8 @@ fn ball_buffer(stamps_ns: &[i64]) -> PoseBuffer {
             .ingest(RigidBodySample {
                 body: ROVER,
                 stamp: Timestamp::from_nanos(ns),
-                pose: Pose::<Body, World>::from_parts(ROVER, (), [0.0; 3], Rotation::identity()),
+                pose: Pose::<Body, World>::from_parts(ROVER, (), [0.0; 3], Rotation::identity())
+                    .expect("finite pose"),
                 mean_marker_error: MEAN_MARKER_ERROR_M,
             })
             .expect("valid pose sample");
@@ -2744,7 +2748,8 @@ fn the_declared_speed_boundary_is_bounded_and_one_nanosecond_less_is_falsified()
                         (),
                         [x, 0.0, 0.0],
                         Rotation::identity(),
-                    ),
+                    )
+                    .expect("finite pose"),
                     mean_marker_error: MEAN_MARKER_ERROR_M,
                 })
                 .expect("valid pose sample");

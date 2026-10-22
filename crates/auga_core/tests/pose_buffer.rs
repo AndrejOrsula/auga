@@ -38,7 +38,8 @@ fn sample(
     auga_core::RigidBodySample {
         body: body(),
         stamp,
-        pose: Pose::<Body, World>::from_parts(body(), (), translation, rotation),
+        pose: Pose::<Body, World>::from_parts(body(), (), translation, rotation)
+            .expect("finite pose"),
         mean_marker_error: 0.0,
     }
 }
@@ -884,7 +885,8 @@ fn mount_composition_and_uncertainty_are_hand_verified() {
             (),
             body_pos,
             rot_z(core::f64::consts::FRAC_PI_2),
-        ),
+        )
+        .expect("finite pose"),
         mean_marker_error: 0.01,
     };
     buf.ingest(s).expect("valid pose sample");
@@ -892,21 +894,24 @@ fn mount_composition_and_uncertainty_are_hand_verified() {
     // Mount: sensor 3 cm forward, 30 cm up, identity mount rotation.
     let sensor = SourceId::new(2);
     let lever = [0.1, 0.0, 0.3];
-    let mount = SensorMount {
+    let mount = SensorMount::new(
         sensor,
-        body: body(),
-        body_from_sensor: Pose::<Sensor, Body>::from_parts(
-            sensor,
-            body(),
-            lever,
-            Rotation::identity(),
-        ),
+        body(),
+        Pose::<Sensor, Body>::from_parts(sensor, body(), lever, Rotation::identity())
+            .expect("finite pose"),
         // Isotropic mount extrinsics: σ 2 mm translation, 1 mrad rotation.
-        covariance: cov6_diag([4e-6, 4e-6, 4e-6, 1e-6, 1e-6, 1e-6]),
-    };
+        cov6_diag([4e-6, 4e-6, 4e-6, 1e-6, 1e-6, 1e-6]),
+        auga_core::CalibrationHash([1; 32]),
+        auga_core::MountProvenance::Calibrated {
+            tool: auga_core::BoundedText::new("test").expect("valid fixture text"),
+            tool_version: auga_core::BoundedText::new("0").expect("valid fixture text"),
+        },
+    )
+    .expect("valid mount");
 
     let clock = PositiveFinite::new(0.005_f64).unwrap(); // 5 ms clock σ
     let (pose, unc) = sensor_pose_at(&mount, &buf, t_ms(0.0), clock).expect("resolves");
+    assert_eq!(mount.calibration, auga_core::CalibrationHash([1; 32]));
 
     // Hand-computed sensor world position: R_z(90°)·[0.1,0,0.3] + [1,2,0].
     // R_z(90°)·(x,y,z) = (-y, x, z) ⇒ (0, 0.1, 0.3); + [1,2,0] = [1, 2.1, 0.3].
@@ -981,23 +986,25 @@ fn calibration_covariance_rotates_with_the_body_orientation() {
             (),
             [0.0; 3],
             rot_z(core::f64::consts::FRAC_PI_2),
-        ),
+        )
+        .expect("finite pose"),
         mean_marker_error: 0.001,
     };
     buf.ingest(s).expect("valid pose sample");
     let sensor = SourceId::new(5);
-    let mount = SensorMount {
+    let mount = SensorMount::new(
         sensor,
-        body: body(),
-        body_from_sensor: Pose::<Sensor, Body>::from_parts(
-            sensor,
-            body(),
-            [0.0; 3],
-            Rotation::identity(),
-        ),
-        // Distinct x/y/z translational variances.
-        covariance: cov6_diag([9.0e-6, 1.0e-6, 4.0e-6, 1e-6, 1e-6, 1e-6]),
-    };
+        body(),
+        Pose::<Sensor, Body>::from_parts(sensor, body(), [0.0; 3], Rotation::identity())
+            .expect("finite pose"),
+        cov6_diag([9.0e-6, 1.0e-6, 4.0e-6, 1e-6, 1e-6, 1e-6]),
+        auga_core::CalibrationHash([1; 32]),
+        auga_core::MountProvenance::Calibrated {
+            tool: auga_core::BoundedText::new("test").expect("valid fixture text"),
+            tool_version: auga_core::BoundedText::new("0").expect("valid fixture text"),
+        },
+    )
+    .expect("valid mount");
     let clock = PositiveFinite::new(0.001_f64).unwrap();
     let (_pose, unc) = sensor_pose_at(&mount, &buf, t_ms(0.0), clock).expect("resolves");
     let d = unc.calibration_covariance.diagonal();
@@ -1044,17 +1051,19 @@ fn lever_arm_couples_body_rotation_uncertainty_into_translation() {
 
     let sensor = SourceId::new(9);
     let lever = [0.4, 0.0, 0.0]; // |L| = 0.4 m
-    let mount = SensorMount {
+    let mount = SensorMount::new(
         sensor,
-        body: body(),
-        body_from_sensor: Pose::<Sensor, Body>::from_parts(
-            sensor,
-            body(),
-            lever,
-            Rotation::identity(),
-        ),
-        covariance: cov6_diag([1e-9, 1e-9, 1e-9, 1e-9, 1e-9, 1e-9]),
-    };
+        body(),
+        Pose::<Sensor, Body>::from_parts(sensor, body(), lever, Rotation::identity())
+            .expect("finite pose"),
+        cov6_diag([1e-9, 1e-9, 1e-9, 1e-9, 1e-9, 1e-9]),
+        auga_core::CalibrationHash([1; 32]),
+        auga_core::MountProvenance::Calibrated {
+            tool: auga_core::BoundedText::new("test").expect("valid fixture text"),
+            tool_version: auga_core::BoundedText::new("0").expect("valid fixture text"),
+        },
+    )
+    .expect("valid mount");
     let clock = PositiveFinite::new(0.001_f64).unwrap();
     let (_pose, unc) = sensor_pose_at(&mount, &buf, query, clock).expect("resolves");
 
@@ -1076,22 +1085,46 @@ fn lever_arm_couples_body_rotation_uncertainty_into_translation() {
 fn resolver_propagates_buffer_failures() {
     let buf = PoseBuffer::new();
     let sensor = SourceId::new(1);
-    let mount = SensorMount {
+    let mount = SensorMount::new(
         sensor,
-        body: body(),
-        body_from_sensor: Pose::<Sensor, Body>::from_parts(
-            sensor,
-            body(),
-            [0.0; 3],
-            Rotation::identity(),
-        ),
-        covariance: cov6_diag([1e-6, 1e-6, 1e-6, 1e-6, 1e-6, 1e-6]),
-    };
+        body(),
+        Pose::<Sensor, Body>::from_parts(sensor, body(), [0.0; 3], Rotation::identity())
+            .expect("finite pose"),
+        cov6_diag([1e-6, 1e-6, 1e-6, 1e-6, 1e-6, 1e-6]),
+        auga_core::CalibrationHash([1; 32]),
+        auga_core::MountProvenance::Calibrated {
+            tool: auga_core::BoundedText::new("test").expect("valid fixture text"),
+            tool_version: auga_core::BoundedText::new("0").expect("valid fixture text"),
+        },
+    )
+    .expect("valid mount");
     let clock = PositiveFinite::new(0.001_f64).unwrap();
     // Empty buffer → the body is unknown; the resolver surfaces it.
     assert_eq!(
         sensor_pose_at(&mount, &buf, t_ms(0.0), clock).map(|_| ()),
         Err(PoseError::UnknownBody(body())),
+    );
+}
+
+#[test]
+fn bounded_mount_text_rejects_invalid_values() {
+    assert_eq!(
+        auga_core::BoundedText::new(""),
+        Err(auga_core::BoundedTextError::Empty)
+    );
+    assert_eq!(
+        auga_core::BoundedText::new(&"x".repeat(257)),
+        Err(auga_core::BoundedTextError::TooLong)
+    );
+    assert_eq!(
+        auga_core::BoundedText::new("camera\nframe"),
+        Err(auga_core::BoundedTextError::ControlCharacter)
+    );
+    assert_eq!(
+        auga_core::BoundedText::new("camera frame")
+            .unwrap()
+            .as_str(),
+        "camera frame"
     );
 }
 
@@ -1108,7 +1141,8 @@ fn still_of(body: BodyId, stamp: Timestamp) -> auga_core::RigidBodySample {
     auga_core::RigidBodySample {
         body,
         stamp,
-        pose: Pose::<Body, World>::from_parts(body, (), [0.0; 3], Rotation::identity()),
+        pose: Pose::<Body, World>::from_parts(body, (), [0.0; 3], Rotation::identity())
+            .expect("finite pose"),
         mean_marker_error: 0.0,
     }
 }

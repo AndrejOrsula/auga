@@ -65,7 +65,8 @@ fn record_observation(recorder: &mut SessionRecorder, seq: u64, stamp: i64, has_
                 (),
                 [stamp.as_nanos() as f64 * 1.0e-11, 0.0, 0.0],
                 Rotation::identity(),
-            ),
+            )
+            .expect("finite pose"),
             mean_marker_error: 0.001,
         }])
     } else {
@@ -97,7 +98,8 @@ fn record_other_body_observation(recorder: &mut SessionRecorder, seq: u64, stamp
                     (),
                     [0.0, 0.0, 0.0],
                     Rotation::identity(),
-                ),
+                )
+                .expect("finite pose"),
                 mean_marker_error: 0.001,
             }]),
         }))
@@ -122,7 +124,8 @@ fn record_mixed_body_observation(recorder: &mut SessionRecorder, seq: u64, stamp
                         (),
                         [0.0, 0.0, 0.0],
                         Rotation::identity(),
-                    ),
+                    )
+                    .expect("finite pose"),
                     mean_marker_error: 0.001,
                 },
                 RigidBodySample {
@@ -133,7 +136,8 @@ fn record_mixed_body_observation(recorder: &mut SessionRecorder, seq: u64, stamp
                         (),
                         [0.0, 0.0, 0.0],
                         Rotation::identity(),
-                    ),
+                    )
+                    .expect("finite pose"),
                     mean_marker_error: 0.001,
                 },
             ]),

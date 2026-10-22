@@ -153,7 +153,7 @@ impl PlacedPart {
 ///
 /// // A representative pose answer, constructed directly.
 /// let sample = PoseSample {
-///     pose: Pose::<Body, World>::from_parts(body, (), [1.0, 2.0, 0.5], Rotation::identity()),
+///     pose: Pose::<Body, World>::from_parts(body, (), [1.0, 2.0, 0.5], Rotation::identity()).expect("finite pose"),
 ///     sigma_t: PositiveFinite::new(0.01)?,
 ///     sigma_r: PositiveFinite::new(0.02)?,
 ///     interpolated: true,
@@ -194,7 +194,7 @@ impl PlacedPart {
 ///     InflationPolicy::new(0.0, 0.0, 1.0)?,
 /// )?;
 /// let sample = PoseSample {
-///     pose: Pose::<Body, World>::from_parts(body, (), [1.0, 2.0, 0.5], Rotation::identity()),
+///     pose: Pose::<Body, World>::from_parts(body, (), [1.0, 2.0, 0.5], Rotation::identity()).expect("finite pose"),
 ///     sigma_t: PositiveFinite::new(0.01)?,
 ///     sigma_r: PositiveFinite::new(0.02)?,
 ///     interpolated: true,
@@ -231,7 +231,7 @@ impl PlacedPart {
 ///     InflationPolicy::new(0.0, 0.0, 1.0)?,
 /// )?;
 /// let sample = PoseSample {
-///     pose: Pose::<Body, World>::from_parts(body, (), [1.0, 2.0, 0.5], Rotation::identity()),
+///     pose: Pose::<Body, World>::from_parts(body, (), [1.0, 2.0, 0.5], Rotation::identity()).expect("finite pose"),
 ///     sigma_t: PositiveFinite::new(0.01)?,
 ///     sigma_r: PositiveFinite::new(0.02)?,
 ///     interpolated: true,
@@ -265,7 +265,7 @@ impl PlacedPart {
 ///     InflationPolicy::new(0.0, 0.0, 1.0)?,
 /// )?;
 /// let sample = PoseSample {
-///     pose: Pose::<Body, World>::from_parts(body, (), [1.0, 2.0, 0.5], Rotation::identity()),
+///     pose: Pose::<Body, World>::from_parts(body, (), [1.0, 2.0, 0.5], Rotation::identity()).expect("finite pose"),
 ///     sigma_t: PositiveFinite::new(0.01)?,
 ///     sigma_r: PositiveFinite::new(0.02)?,
 ///     interpolated: true,
@@ -392,7 +392,7 @@ impl PlacedHull {
     ///     InflationPolicy::new(0.0, 0.0, 1.0)?,
     /// )?;
     /// let placed = hull.place_with(&PoseSample {
-    ///     pose: Pose::<Body, World>::from_parts(body, (), [0.0; 3], Rotation::identity()),
+    ///     pose: Pose::<Body, World>::from_parts(body, (), [0.0; 3], Rotation::identity()).expect("finite pose"),
     ///     sigma_t: PositiveFinite::new(0.01)?,
     ///     sigma_r: PositiveFinite::new(0.02)?,
     ///     interpolated: true,

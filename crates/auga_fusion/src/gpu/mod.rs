@@ -2,6 +2,31 @@
 //! tier-2 backend, specified by and compared against the tier-1
 //! [`CpuIntegrator`](crate::cpu::CpuIntegrator).
 //!
+//! `GpuIntegrator::integrate_masked` takes the richer [`crate::dynamics::HullMask`].
+//! An observation stamped inclusively in an uncovered window is suppressed
+//! on the host, with the first matching reason and the CPU neutral-response
+//! evidence-validation order, before any upload or launch. The frozen
+//! `DynamicsMask` cannot carry this report.
+//!
+//! In both mark and update passes, a zero mask factor rejects a depth
+//! pixel's measured **pixel-centre world hit**, a point's coordinate, or a
+//! ray's **far endpoint**. Admitted elements cannot update voxel centres
+//! whose attenuated weight rounds to zero. Other weights use the CPU's
+//! `(w * factor + 32768) / 65536` Q0.16 arithmetic, applied once over the
+//! union, even where boxes overlap. Counters use [`crate::cpu::IntegrateStats`].
+//! Active intervals are selected with exact host timestamps; the bounded,
+//! fallibly reserved upload and typed refusal are documented in [`layout::MaskUpload`].
+//!
+//! Spatial faces are closed, without an epsilon or enlargement. CPU depth
+//! hits are computed in f64 then rounded to f32 for containment; GPU hits
+//! are computed in f32. At a face these may classify differently (Class B),
+//! as may voxel centres through the existing geometry chain. Points, ray
+//! endpoints and box coordinates upload their original f32 bits. Parity
+//! fixtures keep measured locations at least `1e-5` m from each face; this
+//! clearance guards the fixture, never changes containment or the existing
+//! sdf/m2 tolerances. A separate exact-face fixture requires zero tolerance
+//! for an exactly representable hit, plus its adjacent f32 values.
+//!
 //! # What is compiled when
 //!
 //! - [`layout`] and [`geom`] are **always compiled** (no GPU dependency):
@@ -122,6 +147,12 @@
 
 pub mod geom;
 pub mod layout;
+
+#[cfg(any(feature = "gpu", test))]
+mod preflight;
+
+#[cfg(test)]
+mod test_support;
 
 #[cfg(feature = "gpu")]
 pub mod device;

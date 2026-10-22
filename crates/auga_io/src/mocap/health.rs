@@ -1942,7 +1942,8 @@ mod tests {
                 (),
                 [0.0, 0.0, 0.0],
                 Rotation::identity(),
-            ),
+            )
+            .expect("finite pose"),
             mean_marker_error: residual,
         }
     }

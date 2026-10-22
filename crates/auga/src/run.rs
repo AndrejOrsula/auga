@@ -105,6 +105,9 @@ pub struct RunSummary {
     /// Bodies dropped for negative streaming IDs, summed across received frames
     /// even if health or recording later refuses the frame.
     pub dropped_body_ids: usize,
+    /// Bodies omitted for non-finite translations, summed across all received
+    /// frames, including later refusals.
+    pub dropped_non_finite_translations: usize,
     /// Differences in the latest skipped server-info datagram, or `None` if
     /// skipped datagrams matched the negotiated one.
     pub last_server_info_change: Option<String>,
@@ -313,6 +316,7 @@ where
     // what the recorder accepted.
     let mut received = 1_usize;
     let mut dropped_body_ids = first.dropped_body_ids;
+    let mut dropped_non_finite_translations = first.dropped_non_finite_translations;
     let mut counts = RunCounts::default();
     let mut stop = None;
     if let Err(error) = record_frame(first, &mut recorder, &mut health, body_id, &mut counts) {
@@ -339,6 +343,8 @@ where
         };
         received = received.saturating_add(1);
         dropped_body_ids = dropped_body_ids.saturating_add(decoded.dropped_body_ids);
+        dropped_non_finite_translations =
+            dropped_non_finite_translations.saturating_add(decoded.dropped_non_finite_translations);
         if let Err(error) = record_frame(decoded, &mut recorder, &mut health, body_id, &mut counts)
         {
             stop = Some(error.to_string());
@@ -376,6 +382,7 @@ where
         skipped_message_strings: session.skipped_message_strings(),
         skipped_wrong_peers: session.skipped_wrong_peers(),
         dropped_body_ids,
+        dropped_non_finite_translations,
         last_server_info_change: session.last_server_info_change().map(str::to_owned),
         latest_position: counts.latest_position,
         health: final_health,

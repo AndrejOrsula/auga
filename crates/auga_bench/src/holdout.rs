@@ -89,8 +89,9 @@ impl BoundDemView {
     /// # Errors
     /// [`BoundViewError::Persistence`] when the map stream cannot be loaded,
     /// including when its persisted source differs from `expected_source`;
-    /// [`BoundViewError::Dem`] when `dem` or the DEM reconstruction is
-    /// invalid; [`BoundViewError::MissingSessions`] when the verified map
+    /// [`BoundViewError::Dem`] when `dem` contains invalid DEM parameters
+    /// rejected by [`DemView::new`]; rebuilding the view from the loaded map
+    /// is infallible. [`BoundViewError::MissingSessions`] when the verified map
     /// source records no sessions; [`BoundViewError::DuplicateSession`]
     /// (defensive) when a repeated source session is encountered; and
     /// [`BoundViewError::Allocation`] when lineage cannot be copied.
@@ -173,7 +174,7 @@ pub enum BoundViewError {
     /// Loading the persisted map failed.
     #[error("evaluation map persistence failed: {0}")]
     Persistence(#[from] PersistError),
-    /// Construction of the evaluated DEM view failed.
+    /// The evaluated DEM parameters were invalid for [`DemView::new`].
     #[error("evaluation DEM view failed: {0}")]
     Dem(#[from] DemError),
     /// No session was recorded as a source of the evaluated map.

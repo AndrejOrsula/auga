@@ -176,10 +176,11 @@ fn a_query_inside_the_dropout_is_a_gap() {
 }
 
 #[test]
-fn nonfinite_tracked_wire_position_is_rejected() {
+fn nonfinite_tracked_wire_position_leaves_a_gap() {
     let source = SyntheticNatNetSource::new(auga_core::SourceId::new(1), Version::V4_1, 0, 0.0);
     let finite =
-        Pose::<Body, World>::from_parts(BodyId::new(3), (), [1.0, 2.0, 3.0], Rotation::identity());
+        Pose::<Body, World>::from_parts(BodyId::new(3), (), [1.0, 2.0, 3.0], Rotation::identity())
+            .expect("finite pose");
     let bytes = source
         .datagram(1, 0.0, &[(BodyId::new(3), Some(finite))])
         .expect("finite wire frame");
@@ -190,10 +191,17 @@ fn nonfinite_tracked_wire_position_is_rejected() {
         let malformed = frame
             .to_datagram(Version::V4_1)
             .expect("encode malformed frame");
-        let error = source
+        let observation = source
             .decode(&malformed)
-            .expect_err("non-finite tracked position must refuse");
-        assert!(error.to_string().contains("finite"), "{error}");
+            .expect("invalid position leaves a gap");
+        let auga_core::Payload::Poses(poses) = observation.payload else {
+            panic!("pose payload");
+        };
+        assert!(poses.is_empty());
+        let decoded = decoder
+            .decode_frame_with_stats(&malformed)
+            .expect("frame continues");
+        assert_eq!(decoded.dropped_non_finite_translations, 1);
     }
 }
 
@@ -201,7 +209,8 @@ fn nonfinite_tracked_wire_position_is_rejected() {
 fn direct_natnet_decoder_rejects_invalid_timestamps_and_negative_frame_ids() {
     let source = SyntheticNatNetSource::new(auga_core::SourceId::new(1), Version::V4_1, 0, 0.0);
     let finite =
-        Pose::<Body, World>::from_parts(BodyId::new(3), (), [1.0, 2.0, 3.0], Rotation::identity());
+        Pose::<Body, World>::from_parts(BodyId::new(3), (), [1.0, 2.0, 3.0], Rotation::identity())
+            .expect("finite pose");
     let bytes = source
         .datagram(1, 1.25, &[(BodyId::new(3), Some(finite))])
         .expect("finite wire frame");

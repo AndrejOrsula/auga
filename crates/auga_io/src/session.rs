@@ -81,13 +81,14 @@ use std::io::{self, Write};
 use auga_core::config::ConfigHash;
 use auga_core::{Recorder, Replayer, SensorMount, SessionError, SessionEvent};
 
-use codec::{CALIBRATION_RECORD_LEN, Cursor, DecodeBudget, RecordKey};
+use codec::{CALIBRATION_RECORD_MAX_LEN, Cursor, DecodeBudget, RecordKey};
 
 /// The session-stream magic: `b"AUGASES\0"`.
 pub const MAGIC: [u8; 8] = *b"AUGASES\0";
 
-/// The container format version this module writes; the only one it reads.
-pub const FORMAT_VERSION: u32 = 1;
+/// The container format version this module writes. The reader accepts
+/// version 1 only when its calibration section is empty, plus this version 2.
+pub const FORMAT_VERSION: u32 = 2;
 
 /// Fixed header size in bytes.
 pub const HEADER_LEN: usize = 8 + 4 + 4 + 32 + 32 + 4 + 4 + 8;
@@ -189,7 +190,7 @@ impl SessionHeader {
 
     /// The canonical bytes of the calibration section: the mounts in
     /// ascending `(sensor, body)` order, ties broken by comparing the
-    /// records' **full encodings**, each a fixed 352-byte record.
+    /// records' **full encodings**, each bounded to 901 bytes.
     ///
     /// # Why the tie-break, and what it fixes
     ///
@@ -220,13 +221,7 @@ impl SessionHeader {
         u32::try_from(self.calibration.len()).map_err(|_| SessionFormatError::CountOverflow {
             what: "calibration record",
         })?;
-        let output_len = self
-            .calibration
-            .len()
-            .checked_mul(CALIBRATION_RECORD_LEN)
-            .ok_or(SessionFormatError::CountOverflow {
-                what: "calibration bytes",
-            })?;
+        let mut output_len = 0usize;
         let mut encoded: Vec<(u32, u32, Vec<u8>)> = Vec::new();
         encoded
             .try_reserve_exact(self.calibration.len())
@@ -236,11 +231,17 @@ impl SessionHeader {
         for mount in &self.calibration {
             let mut record = Vec::new();
             record
-                .try_reserve_exact(CALIBRATION_RECORD_LEN)
+                .try_reserve_exact(CALIBRATION_RECORD_MAX_LEN)
                 .map_err(|_| SessionFormatError::AllocationFailed {
                     what: "calibration record encoding",
                 })?;
-            codec::encode_mount(&mut record, mount);
+            codec::encode_mount(&mut record, mount)?;
+            output_len =
+                output_len
+                    .checked_add(record.len())
+                    .ok_or(SessionFormatError::CountOverflow {
+                        what: "calibration bytes",
+                    })?;
             encoded.push((mount.sensor.get(), mount.body.get(), record));
         }
         encoded.sort_unstable_by(|a, b| (a.0, a.1).cmp(&(b.0, b.1)).then_with(|| a.2.cmp(&b.2)));
@@ -333,6 +334,12 @@ pub enum SessionFormatError {
         /// The version the stream declared.
         found: u32,
     },
+    /// Version-1 mounts do not contain their calibration identity or provenance.
+    #[error("version-1 session mount lacks calibration provenance")]
+    VersionOneMountLacksCalibrationProvenance,
+    /// A provenance tag or bounded string is invalid.
+    #[error("invalid mount calibration provenance")]
+    InvalidMountProvenance,
     /// The reserved header word is not zero — a stream from a build that used
     /// it for something this one does not understand.
     #[error("reserved header field is {found}, expected 0")]
@@ -430,6 +437,9 @@ pub enum SessionFormatError {
     /// degenerate, and `codec::canonical_quaternion` refuses nothing.
     #[error("degenerate rotation: carries no orientation")]
     DegenerateRotation,
+    /// A recorded pose or sensor mount has a non-finite translation.
+    #[error(transparent)]
+    InvalidPose(#[from] auga_core::PoseBuildError),
     /// A recorded probability is outside `[0, 1]` or non-finite.
     #[error("recorded confidence is not a valid probability")]
     InvalidProbability,
@@ -856,8 +866,9 @@ impl SessionReplayer {
     ///   differently from what this writer produces;
     /// - `UnknownRecordKind`, `UnknownPayloadKind`, `UnknownPixelFormat` and
     ///   `UnknownFlag` for a tag this format version does not define;
-    /// - `DegenerateRotation`, `InvalidProbability`, `InvalidCovariance` and
-    ///   `InvalidBuffer` for a record whose values fail their invariant;
+    /// - `DegenerateRotation`, `InvalidPose`, `InvalidProbability`,
+    ///   `InvalidCovariance` and `InvalidBuffer` for a record whose values
+    ///   fail their invariant;
     /// - `TrailingBytes` for bytes left after a record, a payload or the
     ///   event section.
     pub fn open(bytes: &[u8]) -> Result<Self, SessionFormatError> {
@@ -895,7 +906,7 @@ impl SessionReplayer {
         // fields before the cursor reads them.
         let _magic = cur.take("session header", MAGIC.len())?;
         let format_version = cur.u32("session header")?;
-        if format_version != FORMAT_VERSION {
+        if format_version != 1 && format_version != FORMAT_VERSION {
             return Err(SessionFormatError::UnsupportedVersion {
                 found: format_version,
             });
@@ -908,6 +919,9 @@ impl SessionReplayer {
         let calibration_hash = SessionHash(read_digest(&mut cur, "calibration hash")?);
         let config_len = read_count(&mut cur, "config text")?;
         let calibration_count = read_count(&mut cur, "calibration record")?;
+        if format_version == 1 && calibration_count != 0 {
+            return Err(SessionFormatError::VersionOneMountLacksCalibrationProvenance);
+        }
         let event_count = usize::try_from(cur.u64("session header")?).map_err(|_| {
             SessionFormatError::CountOverflow {
                 what: "event record",
@@ -928,22 +942,7 @@ impl SessionReplayer {
             })?;
         config_toml.push_str(config_text);
 
-        let calibration_section = cur.take(
-            "calibration record",
-            calibration_count
-                .checked_mul(CALIBRATION_RECORD_LEN)
-                .ok_or(SessionFormatError::CountOverflow {
-                    what: "calibration record",
-                })?,
-        )?;
-        let computed = SessionHash(*blake3::hash(calibration_section).as_bytes());
-        if computed != calibration_hash {
-            return Err(SessionFormatError::CalibrationHashMismatch {
-                stored: calibration_hash,
-                computed,
-            });
-        }
-        let mut calibration_cursor = Cursor::new(calibration_section);
+        let calibration_start = cur.position();
         let calibration_bytes = calibration_count
             .checked_mul(core::mem::size_of::<SensorMount>())
             .ok_or(SessionFormatError::CountOverflow {
@@ -958,21 +957,21 @@ impl SessionReplayer {
             })?;
         let mut canonical = Vec::new();
         canonical
-            .try_reserve_exact(CALIBRATION_RECORD_LEN)
+            .try_reserve_exact(CALIBRATION_RECORD_MAX_LEN)
             .map_err(|_| SessionFormatError::AllocationFailed {
                 what: "calibration encoding",
             })?;
         let mut previous_calibration: Option<((u32, u32), &[u8])> = None;
         for index in 0..calibration_count {
-            let start = calibration_cursor.position();
-            let mount = codec::decode_mount(&mut calibration_cursor)?;
-            let record = calibration_section
-                .get(start..calibration_cursor.position())
+            let start = cur.position();
+            let mount = codec::decode_mount(&mut cur, &mut decoded_budget)?;
+            let record = body
+                .get(start..cur.position())
                 .ok_or(SessionFormatError::Truncated {
                     what: "calibration record",
                 })?;
             canonical.clear();
-            codec::encode_mount(&mut canonical, &mount);
+            codec::encode_mount(&mut canonical, &mount)?;
             if record != canonical {
                 return Err(SessionFormatError::NonCanonicalRecord {
                     what: "calibration record",
@@ -987,6 +986,18 @@ impl SessionReplayer {
             }
             previous_calibration = Some((key, record));
             calibration.push(mount);
+        }
+        let calibration_section =
+            body.get(calibration_start..cur.position())
+                .ok_or(SessionFormatError::Truncated {
+                    what: "calibration record",
+                })?;
+        let computed = SessionHash(*blake3::hash(calibration_section).as_bytes());
+        if computed != calibration_hash {
+            return Err(SessionFormatError::CalibrationHashMismatch {
+                stored: calibration_hash,
+                computed,
+            });
         }
 
         let event_bytes = cur.remaining();
@@ -1252,20 +1263,30 @@ fn read_count(cur: &mut Cursor<'_>, what: &'static str) -> Result<usize, Session
 #[cfg(test)]
 mod tests {
     use super::*;
-    use auga_core::{BodyId, Covariance6, Pose, Rotation, Sensor, SourceId};
+    use auga_core::{
+        BodyId, BoundedText, CalibrationHash, Covariance6, MountProvenance, Pose, Rotation, Sensor,
+        SourceId,
+    };
 
     fn mount(sensor: u32) -> SensorMount {
-        SensorMount {
-            sensor: SourceId::new(sensor),
-            body: BodyId::new(1),
-            body_from_sensor: Pose::<Sensor, auga_core::Body>::from_parts(
+        SensorMount::new(
+            SourceId::new(sensor),
+            BodyId::new(1),
+            Pose::<Sensor, auga_core::Body>::from_parts(
                 SourceId::new(sensor),
                 BodyId::new(1),
                 [0.0; 3],
                 Rotation::identity(),
-            ),
-            covariance: Covariance6::from_row_major([0.0; 36]).expect("valid covariance"),
-        }
+            )
+            .expect("finite pose"),
+            Covariance6::from_row_major([0.0; 36]).expect("valid covariance"),
+            CalibrationHash([1; 32]),
+            MountProvenance::Calibrated {
+                tool: BoundedText::new("test").expect("valid fixture text"),
+                tool_version: BoundedText::new("0").expect("valid fixture text"),
+            },
+        )
+        .expect("valid mount")
     }
 
     fn one_image_container() -> Vec<u8> {
@@ -1476,7 +1497,7 @@ mod tests {
             (
                 "SensorMount per calibration record",
                 size_of::<SensorMount>(),
-                CALIBRATION_RECORD_LEN,
+                CALIBRATION_RECORD_MAX_LEN,
             ),
             (
                 "f32 per depth sample",
@@ -1512,13 +1533,18 @@ mod tests {
         .expect("header encodes");
         let mut bytes = recorder.finish().expect("empty session finishes");
         let first = HEADER_LEN;
-        let second = first + CALIBRATION_RECORD_LEN;
-        let mut reordered = bytes[first..second + CALIBRATION_RECORD_LEN].to_vec();
-        reordered.rotate_left(CALIBRATION_RECORD_LEN);
-        bytes[first..second + CALIBRATION_RECORD_LEN].copy_from_slice(&reordered);
+        let record_len = {
+            let mut cur = Cursor::new(&bytes[first..]);
+            let mut budget = DecodeBudget::new(usize::MAX);
+            codec::decode_mount(&mut cur, &mut budget).expect("mount decodes");
+            cur.position()
+        };
+        let second = first + record_len;
+        let mut reordered = bytes[first..second + record_len].to_vec();
+        reordered.rotate_left(record_len);
+        bytes[first..second + record_len].copy_from_slice(&reordered);
 
-        let calibration_hash =
-            *blake3::hash(&bytes[first..second + CALIBRATION_RECORD_LEN]).as_bytes();
+        let calibration_hash = *blake3::hash(&bytes[first..second + record_len]).as_bytes();
         bytes[48..80].copy_from_slice(&calibration_hash);
         let checksum_offset = bytes.len() - CHECKSUM_LEN;
         let checksum = *blake3::hash(&bytes[..checksum_offset]).as_bytes();

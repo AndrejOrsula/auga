@@ -365,7 +365,8 @@ mod tests {
         let rover = BodyId::new(3);
         let tool = BodyId::new(4);
         let pose =
-            Pose::<Body, World>::from_parts(rover, (), [0.5, -1.0, 2.0], Rotation::identity());
+            Pose::<Body, World>::from_parts(rover, (), [0.5, -1.0, 2.0], Rotation::identity())
+                .expect("finite pose");
         let dg = src
             .datagram(1, 0.25, &[(rover, Some(pose)), (tool, None)])
             .expect("checked synthetic datagram");
@@ -504,7 +505,8 @@ mod tests {
             (),
             [0.25, 0.5, -0.75],
             Rotation::from_axis_angle([0.0, 0.0, 1.0], 0.5).expect("valid axis"),
-        );
+        )
+        .expect("finite pose");
         let markers = [[1.0, 2.0, 3.0]];
         let plan = [PlannedTracking::tracked(rover, pose, 0.003)];
         let sets = [PlannedMarkerSet {

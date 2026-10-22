@@ -781,6 +781,7 @@ mod tests {
             [0.6 * theta.cos(), 0.6 * theta.sin(), 0.5],
             about_z(theta + core::f64::consts::FRAC_PI_2),
         )
+        .expect("finite pose")
     }
 
     #[test]
@@ -856,7 +857,8 @@ mod tests {
             PositiveFinite::new(2.0).expect("positive"),
             PositiveFinite::new(2.0).expect("positive"),
         );
-        let still = Pose::<Body, World>::from_parts(body, (), [1.0, 2.0, 0.5], about_z(0.25));
+        let still = Pose::<Body, World>::from_parts(body, (), [1.0, 2.0, 0.5], about_z(0.25))
+            .expect("finite pose");
         for i in 0..360 {
             buf.ingest(RigidBodySample {
                 body,
@@ -1117,6 +1119,7 @@ mod tests {
             [0.6 * theta.cos(), 0.6 * theta.sin(), 0.5],
             about_z(theta + core::f64::consts::FRAC_PI_2),
         )
+        .expect("finite pose")
     }
 
     /// χ²(τ) written out from its definition, independently of
@@ -1192,7 +1195,8 @@ mod tests {
                         (),
                         truth.translation(),
                         about_x(1e-5).then(&truth.rotation()),
-                    ),
+                    )
+                    .expect("finite pose"),
                     sigma_t: sigma,
                     sigma_r: sigma,
                 }
@@ -1306,12 +1310,14 @@ mod tests {
                     (),
                     [0.5 * moving * moving, 0.0, 0.0],
                     Rotation::identity(),
-                ),
+                )
+                .expect("finite pose"),
                 mean_marker_error: 0.0,
             })
             .expect("valid pose sample");
         }
-        let rest = Pose::<Body, World>::from_parts(body, (), [0.0; 3], Rotation::identity());
+        let rest = Pose::<Body, World>::from_parts(body, (), [0.0; 3], Rotation::identity())
+            .expect("finite pose");
         let observations: Vec<FiducialObservation> = (20..=114)
             .map(|i| observation(Timestamp::from_nanos(i * DT_NS), rest))
             .collect();

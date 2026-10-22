@@ -141,6 +141,9 @@ pub struct PoseSample {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum PoseError {
+    /// A computed pose has a non-finite translation.
+    #[error(transparent)]
+    Build(#[from] crate::PoseBuildError),
     /// The queried instant lies beyond `max_extrapolation` from the
     /// nearest sample; extrapolating would be guessing.
     #[error("instant beyond max extrapolation from the nearest sample")]
@@ -751,6 +754,7 @@ impl PoseBuffer {
     /// `Err(PoseError::EvictedHistory)` before the oldest retained sample of
     /// a body whose history was evicted ([`with_retention`](Self::with_retention)),
     /// and `Err(PoseError::UnknownBody)` for a body never ingested.
+    /// [`PoseError::Build`] refuses a non-finite computed translation.
     /// Interpolation uncertainty reaches
     /// [`PoseSample::sigma_t`]/[`sigma_r`](PoseSample::sigma_r) instead of
     /// vanishing, as an upper bound on the true miss (see [the type
@@ -1270,7 +1274,7 @@ fn finish(
     interpolated: bool,
 ) -> Result<PoseSample, PoseError> {
     let rot = Rotation::from_unit_quaternion(rotation);
-    let pose = Pose::<Body, World>::from_parts(body, (), translation, rot);
+    let pose = Pose::<Body, World>::from_parts(body, (), translation, rot)?;
 
     // Base translational σ from the tracker's mean marker residual; base
     // rotational σ has no direct measurement proxy here, so it is the floor.
@@ -1544,7 +1548,93 @@ fn distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
 ///
 /// The transform and its
 /// covariance are *calibration*, never inferred from a body pose.
-#[derive(Debug, Clone, Copy)]
+/// BLAKE3 digest of the calibration artifact that produced a mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct CalibrationHash(pub [u8; 32]);
+
+/// A validated UTF-8 string used in mount provenance.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct BoundedText {
+    value: String,
+    byte_len: u16,
+}
+
+/// Refusal reasons for bounded provenance text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum BoundedTextError {
+    /// Empty text is not useful provenance.
+    #[error("text is empty")]
+    Empty,
+    /// Text exceeds the 256-byte limit.
+    #[error("text exceeds 256 bytes")]
+    TooLong,
+    /// Text contains a control character.
+    #[error("text contains a control character")]
+    ControlCharacter,
+    /// The bounded text allocation failed.
+    #[error("unable to reserve bounded text storage")]
+    AllocationFailed,
+}
+
+impl BoundedText {
+    /// Validates non-empty text of at most 256 UTF-8 bytes without controls.
+    pub fn new(value: &str) -> Result<Self, BoundedTextError> {
+        if value.is_empty() {
+            return Err(BoundedTextError::Empty);
+        }
+        if value.len() > 256 {
+            return Err(BoundedTextError::TooLong);
+        }
+        if value.chars().any(char::is_control) {
+            return Err(BoundedTextError::ControlCharacter);
+        }
+        let byte_len = u16::try_from(value.len()).map_err(|_| BoundedTextError::TooLong)?;
+        let mut owned = String::new();
+        owned
+            .try_reserve_exact(value.len())
+            .map_err(|_| BoundedTextError::AllocationFailed)?;
+        owned.push_str(value);
+        Ok(Self {
+            value: owned,
+            byte_len,
+        })
+    }
+
+    /// The validated string contents.
+    pub fn as_str(&self) -> &str {
+        &self.value
+    }
+
+    /// The validated UTF-8 byte length in the session format's `u16` unit.
+    #[must_use]
+    pub const fn byte_len(&self) -> u16 {
+        self.byte_len
+    }
+}
+
+/// Source and identity of a mount calibration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MountProvenance {
+    /// Produced by a calibration tool.
+    Calibrated {
+        /// Tool name.
+        tool: BoundedText,
+        /// Tool version.
+        tool_version: BoundedText,
+    },
+    /// Adapted from a ROS static transform.
+    StaticTransform {
+        /// Parent frame name.
+        parent_frame: BoundedText,
+        /// Child frame name.
+        child_frame: BoundedText,
+    },
+}
+
+/// One model-neutral, provenance-bearing sensor mount.
+#[non_exhaustive]
+#[derive(Debug, Clone)]
 pub struct SensorMount {
     /// The mounted sensor.
     pub sensor: SourceId,
@@ -1555,6 +1645,46 @@ pub struct SensorMount {
     /// Extrinsics uncertainty of `body_from_sensor` (translation-first,
     /// m² / rad²), expressed in the body frame.
     pub covariance: Covariance6,
+    /// Digest of the calibration artifact that produced this mount.
+    pub calibration: CalibrationHash,
+    /// Provenance of the calibration or static transform.
+    pub provenance: MountProvenance,
+}
+
+impl SensorMount {
+    /// Creates a sensor mount with explicit calibration identity and provenance.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        sensor: SourceId,
+        body: BodyId,
+        body_from_sensor: Pose<Sensor, Body>,
+        covariance: Covariance6,
+        calibration: CalibrationHash,
+        provenance: MountProvenance,
+    ) -> Result<Self, Error> {
+        let expected_sensor = crate::frame::FrameInstance::Sensor(sensor);
+        let expected_body = crate::frame::FrameInstance::Body(body);
+        if body_from_sensor.from_instance() != expected_sensor {
+            return Err(Error::FrameInstanceMismatch {
+                expected: expected_sensor,
+                found: body_from_sensor.from_instance(),
+            });
+        }
+        if body_from_sensor.to_instance() != expected_body {
+            return Err(Error::FrameInstanceMismatch {
+                expected: expected_body,
+                found: body_from_sensor.to_instance(),
+            });
+        }
+        Ok(Self {
+            sensor,
+            body,
+            body_from_sensor,
+            covariance,
+            calibration,
+            provenance,
+        })
+    }
 }
 
 /// Resolves the sensor's world pose at an acquisition instant by composing
@@ -1575,6 +1705,10 @@ pub struct SensorMount {
 ///   (`clock_std_dev`) — this function carries it and computes nothing
 ///   about it.
 ///
+/// The calibration digest is not duplicated in this return value. Callers
+/// retain the [`SensorMount`] used for the query, including its hash and
+/// provenance.
+///
 /// # Errors
 ///
 /// - [`PoseError::Core`] with [`Error::FrameInstanceMismatch`] if
@@ -1586,6 +1720,8 @@ pub struct SensorMount {
 /// - [`PoseError::Core`] with [`Error::FrameInstanceMismatch`] if
 ///   `mount.body_from_sensor` does not end at `Body(mount.body)`, the body
 ///   the buffer answered for, so the two transforms do not compose.
+/// - [`PoseError::Core`] with [`Error::NonFiniteComposition`] if the
+///   composed translation overflows to a non-finite value.
 /// - [`PoseError::Core`] if a covariance fails its invariant.
 pub fn sensor_pose_at(
     mount: &SensorMount,
@@ -1713,7 +1849,8 @@ mod tests {
                 (),
                 translation,
                 Rotation::from_axis_angle([0.0, 0.0, 1.0], angle).expect("finite rotation"),
-            ),
+            )
+            .expect("finite pose"),
             mean_marker_error: 0.0,
         }
     }
@@ -1729,6 +1866,24 @@ mod tests {
 
     fn positive(value: f64) -> PositiveFinite<f64> {
         PositiveFinite::new(value).expect("positive finite value")
+    }
+
+    #[test]
+    fn computed_non_finite_translation_is_a_typed_refusal() {
+        assert!(matches!(
+            finish(
+                [0.0, f64::INFINITY, 0.0],
+                UnitQuaternion::identity(),
+                BodyId::new(1),
+                0.001,
+                0.0,
+                0.0,
+                true
+            ),
+            Err(PoseError::Build(
+                crate::PoseBuildError::NonFiniteTranslation { axis: 1 }
+            ))
+        ));
     }
 
     #[test]
@@ -2177,8 +2332,14 @@ mod tests {
                 body(),
                 [1.0, 3.0, 0.0],
                 Rotation::identity(),
-            ),
+            )
+            .expect("finite pose"),
             covariance: diagonal6([0.0; 6]).expect("zero covariance is valid"),
+            calibration: CalibrationHash([1; 32]),
+            provenance: MountProvenance::Calibrated {
+                tool: BoundedText::new("test").expect("valid fixture text"),
+                tool_version: BoundedText::new("0").expect("valid fixture text"),
+            },
         };
         let (_, uncertainty) = sensor_pose_at(&mount, &poses, stamp_ms(0), positive(0.001))
             .expect("mount with a finite lever arm resolves");
@@ -2207,6 +2368,11 @@ mod tests {
             body: body(),
             body_from_sensor: Pose::<Sensor, Body>::identity(other_sensor, body()),
             covariance: diagonal6([0.0; 6]).expect("zero covariance is valid"),
+            calibration: CalibrationHash([1; 32]),
+            provenance: MountProvenance::Calibrated {
+                tool: BoundedText::new("test").expect("valid fixture text"),
+                tool_version: BoundedText::new("0").expect("valid fixture text"),
+            },
         };
 
         assert!(matches!(

@@ -1,6 +1,63 @@
 //! Public-API tests for typed frames and poses.
 
-use auga_core::{Body, BodyId, Error, Map, Pose, Rotation, Sensor, SourceId, World};
+use auga_core::{
+    Body, BodyId, Error, Map, Pose, PoseBuildError, Rotation, Sensor, SourceId, World,
+};
+
+#[test]
+fn translation_rejects_non_finite_components_and_reports_first_axis() {
+    for axis in 0_u8..3 {
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut translation = [1.0, 2.0, 3.0];
+            translation[usize::from(axis)] = value;
+            let error = Pose::<Body, World>::from_parts(
+                BodyId::new(7),
+                (),
+                translation,
+                Rotation::identity(),
+            )
+            .expect_err("non-finite translation must be refused");
+            assert_eq!(error, PoseBuildError::NonFiniteTranslation { axis });
+            assert!(error.to_string().contains(&format!("axis {axis}")));
+        }
+    }
+    for (translation, axis) in [
+        ([f64::NAN, f64::INFINITY, f64::NEG_INFINITY], 0),
+        ([0.0, f64::NEG_INFINITY, f64::NAN], 1),
+    ] {
+        assert_eq!(
+            Pose::<Body, World>::from_parts(BodyId::new(7), (), translation, Rotation::identity())
+                .unwrap_err(),
+            PoseBuildError::NonFiniteTranslation { axis }
+        );
+    }
+}
+
+#[test]
+fn finite_translation_preserves_components_and_identity_stays_infallible() {
+    let body = BodyId::new(7);
+    for translation in [
+        [1.0, -2.0, 3.0],
+        [f64::MAX, -f64::MAX, f64::MIN_POSITIVE],
+        [-0.0, f64::from_bits(1), 0.0],
+    ] {
+        let pose = Pose::<Body, World>::from_parts(body, (), translation, Rotation::identity())
+            .expect("finite pose");
+        assert_eq!(
+            pose.translation().map(f64::to_bits),
+            translation.map(f64::to_bits)
+        );
+    }
+    let identity: Pose<Body, World> = Pose::identity(body, ());
+    assert_eq!(identity.translation(), [0.0; 3]);
+    assert_eq!(identity.rotation().quaternion(), [1.0, 0.0, 0.0, 0.0]);
+    assert_eq!(
+        identity.from_instance(),
+        auga_core::FrameInstance::Body(body)
+    );
+    assert_eq!(identity.to_instance(), auga_core::FrameInstance::World);
+    assert_eq!(identity.transform_point([1.0, -2.0, 3.0]), [1.0, -2.0, 3.0]);
+}
 
 const EPS: f64 = 1e-12;
 
@@ -16,9 +73,11 @@ fn composition_with_matching_instances_succeeds() {
     let cam = SourceId::new(2);
 
     let body_from_sensor =
-        Pose::<Sensor, Body>::from_parts(cam, rover, [0.1, 0.0, 0.3], Rotation::identity());
+        Pose::<Sensor, Body>::from_parts(cam, rover, [0.1, 0.0, 0.3], Rotation::identity())
+            .expect("finite pose");
     let world_from_body =
-        Pose::<Body, World>::from_parts(rover, (), [1.0, 2.0, 0.0], Rotation::identity());
+        Pose::<Body, World>::from_parts(rover, (), [1.0, 2.0, 0.0], Rotation::identity())
+            .expect("finite pose");
 
     let world_from_sensor = body_from_sensor
         .then(&world_from_body)
@@ -46,14 +105,16 @@ fn composition_applies_noncommuting_rotations_and_translations_in_order() {
         rover,
         [1.0, 0.0, 0.0],
         Rotation::from_axis_angle([0.0, 0.0, 1.0], quarter_turn).expect("unit Z axis is valid"),
-    );
+    )
+    .expect("finite pose");
     // Body→World rotates around a different axis, then offsets by +Y.
     let world_from_body = Pose::<Body, World>::from_parts(
         rover,
         (),
         [0.0, 2.0, 0.0],
         Rotation::from_axis_angle([1.0, 0.0, 0.0], quarter_turn).expect("unit X axis is valid"),
-    );
+    )
+    .expect("finite pose");
 
     let world_from_sensor = body_from_sensor
         .then(&world_from_body)
@@ -91,7 +152,8 @@ fn rotation_actually_rotates() {
     // 90° about +Z, then translate +1 m along X.
     let rot = Rotation::from_axis_angle([0.0, 0.0, 1.0], core::f64::consts::FRAC_PI_2)
         .expect("unit Z axis is valid");
-    let world_from_body = Pose::<Body, World>::from_parts(rover, (), [1.0, 0.0, 0.0], rot);
+    let world_from_body =
+        Pose::<Body, World>::from_parts(rover, (), [1.0, 0.0, 0.0], rot).expect("finite pose");
 
     // Body-frame +X maps to world +Y, offset by the translation.
     assert_close(
@@ -109,7 +171,8 @@ fn rotation_actually_rotates() {
 fn inverse_swaps_endpoints_and_inverts_numerically() {
     let rover = BodyId::new(3);
     let rot = Rotation::from_axis_angle([0.0, 1.0, 0.0], 0.7).expect("unit Y axis is valid");
-    let world_from_body = Pose::<Body, World>::from_parts(rover, (), [0.5, -2.0, 1.5], rot);
+    let world_from_body =
+        Pose::<Body, World>::from_parts(rover, (), [0.5, -2.0, 1.5], rot).expect("finite pose");
     let body_from_world: Pose<World, Body> = world_from_body.inverse();
 
     assert_eq!(
@@ -139,12 +202,27 @@ fn inverse_swaps_endpoints_and_inverts_numerically() {
 #[test]
 fn singleton_frames_compose_without_ids() {
     let world_from_map =
-        Pose::<Map, World>::from_parts((), (), [10.0, 0.0, 0.0], Rotation::identity());
+        Pose::<Map, World>::from_parts((), (), [10.0, 0.0, 0.0], Rotation::identity())
+            .expect("finite pose");
     let map_from_world = world_from_map.inverse();
     let round_trip = world_from_map
         .then(&map_from_world)
         .expect("singleton instances always match");
     assert_close(round_trip.translation(), [0.0, 0.0, 0.0]);
+}
+
+#[test]
+fn composition_refuses_finite_translations_whose_sum_overflows() {
+    let first = Pose::<Map, World>::from_parts((), (), [1.0e308, 0.0, 0.0], Rotation::identity())
+        .expect("finite first pose");
+    let second =
+        Pose::<World, World>::from_parts((), (), [1.0e308, 0.0, 0.0], Rotation::identity())
+            .expect("finite second pose");
+
+    assert!(matches!(
+        first.then(&second),
+        Err(Error::NonFiniteComposition)
+    ));
 }
 
 #[test]

@@ -135,9 +135,164 @@ pub fn words_from_le_bytes(bytes: &[u8]) -> Vec<u32> {
         .collect()
 }
 
+/// Maximum source exclusions accepted by one GPU integration call.
+///
+/// Includes inactive exclusions: masks are refused rather than truncated.
+/// Bounds upload to 98,312 bytes and the device containment scan to 4096 boxes.
+pub const MAX_MASK_VOLUMES: usize = 4096;
+
+/// A refused GPU mask upload, available without a GPU dependency.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum MaskUploadError {
+    /// The source mask exceeds the documented per-call bound.
+    #[error("mask has {count} volumes; GPU limit is {limit}")]
+    TooManyVolumes {
+        /// Source exclusion count (including inactive intervals).
+        count: usize,
+        /// Maximum accepted count.
+        limit: usize,
+    },
+    /// Fallible reservation of the bounded upload failed.
+    #[error("could not reserve GPU mask upload")]
+    Allocation,
+}
+
+/// Encoded mask buffer, independent of the GPU runtime.
+///
+/// Little-endian `u32` words: `[active_count, occupied_weight_q16]`, then
+/// six IEEE-754 f32 bit patterns per active box, `[lo_x, lo_y, lo_z,
+/// hi_x, hi_y, hi_z]`. Closed time intervals are selected on the host with
+/// exact timestamps; boxes retain source order and closed spatial faces.
+/// Empty uploads still contain the two-word header. No padding or native
+/// Rust struct layout crosses the device boundary.
+#[derive(Debug)]
+pub struct MaskUpload {
+    bytes: Vec<u8>,
+}
+
+impl MaskUpload {
+    /// Encodes active exclusions, refusing an oversized source mask before
+    /// allocating. Reservation is fallible; no box is silently dropped.
+    pub fn encode(
+        mask: &crate::dynamics::HullMask,
+        stamp: auga_core::Timestamp,
+    ) -> Result<Self, MaskUploadError> {
+        let count = mask.exclusions().len();
+        if count > MAX_MASK_VOLUMES {
+            return Err(MaskUploadError::TooManyVolumes {
+                count,
+                limit: MAX_MASK_VOLUMES,
+            });
+        }
+        let active = mask
+            .exclusions()
+            .iter()
+            .filter(|e| e.volume.from <= stamp && stamp <= e.volume.until);
+        let active_count = active.clone().count();
+        let count_word = u32::try_from(active_count).map_err(|_| MaskUploadError::Allocation)?;
+        let byte_count = active_count
+            .checked_mul(24)
+            .and_then(|bytes| bytes.checked_add(8))
+            .ok_or(MaskUploadError::Allocation)?;
+        let mut bytes = Vec::new();
+        bytes
+            .try_reserve_exact(byte_count)
+            .map_err(|_| MaskUploadError::Allocation)?;
+        bytes.extend_from_slice(&count_word.to_le_bytes());
+        bytes.extend_from_slice(&mask.occupied_weight_q16().to_le_bytes());
+        for e in active {
+            for coordinate in e
+                .volume
+                .volume
+                .min()
+                .into_iter()
+                .chain(e.volume.volume.max())
+            {
+                bytes.extend_from_slice(&coordinate.to_le_bytes());
+            }
+        }
+        Ok(Self { bytes })
+    }
+
+    /// Exact storage-buffer bytes, including the two-word header.
+    #[must_use]
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
 #[cfg(test)]
+#[allow(clippy::unwrap_used, reason = "test fixtures may panic")]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mask_upload_pins_bits_order_and_inclusive_time_selection() {
+        use crate::gpu::test_support::{mask, volume};
+        use auga_core::Timestamp;
+        let mut second = volume(20, 30);
+        second.volume = auga_core::Aabb::new([-0.0, 0.25, 0.5], [1.0, 2.0, 3.0]).unwrap();
+        let mask = mask(vec![volume(10, 20), second, volume(21, 30)], &[], 32768);
+        let expected = [
+            2,
+            32768,
+            (-1.0f32).to_bits(),
+            (-2.0f32).to_bits(),
+            (-3.0f32).to_bits(),
+            4.0f32.to_bits(),
+            5.0f32.to_bits(),
+            6.0f32.to_bits(),
+            (-0.0f32).to_bits(),
+            0.25f32.to_bits(),
+            0.5f32.to_bits(),
+            1.0f32.to_bits(),
+            2.0f32.to_bits(),
+            3.0f32.to_bits(),
+        ];
+        let upload = MaskUpload::encode(&mask, Timestamp::from_nanos(20)).unwrap();
+        assert_eq!(words_from_le_bytes(upload.bytes()), expected);
+        assert_eq!(
+            MaskUpload::encode(&mask, Timestamp::from_nanos(9))
+                .unwrap()
+                .bytes(),
+            &[0, 0, 0, 0, 0, 128, 0, 0]
+        );
+        assert_eq!(
+            words_from_le_bytes(
+                MaskUpload::encode(
+                    &crate::dynamics::HullMask::empty(),
+                    Timestamp::from_nanos(0)
+                )
+                .unwrap()
+                .bytes()
+            ),
+            [0, 65536]
+        );
+    }
+
+    #[test]
+    fn mask_upload_refuses_over_limit_including_inactive_volumes() {
+        use crate::gpu::test_support::{mask, volume};
+        use auga_core::Timestamp;
+        for stamp in [0, 15] {
+            let at_limit = mask(vec![volume(10, 20); MAX_MASK_VOLUMES], &[], 0);
+            let upload = MaskUpload::encode(&at_limit, Timestamp::from_nanos(stamp)).unwrap();
+            let active = if stamp == 15 { MAX_MASK_VOLUMES } else { 0 };
+            assert_eq!(upload.bytes().len(), 8 + active * 24);
+            assert_eq!(
+                words_from_le_bytes(upload.bytes())[0],
+                u32::try_from(active).unwrap()
+            );
+            let too_many = mask(vec![volume(10, 20); MAX_MASK_VOLUMES + 1], &[], 0);
+            assert_eq!(
+                MaskUpload::encode(&too_many, Timestamp::from_nanos(stamp)).unwrap_err(),
+                MaskUploadError::TooManyVolumes {
+                    count: MAX_MASK_VOLUMES + 1,
+                    limit: MAX_MASK_VOLUMES
+                }
+            );
+        }
+    }
 
     fn fixture_block() -> VoxelBlock {
         let mut b = VoxelBlock::default();

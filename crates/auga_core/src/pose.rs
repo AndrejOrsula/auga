@@ -198,9 +198,9 @@ impl Default for Rotation {
 ///
 /// // Sensor→Body (a calibrated mount), Body→World (a tracked pose).
 /// let body_from_sensor =
-///     Pose::<Sensor, Body>::from_parts(cam, rover, [0.1, 0.0, 0.3], Rotation::identity());
+///     Pose::<Sensor, Body>::from_parts(cam, rover, [0.1, 0.0, 0.3], Rotation::identity()).expect("finite pose");
 /// let world_from_body =
-///     Pose::<Body, World>::from_parts(rover, (), [1.0, 2.0, 0.0], Rotation::identity());
+///     Pose::<Body, World>::from_parts(rover, (), [1.0, 2.0, 0.0], Rotation::identity()).expect("finite pose");
 ///
 /// // Kinds line up (Body meets Body) and instances match (both `rover`):
 /// let world_from_sensor = body_from_sensor.then(&world_from_body)?;
@@ -240,6 +240,18 @@ pub struct Pose<From: Frame, To: Frame> {
     _frames: PhantomData<(From, To)>,
 }
 
+/// Why a pose could not be constructed from its components.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+#[non_exhaustive]
+pub enum PoseBuildError {
+    /// The first non-finite translation component, in x/y/z order.
+    #[error("non-finite pose translation on axis {axis}")]
+    NonFiniteTranslation {
+        /// Zero-based axis: 0 is x, 1 is y, 2 is z.
+        axis: u8,
+    },
+}
+
 impl<A: Frame, B: Frame> Pose<A, B> {
     /// The identity transform between the given frame instances.
     ///
@@ -249,13 +261,33 @@ impl<A: Frame, B: Frame> Pose<A, B> {
     /// with the wrong instance kind does not compile.
     #[must_use]
     pub fn identity(from: A::Instance, to: B::Instance) -> Self {
-        Self::from_parts(from, to, [0.0; 3], Rotation::identity())
+        // Zero translation is finite by construction.
+        Self::from_finite_parts(from, to, [0.0; 3], Rotation::identity())
     }
 
     /// Builds a pose from a translation (metres) and a [`Rotation`]: a point
     /// `p` in `A` maps to `rotation · p + translation` in `B`.
-    #[must_use]
+    ///
+    /// # Errors
+    ///
+    /// [`PoseBuildError::NonFiniteTranslation`] names the first non-finite
+    /// translation component (x, then y, then z).
     pub fn from_parts(
+        from: A::Instance,
+        to: B::Instance,
+        translation: [f64; 3],
+        rotation: Rotation,
+    ) -> core::result::Result<Self, PoseBuildError> {
+        for (axis, value) in (0_u8..3).zip(translation) {
+            if !value.is_finite() {
+                return Err(PoseBuildError::NonFiniteTranslation { axis });
+            }
+        }
+        Ok(Self::from_finite_parts(from, to, translation, rotation))
+    }
+
+    /// Internal construction after translation finiteness is established.
+    fn from_finite_parts(
         from: A::Instance,
         to: B::Instance,
         translation: [f64; 3],
@@ -317,7 +349,9 @@ impl<A: Frame, B: Frame> Pose<A, B> {
     /// # Errors
     ///
     /// [`Error::FrameInstanceMismatch`] when the `B` endpoints refer to
-    /// different instances (e.g. two different tracked bodies).
+    /// different instances (e.g. two different tracked bodies), or
+    /// [`Error::NonFiniteComposition`] when finite translations overflow
+    /// during composition.
     pub fn then<C: Frame>(&self, next: &Pose<B, C>) -> Result<Pose<A, C>> {
         if self.to != next.from {
             return Err(Error::FrameInstanceMismatch {
@@ -325,8 +359,17 @@ impl<A: Frame, B: Frame> Pose<A, B> {
                 found: next.from,
             });
         }
+        let iso = next.iso * self.iso;
+        if !iso
+            .translation
+            .vector
+            .iter()
+            .all(|component| component.is_finite())
+        {
+            return Err(Error::NonFiniteComposition);
+        }
         Ok(Pose {
-            iso: next.iso * self.iso,
+            iso,
             from: self.from,
             to: next.to,
             _frames: PhantomData,

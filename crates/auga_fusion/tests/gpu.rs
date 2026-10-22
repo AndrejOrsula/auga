@@ -97,6 +97,7 @@ fn pack_reuses_the_caller_buffer() {
 
 #[allow(clippy::items_after_test_module)] // cfg-gated device suite below
 #[cfg(feature = "gpu")]
+#[allow(clippy::unwrap_used, reason = "test fixtures may panic")]
 mod device_suite {
     use auga_bench::analytic::{EvidenceCtx, InclinedPlane, SampleRegion, SigmaModel, generate};
     use auga_core::map::{Map, MapParams};
@@ -109,7 +110,7 @@ mod device_suite {
     use auga_fusion::gpu::device::{
         GpuContext, GpuError, GpuIntegrator, i64_conformance_reference,
     };
-    use auga_fusion::gpu::{parity_m2_tol_lsb, parity_sdf_tol_lsb};
+    use auga_fusion::gpu::{layout, parity_m2_tol_lsb, parity_sdf_tol_lsb};
 
     /// The runtime device probe: `Some` on a usable adapter, `None` (with
     /// the diagnostic message provided) otherwise. Never panics.
@@ -158,7 +159,7 @@ mod device_suite {
     fn nadir_view(source: SourceId, position: [f64; 3]) -> Pose<Sensor, World> {
         let rot =
             Rotation::from_axis_angle([1.0, 0.0, 0.0], core::f64::consts::PI).expect("unit axis");
-        Pose::from_parts(source, (), position, rot)
+        Pose::from_parts(source, (), position, rot).expect("finite pose")
     }
 
     /// A hand-built oriented-points observation in the `World` frame.
@@ -582,5 +583,386 @@ mod device_suite {
         assert_eq!(cpu_stats.skipped_degenerate, 1, "cpu: {cpu_stats:?}");
         assert_eq!(gpu_stats.skipped_degenerate, 1, "gpu: {gpu_stats:?}");
         assert!(cpu_map.is_empty() && gpu_map.is_empty(), "nothing marked");
+    }
+    // GPUMASK fixtures: deterministic analytic evidence, with a stationary
+    // box covering only the left side. Actual emitted faces (including pose
+    // inflation) are checked for clearance, rather than predicted here.
+    fn dynamics_mask(
+        factor: u32,
+        stamp: i64,
+        copies: usize,
+        tracked: bool,
+    ) -> auga_fusion::dynamics::HullMask {
+        use auga_core::hull::{
+            BoxShape, GeometryProvenance, Hull, HullPart, InflationPolicy, Primitive,
+        };
+        use auga_core::{Body, BodyId, Duration, PoseBuffer, PoseSource, RigidBodySample};
+        use auga_fusion::dynamics::{GapPolicy, HullPolicyParams, MocapHull};
+        let body = BodyId::new(3);
+        let hull = Hull::new(
+            body,
+            "mask fixture",
+            vec![
+                HullPart::new(
+                    "box",
+                    Primitive::Box(BoxShape::new([0.51, 1.3, 0.7]).unwrap()),
+                    [0.0; 3],
+                    Rotation::identity(),
+                    GeometryProvenance::Assumed,
+                )
+                .unwrap(),
+            ],
+            InflationPolicy::new(0.0, 0.0, 1.0).unwrap(),
+        )
+        .unwrap();
+        let hulls = vec![hull; copies];
+        let mut poses = PoseBuffer::new();
+        if tracked {
+            // Assessment needs covered neighbouring brackets even at this
+            // exact sampled instant; one isolated pose is not a bound.
+            for sample_stamp in [stamp - 1_000_000, stamp, stamp + 1_000_000] {
+                poses
+                    .ingest(RigidBodySample {
+                        body,
+                        stamp: Timestamp::from_nanos(sample_stamp),
+                        pose: Pose::<Body, World>::from_parts(
+                            body,
+                            (),
+                            [-0.5, -0.2, 0.25],
+                            Rotation::identity(),
+                        )
+                        .unwrap(),
+                        mean_marker_error: 0.0005,
+                    })
+                    .unwrap();
+            }
+        }
+        let params = HullPolicyParams::new(
+            Duration::from_millis(10),
+            64,
+            GapPolicy::DropCoverage,
+            factor,
+        )
+        .unwrap();
+        let mask = MocapHull::new(&hulls, &poses, params)
+            .plan(Timestamp::from_nanos(stamp), Timestamp::from_nanos(stamp));
+        if tracked {
+            assert_eq!(mask.exclusions().len(), copies);
+            assert!(mask.uncovered().is_empty());
+        } else {
+            assert!(!mask.uncovered().is_empty());
+        }
+        mask
+    }
+
+    fn mask_observations() -> Vec<GeometryObs> {
+        let scene = InclinedPlane::new(0.08, -0.05, 0.25).unwrap();
+        let region = SampleRegion::new(-0.4, 0.9, -0.8, 0.4).unwrap();
+        let ctx = truth_ctx(1, 1_000_000);
+        let intr = Intrinsics::new(
+            16,
+            16,
+            PositiveFinite::new(16.0).unwrap(),
+            PositiveFinite::new(16.0).unwrap(),
+            8.0,
+            8.0,
+        )
+        .unwrap();
+        let view = nadir_view(SourceId::new(1), [0.35, -0.2, 2.0]);
+        vec![
+            generate::depth_map(&scene, &ctx, &intr, &view, 10.0).unwrap(),
+            generate::oriented_points(
+                &scene,
+                &ctx,
+                &region,
+                32,
+                seed_for(&[5; 32], "fusion/test/masked-points"),
+            )
+            .unwrap(),
+            generate::free_space_rays(
+                &scene,
+                &ctx,
+                [0.3, -0.2, 2.5],
+                &region,
+                32,
+                seed_for(&[7; 32], "fusion/test/rays"),
+            )
+            .unwrap(),
+        ]
+    }
+
+    fn assert_mask_clearance(obs: &GeometryObs, mask: &auga_fusion::dynamics::HullMask) {
+        // 10 micrometres exceeds 64 f32 ulps at these faces (|face| < 2 m).
+        // This is a fixture-selection margin, not an integration tolerance.
+        const CLEARANCE_M: f64 = 1e-5;
+        let locations: Vec<[f64; 3]> = match &obs.evidence {
+            GeometryEvidence::OrientedSurfacePoints { xyz, .. } => {
+                xyz.as_slice().iter().map(|p| p.map(f64::from)).collect()
+            }
+            GeometryEvidence::FreeSpaceRays { rays, .. } => rays
+                .as_slice()
+                .iter()
+                .map(|r| r.end().map(f64::from))
+                .collect(),
+            GeometryEvidence::DepthMap {
+                depth,
+                intrinsics,
+                view,
+                ..
+            } => depth
+                .as_slice()
+                .iter()
+                .enumerate()
+                .map(|(i, d)| {
+                    let u = (i % intrinsics.width() as usize) as f64 + 0.5;
+                    let v = (i / intrinsics.width() as usize) as f64 + 0.5;
+                    let d = f64::from(*d);
+                    view.transform_point([
+                        (u - intrinsics.cx()) / intrinsics.fx() * d,
+                        (v - intrinsics.cy()) / intrinsics.fy() * d,
+                        d,
+                    ])
+                })
+                .collect(),
+            _ => unreachable!(),
+        };
+        for e in mask.exclusions() {
+            for p in &locations {
+                for (axis, coordinate) in p.iter().enumerate() {
+                    for face in [e.volume.volume.min()[axis], e.volume.volume.max()[axis]] {
+                        assert!(
+                            (coordinate - f64::from(face)).abs() > CLEARANCE_M,
+                            "fixture hit {p:?} too close to face {face}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn masked_parity(factor: u32, active: bool) {
+        let Some(ctx) = probe() else { return };
+        // w=3 makes half attenuation observable: round(3/2)=2. Two
+        // overlapping boxes must apply the one per-mask factor only once.
+        let params = IntegratorParams {
+            w_provider: 3,
+            ..PARAMS
+        };
+        let mut gpu = GpuIntegrator::new(ctx, params).unwrap();
+        let mut suppressed_voxels = 0;
+        for obs in mask_observations() {
+            let mask = dynamics_mask(factor, if active { 1_000_000 } else { 1_000_001 }, 2, true);
+            assert_mask_clearance(&obs, &mask);
+            let mut cm = test_map(8192);
+            let mut gm = test_map(8192);
+            let mut cpu = CpuIntegrator::new(params).unwrap();
+            let cs = cpu.integrate_masked(&mut cm, &obs, &mask).unwrap();
+            let gs = gpu.integrate_masked(&mut gm, &obs, &mask).unwrap();
+            assert_eq!(gs, cs, "all masked counters");
+            let report = compare_maps(&cm, &gm);
+            // Existing w=1 tolerances stay unchanged. For this fixture's
+            // w=2 or w=3, the sdf bound is tighter and the m2 helper still
+            // gives 3 lsb/update, hence the same 32-update bound.
+            assert_parity(&report, &cs, &gs, 32, "masked");
+            assert!(gs.fused_updates > 0);
+            if active && factor == 0 {
+                assert!(gs.excluded_elements > 0);
+                suppressed_voxels += gs.suppressed_voxels;
+            } else {
+                assert_eq!(gs.excluded_elements, 0);
+            }
+            let mut unmasked = test_map(8192);
+            gpu.integrate(&mut unmasked, &obs).unwrap();
+            if active {
+                assert_ne!(
+                    gm.state_hash(),
+                    unmasked.state_hash(),
+                    "mask must change actual map state"
+                );
+            } else {
+                assert_eq!(gm.state_hash(), unmasked.state_hash());
+            }
+            let mut repeat = test_map(8192);
+            assert_eq!(gpu.integrate_masked(&mut repeat, &obs, &mask).unwrap(), gs);
+            assert_eq!(gm.state_hash(), repeat.state_hash(), "masked determinism");
+        }
+        if active && factor == 0 {
+            assert!(
+                suppressed_voxels > 0,
+                "the fixtures must exercise voxel suppression as well as element exclusion"
+            );
+        }
+    }
+
+    #[test]
+    fn masked_partial_depth_points_rays_parity() {
+        masked_parity(0, true);
+    }
+
+    #[test]
+    fn masked_inactive_time_depth_points_rays_parity() {
+        masked_parity(0, false);
+    }
+
+    #[test]
+    fn masked_attenuated_depth_points_rays_parity() {
+        masked_parity(32768, true);
+    }
+
+    #[test]
+    fn masked_rounded_zero_depth_points_rays_parity() {
+        masked_parity(1, true);
+    }
+
+    #[test]
+    fn masked_empty_is_bit_identical_to_unmasked() {
+        let Some(ctx) = probe() else { return };
+        let mut gpu = GpuIntegrator::new(ctx, PARAMS).unwrap();
+        for obs in mask_observations() {
+            let mut ordinary = test_map(8192);
+            let mut masked = test_map(8192);
+            let a = gpu.integrate(&mut ordinary, &obs).unwrap();
+            let b = gpu
+                .integrate_masked(&mut masked, &obs, &auga_fusion::dynamics::HullMask::empty())
+                .unwrap();
+            assert_eq!(a, b);
+            assert_eq!(ordinary.state_hash(), masked.state_hash());
+            println!(
+                "empty mask {:?}: hash={}",
+                obs.evidence.kind(),
+                ordinary.state_hash().to_hex()
+            );
+            let mut cm = test_map(8192);
+            let cs = CpuIntegrator::new(PARAMS)
+                .unwrap()
+                .integrate(&mut cm, &obs)
+                .unwrap();
+            assert_eq!(a, cs);
+            assert_parity(&compare_maps(&cm, &masked), &cs, &b, 32, "empty mask");
+        }
+    }
+
+    #[test]
+    fn masked_uncovered_observation_is_untouched_with_reason() {
+        let Some(ctx) = probe() else { return };
+        let mut gpu = GpuIntegrator::new(ctx, PARAMS).unwrap();
+        let mask = dynamics_mask(0, 1_000_000, 2, false);
+        for obs in mask_observations() {
+            let mut gm = test_map(8192);
+            let mut cm = test_map(8192);
+            let mut cpu = CpuIntegrator::new(PARAMS).unwrap();
+            // Seed existing voxels and metadata: suppression must preserve both.
+            gpu.integrate(&mut gm, &obs).unwrap();
+            cpu.integrate(&mut cm, &obs).unwrap();
+            let before: Vec<_> = gm
+                .iter_sorted()
+                .map(|(id, meta, block)| (id, *meta, block.clone()))
+                .collect();
+            let gs = gpu.integrate_masked(&mut gm, &obs, &mask).unwrap();
+            let cs = cpu.integrate_masked(&mut cm, &obs, &mask).unwrap();
+            assert_eq!(gs, cs);
+            assert_eq!(gs.suppressed_observations, 1);
+            assert_eq!(gs.suppression_reason, Some(mask.uncovered()[0].reason));
+            assert_eq!(
+                gm.iter_sorted()
+                    .map(|(id, meta, block)| (id, *meta, block.clone()))
+                    .collect::<Vec<_>>(),
+                before
+            );
+            let mut outside = obs.clone();
+            outside.stamp = Timestamp::from_nanos(1_000_001);
+            let mut om = test_map(8192);
+            let mut um = test_map(8192);
+            assert_eq!(
+                gpu.integrate_masked(&mut om, &outside, &mask).unwrap(),
+                gpu.integrate(&mut um, &outside).unwrap()
+            );
+            assert_eq!(om.state_hash(), um.state_hash());
+        }
+    }
+
+    #[test]
+    fn masked_over_limit_is_typed_and_untouched() {
+        let Some(ctx) = probe() else { return };
+        let mut gpu = GpuIntegrator::new(ctx, PARAMS).unwrap();
+        let count = layout::MAX_MASK_VOLUMES + 1;
+        let mask = dynamics_mask(0, 1_000_000, count, true);
+        let obs = mask_observations().remove(1);
+        let mut map = test_map(8192);
+        gpu.integrate(&mut map, &obs).unwrap();
+        let before = map.state_hash();
+        assert_eq!(
+            gpu.integrate_masked(&mut map, &obs, &mask),
+            Err(GpuError::Mask(layout::MaskUploadError::TooManyVolumes {
+                count,
+                limit: layout::MAX_MASK_VOLUMES
+            }))
+        );
+        assert_eq!(map.state_hash(), before);
+    }
+
+    #[test]
+    fn masked_closed_face_and_adjacent_f32_locations() {
+        use auga_core::RaySegment;
+        let Some(ctx) = probe() else { return };
+        let mut gpu = GpuIntegrator::new(ctx, PARAMS).unwrap();
+        let mask = dynamics_mask(0, 1_000_000, 1, true);
+        let face = mask.exclusions()[0].volume.volume.max()[0];
+        // Exact representable translation and zero sensor x: depth hit x
+        // equals face on both backends. Zero gate tolerance, no epsilon.
+        // Adjacent representable inputs pin closed containment on each side.
+        for (x, excluded) in [(face.next_down(), 1), (face, 1), (face.next_up(), 0)] {
+            let mut fixtures = mask_observations();
+            if let GeometryEvidence::DepthMap {
+                depth,
+                intrinsics,
+                view,
+                ..
+            } = &mut fixtures[0].evidence
+            {
+                *depth = Buf::from_vec(vec![0.25]);
+                *intrinsics = Intrinsics::new(
+                    1,
+                    1,
+                    PositiveFinite::new(1.0).unwrap(),
+                    PositiveFinite::new(1.0).unwrap(),
+                    0.5,
+                    0.5,
+                )
+                .unwrap();
+                *view = Pose::from_parts(
+                    SourceId::new(1),
+                    (),
+                    [f64::from(x), 0.0, 0.0],
+                    Rotation::identity(),
+                )
+                .unwrap();
+            }
+            fixtures[0].validity = ValidityMask::from_bools(&[true]);
+            fixtures[1] = points_obs(1, 1_000_000, vec![[x, 0.0, 0.25]], vec![[0.0, 0.0, 1.0]]);
+            if let GeometryEvidence::FreeSpaceRays { rays, .. } = &mut fixtures[2].evidence {
+                *rays = Buf::from_vec(vec![
+                    RaySegment::new([x, 0.0125, 1.0], [x, 0.0125, 0.25]).unwrap(),
+                ]);
+            }
+            fixtures[2].validity = ValidityMask::from_bools(&[true]);
+            for obs in fixtures {
+                let mut gm = test_map(8192);
+                let mut cm = test_map(8192);
+                let gs = gpu.integrate_masked(&mut gm, &obs, &mask).unwrap();
+                let cs = CpuIntegrator::new(PARAMS)
+                    .unwrap()
+                    .integrate_masked(&mut cm, &obs, &mask)
+                    .unwrap();
+                assert_eq!(gs.excluded_elements, excluded, "x={x:?}, face={face:?}");
+                assert_eq!(gs, cs);
+                if excluded == 1 {
+                    assert!(gm.is_empty());
+                    assert!(cm.is_empty());
+                } else {
+                    assert!(gs.fused_updates > 0);
+                }
+            }
+        }
     }
 }

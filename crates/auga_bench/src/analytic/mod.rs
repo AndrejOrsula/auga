@@ -66,6 +66,8 @@ pub enum AnalyticError {
     Invalid(auga_core::InvalidValue),
     /// A core error (pose/rotation construction).
     Core(auga_core::Error),
+    /// A pose translation was non-finite.
+    Pose(auga_core::PoseBuildError),
     /// A map-type validation failed (AABB construction).
     Map(auga_core::MapError),
     /// The requested scene parameters would create a vacuous oracle; the
@@ -80,6 +82,7 @@ impl core::fmt::Display for AnalyticError {
         match self {
             Self::Invalid(e) => write!(f, "invalid analytic parameter: {e}"),
             Self::Core(e) => write!(f, "core error: {e}"),
+            Self::Pose(e) => write!(f, "pose error: {e}"),
             Self::Map(e) => write!(f, "map error: {e}"),
             Self::Vacuous(why) => write!(f, "vacuous scene rejected: {why}"),
             Self::ViewpointInsideSurface => {
@@ -94,6 +97,7 @@ impl core::error::Error for AnalyticError {
         match self {
             Self::Invalid(e) => Some(e),
             Self::Core(e) => Some(e),
+            Self::Pose(e) => Some(e),
             Self::Map(e) => Some(e),
             Self::Vacuous(_) | Self::ViewpointInsideSurface => None,
         }
@@ -115,5 +119,11 @@ impl From<auga_core::Error> for AnalyticError {
 impl From<auga_core::MapError> for AnalyticError {
     fn from(e: auga_core::MapError) -> Self {
         Self::Map(e)
+    }
+}
+
+impl From<auga_core::PoseBuildError> for AnalyticError {
+    fn from(error: auga_core::PoseBuildError) -> Self {
+        Self::Pose(error)
     }
 }

@@ -580,7 +580,8 @@ mod tests {
 
     fn camera() -> FixedCameraModel {
         let rot = Rotation::from_quaternion(0.0, 1.0, 0.0, 0.0).expect("rotation");
-        let pose = Pose::<Sensor, World>::from_parts(SourceId::new(7), (), [0.0, 0.0, 2.0], rot);
+        let pose = Pose::<Sensor, World>::from_parts(SourceId::new(7), (), [0.0, 0.0, 2.0], rot)
+            .expect("finite pose");
         let intr = auga_core::Intrinsics::new(
             W,
             H,
@@ -624,7 +625,8 @@ mod tests {
                     (),
                     [0.0, 0.0, 2.0],
                     Rotation::from_quaternion(0.0, 1.0, 0.0, 0.0).expect("rotation"),
-                );
+                )
+                .expect("finite pose");
                 let intr = auga_core::Intrinsics::new(
                     W,
                     H,
@@ -826,7 +828,8 @@ mod tests {
     #[test]
     fn an_unprojectable_region_degrades_to_all() {
         let up = Rotation::from_quaternion(1.0, 0.0, 0.0, 0.0).expect("rotation");
-        let pose = Pose::<Sensor, World>::from_parts(SourceId::new(7), (), [0.0, 0.0, 2.0], up);
+        let pose = Pose::<Sensor, World>::from_parts(SourceId::new(7), (), [0.0, 0.0, 2.0], up)
+            .expect("finite pose");
         let intr = auga_core::Intrinsics::new(
             W,
             H,

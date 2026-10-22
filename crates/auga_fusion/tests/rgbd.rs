@@ -490,7 +490,8 @@ fn copies_the_resolved_sensor_pose() {
         (),
         [1.0, 2.0, 3.0],
         Rotation::identity(),
-    );
+    )
+    .expect("finite pose");
     let resolved = ResolvedView {
         source,
         stamp,
@@ -536,7 +537,8 @@ fn assert_tilted_plane_round_trip(rotation: Rotation, translation: [f64; 3]) {
     let source = SourceId::new(5);
     let stamp = Timestamp::from_nanos(42);
     let intr = intrinsics(8, 6);
-    let pose = auga_core::Pose::<Sensor, World>::from_parts(source, (), translation, rotation);
+    let pose = auga_core::Pose::<Sensor, World>::from_parts(source, (), translation, rotation)
+        .expect("finite pose");
     // Plane n·p = d is tilted in both image axes, so it tests axial depth
     // reconstruction away from a fronto-parallel special case.
     let normal = [0.23, -0.17, 1.0];
@@ -724,7 +726,8 @@ fn cpu_fusion_of_rgbd_plane_produces_expected_dem_heights() {
         [0.0, 0.0, 3.0],
         Rotation::from_axis_angle([1.0, 0.0, 0.0], std::f64::consts::PI)
             .expect("valid downward-facing sensor rotation"),
-    );
+    )
+    .expect("finite pose");
     let mut provider = provider(source);
     let result = provider
         .produce(ProviderBatch::new(

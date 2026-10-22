@@ -38,7 +38,7 @@ pub const MAX_LISTED_GAPS: usize = 10_000;
 #[non_exhaustive]
 pub enum InspectError {
     /// The bytes are not a readable `AUGASES` container (bad magic, version,
-    /// checksum or framing).
+    /// checksum, framing or invalid stored pose components).
     #[error("session input refused: {0}")]
     Open(String),
 }
@@ -178,10 +178,9 @@ pub struct BodyTrack {
     pub gaps_listed_until_secs: Option<f64>,
     /// Time of the first tracked frame; `None` when the body was never seen.
     pub first_seen_secs: Option<f64>,
-    /// Frames whose sample for the body carried a non-finite position. They
-    /// count as untracked (inside gaps, or before first sight): no
-    /// measurement was usable. Replay refuses such a session, so a non-zero
-    /// count also explains a refused verdict.
+    /// Defensive count of frames whose body sample has a non-finite position.
+    /// Such frames count as untracked in the fold. The loader refuses these
+    /// samples, so this stays zero for [`inspect_session`] results.
     pub nonfinite_frames: u64,
     /// Longest gap, in frames.
     pub longest_gap_frames: u64,
@@ -663,7 +662,8 @@ mod tests {
                             (),
                             [x, 0.0, 0.0],
                             Rotation::identity(),
-                        ),
+                        )
+                        .expect("finite pose"),
                         mean_marker_error: 0.001,
                     }]
                 })
@@ -750,7 +750,8 @@ mod tests {
                 (),
                 [x, 0.0, 0.0],
                 Rotation::identity(),
-            ),
+            )
+            .expect("finite pose"),
             mean_marker_error: 0.001,
         };
         let events = [SessionEvent::Observation(Observation {
@@ -897,19 +898,32 @@ mod tests {
     }
 
     #[test]
-    fn a_non_finite_position_is_counted_apart_and_replay_refuses() {
-        let frames = [Some(0.0), Some(f64::NAN), Some(0.02)];
-        let inspection = inspect_session(&session(&frames, 7)).expect("inspect");
-        let track = inspection.track.as_ref().expect("track");
-        assert_eq!(track.nonfinite_frames, 1);
-        assert_eq!(track.tracked_frames, 2);
-        assert_eq!(track.gap_frames, 1);
-        assert!(
-            matches!(inspection.replay, ReplayVerdict::Refused(_)),
-            "{:?}",
-            inspection.replay
-        );
-        // A clean walk counts none.
+    fn a_non_finite_stored_position_refuses_inspection_on_load() {
+        let clean = session(&[Some(0.0), Some(123.456), Some(0.02)], 7);
+        let needle: Vec<_> = [123.456_f64, 0.0, 0.0]
+            .into_iter()
+            .flat_map(f64::to_le_bytes)
+            .collect();
+        let hits: Vec<_> = clean
+            .windows(needle.len())
+            .enumerate()
+            .filter(|(_, window)| *window == needle)
+            .map(|(i, _)| i)
+            .collect();
+        assert_eq!(hits.len(), 1, "unique encoded pose translation");
+        for value in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let mut bytes = clean.clone();
+            bytes[hits[0]..hits[0] + 8].copy_from_slice(&value.to_le_bytes());
+            let end = bytes.len() - 32;
+            let checksum = *blake3::hash(&bytes[..end]).as_bytes();
+            bytes[end..].copy_from_slice(&checksum);
+            let error =
+                inspect_session(&bytes).expect_err("non-finite stored pose refuses at load");
+            assert!(
+                matches!(error, InspectError::Open(ref message) if message.contains("non-finite pose translation on axis 0")),
+                "{error}"
+            );
+        }
         let clean = inspect_session(&session(&WALK, 7)).expect("inspect");
         assert_eq!(clean.track.expect("track").nonfinite_frames, 0);
     }

@@ -131,8 +131,9 @@ pub struct StampEvidence {
     /// session. A populated protocol field is not enough: the source origin
     /// and session origin must be known to the caller.
     pub hardware_sync: bool,
-    /// Tick period of an independent source clock, seconds (`> 0`), when the
-    /// stream carries one. `None` = arrival time only.
+    /// Finite positive tick period of an independent source clock, seconds,
+    /// when the stream carries one. `None` or an unusable value = arrival time
+    /// only.
     pub source_clock_period_secs: Option<f64>,
 }
 
@@ -143,7 +144,10 @@ impl StampEvidence {
     pub fn tier(&self) -> ClockTier {
         if self.hardware_sync {
             ClockTier::HardwareSync
-        } else if self.source_clock_period_secs.is_some_and(|p| p > 0.0) {
+        } else if self
+            .source_clock_period_secs
+            .is_some_and(|p| p.is_finite() && p > 0.0)
+        {
             ClockTier::SourceClock
         } else {
             ClockTier::ArrivalOnly
@@ -1337,6 +1341,21 @@ mod tests {
                 ClockTier::ArrivalOnly.number()
             )
         );
+    }
+
+    #[test]
+    fn non_finite_source_periods_do_not_establish_a_source_clock() {
+        for period in [f64::INFINITY, f64::NAN] {
+            assert_eq!(
+                StampEvidence {
+                    hardware_sync: false,
+                    source_clock_period_secs: Some(period),
+                }
+                .tier(),
+                ClockTier::ArrivalOnly,
+                "period {period}"
+            );
+        }
     }
 
     #[test]
