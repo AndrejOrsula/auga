@@ -1,16 +1,17 @@
 use core::num::NonZeroU8;
 
-use auga_core::PositiveFinite;
 use auga_core::map::{Map, MapParams};
 use auga_core::{
     Buf, Covariance6, DepthUncertainty, FrameInstance, FrameRef, FrameTransformUncertainty,
-    GeometryEvidence, GeometryObs, Intrinsics, OrientedPointUncertainty, Pose, ProviderId,
-    Rotation, Sensor, SourceId, Timestamp, ValidityMask, World,
+    GeometryEvidence, GeometryObs, Intrinsics, OrientedPointUncertainty, Pose, Probability,
+    ProviderId, RaySegment, RayUncertainty, Rotation, Sensor, SourceId, Timestamp, ValidityMask,
+    World,
 };
-use auga_fusion::cpu::{CpuIntegrator, IntegratorParams};
-use auga_fusion::response::{RESP_ONE, apply_factor_q16};
+use auga_core::{Duration, PositiveFinite};
+use auga_fusion::cpu::{CpuIntegrator, IntegrateError, IntegrateStats, IntegratorParams};
+use auga_fusion::response::{RESP_ONE, ResponseParams, apply_factor_q16};
 use auga_fusion::weights::product_q16;
-use auga_fusion::{IncidenceCurve, LorentzCurve, WeightCurves};
+use auga_fusion::{ConfidenceCurve, IncidenceCurve, LorentzCurve, WeightCurves};
 
 fn scale(value: f64) -> PositiveFinite<f64> {
     PositiveFinite::new(value).expect("positive finite test scale")
@@ -34,9 +35,40 @@ fn lorentz_curve_values_invalid_inputs_and_monotonicity() {
 fn neutral_curves_are_exact_identity() {
     assert_eq!(LorentzCurve::NEUTRAL.factor_q16(f64::NAN), RESP_ONE);
     assert_eq!(IncidenceCurve::NEUTRAL.factor_q16(f64::NAN), RESP_ONE);
+    assert_eq!(ConfidenceCurve::NEUTRAL.factor_q16(f64::NAN), RESP_ONE);
     assert_eq!(WeightCurves::default(), WeightCurves::NEUTRAL);
     assert!(WeightCurves::default().is_neutral());
     assert_eq!(apply_factor_q16(1234, RESP_ONE), 1234);
+}
+
+#[test]
+fn confidence_curve_is_linear_and_invalid_inputs_are_zero() {
+    let curve = ConfidenceCurve::Linear;
+    assert_eq!(curve.factor_q16(0.0), 0);
+    assert_eq!(curve.factor_q16(0.25), 16384);
+    assert_eq!(curve.factor_q16(0.5), 32768);
+    assert_eq!(curve.factor_q16(1.0), 65536);
+    for invalid in [-0.1, 1.1, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        assert_eq!(curve.factor(invalid), 0.0);
+        assert_eq!(curve.factor_q16(invalid), 0);
+        assert_eq!(ConfidenceCurve::NEUTRAL.factor_q16(invalid), RESP_ONE);
+    }
+    for curves in [
+        WeightCurves {
+            normal_angle: LorentzCurve::Scale(scale(0.5)),
+            ..WeightCurves::NEUTRAL
+        },
+        WeightCurves {
+            ray_confidence: curve,
+            ..WeightCurves::NEUTRAL
+        },
+        WeightCurves {
+            stamp_speed: Some(scale(1.0)),
+            ..WeightCurves::NEUTRAL
+        },
+    ] {
+        assert!(!curves.is_neutral());
+    }
 }
 
 #[test]
@@ -129,6 +161,35 @@ fn neutral_integrator_curves_are_bit_identical_to_default() {
         .expect("integrates");
     assert_eq!(default_stats, neutral_stats);
     assert_eq!(default_map.state_hash(), neutral_map.state_hash());
+}
+
+#[test]
+fn recency_horizon_rejects_age_larger_than_timestamp_range() {
+    let params = IntegratorParams {
+        w_max: 64,
+        w_provider: 11,
+    };
+    let response = ResponseParams {
+        tau: Duration::from_nanos(1),
+        horizon: Duration::from_nanos(i64::MAX),
+        ..ResponseParams::NEUTRAL
+    };
+    let mut integrator = CpuIntegrator::with_response(params, response).expect("valid integrator");
+    let mut map = integration_map();
+
+    let mut newest = depth_observation(0.25);
+    newest.stamp = Timestamp::from_nanos(i64::MAX);
+    integrator
+        .integrate(&mut map, &newest)
+        .expect("integrates newest observation");
+
+    let mut oldest = depth_observation(0.25);
+    oldest.stamp = Timestamp::from_nanos(i64::MIN);
+    let stats = integrator
+        .integrate(&mut map, &oldest)
+        .expect("integrates old observation");
+
+    assert!(stats.rejected_stale_blocks > 0);
 }
 
 #[test]
@@ -458,4 +519,366 @@ fn point_geometry_curve_requires_matching_position_covariance_but_neutral_accept
         format!("{error:?}").contains("position uncertainty length != point count"),
         "{error:?}"
     );
+}
+
+fn point_observation() -> GeometryObs {
+    point_observation_with_position_covariance(vec![
+        auga_core::Covariance3::from_row_major([0.0; 9]).expect("zero covariance"),
+    ])
+}
+
+fn ray_observation(confidence: f64) -> GeometryObs {
+    let mut obs = point_observation();
+    let GeometryEvidence::OrientedSurfacePoints {
+        frame, uncertainty, ..
+    } = obs.evidence
+    else {
+        unreachable!("point fixture");
+    };
+    obs.evidence = GeometryEvidence::FreeSpaceRays {
+        rays: Buf::from_vec(vec![
+            RaySegment::new([0.35, 0.35, 1.05], [0.35, 0.35, 0.15]).expect("finite ray"),
+        ]),
+        frame,
+        uncertainty: RayUncertainty {
+            confidence: Buf::from_vec(vec![Probability::new(confidence).expect("probability")]),
+            frame: uncertainty.frame,
+        },
+    };
+    obs
+}
+
+fn frame_uncertainty_mut(obs: &mut GeometryObs) -> &mut FrameTransformUncertainty {
+    match &mut obs.evidence {
+        GeometryEvidence::DepthMap { uncertainty, .. } => &mut uncertainty.view,
+        GeometryEvidence::OrientedSurfacePoints { uncertainty, .. } => &mut uncertainty.frame,
+        GeometryEvidence::FreeSpaceRays { uncertainty, .. } => &mut uncertainty.frame,
+        GeometryEvidence::Normals { .. } => unreachable!("supported fixtures only"),
+    }
+}
+
+fn fuse_weight_fixture(
+    obs: &GeometryObs,
+    curves: WeightCurves,
+    carve: bool,
+) -> (Map, IntegrateStats) {
+    fuse_weight_fixture_with_weight(obs, curves, carve, 13)
+}
+
+fn fuse_weight_fixture_with_weight(
+    obs: &GeometryObs,
+    curves: WeightCurves,
+    carve: bool,
+    w_provider: u16,
+) -> (Map, IntegrateStats) {
+    let mut map = integration_map();
+    let mut integrator = CpuIntegrator::with_response(
+        IntegratorParams {
+            w_max: u16::MAX,
+            w_provider,
+        },
+        ResponseParams {
+            carve,
+            ..ResponseParams::NEUTRAL
+        },
+    )
+    .expect("valid integrator")
+    .with_weight_curves(curves);
+    let stats = integrator.integrate(&mut map, obs).expect("integrates");
+    (map, stats)
+}
+
+fn assert_fused_weight(map: &Map, stats: IntegrateStats, expected: u16) {
+    let weights: Vec<_> = map
+        .iter_sorted()
+        .flat_map(|(_, _, block)| {
+            (0..512).filter_map(|linear| {
+                let weight = block
+                    .voxel(auga_core::map::VoxelIndex::from_linear(linear)?)
+                    .weight;
+                (weight > 0).then_some(weight)
+            })
+        })
+        .collect();
+    if expected == 0 {
+        assert!(weights.is_empty());
+        assert_eq!(stats.fused_updates, 0);
+        assert!(stats.faded_out_voxels > 0);
+    } else {
+        assert!(!weights.is_empty());
+        assert!(stats.fused_updates > 0);
+        assert!(
+            weights.iter().all(|weight| *weight == expected),
+            "{weights:?}"
+        );
+    }
+}
+
+#[test]
+fn normal_angle_curve_multiplies_point_weight_by_hand_q16() {
+    let mut obs = point_observation();
+    for (sigma, expected) in [(0.5_f32, 7), (f32::MAX, 0)] {
+        if let GeometryEvidence::OrientedSurfacePoints { uncertainty, .. } = &mut obs.evidence {
+            uncertainty.normal_angular_std_dev = Buf::from_vec(vec![
+                PositiveFinite::new(sigma).expect("valid test fixture"),
+            ]);
+        }
+        // a(0.5) at scale 0.5 = 1/2, Q16 = 32768; rnd(13/2) = 7.
+        // At f32::MAX the factor rounds to zero.
+        let (map, stats) = fuse_weight_fixture(
+            &obs,
+            WeightCurves {
+                normal_angle: LorentzCurve::Scale(scale(0.5)),
+                ..WeightCurves::NEUTRAL
+            },
+            false,
+        );
+        assert_fused_weight(&map, stats, expected);
+    }
+}
+
+#[test]
+fn new_factors_preserve_full_q16_precision_in_fused_weights() {
+    let mut points = point_observation();
+    if let GeometryEvidence::OrientedSurfacePoints { uncertainty, .. } = &mut points.evidence {
+        uncertainty.normal_angular_std_dev =
+            Buf::from_vec(vec![PositiveFinite::new(0.5_f32).expect("positive sigma")]);
+    }
+    for mut obs in [points, ray_observation(0.5)] {
+        let mut rows = [0.0; 36];
+        rows[0] = 1.0;
+        frame_uncertainty_mut(&mut obs).pose_covariance =
+            Covariance6::from_row_major(rows).expect("valid covariance");
+        // Pose m(1) at scale 0.5 = 0.2; normal/confidence factor = 0.5.
+        // Product 0.1 rounds to Q16 = 6554. With provider weight 65535:
+        // rnd(65535 * 6554 / 65536) = 6554.
+        let curves = WeightCurves {
+            pose: LorentzCurve::Scale(scale(0.5)),
+            normal_angle: LorentzCurve::Scale(scale(0.5)),
+            ray_confidence: ConfidenceCurve::Linear,
+            ..WeightCurves::NEUTRAL
+        };
+        let (map, stats) = fuse_weight_fixture_with_weight(&obs, curves, true, u16::MAX);
+        assert_fused_weight(&map, stats, 6554);
+
+        // Timestamp motion: sqrt(1² + (2 * 1)²) = sqrt(5), scale 1,
+        // m = 1/6; Q16 = 10923; rnd(65535 * 10923 / 65536) = 10923.
+        frame_uncertainty_mut(&mut obs).stamp_std_dev = scale(1.0);
+        let (map, stats) = fuse_weight_fixture_with_weight(
+            &obs,
+            WeightCurves {
+                pose: LorentzCurve::Scale(scale(1.0)),
+                stamp_speed: Some(scale(2.0)),
+                ..WeightCurves::NEUTRAL
+            },
+            true,
+            u16::MAX,
+        );
+        assert_fused_weight(&map, stats, 10923);
+    }
+}
+
+#[test]
+fn ray_confidence_and_pose_multiply_before_one_q16_rounding() {
+    for carve in [false, true] {
+        for (confidence, pose_active, expected) in [
+            (0.5, false, 7),
+            (1.0, true, 7),
+            (0.5, true, 3),
+            (0.0, false, 0),
+        ] {
+            let mut obs = ray_observation(confidence);
+            let mut pose_rows = [0.0; 36];
+            pose_rows[0] = 0.25;
+            frame_uncertainty_mut(&mut obs).pose_covariance =
+                Covariance6::from_row_major(pose_rows).expect("valid test fixture");
+            // Pose factor = 1/2. Combined factor = 1/4 (Q16 = 16384)
+            // at confidence 1/2; rnd(13/4) = 3, rather than two roundings.
+            let (map, stats) = fuse_weight_fixture(
+                &obs,
+                WeightCurves {
+                    pose: if pose_active {
+                        LorentzCurve::Scale(scale(0.5))
+                    } else {
+                        LorentzCurve::NEUTRAL
+                    },
+                    ray_confidence: ConfidenceCurve::Linear,
+                    ..WeightCurves::NEUTRAL
+                },
+                carve,
+            );
+            assert_fused_weight(&map, stats, expected);
+        }
+    }
+}
+
+#[test]
+fn timestamp_motion_reaches_depth_points_and_rays_and_none_omits_it() {
+    for mut obs in [
+        depth_observation(0.25),
+        point_observation(),
+        ray_observation(1.0),
+    ] {
+        let frame = frame_uncertainty_mut(&mut obs);
+        let mut pose_rows = [0.0; 36];
+        pose_rows[0] = 9.0;
+        frame.pose_covariance = Covariance6::from_row_major(pose_rows).expect("valid test fixture");
+        frame.stamp_std_dev = scale(2.0);
+        for (stamp_speed, expected) in [(None, 10), (Some(scale(2.0)), 7)] {
+            // No bound: σ = 3, m = 25/34, Q16 = 48188, rnd(13*m) = 10.
+            // v = 2, σ_t = 2: σ_eff = sqrt(3² + 4²) = 5;
+            // at scale 5, m = 1/2, Q16 = 32768, rnd(13*m) = 7.
+            let (map, stats) = fuse_weight_fixture(
+                &obs,
+                WeightCurves {
+                    pose: LorentzCurve::Scale(scale(5.0)),
+                    stamp_speed,
+                    ..WeightCurves::NEUTRAL
+                },
+                true,
+            );
+            assert_fused_weight(&map, stats, expected);
+        }
+        let (map, stats) = fuse_weight_fixture(
+            &obs,
+            WeightCurves {
+                pose: LorentzCurve::Scale(scale(5.0)),
+                stamp_speed: Some(scale(f64::MAX)),
+                ..WeightCurves::NEUTRAL
+            },
+            true,
+        );
+        assert_fused_weight(&map, stats, 0);
+    }
+}
+
+#[test]
+fn normal_angle_and_pose_factors_share_one_rounding() {
+    let mut obs = point_observation();
+    if let GeometryEvidence::OrientedSurfacePoints { uncertainty, .. } = &mut obs.evidence {
+        uncertainty.normal_angular_std_dev = Buf::from_vec(vec![
+            PositiveFinite::new(0.5_f32).expect("valid test fixture"),
+        ]);
+        let mut rows = [0.0; 36];
+        rows[0] = 0.25;
+        uncertainty.frame.pose_covariance =
+            Covariance6::from_row_major(rows).expect("valid test fixture");
+    }
+    // 1/2 * 1/2 = 1/4; Q16 = 16384; rnd(13/4) = 3.
+    let (map, stats) = fuse_weight_fixture(
+        &obs,
+        WeightCurves {
+            normal_angle: LorentzCurve::Scale(scale(0.5)),
+            pose: LorentzCurve::Scale(scale(0.5)),
+            ..WeightCurves::NEUTRAL
+        },
+        false,
+    );
+    assert_fused_weight(&map, stats, 3);
+}
+
+#[test]
+fn neutral_new_terms_preserve_bytes_even_with_other_curves_active() {
+    for mut obs in [
+        depth_observation(0.25),
+        point_observation(),
+        ray_observation(1.0),
+    ] {
+        let mut changed = obs.clone();
+        frame_uncertainty_mut(&mut changed).stamp_std_dev = scale(f64::MAX);
+        match &mut changed.evidence {
+            GeometryEvidence::OrientedSurfacePoints { uncertainty, .. } => {
+                uncertainty.normal_angular_std_dev = Buf::from_vec(Vec::new());
+            }
+            GeometryEvidence::FreeSpaceRays { uncertainty, .. } => {
+                uncertainty.confidence = Buf::from_vec(Vec::new());
+            }
+            _ => {}
+        }
+        for curves in [
+            WeightCurves::NEUTRAL,
+            WeightCurves {
+                pose: LorentzCurve::Scale(scale(0.5)),
+                geometry: LorentzCurve::Scale(scale(0.5)),
+                ..WeightCurves::NEUTRAL
+            },
+        ] {
+            let (base, base_stats) = fuse_weight_fixture(&obs, curves, true);
+            let (changed_map, changed_stats) = fuse_weight_fixture(&changed, curves, true);
+            assert!(base_stats.fused_updates > 0);
+            assert_eq!(base_stats, changed_stats);
+            assert_eq!(base.state_hash(), changed_map.state_hash());
+        }
+        // A speed bound alone has no effect with a neutral pose curve.
+        frame_uncertainty_mut(&mut obs).stamp_std_dev = scale(f64::MAX);
+        let (base, base_stats) = fuse_weight_fixture(&obs, WeightCurves::NEUTRAL, true);
+        let (bound, bound_stats) = fuse_weight_fixture(
+            &obs,
+            WeightCurves {
+                stamp_speed: Some(scale(f64::MAX)),
+                ..WeightCurves::NEUTRAL
+            },
+            true,
+        );
+        assert_eq!(base_stats, bound_stats);
+        assert_eq!(base.state_hash(), bound.state_hash());
+    }
+}
+
+#[test]
+fn new_uncertainty_lengths_are_checked_only_for_their_active_curve() {
+    for length in [0, 2] {
+        let mut points = point_observation();
+        if let GeometryEvidence::OrientedSurfacePoints { uncertainty, .. } = &mut points.evidence {
+            uncertainty.normal_angular_std_dev =
+                Buf::from_vec(vec![
+                    PositiveFinite::new(0.5_f32)
+                        .expect("valid test fixture");
+                    length
+                ]);
+        }
+        let mut rays = ray_observation(1.0);
+        if let GeometryEvidence::FreeSpaceRays { uncertainty, .. } = &mut rays.evidence {
+            uncertainty.confidence = Buf::from_vec(vec![
+                Probability::new(1.0)
+                    .expect("valid test fixture");
+                length
+            ]);
+        }
+        for (obs, curves, what) in [
+            (
+                points,
+                WeightCurves {
+                    normal_angle: LorentzCurve::Scale(scale(0.5)),
+                    ..WeightCurves::NEUTRAL
+                },
+                "normal angular uncertainty length != point count",
+            ),
+            (
+                rays,
+                WeightCurves {
+                    ray_confidence: ConfidenceCurve::Linear,
+                    ..WeightCurves::NEUTRAL
+                },
+                "confidence length != ray count",
+            ),
+        ] {
+            let mut map = integration_map();
+            let before = map.state_hash();
+            let mut integrator = CpuIntegrator::new(IntegratorParams {
+                w_max: 64,
+                w_provider: 13,
+            })
+            .expect("valid test fixture")
+            .with_weight_curves(curves);
+            assert_eq!(
+                integrator.integrate(&mut map, &obs),
+                Err(IntegrateError::MalformedEvidence { what })
+            );
+            assert_eq!(map.state_hash(), before);
+            assert!(map.is_empty());
+            let (map, stats) = fuse_weight_fixture(&obs, WeightCurves::NEUTRAL, true);
+            assert_fused_weight(&map, stats, 13);
+        }
+    }
 }

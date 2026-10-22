@@ -240,7 +240,7 @@ fn ridge_and_unknown_columns_follow_ray_height_rule() {
         SampleOccluders::default(),
     );
     let high = DemProduct::new(cells.clone()).unwrap();
-    // Through column x=1 the ray ranges from z=2 m to z=1.5 m; 3 m blocks.
+    // Through column x=1 the ray ranges from z=2.5 m to z=1.5 m; 3 m blocks.
     assert_eq!(
         surface(
             &eval(
@@ -281,6 +281,29 @@ fn ridge_and_unknown_columns_follow_ray_height_rule() {
             .unknown,
         1
     );
+}
+
+#[test]
+fn measured_blocker_wins_over_unknown_column_on_same_ray() {
+    let mut cells = Vec::new();
+    for x in 0..=4 {
+        for y in -1..=1 {
+            let cell = if x == 1 {
+                unknown()
+            } else {
+                measured(if x == 2 { 3.0 } else { 0.0 })
+            };
+            cells.push((DemColumn::new(x, y), cell));
+        }
+    }
+    let dem = DemProduct::new(cells).unwrap();
+    let id = SourceId::new(14);
+    let camera = sample(id, [0.5, 0.5, 3.0], down(), SampleOccluders::default());
+    let map = eval(&dem, &[source(id, vec![camera])], &[]);
+    let row = &surface(&map, DemColumn::new(4, 0)).0[0];
+
+    // The ray crosses unknown x=1 before the 3 m blocker at x=2.
+    assert_eq!((row.samples, row.visible, row.unknown), (1, 0, 0));
 }
 
 #[test]

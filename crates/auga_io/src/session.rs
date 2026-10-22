@@ -786,7 +786,23 @@ impl Recorder for SessionRecorder {
                 self.max_events
             )));
         }
+        let expected_len = codec::encoded_len(event)?;
+        let expected_total = self.record_bytes.checked_add(expected_len).ok_or_else(|| {
+            SessionError::Storage("session recorder byte count overflow".to_owned())
+        })?;
+        if expected_total > self.max_bytes {
+            return Err(SessionError::Storage(format!(
+                "session recorder full: {expected_total} event bytes (limit {})",
+                self.max_bytes
+            )));
+        }
         let record = codec::encode_event(event)?;
+        if record.len() != expected_len {
+            return Err(SessionError::Storage(format!(
+                "session recorder encoded length mismatch: expected {expected_len}, got {}",
+                record.len()
+            )));
+        }
         let total = self.record_bytes.checked_add(record.len()).ok_or_else(|| {
             SessionError::Storage("session recorder byte count overflow".to_owned())
         })?;
@@ -1314,6 +1330,32 @@ mod tests {
         .expect("header");
         recorder.record(&event).expect("record");
         recorder.finish().expect("container")
+    }
+
+    #[test]
+    fn byte_limit_rejects_before_event_encoding() {
+        let event = SessionEvent::Observation(auga_core::Observation {
+            source: SourceId::new(1),
+            seq: 0,
+            stamp: auga_core::Timestamp::ORIGIN,
+            payload: auga_core::Payload::Illumination(auga_core::IlluminationSample::new()),
+        });
+        let mut recorder = SessionRecorder::with_limits(
+            SessionHeader::new(ConfigHash::from_bytes([7; 32]), String::new()),
+            1,
+            0,
+        )
+        .expect("header");
+
+        codec::reset_event_encode_calls();
+        assert_eq!(
+            recorder.record(&event),
+            Err(SessionError::Storage(
+                "session recorder full: 26 event bytes (limit 0)".to_owned()
+            ))
+        );
+        assert_eq!(codec::event_encode_calls(), 0, "rejected before encoding");
+        assert!(recorder.is_empty(), "rejected event is not retained");
     }
 
     fn image_event_bytes(container: &[u8]) -> usize {

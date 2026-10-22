@@ -40,6 +40,12 @@ use super::sha256::{hex, sha256};
 
 /// Manifest format identifier line.
 pub const MANIFEST_HEADER: &str = "auga-natnet-capture-manifest v1";
+/// Maximum manifest input size (64 MiB; enough for roughly half a million
+/// packet bindings while keeping text parsing bounded).
+pub const MAX_MANIFEST_BYTES: u64 = 64 * 1024 * 1024;
+/// Maximum packet bindings in a manifest (500,000; supports long captures
+/// while keeping per-entry allocation and rendered manifests finite).
+pub const MAX_MANIFEST_ENTRIES: usize = 500_000;
 
 /// Which packets the sanitation pass keeps.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -85,7 +91,19 @@ impl SubsetRule {
 }
 
 /// Select the subset indices (into `records`) the rule keeps, ascending.
+///
+/// At most [`MAX_MANIFEST_ENTRIES`] + 1 indices are retained. The extra
+/// index lets callers detect and refuse an oversized selection before an
+/// input-sized index vector is allocated.
 pub fn select_subset(records: &[PacketRecord], rule: &SubsetRule) -> Vec<usize> {
+    select_subset_with_limit(records, rule, MAX_MANIFEST_ENTRIES)
+}
+
+fn select_subset_with_limit(
+    records: &[PacketRecord],
+    rule: &SubsetRule,
+    max_entries: usize,
+) -> Vec<usize> {
     let mut kept = Vec::new();
     let mut frames = 0usize;
     for (i, r) in records.iter().enumerate() {
@@ -106,6 +124,9 @@ pub fn select_subset(records: &[PacketRecord], rule: &SubsetRule) -> Vec<usize> 
         };
         if keep {
             kept.push(i);
+            if kept.len() > max_entries {
+                break;
+            }
         }
     }
     kept
@@ -198,14 +219,47 @@ pub struct Sanitized {
 pub fn sanitize(full_container: &[u8], rule: &SubsetRule) -> Result<Sanitized, SanitizeError> {
     let full_records = decode_container(full_container)?;
     let kept = select_subset(&full_records, rule);
-    // `select_subset` returns indices into `full_records`; `filter_map`
-    // keeps this panic-free even so.
-    let subset_records: Vec<PacketRecord> = kept
-        .iter()
-        .filter_map(|&i| full_records.get(i).cloned())
-        .collect();
+    if kept.len() > MAX_MANIFEST_ENTRIES {
+        return Err(SanitizeError::Mismatch {
+            what: format!(
+                "selected {} packets exceeds manifest entry limit {MAX_MANIFEST_ENTRIES}",
+                kept.len()
+            ),
+        });
+    }
+    // `select_subset` returns indices into `full_records`; validate each
+    // index and reserve every copied payload before extending it.
+    let mut subset_records = Vec::new();
+    subset_records.try_reserve_exact(kept.len()).map_err(|_| {
+        super::container::ContainerError::AllocationFailed {
+            what: "subset records",
+        }
+    })?;
+    for &i in &kept {
+        let record = full_records.get(i).ok_or_else(|| SanitizeError::Mismatch {
+            what: format!("selected full packet index {i} is out of range"),
+        })?;
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(record.bytes.len()).map_err(|_| {
+            super::container::ContainerError::AllocationFailed {
+                what: "subset packet payload",
+            }
+        })?;
+        bytes.extend_from_slice(&record.bytes);
+        subset_records.push(PacketRecord {
+            recv_mono_ns: record.recv_mono_ns,
+            source: record.source,
+            bytes,
+        });
+    }
     let subset_container = encode_container(&subset_records)?;
-    let mut entries = Vec::with_capacity(kept.len());
+    let mut entries = Vec::new();
+    entries
+        .try_reserve_exact(kept.len())
+        .map_err(|_| SanitizeError::ManifestParse {
+            line: None,
+            reason: "could not allocate manifest entries".to_owned(),
+        })?;
     for (subset_index, &full_index) in kept.iter().enumerate() {
         let record = full_records
             .get(full_index)
@@ -254,11 +308,24 @@ impl Manifest {
 
     /// Parse the canonical text form back into a manifest.
     pub fn parse(text: &str) -> Result<Self, SanitizeError> {
+        Self::parse_with_limit(
+            text,
+            usize::try_from(MAX_MANIFEST_BYTES).unwrap_or(usize::MAX),
+        )
+    }
+
+    fn parse_with_limit(text: &str, max_bytes: usize) -> Result<Self, SanitizeError> {
         fn err(line: usize, reason: impl Into<String>) -> SanitizeError {
             SanitizeError::ManifestParse {
                 line: Some(line),
                 reason: reason.into(),
             }
+        }
+        if text.len() > max_bytes {
+            return Err(SanitizeError::ManifestParse {
+                line: None,
+                reason: format!("manifest exceeds {max_bytes} byte limit"),
+            });
         }
         let mut lines = text.lines().enumerate();
         let (_, header) = lines.next().ok_or_else(|| err(1, "empty manifest"))?;
@@ -286,10 +353,20 @@ impl Manifest {
             if l.is_empty() {
                 continue;
             }
-            let parts: Vec<&str> = l.split(' ').collect();
-            let &[p, si, from, fi, sh, digest] = parts.as_slice() else {
+            let mut parts = l.splitn(7, ' ');
+            let (Some(p), Some(si), Some(from), Some(fi), Some(sh), Some(digest)) = (
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+                parts.next(),
+            ) else {
                 return Err(err(n + 1, "expected: packet <i> from <j> sha256 <hex>"));
             };
+            if parts.next().is_some() {
+                return Err(err(n + 1, "expected: packet <i> from <j> sha256 <hex>"));
+            }
             if p != "packet" || from != "from" || sh != "sha256" {
                 return Err(err(n + 1, "expected: packet <i> from <j> sha256 <hex>"));
             }
@@ -302,10 +379,19 @@ impl Manifest {
             if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
                 return Err(err(n + 1, "bad sha256 hex"));
             }
+            if entries.len() >= full_packet_count.min(MAX_MANIFEST_ENTRIES) {
+                return Err(err(
+                    n + 1,
+                    "manifest entries exceed the full packet count or manifest entry limit",
+                ));
+            }
+            entries
+                .try_reserve(1)
+                .map_err(|_| err(n + 1, "could not allocate manifest entries"))?;
             entries.push(ManifestEntry {
                 subset_index,
                 full_index,
-                record_sha256: (*digest).to_owned(),
+                record_sha256: digest.to_owned(),
             });
         }
         Ok(Self {
@@ -344,6 +430,12 @@ pub fn verify(
         return Err(mismatch(format!(
             "subset container sha256 {subset_hash} != manifest {}",
             manifest.subset_sha256
+        )));
+    }
+    if manifest.entries.len() > MAX_MANIFEST_ENTRIES {
+        return Err(mismatch(format!(
+            "manifest entry count {} exceeds limit {MAX_MANIFEST_ENTRIES}",
+            manifest.entries.len()
         )));
     }
     let full = decode_container(full_container)?;
@@ -411,16 +503,23 @@ pub fn verify(
         ))
     })?;
     let selected = select_subset(&full, &rule);
-    let listed: Vec<usize> = manifest.entries.iter().map(|e| e.full_index).collect();
-    if selected != listed {
+    if !selection_matches_entries(&selected, &manifest.entries) {
         return Err(mismatch(format!(
             "the manifest rule selects {} packets of the full capture but the manifest \
              lists {}; the subset does not follow its own rule",
             selected.len(),
-            listed.len()
+            manifest.entries.len()
         )));
     }
     Ok(())
+}
+
+fn selection_matches_entries(selected: &[usize], entries: &[ManifestEntry]) -> bool {
+    selected.len() == entries.len()
+        && selected
+            .iter()
+            .zip(entries)
+            .all(|(&selected_index, entry)| selected_index == entry.full_index)
 }
 
 #[cfg(test)]
@@ -478,6 +577,29 @@ mod tests {
                 format!("manifest: missing field {field}")
             );
         }
+    }
+
+    #[test]
+    fn parser_rejects_input_over_byte_limit_before_parsing() {
+        let error = Manifest::parse_with_limit("not a manifest", 4)
+            .expect_err("oversized text is rejected before header parsing");
+        assert!(
+            error.to_string().contains("exceeds 4 byte limit"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn manifest_entries_cannot_exceed_claimed_full_packet_count() {
+        let text = format!(
+            "{MANIFEST_HEADER}\nfull_container_sha256 = {}\nfull_packet_count = 1\nsubset_container_sha256 = {}\nrule = example\npacket 0 from 0 sha256 {}\npacket 1 from 1 sha256 {}\n",
+            "0".repeat(64),
+            "0".repeat(64),
+            "0".repeat(64),
+            "0".repeat(64),
+        );
+        let error = Manifest::parse(&text).expect_err("too many entries rejected");
+        assert!(error.to_string().contains("full packet count"), "{error}");
     }
 
     /// Reapply the manifest selection rule when verifying a subset.
@@ -677,6 +799,32 @@ mod tests {
         assert_eq!(kept.len(), 1);
         let peeked = crate::capture::frame::peek(&records[kept[0]].bytes).expect("frame");
         assert_eq!(peeked.message_id, crate::capture::frame::MSG_FRAME_OF_DATA);
+    }
+
+    #[test]
+    fn selection_stops_at_limit_plus_one_indices() {
+        let records = synthetic::unicast_fixture_records();
+        let selected = select_subset_with_limit(
+            &records,
+            &SubsetRule {
+                first_frames: usize::MAX,
+                keep_command_replies: true,
+            },
+            1,
+        );
+        assert_eq!(selected.len(), 2, "one extra index signals cap overflow");
+        assert_eq!(selected, vec![0, 1]);
+        assert!(
+            !selection_matches_entries(
+                &selected,
+                &[ManifestEntry {
+                    subset_index: 0,
+                    full_index: 0,
+                    record_sha256: "0".repeat(64),
+                }]
+            ),
+            "verify's rule comparison refuses a selection that reached the cap"
+        );
     }
 
     #[test]

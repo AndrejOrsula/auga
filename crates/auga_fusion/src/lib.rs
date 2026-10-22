@@ -28,6 +28,7 @@ pub mod alloc;
 pub mod change;
 pub mod cpu;
 pub mod dem;
+pub(crate) mod detmath;
 pub mod dynamics;
 pub mod gpu;
 pub mod observability;
@@ -36,4 +37,4 @@ pub mod rgbd;
 pub mod weights;
 
 pub use rgbd::{RgbdCalibration, RgbdCalibrationError, RgbdProvider};
-pub use weights::{IncidenceCurve, LorentzCurve, WeightCurves};
+pub use weights::{ConfidenceCurve, IncidenceCurve, LorentzCurve, WeightCurves};

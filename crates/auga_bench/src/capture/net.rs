@@ -38,7 +38,7 @@ pub fn connect_hello() -> Vec<u8> {
 }
 
 /// Largest possible UDP payload; receive buffer size.
-const MAX_DATAGRAM: usize = 65_535;
+pub(crate) const MAX_DATAGRAM: usize = 65_535;
 /// Poll granularity for bound checks while waiting for datagrams.
 const POLL_TIMEOUT: Duration = Duration::from_millis(25);
 

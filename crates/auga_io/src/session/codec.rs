@@ -550,10 +550,48 @@ impl RecordKey {
 /// A clock event has no sequence number of its own; it records `0`, which
 /// places the mapping ahead of the observations it explains.
 pub(super) fn encode_event(event: &SessionEvent) -> Result<Vec<u8>, SessionFormatError> {
+    #[cfg(test)]
+    EVENT_ENCODE_CALLS.with(|calls| calls.set(calls.get().wrapping_add(1)));
     let mut out = Vec::new();
     let mut payload = Vec::new();
     encode_event_into(&mut out, &mut payload, event)?;
     Ok(out)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    static EVENT_ENCODE_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+pub(super) fn reset_event_encode_calls() {
+    EVENT_ENCODE_CALLS.with(|calls| calls.set(0));
+}
+
+#[cfg(test)]
+pub(super) fn event_encode_calls() -> usize {
+    EVENT_ENCODE_CALLS.with(core::cell::Cell::get)
+}
+
+/// Encoded length of one event record, calculated without allocating buffers.
+/// The checked field counts and arithmetic mirror [`encode_event_into`].
+pub(super) fn encoded_len(event: &SessionEvent) -> Result<usize, SessionFormatError> {
+    let payload_len = match event {
+        SessionEvent::Clock { .. } => 24,
+        SessionEvent::Observation(obs) => encoded_payload_len(&obs.payload)?,
+        other => {
+            let _ = other;
+            return Err(SessionFormatError::UnsupportedEvent);
+        }
+    };
+    u32::try_from(payload_len).map_err(|_| SessionFormatError::CountOverflow {
+        what: "event payload",
+    })?;
+    RECORD_PREFIX_LEN
+        .checked_add(payload_len)
+        .ok_or(SessionFormatError::CountOverflow {
+            what: "event record",
+        })
 }
 
 /// [`encode_event`] into caller-owned buffers, so a reader re-encoding every
@@ -638,6 +676,18 @@ fn encoded_payload_len(payload: &Payload) -> Result<usize, SessionFormatError> {
             return Err(SessionFormatError::UnsupportedPayload);
         }
     };
+    let count_what = match payload {
+        Payload::Image(_) => "image data",
+        Payload::Depth(_) => "depth samples",
+        Payload::Poses(_) => "pose samples",
+        Payload::Markers(_) => "marker samples",
+        Payload::Illumination(_) => return Ok(1),
+        other => {
+            let _ = other;
+            return Err(SessionFormatError::UnsupportedPayload);
+        }
+    };
+    u32::try_from(count).map_err(|_| SessionFormatError::CountOverflow { what: count_what })?;
     base.checked_add(
         count
             .checked_mul(width)
@@ -982,7 +1032,58 @@ fn pixel_format_of(tag: u8) -> Result<PixelFormat, SessionFormatError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use auga_core::IlluminationSample;
+    use auga_core::{IlluminationSample, Observation, SourceId, Timestamp};
+
+    fn observation(payload: Payload) -> SessionEvent {
+        SessionEvent::Observation(Observation {
+            source: SourceId::new(3),
+            seq: 4,
+            stamp: Timestamp::from_nanos(5),
+            payload,
+        })
+    }
+
+    #[test]
+    fn encoded_len_matches_encoded_fixture_for_every_event_variant() {
+        let image = auga_core::ImageBuf::new(
+            1,
+            1,
+            auga_core::PixelFormat::Rgb8,
+            auga_core::Buf::from_vec(vec![1, 2, 3]),
+        )
+        .expect("valid image fixture");
+        let depth = auga_core::DepthBuf::new(
+            1,
+            1,
+            auga_core::Buf::from_vec(vec![1.5_f32]),
+            auga_core::ValidityMask::from_bools(&[true]),
+        )
+        .expect("valid depth fixture");
+        let events = [
+            SessionEvent::Clock {
+                source: SourceId::new(2),
+                model: auga_core::ClockModel {
+                    offset: auga_core::Duration::from_nanos(1),
+                    drift_ppm: 0.0,
+                    confidence: auga_core::Probability::new(0.5).expect("valid probability"),
+                    updated: Timestamp::from_nanos(6),
+                },
+            },
+            observation(Payload::Image(image)),
+            observation(Payload::Depth(depth)),
+            observation(Payload::Poses(Vec::new())),
+            observation(Payload::Markers(vec![auga_core::MarkerSample {
+                position: [1.0, 2.0, 3.0],
+                label: Some(7),
+            }])),
+            observation(Payload::Illumination(IlluminationSample::new())),
+        ];
+
+        for event in &events {
+            let bytes = encode_event(event).expect("fixture encodes");
+            assert_eq!(encoded_len(event).expect("fixture length"), bytes.len());
+        }
+    }
 
     /// A deterministic pseudo-random stream. A fixed multiplier and seed, so
     /// every value this test visits is reproducible by construction and no

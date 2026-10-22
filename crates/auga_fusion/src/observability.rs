@@ -573,9 +573,7 @@ fn derive_normal(
         return Ok(None);
     };
     let unnormalised = [-(east - west), -(north - south), 2.0 * pitch];
-    let length = unnormalised[0]
-        .hypot(unnormalised[1])
-        .hypot(unnormalised[2]);
+    let length = crate::detmath::norm3(unnormalised[0], unnormalised[1], unnormalised[2]);
     let normal = unnormalised.map(|v| v / length);
     if !length.is_finite() || length == 0.0 || normal.iter().any(|v| !v.is_finite()) {
         return Err(ObservabilityError::NonFiniteGeometry);
@@ -639,9 +637,7 @@ fn sample_visibility(
         camera[1] - target[1],
         camera[2] - target[2],
     ];
-    let toward_length = toward_camera[0]
-        .hypot(toward_camera[1])
-        .hypot(toward_camera[2]);
+    let toward_length = crate::detmath::norm3(toward_camera[0], toward_camera[1], toward_camera[2]);
     if !toward_length.is_finite() || toward_length == 0.0 {
         return Err(ObservabilityError::NonFiniteGeometry);
     }
@@ -655,7 +651,7 @@ fn sample_visibility(
         if dot <= 0.0 {
             return Ok(Visibility::OutsideImage);
         }
-        Some(dot.clamp(-1.0, 1.0).acos())
+        Some(libm::acos(dot.clamp(-1.0, 1.0)))
     } else {
         None
     };

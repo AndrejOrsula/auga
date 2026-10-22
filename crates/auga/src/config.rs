@@ -13,8 +13,9 @@ use auga_io::session::SessionHash;
 use auga_io::{NatNetIdentity, TransportError};
 use serde::{Deserialize, Serialize};
 
-/// This is facade provenance, not a change to the AUGASES v1 event/container
-/// format. A replay must see this marker before treating stamps as corrected.
+/// This is facade provenance, not a change to the AUGASES v1 event format or
+/// v2 container format. A replay must see this marker before treating stamps
+/// as corrected.
 pub const CORRECTED_STAMP_PROVENANCE: &str = "auga-session-stamp-affine-v2";
 
 /// Legacy marker for timestamps recorded with the earlier corrected-stamp

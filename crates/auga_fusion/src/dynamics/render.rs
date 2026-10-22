@@ -10,6 +10,7 @@
 //! camera or hull pose cannot be resolved is fully masked, and every failing
 //! body is listed in the report.
 
+use crate::detmath::norm3;
 use auga_core::hull::{Hull, PlacedHull, Primitive};
 use auga_core::seam::geometry::{FrameTransformUncertainty, ResolvedView};
 use auga_core::seam::pose::{PoseBuffer, PoseError, SensorMount, sensor_pose_at};
@@ -325,7 +326,7 @@ fn project_row(
         };
         let x = (f64::from(col) + 0.5 - cx) / fx;
         let y = (f64::from(row) + 0.5 - cy) / fy;
-        let norm = x.hypot(y).hypot(1.0);
+        let norm = norm3(x, y, 1.0);
         if !norm.is_finite() || norm == 0.0 {
             if let Some(pixel) = pixels.get_mut(index) {
                 *pixel = 1;
@@ -386,7 +387,8 @@ fn project_row(
 
 /// Covariance6::as_row_major supplies translation-first m²/rad² blocks,
 /// not scalar sigmas or an eigenvalue bound. Each block's maximum absolute
-/// row sum bounds its largest eigenvalue (including correlated axes).
+/// maximum absolute row or column sum bounds its largest eigenvalue
+/// (including correlated axes and the accepted symmetry tolerance).
 /// Sum the pose and calibration standard-deviation bounds conservatively;
 /// no independence between these two error sources is assumed. Covariance6
 /// requires finite entries; neither matrix can be absent. Any arithmetic
@@ -399,21 +401,28 @@ fn camera_sigmas(uncertainty: &FrameTransformUncertainty) -> [f64; 2] {
         ]
         .into_iter()
         .map(|covariance| {
-            let variance = covariance
-                .as_row_major()
-                .chunks_exact(6)
-                .skip(offset)
-                .take(3)
+            let rows = covariance.as_row_major();
+            let row_bound = (offset..offset + 3)
                 .map(|row| {
-                    row.iter()
-                        .skip(offset)
-                        .take(3)
+                    (offset..offset + 3)
+                        .map(|column| rows[row * 6 + column].abs())
                         .fold(Interval::point(0.0), |sum, value| {
-                            sum.add(Interval::point(value.abs()))
+                            sum.add(Interval::point(value))
                         })
                         .hi
                 })
                 .fold(0.0_f64, f64::max);
+            let column_bound = (offset..offset + 3)
+                .map(|column| {
+                    (offset..offset + 3)
+                        .map(|row| rows[row * 6 + column].abs())
+                        .fold(Interval::point(0.0), |sum, value| {
+                            sum.add(Interval::point(value))
+                        })
+                        .hi
+                })
+                .fold(0.0_f64, f64::max);
+            let variance = row_bound.max(column_bound);
             if variance == 0.0 {
                 Interval::point(0.0)
             } else {
@@ -949,7 +958,7 @@ mod conservative_bounds_tests {
             ] {
                 let offset = rotation.rotate_vector(local);
                 let target = [offset[0], offset[1], 4.0 + offset[2]];
-                let norm = target[0].hypot(target[1]).hypot(target[2]);
+                let norm = norm3(target[0], target[1], target[2]);
                 let ray = [target[0] / norm, target[1] / norm, target[2] / norm];
                 if matches!(
                     ray_primitive(
@@ -1048,5 +1057,33 @@ mod underflow_allowance_tests {
             ray_aabb([0.0; 3], [0.0, 0.0, 1.0], min, max),
             Entry::Hit(0.0)
         ));
+    }
+}
+
+#[cfg(test)]
+mod camera_sigma_tests {
+    use super::*;
+    use auga_core::{Covariance6, PositiveFinite};
+
+    #[test]
+    fn camera_sigma_uses_larger_column_sum_for_admissible_asymmetry() {
+        let mut rows = [0.0; 36];
+        rows[0] = 1.0;
+        rows[7] = 0.01;
+        rows[14] = 0.01;
+        // Each difference from the transposed entry is within Covariance6's
+        // 1e-9 relative symmetry tolerance. The first column sum is larger
+        // than every row sum in the translation block.
+        rows[6] = 5.0e-10;
+        rows[12] = 5.0e-10;
+        let pose_covariance = Covariance6::from_row_major(rows).unwrap();
+        let zero_covariance = Covariance6::from_row_major([0.0; 36]).unwrap();
+        let uncertainty = FrameTransformUncertainty {
+            pose_covariance,
+            calibration_covariance: zero_covariance,
+            stamp_std_dev: PositiveFinite::new(1.0).unwrap(),
+        };
+
+        assert!(camera_sigmas(&uncertainty)[0] > 1.0 + 1.0e-10);
     }
 }

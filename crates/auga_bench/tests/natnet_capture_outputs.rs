@@ -118,6 +118,7 @@ fn capture_and_sanitize_refuse_every_fifo_output_promptly() {
         manifest_sidecar.clone(),
     ];
     if !make_fifo(&capture_out) {
+        println!("SKIP (mkfifo not found): FIFO output assertions did not run");
         std::fs::remove_dir_all(root).expect("remove output-test directory");
         return;
     }

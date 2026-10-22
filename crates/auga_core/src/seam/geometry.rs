@@ -174,10 +174,16 @@ impl Intrinsics {
 
 /// Uncertainty in resolving an evidence frame into `World`.
 ///
-/// Pose, calibration and timestamp uncertainty all reach fusion weights;
-/// omitting any of them would understate the error of every downstream
-/// product. No `Default` — a claimed-exact
-/// transform must be stated, term by term.
+/// Pose, calibration and timestamp uncertainty are all part of the
+/// contract; omitting any of them would understate the error of every
+/// downstream product. No `Default` — a
+/// claimed-exact transform must be stated, term by term.
+///
+/// **Current fusion status.** For depth maps, oriented points and free-space
+/// rays, the CPU integrator's pose curve consumes the pose and calibration
+/// covariances. With a declared `WeightCurves::stamp_speed` bound `v` (m/s),
+/// its input is `σ_eff = sqrt(σ_pose² + (v · stamp_std_dev)²)`; without a bound
+/// the timestamp term is absent. Curves are neutral until calibrated.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FrameTransformUncertainty {
     /// Covariance of the resolved pose (from the pose seam's σ terms).
@@ -202,6 +208,10 @@ pub struct DepthUncertainty {
 ///
 /// An oriented point must carry **both** position covariance and
 /// normal/free-side angular uncertainty — either alone understates it.
+/// CPU fusion weights position covariance and normal angular uncertainty
+/// when their respective geometry and normal-angle curves are active.
+/// Each buffer's length is checked against the point count only when its
+/// curve is active. Both curves default to neutral; GPU fusion applies neither.
 #[derive(Debug, Clone, PartialEq)]
 pub struct OrientedPointUncertainty {
     /// Per-point position covariance, m².
@@ -226,6 +236,9 @@ pub struct NormalUncertainty {
 #[derive(Debug, Clone, PartialEq)]
 pub struct RayUncertainty {
     /// Per-ray confidence that the segment was genuinely observed free.
+    /// CPU fusion multiplies carving weight by confidence and checks this
+    /// buffer's length against the ray count only when the confidence curve
+    /// is active. Neutral by default; GPU fusion does not consume it.
     pub confidence: Buf<Probability>,
     /// Uncertainty of the evidence-frame resolution.
     pub frame: FrameTransformUncertainty,

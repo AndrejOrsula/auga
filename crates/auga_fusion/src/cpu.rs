@@ -4,6 +4,8 @@
 //! Plain sequential Rust throughout — no SIMD
 //! intrinsics, no rayon, no `cubecl-cpu`, no atomics, no wall-clock.
 //!
+//! Timestamp-motion
+//! uncertainty joins the pose input with a declared speed bound.
 //! Incidence is defined by [`crate::weights`] but is
 //! neutral here because the current seam does not provide both a view and
 //! normal at the update site. Curves default to exact identity. The GPU
@@ -56,8 +58,8 @@
 //!    no blocks, records no observation and applies no evidence, including
 //!    free-space carving. This deliberately over-excludes every body and
 //!    every evidence element for that instant because an uncovered window
-//!    carries no spatial region. The GPU integrator and frozen
-//!    `DynamicsMask` do not implement this rule.
+//!    carries no spatial region. The GPU integrator's suppression preflight
+//!    implements the same rule; the frozen `DynamicsMask` does not.
 //!
 //! **What the mask does to the map, exactly.** Both rules only ever
 //! *remove* input. The factor is `≤ RESP_ONE` by
@@ -247,7 +249,15 @@
 //! loop exists per voxel — elements in buffer index order. No `HashMap`
 //! order, no atomics, no clock reads anywhere.
 //!
-//! `FreeSpaceRays` confidence and `Normals` evidence are not used by this update path. Curves default to exactly 1.0, preserving existing fusion bytes.
+//! Depth, oriented points and rays use the pose curve with
+//! `σ_eff = sqrt(σ_pose² + (v · stamp_std_dev)²)` when `stamp_speed` declares a
+//! speed bound; without that bound the timestamp term is absent. Normal-angle
+//! and confidence buffers are length-checked only when their curves are active.
+//! Incidence `h`
+//! remains neutral because this CPU update path lacks both normal and view
+//! direction together. `Normals` evidence remains unsupported because it
+//! provides no range. Curves default to exactly 1.0, preserving existing
+//! fusion bytes.
 //!
 //! **Recency `r(age)` — block-granular, never optional.** The age of
 //! an observation is measured against the map state it would modify:
@@ -310,18 +320,18 @@ use auga_core::map::{
 };
 use auga_core::seam::geometry::is_unit_normal;
 use auga_core::{
-    Buf, Covariance3, FrameInstance, FrameRef, FrameTransformUncertainty, GeometryEvidence,
-    GeometryObs, Intrinsics, OrientedPointUncertainty, Pose, ProviderId, RaySegment, Sensor,
-    Timestamp, ValidityMask, World,
+    Buf, Covariance3, Duration, FrameInstance, FrameRef, FrameTransformUncertainty,
+    GeometryEvidence, GeometryObs, Intrinsics, OrientedPointUncertainty, Pose, ProviderId,
+    RaySegment, RayUncertainty, Sensor, Timestamp, ValidityMask, World,
 };
 
-use crate::alloc::BlockAllocator;
+use crate::alloc::{AllocError, BlockAllocator};
 use crate::dynamics::HullMask;
 use crate::response::{
     ResponseError, ResponseParams, apply_factor_q16, attenuate_weight, decay_weight, derive_w_max,
     recency_q16,
 };
-use crate::weights::{LorentzCurve, WeightCurves, product_q16};
+use crate::weights::{ConfidenceCurve, LorentzCurve, WeightCurves, product_q16};
 
 /// One normalised band-unit-squared of `m2` in stored `u16` units (Q8.8).
 ///
@@ -607,6 +617,9 @@ pub enum IntegrateError {
         /// Index of the invalid normal in the evidence buffer.
         index: usize,
     },
+    /// The per-observation block mark buffer could not grow.
+    #[error("block mark allocation error: {0}")]
+    Allocation(#[from] AllocError),
     /// A map-model error (pool exhaustion is the only one reachable —
     /// bounds rejections are counted, not errors).
     #[error("map error: {0}")]
@@ -761,6 +774,8 @@ impl CpuIntegrator {
     /// lengths;
     /// [`IntegrateError::InvalidNormal`] when an active oriented point has a
     /// non-finite or non-unit normal;
+    /// [`IntegrateError::Allocation`] when the observation's mark buffer
+    /// cannot be reserved;
     /// [`IntegrateError::Map`] when block allocation exhausts the pool
     /// (checked before any mutation — the map is untouched). Bounds
     /// rejections are **counted**, never errors.
@@ -867,13 +882,31 @@ impl CpuIntegrator {
                             what: "position uncertainty length != point count",
                         });
                     }
+                    if !matches!(self.weight_curves.normal_angle, LorentzCurve::Neutral)
+                        && uncertainty.normal_angular_std_dev.len() != xyz.len()
+                    {
+                        return Err(IntegrateError::MalformedEvidence {
+                            what: "normal angular uncertainty length != point count",
+                        });
+                    }
                     validate_normals(normals.as_slice(), &obs.validity)?;
                 }
-                GeometryEvidence::FreeSpaceRays { rays, frame, .. } => {
+                GeometryEvidence::FreeSpaceRays {
+                    rays,
+                    frame,
+                    uncertainty,
+                } => {
                     require_world_frame(frame)?;
                     if obs.validity.len() != rays.len() {
                         return Err(IntegrateError::MalformedEvidence {
                             what: "validity length != ray count",
+                        });
+                    }
+                    if !matches!(self.weight_curves.ray_confidence, ConfidenceCurve::Neutral)
+                        && uncertainty.confidence.len() != rays.len()
+                    {
+                        return Err(IntegrateError::MalformedEvidence {
+                            what: "confidence length != ray count",
                         });
                     }
                 }
@@ -923,9 +956,13 @@ impl CpuIntegrator {
                            distance exists for them",
                 });
             }
-            GeometryEvidence::FreeSpaceRays { rays, frame, .. } => {
+            GeometryEvidence::FreeSpaceRays {
+                rays,
+                frame,
+                uncertainty,
+            } => {
                 require_world_frame(frame)?;
-                self.integrate_rays(map, obs, rays, bit, mask, &mut stats)?;
+                self.integrate_rays(map, obs, rays, uncertainty, bit, mask, &mut stats)?;
             }
         }
         Ok(stats)
@@ -936,6 +973,11 @@ impl CpuIntegrator {
     /// traverses exactly this snapshot in sorted order.
     fn compact_marks(&mut self, map: &mut Map, obs: &GeometryObs) -> Result<(), IntegrateError> {
         self.candidates.clear();
+        // Reserve fallibly before copying: the mark count is input-sized,
+        // and a failure here leaves the map untouched.
+        self.candidates
+            .try_reserve(self.alloc.marks().len())
+            .map_err(|_| AllocError::ReserveFailed)?;
         self.candidates.extend_from_slice(self.alloc.marks());
         self.candidates.sort_unstable();
         self.candidates.dedup();
@@ -947,10 +989,15 @@ impl CpuIntegrator {
         let Some(meta) = map.meta(id) else {
             return BlockWeight::Apply(self.params.w_provider);
         };
-        let age = meta.last_update - stamp;
-        if age.as_nanos() > self.response.horizon.as_nanos() {
+        let age_ns = i128::from(meta.last_update.as_nanos()) - i128::from(stamp.as_nanos());
+        if age_ns > i128::from(self.response.horizon.as_nanos()) {
             return BlockWeight::RejectStale;
         }
+        // Positive ages that reach this point are bounded by the i64 horizon.
+        // Clamp only negative ages outside Duration's range, matching the
+        // saturating Timestamp subtraction's prior identity-recency behavior.
+        let age =
+            Duration::from_nanos(age_ns.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64);
         let w = attenuate_weight(self.params.w_provider, recency_q16(age, self.response.tau));
         if w == 0 {
             BlockWeight::FadedOut
@@ -1030,6 +1077,8 @@ impl CpuIntegrator {
         let gating = mask_is_gating(mask);
 
         // ---- Mark phase: pixel-frustum-slab AABBs, pixel index order.
+        self.alloc.clear_marks();
+        self.alloc.try_reserve_marks(depth.len())?;
         for v in 0..height {
             for u in 0..width {
                 let idx = v * width + u;
@@ -1077,10 +1126,10 @@ impl CpuIntegrator {
                     (lo, hi)
                 };
                 let marked = if carve {
-                    self.mark_carved(map, slab)
+                    self.mark_carved(map, slab)?
                 } else {
                     let (lo, hi) = slab(0.0, 1.0);
-                    self.mark_aabb(map, lo, hi)
+                    self.mark_aabb(map, lo, hi)?
                 };
                 if !marked {
                     stats.skipped_degenerate += 1;
@@ -1099,7 +1148,10 @@ impl CpuIntegrator {
         } else {
             self.weight_curves
                 .pose
-                .factor(frame_pose_sigma(&uncertainty.view))
+                .factor(self.weight_curves.effective_pose_sigma(
+                    frame_pose_sigma(&uncertainty.view),
+                    uncertainty.view.stamp_std_dev,
+                ))
         };
         let carve = self.response.carve;
         for &id in &self.candidates {
@@ -1225,6 +1277,12 @@ impl CpuIntegrator {
                 what: "position uncertainty length != point count",
             });
         }
+        let normal_angle_active = !matches!(self.weight_curves.normal_angle, LorentzCurve::Neutral);
+        if normal_angle_active && uncertainty.normal_angular_std_dev.len() != xyz.len() {
+            return Err(IntegrateError::MalformedEvidence {
+                what: "normal angular uncertainty length != point count",
+            });
+        }
         let trunc = f64::from(map.truncation_distance());
         let points = xyz.as_slice();
         let norms = normals.as_slice();
@@ -1235,6 +1293,8 @@ impl CpuIntegrator {
         validate_normals(norms, &obs.validity)?;
 
         // ---- Mark phase: influence-ball AABBs, point index order.
+        self.alloc.clear_marks();
+        self.alloc.try_reserve_marks(points.len())?;
         for i in 0..points.len() {
             if obs.validity.get(i) != Some(true) {
                 stats.skipped_invalid += 1;
@@ -1251,7 +1311,7 @@ impl CpuIntegrator {
             }
             let lo = [p[0] - trunc, p[1] - trunc, p[2] - trunc];
             let hi = [p[0] + trunc, p[1] + trunc, p[2] + trunc];
-            if !self.mark_aabb(map, lo, hi) {
+            if !self.mark_aabb(map, lo, hi)? {
                 stats.skipped_degenerate += 1;
             }
         }
@@ -1267,7 +1327,10 @@ impl CpuIntegrator {
         } else {
             self.weight_curves
                 .pose
-                .factor(frame_pose_sigma(&uncertainty.frame))
+                .factor(self.weight_curves.effective_pose_sigma(
+                    frame_pose_sigma(&uncertainty.frame),
+                    uncertainty.frame.stamp_std_dev,
+                ))
         };
         for &id in &self.candidates {
             let Some(w) = self.gated_weight(map, id, obs.stamp, stats) else {
@@ -1307,7 +1370,20 @@ impl CpuIntegrator {
                         } else {
                             1.0
                         };
-                        let factor = product_q16(&[pose_factor, geometry_factor]);
+                        let normal_factor = if normal_angle_active {
+                            let Some(sigma) = uncertainty.normal_angular_std_dev.as_slice().get(i)
+                            else {
+                                return Err(IntegrateError::MalformedEvidence {
+                                    what: "normal angular uncertainty missing a point",
+                                });
+                            };
+                            self.weight_curves
+                                .normal_angle
+                                .factor(f64::from(sigma.get()))
+                        } else {
+                            1.0
+                        };
+                        let factor = product_q16(&[pose_factor, geometry_factor, normal_factor]);
                         apply_factor_q16(w, factor)
                     };
                     // The mark pass's element test, shared (counted there).
@@ -1342,11 +1418,13 @@ impl CpuIntegrator {
 
     /// FreeSpaceRays integration — band-at-the-far-end rule (module docs,
     /// "FreeSpaceRays").
+    #[allow(clippy::too_many_arguments)] // spec clarity over bundling
     fn integrate_rays(
         &mut self,
         map: &mut Map,
         obs: &GeometryObs,
         rays: &Buf<RaySegment>,
+        uncertainty: &RayUncertainty,
         bit: u8,
         mask: &HullMask,
         stats: &mut IntegrateStats,
@@ -1354,6 +1432,13 @@ impl CpuIntegrator {
         if obs.validity.len() != rays.len() {
             return Err(IntegrateError::MalformedEvidence {
                 what: "validity length != ray count",
+            });
+        }
+        let confidence_active =
+            !matches!(self.weight_curves.ray_confidence, ConfidenceCurve::Neutral);
+        if confidence_active && uncertainty.confidence.len() != rays.len() {
+            return Err(IntegrateError::MalformedEvidence {
+                what: "confidence length != ray count",
             });
         }
         let trunc = f64::from(map.truncation_distance());
@@ -1364,6 +1449,8 @@ impl CpuIntegrator {
 
         // ---- Mark phase: band sub-segment AABBs inflated by half a
         // voxel, ray index order.
+        self.alloc.clear_marks();
+        self.alloc.try_reserve_marks(segments.len())?;
         for (i, segment) in segments.iter().enumerate() {
             if obs.validity.get(i) != Some(true) {
                 stats.skipped_invalid += 1;
@@ -1405,10 +1492,10 @@ impl CpuIntegrator {
                 (lo, hi)
             };
             let marked = if carve {
-                self.mark_carved(map, piece)
+                self.mark_carved(map, piece)?
             } else {
                 let (lo, hi) = piece(0.0, 1.0);
-                self.mark_aabb(map, lo, hi)
+                self.mark_aabb(map, lo, hi)?
             };
             if !marked {
                 stats.skipped_degenerate += 1;
@@ -1420,6 +1507,17 @@ impl CpuIntegrator {
         // index order per voxel.
         let w_max = self.params.w_max;
         let carve = self.response.carve;
+        let pose_active = !matches!(self.weight_curves.pose, LorentzCurve::Neutral);
+        let pose_factor = if pose_active {
+            self.weight_curves
+                .pose
+                .factor(self.weight_curves.effective_pose_sigma(
+                    frame_pose_sigma(&uncertainty.frame),
+                    uncertainty.frame.stamp_std_dev,
+                ))
+        } else {
+            1.0
+        };
         for &id in &self.candidates {
             let Some(w) = self.gated_weight(map, id, obs.stamp, stats) else {
                 continue; // rejected stale or fully faded — counted
@@ -1465,6 +1563,25 @@ impl CpuIntegrator {
                     // never create a surface; beyond the band
                     // (carve) the encode clamps d at +trunc.
                     let d = len - s;
+                    let w = if pose_active || confidence_active {
+                        let confidence_factor = if confidence_active {
+                            let Some(confidence) = uncertainty.confidence.as_slice().get(i) else {
+                                return Err(IntegrateError::MalformedEvidence {
+                                    what: "confidence missing a ray",
+                                });
+                            };
+                            self.weight_curves.ray_confidence.factor(confidence.get())
+                        } else {
+                            1.0
+                        };
+                        apply_factor_q16(w, product_q16(&[pose_factor, confidence_factor]))
+                    } else {
+                        w
+                    };
+                    if w == 0 {
+                        stats.faded_out_voxels = stats.faded_out_voxels.saturating_add(1);
+                        continue;
+                    }
                     if fuse_at(map, id, vi, d, w, w_max, bit, &self.response) {
                         stats.fused_updates += 1;
                         updated_any = true;
@@ -1488,13 +1605,13 @@ impl CpuIntegrator {
     /// out-of-bounds blocks with [`Map::allocate`]'s own acceptance rule.
     ///
     /// [`Map::allocate`]: auga_core::map::Map::allocate
-    fn mark_aabb(&mut self, map: &Map, lo: [f64; 3], hi: [f64; 3]) -> bool {
+    fn mark_aabb(&mut self, map: &Map, lo: [f64; 3], hi: [f64; 3]) -> Result<bool, AllocError> {
         let edge = f64::from(map.voxel_size()) * f64::from(VOXELS_PER_SIDE);
         let Some((b_lo, b_hi)) = capped_block_aabb(lo, hi, edge) else {
-            return false;
+            return Ok(false);
         };
-        self.mark_blocks(b_lo, b_hi);
-        true
+        self.mark_blocks(b_lo, b_hi)?;
+        Ok(true)
     }
 
     /// Marks a carved element — a depth sight-line slab or a free-space ray
@@ -1506,20 +1623,24 @@ impl CpuIntegrator {
     /// [`Self::mark_aabb`] rule and the pieces together may mark at most
     /// [`MAX_CARVED_MARKS`] blocks. Every piece is checked before any is
     /// marked, so a rejected element marks nothing.
-    fn mark_carved(&mut self, map: &Map, aabb: impl Fn(f64, f64) -> ([f64; 3], [f64; 3])) -> bool {
+    fn mark_carved(
+        &mut self,
+        map: &Map,
+        aabb: impl Fn(f64, f64) -> ([f64; 3], [f64; 3]),
+    ) -> Result<bool, AllocError> {
         let edge = f64::from(map.voxel_size()) * f64::from(VOXELS_PER_SIDE);
         let (lo, hi) = aabb(0.0, 1.0);
         let Some((b_lo, b_hi)) = checked_block_aabb(lo, hi, edge) else {
-            return false;
+            return Ok(false);
         };
         let spans = [0, 1, 2].map(|axis| b_hi[axis] - b_lo[axis] + 1);
         if spans.iter().product::<i64>() <= MAX_MARK_SPAN_BLOCKS {
-            self.mark_blocks(b_lo, b_hi);
-            return true;
+            self.mark_blocks(b_lo, b_hi)?;
+            return Ok(true);
         }
         // At most MAX_MARK_SPAN_BLOCKS pieces: each span passed that bound.
         let Ok(pieces) = u32::try_from(spans.into_iter().max().unwrap_or(1)) else {
-            return false;
+            return Ok(false);
         };
         let piece = |i: u32| {
             let ta = f64::from(i) / f64::from(pieces);
@@ -1531,7 +1652,7 @@ impl CpuIntegrator {
         let mut marks = 0_i64;
         for i in 0..pieces {
             let Some((p_lo, p_hi)) = piece(i) else {
-                return false;
+                return Ok(false);
             };
             // Each piece holds at most MAX_MARK_SPAN_BLOCKS blocks and there
             // are at most that many pieces, so the sum fits i64.
@@ -1539,26 +1660,40 @@ impl CpuIntegrator {
                 .map(|axis| p_hi[axis] - p_lo[axis] + 1)
                 .product::<i64>();
             if marks > MAX_CARVED_MARKS {
-                return false;
+                return Ok(false);
             }
         }
+        let mark_count = usize::try_from(marks).map_err(|_| AllocError::CapacityOverflow)?;
+        self.alloc.try_reserve_marks(mark_count)?;
         for i in 0..pieces {
             if let Some((p_lo, p_hi)) = piece(i) {
-                self.mark_blocks(p_lo, p_hi);
+                self.mark_blocks_reserved(p_lo, p_hi);
             }
         }
-        true
+        Ok(true)
     }
 
     /// Marks every block of a checked block AABB.
-    fn mark_blocks(&mut self, b_lo: [i64; 3], b_hi: [i64; 3]) {
+    fn mark_blocks(&mut self, b_lo: [i64; 3], b_hi: [i64; 3]) -> Result<(), AllocError> {
+        let count = (0..3)
+            .try_fold(1_usize, |count, axis| {
+                let span = usize::try_from(b_hi[axis] - b_lo[axis] + 1).ok()?;
+                count.checked_mul(span)
+            })
+            .ok_or(AllocError::CapacityOverflow)?;
+        self.alloc.try_reserve_marks(count)?;
+        self.mark_blocks_reserved(b_lo, b_hi);
+        Ok(())
+    }
+
+    fn mark_blocks_reserved(&mut self, b_lo: [i64; 3], b_hi: [i64; 3]) {
         for bz in b_lo[2]..=b_hi[2] {
             for by in b_lo[1]..=b_hi[1] {
                 for bx in b_lo[0]..=b_hi[0] {
                     #[allow(clippy::cast_possible_truncation)]
                     // mark lattice ⊂ i32, checked in helper
                     self.alloc
-                        .mark_id(BlockId::new(bx as i32, by as i32, bz as i32));
+                        .push_reserved(BlockId::new(bx as i32, by as i32, bz as i32));
                 }
             }
         }
@@ -1832,8 +1967,108 @@ fn fuse_at(
 mod tests {
     use super::*;
 
-    // Integration-level behaviour is covered in `tests/cpu.rs`; unit
-    // tests here pin the small pure helpers.
+    // Most integration behaviour is covered in `tests/cpu.rs` and
+    // `tests/weights.rs`; suppression also needs crate-private mask fixtures.
+
+    #[test]
+    fn suppression_preflight_checks_only_active_uncertainty_buffers() {
+        use crate::dynamics::{SubStepPlan, UncoveredReason, UncoveredWindow};
+        use auga_core::{BodyId, Covariance6, PositiveFinite};
+
+        let stamp = Timestamp::from_nanos(1);
+        let plan = SubStepPlan::new(stamp, stamp, Duration::from_nanos(1), 1);
+        let mask = HullMask::new(
+            &plan,
+            vec![],
+            vec![UncoveredWindow {
+                body: BodyId::new(1),
+                from: stamp,
+                until: stamp,
+                reason: UncoveredReason::PoseGap,
+            }],
+            vec![],
+            0,
+        );
+        let covariance = Covariance6::from_row_major([0.0; 36]).expect("zero covariance");
+        let frame_uncertainty = FrameTransformUncertainty {
+            pose_covariance: covariance,
+            calibration_covariance: covariance,
+            stamp_std_dev: PositiveFinite::new(1e-6).expect("positive stamp"),
+        };
+        let normal_curves = WeightCurves {
+            normal_angle: LorentzCurve::Scale(PositiveFinite::new(0.5).expect("scale")),
+            ..WeightCurves::NEUTRAL
+        };
+        let confidence_curves = WeightCurves {
+            ray_confidence: ConfidenceCurve::Linear,
+            ..WeightCurves::NEUTRAL
+        };
+        for (evidence, curves, unrelated_curves, what) in [
+            (
+                GeometryEvidence::OrientedSurfacePoints {
+                    xyz: Buf::from_vec(vec![[0.35; 3]]),
+                    normals: Buf::from_vec(vec![[0.0, 0.0, 1.0]]),
+                    frame: FrameRef {
+                        instance: FrameInstance::World,
+                    },
+                    uncertainty: OrientedPointUncertainty {
+                        position_covariance: Buf::from_vec(vec![]),
+                        normal_angular_std_dev: Buf::from_vec(vec![]),
+                        frame: frame_uncertainty,
+                    },
+                },
+                normal_curves,
+                confidence_curves,
+                "normal angular uncertainty length != point count",
+            ),
+            (
+                GeometryEvidence::FreeSpaceRays {
+                    rays: Buf::from_vec(vec![RaySegment::new([0.0; 3], [1.0; 3]).expect("finite")]),
+                    frame: FrameRef {
+                        instance: FrameInstance::World,
+                    },
+                    uncertainty: RayUncertainty {
+                        confidence: Buf::from_vec(vec![]),
+                        frame: frame_uncertainty,
+                    },
+                },
+                confidence_curves,
+                normal_curves,
+                "confidence length != ray count",
+            ),
+        ] {
+            let obs = GeometryObs {
+                provider: ProviderId::new(0),
+                stamp,
+                evidence,
+                validity: ValidityMask::from_bools(&[true]),
+            };
+            let mut map = Map::new(auga_core::map::MapParams {
+                voxel_size: 0.1,
+                truncation_voxels: 2.0,
+                block_capacity: 32,
+                bounds: None,
+            })
+            .expect("valid map");
+            let before = map.state_hash();
+            for active_curves in [WeightCurves::NEUTRAL, unrelated_curves, curves] {
+                let mut cpu = CpuIntegrator::new(IntegratorParams {
+                    w_max: 64,
+                    w_provider: 13,
+                })
+                .expect("valid params")
+                .with_weight_curves(active_curves);
+                let result = cpu.integrate_masked(&mut map, &obs, &mask);
+                if active_curves == curves {
+                    assert_eq!(result, Err(IntegrateError::MalformedEvidence { what }));
+                } else {
+                    assert_eq!(result.expect("suppressed").suppressed_observations, 1);
+                }
+                assert_eq!(map.state_hash(), before);
+                assert!(map.is_empty());
+            }
+        }
+    }
 
     #[test]
     fn pixel_count_rejects_overflow() {
@@ -1904,7 +2139,7 @@ mod tests {
         })
         .expect("valid map");
         let thin = |ta: f64, tb: f64| ([ta * 1000.0, 0.0, 0.0], [tb * 1000.0, 0.5, 0.5]);
-        assert!(cpu.mark_carved(&map, thin));
+        assert!(cpu.mark_carved(&map, thin).expect("reserve marks"));
         let marked = cpu.alloc.marks().len();
         assert!(
             (1001..=2002).contains(&marked),
@@ -1912,7 +2147,7 @@ mod tests {
         );
         // 10 × 10 blocks across: about 1001 × 150 marks, over the budget.
         let wide = |ta: f64, tb: f64| ([ta * 1000.0, 0.0, 0.0], [tb * 1000.0, 9.5, 9.5]);
-        assert!(!cpu.mark_carved(&map, wide));
+        assert!(!cpu.mark_carved(&map, wide).expect("reserve marks"));
         assert_eq!(
             cpu.alloc.marks().len(),
             marked,

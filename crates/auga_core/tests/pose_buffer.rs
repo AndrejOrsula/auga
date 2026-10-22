@@ -891,7 +891,7 @@ fn mount_composition_and_uncertainty_are_hand_verified() {
     };
     buf.ingest(s).expect("valid pose sample");
 
-    // Mount: sensor 3 cm forward, 30 cm up, identity mount rotation.
+    // Mount: sensor 0.1 m forward, 30 cm up, identity mount rotation.
     let sensor = SourceId::new(2);
     let lever = [0.1, 0.0, 0.3];
     let mount = SensorMount::new(

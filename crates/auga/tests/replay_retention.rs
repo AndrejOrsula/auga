@@ -220,6 +220,7 @@ fn encode(mask: &HullMask) -> Vec<u8> {
             UncoveredReason::Interval(auga_core::GapReason::Dropout) => 7,
             UncoveredReason::Interval(auga_core::GapReason::Falsified) => 8,
             UncoveredReason::Interval(auga_core::GapReason::Unassessable) => 9,
+            UncoveredReason::PlanBudgetExceeded => 10,
             _ => 255,
         });
     }

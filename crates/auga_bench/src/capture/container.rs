@@ -39,6 +39,13 @@ pub const VERSION: u16 = 1;
 pub const RECORD_HEADER_LEN: usize = 8 + 4 + 2 + 4;
 /// Container header length in bytes.
 pub const HEADER_LEN: usize = 8 + 2 + 2;
+/// Largest container image accepted from disk (1 GiB bounds hostile reads
+/// while allowing long raw capture sessions).
+pub const MAX_CONTAINER_BYTES: u64 = 1024 * 1024 * 1024;
+/// Largest possible number of records in a bounded container, before parsing
+/// its record stream. A record needs at least [`RECORD_HEADER_LEN`] bytes.
+pub const MAX_CONTAINER_RECORDS: usize =
+    ((MAX_CONTAINER_BYTES as usize) - HEADER_LEN) / RECORD_HEADER_LEN;
 
 /// One captured datagram: receive metadata plus the raw payload bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,10 +81,25 @@ impl PacketRecord {
     /// per-packet manifest hashes cover).
     pub fn encode(&self) -> Result<Vec<u8>, ContainerError> {
         payload_len_u32(self.bytes.len())?;
-        let mut v = Vec::with_capacity(self.encoded_len());
+        let mut v = Vec::new();
+        v.try_reserve_exact(self.encoded_len())
+            .map_err(|_| ContainerError::AllocationFailed {
+                what: "record encoding",
+            })?;
         self.encode_into(&mut v)?;
         Ok(v)
     }
+}
+
+/// Refuse an encoded image the decoder would not accept back.
+fn require_container_len(total: usize) -> Result<(), ContainerError> {
+    if u64::try_from(total).map_or(true, |len| len > MAX_CONTAINER_BYTES) {
+        return Err(ContainerError::TooLarge {
+            len: total,
+            limit: MAX_CONTAINER_BYTES,
+        });
+    }
+    Ok(())
 }
 
 fn payload_len_u32(len: usize) -> Result<u32, ContainerError> {
@@ -86,13 +108,22 @@ fn payload_len_u32(len: usize) -> Result<u32, ContainerError> {
 
 /// Encode a full container (header + records) into a byte vector.
 ///
-/// Deterministic: the output depends only on `records`.
+/// Deterministic: the output depends only on `records`. An image larger
+/// than [`MAX_CONTAINER_BYTES`] is refused, so every container this writes
+/// can be read back by [`decode_container`] and the `sanitize`/`verify`
+/// commands.
 pub fn encode_container(records: &[PacketRecord]) -> Result<Vec<u8>, ContainerError> {
+    let mut total = HEADER_LEN;
     for record in records {
         payload_len_u32(record.bytes.len())?;
+        total = total.saturating_add(record.encoded_len());
     }
-    let total: usize = HEADER_LEN + records.iter().map(PacketRecord::encoded_len).sum::<usize>();
-    let mut out = Vec::with_capacity(total);
+    require_container_len(total)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(total)
+        .map_err(|_| ContainerError::AllocationFailed {
+            what: "container image",
+        })?;
     out.extend_from_slice(&MAGIC);
     out.extend_from_slice(&VERSION.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
@@ -109,6 +140,13 @@ pub enum ContainerError {
     TruncatedHeader {
         /// Actual length in bytes.
         len: usize,
+    },
+    /// The container image exceeds the accepted byte limit.
+    TooLarge {
+        /// Actual length in bytes.
+        len: usize,
+        /// Maximum accepted length in bytes.
+        limit: u64,
     },
     /// The magic bytes do not match [`MAGIC`].
     BadMagic {
@@ -137,6 +175,11 @@ pub enum ContainerError {
         /// Zero-based index of the truncated record.
         index: usize,
     },
+    /// A bounded allocation could not be reserved.
+    AllocationFailed {
+        /// Allocation purpose.
+        what: &'static str,
+    },
 }
 
 impl core::fmt::Display for ContainerError {
@@ -147,6 +190,9 @@ impl core::fmt::Display for ContainerError {
                     f,
                     "container shorter than the {HEADER_LEN}-byte header ({len} bytes)"
                 )
+            }
+            Self::TooLarge { len, limit } => {
+                write!(f, "container length {len} exceeds limit {limit} bytes")
             }
             Self::BadMagic { found } => write!(f, "bad container magic {found:02x?}"),
             Self::UnsupportedVersion { found } => {
@@ -167,6 +213,7 @@ impl core::fmt::Display for ContainerError {
             Self::TruncatedRecord { offset, index } => {
                 write!(f, "truncated record {index} at byte offset {offset}")
             }
+            Self::AllocationFailed { what } => write!(f, "could not allocate {what}"),
         }
     }
 }
@@ -178,6 +225,12 @@ impl std::error::Error for ContainerError {}
 /// Rejects bad magic, unknown versions and truncation; a well-formed
 /// round trip satisfies `decode(encode(r)) == r`.
 pub fn decode_container(bytes: &[u8]) -> Result<Vec<PacketRecord>, ContainerError> {
+    if bytes.len() as u64 > MAX_CONTAINER_BYTES {
+        return Err(ContainerError::TooLarge {
+            len: bytes.len(),
+            limit: MAX_CONTAINER_BYTES,
+        });
+    }
     if bytes.len() < HEADER_LEN {
         return Err(ContainerError::TruncatedHeader { len: bytes.len() });
     }
@@ -211,10 +264,22 @@ pub fn decode_container(bytes: &[u8]) -> Result<Vec<PacketRecord>, ContainerErro
         let payload = rest
             .get(RECORD_HEADER_LEN..RECORD_HEADER_LEN + length)
             .ok_or(ContainerError::TruncatedRecord { offset: off, index })?;
+        records
+            .try_reserve(1)
+            .map_err(|_| ContainerError::AllocationFailed {
+                what: "container records",
+            })?;
+        let mut packet_bytes = Vec::new();
+        packet_bytes.try_reserve_exact(payload.len()).map_err(|_| {
+            ContainerError::AllocationFailed {
+                what: "packet payload",
+            }
+        })?;
+        packet_bytes.extend_from_slice(payload);
         records.push(PacketRecord {
             recv_mono_ns,
             source: SocketAddrV4::new(ip, port),
-            bytes: payload.to_vec(),
+            bytes: packet_bytes,
         });
         off += RECORD_HEADER_LEN + length;
     }
@@ -224,6 +289,19 @@ pub fn decode_container(bytes: &[u8]) -> Result<Vec<PacketRecord>, ContainerErro
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn encoder_refuses_an_image_the_decoder_would_refuse() {
+        let limit = usize::try_from(MAX_CONTAINER_BYTES).expect("64-bit target");
+        assert_eq!(require_container_len(limit), Ok(()));
+        assert_eq!(
+            require_container_len(limit + 1),
+            Err(ContainerError::TooLarge {
+                len: limit + 1,
+                limit: MAX_CONTAINER_BYTES,
+            })
+        );
+    }
 
     fn sample() -> Vec<PacketRecord> {
         vec![

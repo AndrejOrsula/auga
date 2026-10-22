@@ -901,7 +901,7 @@ mod tests {
         let mut poses = pivot_poses(P_TRUE, C_TRUE, 10, 0.0);
         // Constructors and composition refuse non-finite translations;
         // inversion is still infallible, and rotating the finite
-        // translation (MAX, MAX, 0) by a quarter turn about z reaches
+        // translation (MAX, MAX, 0) by a 45° turn about z reaches
         // (-MAX·sqrt 2, ...) — not finite. That is the remaining route to a
         // non-finite pose sample, so the solver's own check stays tested.
         let offset =

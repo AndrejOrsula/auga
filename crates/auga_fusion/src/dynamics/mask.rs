@@ -71,6 +71,9 @@ pub enum UncoveredReason {
     /// [`PoseOther`](Self::PoseOther) so a retention shortfall stays
     /// visible.
     EvictedHistory,
+    /// The complete hull/sub-step plan exceeded its bounded output budget,
+    /// or its output storage could not be reserved. No volume was planned.
+    PlanBudgetExceeded,
 }
 
 impl UncoveredReason {
@@ -252,15 +255,18 @@ impl HullMask {
 
     /// The windows no exclusion could honestly be built for — the
     /// **reported** coverage loss, in `(hull declaration order, sub-step
-    /// order)`. Over these windows this mask attenuates nothing anywhere.
+    /// order)` — except a plan over its volume budget, which reports one
+    /// [`PlanBudgetExceeded`](UncoveredReason::PlanBudgetExceeded) window
+    /// per body in ascending body order. Over these windows this mask
+    /// attenuates nothing anywhere.
     ///
     /// Every interval-assessment refusal and every boundary-placement or
     /// bounds failure is reported. The assessment's reason takes precedence
     /// when placement also fails. An empty report means all sub-steps were
     /// assessed and placed; sampled consistency is not proof of continuous
-    /// motion. The CPU masked integrator suppresses whole observations stamped
-    /// in these windows; the frozen seam projection and GPU integrator do not.
-    /// This over-excludes all evidence at that instant because a window has no
+    /// motion. The CPU masked integrator and the GPU integrator's suppression
+    /// preflight suppress whole observations stamped in these windows; the
+    /// frozen seam projection does not. This over-excludes all evidence at that instant because a window has no
     /// spatial region.
     #[must_use]
     pub fn uncovered(&self) -> &[UncoveredWindow] {

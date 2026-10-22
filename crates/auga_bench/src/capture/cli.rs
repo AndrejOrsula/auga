@@ -8,7 +8,8 @@ use std::net::{Ipv4Addr, SocketAddrV4};
 use std::path::{Component, Path, PathBuf};
 use std::time::Duration;
 
-use super::net::{Bounds, CaptureConfig, Mode};
+use super::container::{HEADER_LEN, MAX_CONTAINER_BYTES, RECORD_HEADER_LEN};
+use super::net::{Bounds, CaptureConfig, MAX_DATAGRAM, Mode};
 use super::sanitize::SubsetRule;
 
 /// A parsed `natnet_capture` invocation.
@@ -387,6 +388,25 @@ fn parse_capture(args: &[String]) -> Result<Command, CliError> {
     let duration_s = parse_num::<u64>(take(args, "--duration-s")?, "--duration-s")?;
     let max_packets = parse_num::<usize>(take(args, "--max-packets")?, "--max-packets")?;
     let max_bytes = parse_num::<usize>(take(args, "--max-bytes")?, "--max-bytes")?;
+    // The written container must stay readable by `sanitize` and `verify`:
+    // header + per-record overhead + payload within the 1 GiB cap. Payload
+    // is bounded by both the byte budget and one maximal datagram per packet.
+    let payload_cap = max_packets
+        .checked_mul(MAX_DATAGRAM)
+        .map_or(max_bytes, |datagrams| datagrams.min(max_bytes));
+    let worst_case = max_packets
+        .checked_mul(RECORD_HEADER_LEN)
+        .and_then(|records| records.checked_add(payload_cap))
+        .and_then(|body| body.checked_add(HEADER_LEN))
+        .and_then(|len| u64::try_from(len).ok());
+    if worst_case.is_none_or(|len| len > MAX_CONTAINER_BYTES) {
+        return Err(refuse(format!(
+            "--max-packets {max_packets} and --max-bytes {max_bytes} allow a container larger \
+             than the {MAX_CONTAINER_BYTES}-byte limit that sanitize and verify accept \
+             ({HEADER_LEN} header bytes + {RECORD_HEADER_LEN} per packet + payload bytes, \
+             at most {MAX_DATAGRAM} per packet)"
+        )));
+    }
     let out = PathBuf::from(take(args, "--out")?);
     for path in [&out, &sidecar_path(&out)] {
         refuse_existing_output(path, "--out")?;
@@ -479,6 +499,35 @@ mod tests {
         assert!(parse(&argv("capture --iface example0 --mode multicast --endpoint 239.255.42.99:1511 --duration-s 1 --max-packets 1 --max-bytes 1 --out x")).is_err());
         assert!(parse(&argv("")).is_err());
         assert!(parse(&argv("snoop")).is_err());
+    }
+
+    #[test]
+    fn capture_budget_must_fit_a_readable_container() {
+        let limit = usize::try_from(MAX_CONTAINER_BYTES).expect("64-bit target");
+        let invocation = |max_packets: usize, max_bytes: usize| {
+            argv(&format!(
+                "capture --iface 192.0.2.10 --mode multicast --endpoint 239.255.42.99:1511 \
+                 --duration-s 1 --max-packets {max_packets} --max-bytes {max_bytes} --out x"
+            ))
+        };
+        // One packet can carry at most one datagram, whatever the byte budget.
+        assert!(parse(&invocation(1, limit)).is_ok());
+        // Many packets: the byte budget is the binding term.
+        let packets = 20_000; // 20,000 maximal datagrams exceed the limit
+        let fits = limit - HEADER_LEN - packets * RECORD_HEADER_LEN;
+        assert!(parse(&invocation(packets, fits)).is_ok());
+        let e = parse(&invocation(packets, fits + 1)).expect_err("must refuse");
+        assert!(
+            e.0.contains(&format!("{MAX_CONTAINER_BYTES}-byte limit")),
+            "{e}"
+        );
+        let e = parse(&argv(&format!(
+            "capture --iface 192.0.2.10 --mode multicast --endpoint 239.255.42.99:1511 \
+             --duration-s 1 --max-packets {} --max-bytes 1 --out x",
+            usize::MAX
+        )))
+        .expect_err("overflowing packet overhead must refuse");
+        assert!(e.0.contains("byte limit"), "{e}");
     }
 
     #[test]

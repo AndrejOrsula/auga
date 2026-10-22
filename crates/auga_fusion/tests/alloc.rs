@@ -131,7 +131,7 @@ fn scrambled_marks_give_identical_slots_and_state_hash() {
             let mut points = batch.clone();
             shuffle(&mut points, seed + n as u64);
             for p in points {
-                alloc.mark_point(&map, p);
+                alloc.mark_point(&map, p).expect("reserve mark");
             }
             alloc
                 .compact(&mut map, Timestamp::ORIGIN)
@@ -177,7 +177,7 @@ fn steady_state_workload_never_grows_pool_or_mark_buffer() {
                 1.0 - 0.031 * (f + phase),
                 0.25 + 0.2 * ((0.3 * (f - phase)).sin()),
             ];
-            alloc.mark_point(&map, p);
+            alloc.mark_point(&map, p).expect("reserve mark");
         }
         alloc
             .compact(&mut map, Timestamp::ORIGIN)
@@ -198,15 +198,29 @@ fn out_of_bounds_marks_are_rejected_and_counted() {
     let mut alloc = BlockAllocator::new();
 
     // Point path: rejected at mark time.
-    assert!(!alloc.mark_point(&map, [1.5, 0.0, 0.1]));
-    assert!(!alloc.mark_point(&map, [0.0, 0.0, -0.2]));
-    assert!(alloc.mark_point(&map, [0.0, 0.0, 0.1]));
+    assert!(
+        !alloc
+            .mark_point(&map, [1.5, 0.0, 0.1])
+            .expect("reserve mark")
+    );
+    assert!(
+        !alloc
+            .mark_point(&map, [0.0, 0.0, -0.2])
+            .expect("reserve mark")
+    );
+    assert!(
+        alloc
+            .mark_point(&map, [0.0, 0.0, 0.1])
+            .expect("reserve mark")
+    );
     assert_eq!(alloc.rejected_out_of_bounds(), 2);
     assert_eq!(alloc.marks().len(), 1, "rejected points are never marked");
 
     // Block-id path (GPU seam): rejected and counted at compact time.
-    alloc.mark_id(BlockId::new(100, 0, 0)); // far outside
-    alloc.mark_id(BlockId::new(0, 0, -5)); // below the floor
+    alloc
+        .mark_id(BlockId::new(100, 0, 0))
+        .expect("reserve mark"); // far outside
+    alloc.mark_id(BlockId::new(0, 0, -5)).expect("reserve mark"); // below the floor
     let stats = alloc
         .compact(&mut map, Timestamp::ORIGIN)
         .expect("in-bounds part fits");
@@ -226,7 +240,7 @@ fn fresh_block_metadata_uses_compaction_timestamp() {
     let id = BlockId::new(0, 0, 0);
     let requested_time = Timestamp::from_nanos(123_456_789);
 
-    alloc.mark_id(id);
+    alloc.mark_id(id).expect("reserve mark");
     let stats = alloc
         .compact(&mut map, requested_time)
         .expect("bounded map has capacity");
@@ -245,7 +259,7 @@ fn mark_capacity_reports_the_reserved_buffer() {
     let mut alloc = BlockAllocator::with_mark_capacity(64);
     assert!(alloc.mark_capacity() >= 64, "{}", alloc.mark_capacity());
     for x in 0..100 {
-        alloc.mark_id(BlockId::new(x, 0, 0));
+        alloc.mark_id(BlockId::new(x, 0, 0)).expect("reserve mark");
     }
     assert_eq!(alloc.marks().len(), 100);
     assert!(alloc.mark_capacity() >= 100, "{}", alloc.mark_capacity());

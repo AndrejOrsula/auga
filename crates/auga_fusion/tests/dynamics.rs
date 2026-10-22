@@ -206,6 +206,35 @@ fn params(max_substep_ms: i64, gap: GapPolicy, occupied: u32) -> HullPolicyParam
     HullPolicyParams::new(Duration::from_millis(max_substep_ms), 4096, gap, occupied).unwrap()
 }
 
+#[test]
+fn plan_budget_exceeded_emits_no_volumes_and_one_full_window_per_body() {
+    let from = Timestamp::from_nanos(0);
+    let until = Timestamp::from_nanos(500_001);
+    let hull = truth_hull();
+    let hulls = [hull.clone(), hull];
+    let poses = PoseBuffer::new();
+    let params = HullPolicyParams::new(
+        Duration::from_nanos(1),
+        HullPolicyParams::MAX_SUBSTEPS,
+        GapPolicy::DropCoverage,
+        HullPolicyParams::SUPPRESS,
+    )
+    .unwrap();
+
+    let mask = MocapHull::new(&hulls, &poses, params).plan(from, until);
+
+    assert!(mask.exclusions().is_empty());
+    assert!(mask.renders().is_empty());
+    // Two hulls share ROVER: one window for the body, not one per hull.
+    assert_eq!(mask.uncovered().len(), 1);
+    assert!(mask.uncovered().iter().all(|window| {
+        window.body == ROVER
+            && window.from == from
+            && window.until == until
+            && window.reason == UncoveredReason::PlanBudgetExceeded
+    }));
+}
+
 /// The pose seam's refusal at `t`, or `None` when it answers.
 /// `PoseSample` has no `PartialEq`, so a `Result` cannot be compared
 /// directly.

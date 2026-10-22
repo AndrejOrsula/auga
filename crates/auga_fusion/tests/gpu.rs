@@ -197,39 +197,41 @@ mod device_suite {
 
     #[derive(Debug, Default)]
     struct ParityReport {
-        agreed_voxels: u64,
+        compared_voxels: u64,
         max_sdf_delta: i64,
         max_m2_delta: i64,
         rgb_mismatches: u64,
         max_weight: u16,
         /// Class B: block-set or visitation (weight/sources) divergence.
         boundary: u64,
+        block_metadata_mismatches: u64,
     }
 
     fn compare_maps(cpu: &Map, gpu: &Map) -> ParityReport {
         let mut r = ParityReport::default();
         let cpu_ids: Vec<_> = cpu.iter_sorted().map(|(id, _, _)| id).collect();
-        let gpu_ids: Vec<_> = gpu.iter_sorted().map(|(id, _, _)| id).collect();
+        let gpu_blocks: Vec<_> = gpu.iter_sorted().collect();
+        let gpu_ids: Vec<_> = gpu_blocks.iter().map(|(id, _, _)| *id).collect();
         if cpu_ids != gpu_ids {
             r.boundary += cpu_ids.len().abs_diff(gpu_ids.len()).max(1) as u64;
         }
-        for (id, _, cb) in cpu.iter_sorted() {
-            let Some(gb) = gpu.block(id) else {
+        for (id, cm, cb) in cpu.iter_sorted() {
+            let Ok(index) = gpu_blocks.binary_search_by_key(&id, |(gpu_id, _, _)| *gpu_id) else {
                 r.boundary += 1;
                 continue;
             };
+            let (_, gm, gb) = gpu_blocks[index];
+            if *gm != *cm {
+                r.block_metadata_mismatches += 1;
+            }
             for linear in 0..auga_core::map::VOXELS_PER_BLOCK {
                 let vi = auga_core::map::VoxelIndex::from_linear(linear).expect("linear < 512");
                 let cv = cb.voxel(vi);
                 let gv = gb.voxel(vi);
                 if cv.weight != gv.weight || cv.sources != gv.sources {
                     r.boundary += 1;
-                    continue;
                 }
-                if cv.weight == 0 {
-                    continue;
-                }
-                r.agreed_voxels += 1;
+                r.compared_voxels += 1;
                 if cv.rgb != gv.rgb {
                     r.rgb_mismatches += 1;
                 }
@@ -330,14 +332,24 @@ mod device_suite {
         what: &str,
     ) {
         println!(
-            "{what}: agreed={} max_sdf_delta={} max_m2_delta={} rgb_mismatches={} boundary={} \
+            "{what}: compared={} max_sdf_delta={} max_m2_delta={} rgb_mismatches={} boundary={} \
+             block_metadata_mismatches={} \
              cpu_stats={cpu_stats:?} gpu_stats={gpu_stats:?}",
-            r.agreed_voxels, r.max_sdf_delta, r.max_m2_delta, r.rgb_mismatches, r.boundary
+            r.compared_voxels,
+            r.max_sdf_delta,
+            r.max_m2_delta,
+            r.rgb_mismatches,
+            r.boundary,
+            r.block_metadata_mismatches
         );
-        assert!(r.agreed_voxels > 0, "{what}: nothing was fused on both");
+        assert!(r.compared_voxels > 0, "{what}: no voxels were compared");
         assert_eq!(
             r.boundary, 0,
             "{what}: committed scenes are built off-boundary; Class B must be 0"
+        );
+        assert_eq!(
+            r.block_metadata_mismatches, 0,
+            "{what}: block metadata must agree"
         );
         assert_eq!(r.rgb_mismatches, 0, "{what}: RGB state must agree");
         assert_eq!(
@@ -854,7 +866,11 @@ mod device_suite {
             // Seed existing voxels and metadata: suppression must preserve both.
             gpu.integrate(&mut gm, &obs).unwrap();
             cpu.integrate(&mut cm, &obs).unwrap();
-            let before: Vec<_> = gm
+            let gpu_before: Vec<_> = gm
+                .iter_sorted()
+                .map(|(id, meta, block)| (id, *meta, block.clone()))
+                .collect();
+            let cpu_before: Vec<_> = cm
                 .iter_sorted()
                 .map(|(id, meta, block)| (id, *meta, block.clone()))
                 .collect();
@@ -867,7 +883,15 @@ mod device_suite {
                 gm.iter_sorted()
                     .map(|(id, meta, block)| (id, *meta, block.clone()))
                     .collect::<Vec<_>>(),
-                before
+                gpu_before,
+                "GPU suppressed observation must leave map untouched"
+            );
+            assert_eq!(
+                cm.iter_sorted()
+                    .map(|(id, meta, block)| (id, *meta, block.clone()))
+                    .collect::<Vec<_>>(),
+                cpu_before,
+                "CPU suppressed observation must leave map untouched"
             );
             let mut outside = obs.clone();
             outside.stamp = Timestamp::from_nanos(1_000_001);

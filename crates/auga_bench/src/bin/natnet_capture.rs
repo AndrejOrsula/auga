@@ -8,15 +8,57 @@
 
 #![forbid(unsafe_code)]
 
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::process::ExitCode;
 
 use auga_bench::capture::cli::{self, Command, OutputGuard};
-use auga_bench::capture::container::encode_container;
+use auga_bench::capture::container::{MAX_CONTAINER_BYTES, encode_container};
 use auga_bench::capture::net::run_capture;
+use auga_bench::capture::sanitize::MAX_MANIFEST_BYTES;
 use auga_bench::capture::sanitize::{Manifest, sanitize, verify};
 use auga_bench::capture::sha256::{hex, sha256};
+
+/// Read one input file without trusting its size or allowing it to grow past
+/// the format-specific cap. Metadata rejects oversized files early; `take`
+/// catches a file that grows after the metadata check.
+fn read_bounded(path: &Path, limit: u64) -> Result<Vec<u8>, String> {
+    let metadata =
+        std::fs::metadata(path).map_err(|e| format!("read {} metadata: {e}", path.display()))?;
+    if metadata.len() > limit {
+        return Err(format!(
+            "read {}: size {} exceeds limit {limit} bytes",
+            path.display(),
+            metadata.len()
+        ));
+    }
+    let file = std::fs::File::open(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    let mut limited = file.take(limit.saturating_add(1));
+    let mut bytes = Vec::new();
+    let mut chunk = [0u8; 8192];
+    loop {
+        let n = limited
+            .read(&mut chunk)
+            .map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        bytes.try_reserve(n).map_err(|_| {
+            format!(
+                "read {}: allocation failed (limit {limit} bytes)",
+                path.display()
+            )
+        })?;
+        bytes.extend_from_slice(&chunk[..n]);
+    }
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "read {}: size exceeds limit {limit} bytes",
+            path.display()
+        ));
+    }
+    Ok(bytes)
+}
 
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
@@ -131,8 +173,7 @@ fn run(cmd: Command) -> Result<(), String> {
             manifest,
             rule,
         } => {
-            let full_bytes =
-                std::fs::read(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
+            let full_bytes = read_bounded(&full, MAX_CONTAINER_BYTES)?;
             let s = sanitize(&full_bytes, &rule).map_err(|e| e.to_string())?;
             // Prove before writing: the subset must resolve or nothing is
             // emitted.
@@ -165,13 +206,17 @@ fn run(cmd: Command) -> Result<(), String> {
             subset,
             manifest,
         } => {
-            let full_bytes =
-                std::fs::read(&full).map_err(|e| format!("read {}: {e}", full.display()))?;
-            let subset_bytes =
-                std::fs::read(&subset).map_err(|e| format!("read {}: {e}", subset.display()))?;
-            let manifest_text = std::fs::read_to_string(&manifest)
-                .map_err(|e| format!("read {}: {e}", manifest.display()))?;
-            let m = Manifest::parse(&manifest_text).map_err(|e| e.to_string())?;
+            let full_bytes = read_bounded(&full, MAX_CONTAINER_BYTES)?;
+            let subset_bytes = read_bounded(&subset, MAX_CONTAINER_BYTES)?;
+            let manifest_bytes = read_bounded(&manifest, MAX_MANIFEST_BYTES)?;
+            let manifest_text = String::from_utf8(manifest_bytes)
+                .map_err(|e| format!("read {}: invalid UTF-8: {e}", manifest.display()))?;
+            let m = Manifest::parse(&manifest_text).map_err(|e| {
+                format!(
+                    "read {} (limit {MAX_MANIFEST_BYTES} bytes): {e}",
+                    manifest.display()
+                )
+            })?;
             verify(&full_bytes, &subset_bytes, &m).map_err(|e| e.to_string())?;
             say(format!(
                 "OK: {} packets of {} resolve against full capture {}",
@@ -189,6 +234,36 @@ mod tests {
     use super::*;
 
     const DIGEST: &str = "0123456789abcdef";
+
+    #[test]
+    fn bounded_input_read_rejects_oversized_file_with_path_and_limit() {
+        let path = std::env::temp_dir().join(format!(
+            "auga-bounded-read-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::write(&path, b"12345").expect("write fixture");
+        let error = read_bounded(&path, 4).expect_err("oversized file is rejected");
+        std::fs::remove_file(&path).expect("remove fixture");
+
+        assert!(error.contains(&path.display().to_string()), "{error}");
+        assert!(error.contains("limit 4 bytes"), "{error}");
+    }
+
+    #[test]
+    fn bounded_input_read_preserves_bytes_at_the_limit() {
+        let path = std::env::temp_dir().join(format!(
+            "auga-bounded-read-at-limit-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let expected = b"1234";
+        std::fs::write(&path, expected).expect("write fixture");
+        let actual = read_bounded(&path, expected.len() as u64).expect("read at limit");
+        std::fs::remove_file(&path).expect("remove fixture");
+
+        assert_eq!(actual, expected);
+    }
 
     #[test]
     fn a_plain_sidecar_name_is_written_unchanged() {

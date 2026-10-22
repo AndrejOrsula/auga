@@ -16,8 +16,9 @@ use super::{DynamicsError, narrow_down, narrow_up};
 /// answer.
 ///
 /// [`DropCoverage`](Self::DropCoverage) reports the loss and emits no
-/// volume. The CPU masked integrator suppresses observations stamped inside
-/// a reported window; the frozen seam and GPU integrator do not. This can
+/// volume. The CPU masked integrator and the GPU integrator's suppression
+/// preflight suppress observations stamped inside a reported window; the
+/// frozen seam does not. This can
 /// over-exclude unrelated evidence because the report has no spatial region.
 /// The stance is an explicit argument of [`HullPolicyParams::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,10 +29,11 @@ pub enum GapPolicy {
     /// [`HullMask::uncovered`](super::HullMask::uncovered) with the
     /// refusal's own reason. No pose is reused, interpolated or invented.
     ///
-    /// The entity remains physically present. The CPU masked integrator now
-    /// suppresses all observations stamped in a reported window; because
-    /// windows have no spatial region, this can discard unrelated evidence.
-    /// The frozen seam and GPU integrator do not apply this suppression.
+    /// The entity remains physically present. The CPU masked integrator and
+    /// the GPU integrator's suppression preflight suppress all observations
+    /// stamped in a reported window;
+    /// because windows have no spatial region, this can discard unrelated
+    /// evidence. The frozen seam does not apply this suppression.
     /// Reporting coverage loss alone does not close that residual.
     DropCoverage,
 }
@@ -48,6 +50,8 @@ pub struct HullPolicyParams {
 }
 
 impl HullPolicyParams {
+    /// Maximum number of hull/sub-step exclusion volumes planned in one call.
+    pub const MAX_TOTAL_VOLUMES: usize = 1_000_000;
     /// Largest accepted sub-step count: the facade schema's `hull.max_substeps`
     /// maximum. It bounds the per-hull placement collection and the mask work
     /// one plan can request to a finite size while keeping every documented
@@ -146,6 +150,29 @@ impl HullPolicyParams {
     }
 }
 
+/// Replace `uncovered` with one [`UncoveredReason::PlanBudgetExceeded`]
+/// window per body in `hulls`, spanning `plan`'s **normalized** bounds.
+///
+/// A reversed request collapses to the instant `until` in
+/// [`SubStepPlan::new`], and suppression matches only
+/// `from <= stamp <= until`, so the raw request bounds would report a window
+/// nothing can fall inside. Several hulls may share a body; each body is
+/// reported once. The caller has reserved `hulls.len()` windows, the sort is
+/// in place, and every window is identical apart from its body.
+fn push_budget_windows(uncovered: &mut Vec<UncoveredWindow>, hulls: &[Hull], plan: &SubStepPlan) {
+    uncovered.clear();
+    for hull in hulls {
+        uncovered.push(UncoveredWindow {
+            body: hull.body(),
+            from: plan.from(),
+            until: plan.until(),
+            reason: UncoveredReason::PlanBudgetExceeded,
+        });
+    }
+    uncovered.sort_unstable_by_key(|window| window.body);
+    uncovered.dedup_by_key(|window| window.body);
+}
+
 #[cfg(test)]
 mod tests {
     use super::{GapPolicy, HullPolicyParams, SubStepPlan, boundary_bridge, substep_bridge};
@@ -232,6 +259,54 @@ mod tests {
         }
     }
 
+    /// The fallback reports the plan's normalized window. A reversed request collapses to the instant
+    /// `until` in [`SubStepPlan::new`]; the raw `[from, until]` with
+    /// `from > until` would match no stamp under `from <= stamp <= until`.
+    #[test]
+    fn budget_fallback_windows_use_the_plans_normalized_bounds() {
+        use super::{UncoveredReason, push_budget_windows};
+        use auga_core::Rotation;
+        use auga_core::hull::{
+            GeometryProvenance, Hull, HullPart, InflationPolicy, Primitive, SphereShape,
+        };
+
+        let hull = |id: u32| {
+            Hull::new(
+                auga_core::BodyId::new(id),
+                "ball",
+                vec![
+                    HullPart::new(
+                        "ball",
+                        Primitive::Sphere(SphereShape::new(0.10).expect("radius")),
+                        [0.0; 3],
+                        Rotation::identity(),
+                        GeometryProvenance::Assumed,
+                    )
+                    .expect("part"),
+                ],
+                InflationPolicy::new(0.0, 0.0, 1.0).expect("inflation"),
+            )
+            .expect("hull")
+        };
+        let hulls = [hull(2), hull(1), hull(2)];
+        let (later, earlier) = (Timestamp::from_nanos(9_000), Timestamp::from_nanos(4_000));
+        let plan = SubStepPlan::new(later, earlier, Duration::from_nanos(1), 8);
+        let mut uncovered = Vec::with_capacity(hulls.len());
+
+        push_budget_windows(&mut uncovered, &hulls, &plan);
+
+        assert_eq!(uncovered.len(), 2, "one window per body");
+        let bodies: Vec<_> = uncovered.iter().map(|window| window.body).collect();
+        assert_eq!(
+            bodies,
+            vec![auga_core::BodyId::new(1), auga_core::BodyId::new(2)]
+        );
+        for window in &uncovered {
+            assert_eq!((window.from, window.until), (earlier, earlier));
+            assert_eq!(window.reason, UncoveredReason::PlanBudgetExceeded);
+        }
+    }
+
     #[test]
     fn max_substeps_bounds_policy_planning_work() {
         let accepted = HullPolicyParams::new(
@@ -306,8 +381,9 @@ mod tests {
 /// let hulls = [hull];
 /// // `GapPolicy::DropCoverage` is the only available arm and it is
 /// // *under*-exclusive: across a `PoseError::Gap` this policy masks
-/// // nothing at all, while the entity is still physically there. That
-/// // CPU integration suppresses observations stamped in reported windows.
+/// // nothing at all, while the entity is still physically there. The CPU
+/// // masked integrator and the GPU integrator's suppression preflight
+/// // suppress observations stamped in reported windows.
 /// // It is written out here rather than defaulted.
 /// let params = HullPolicyParams::new(
 ///     Duration::from_millis(2),
@@ -409,12 +485,56 @@ impl<'a> MocapHull<'a> {
         );
         let n = plan.count();
 
+        let hulls = self.hulls;
+        let poses = self.poses;
+        let volume_count = usize::try_from(n)
+            .ok()
+            .and_then(|steps| hulls.len().checked_mul(steps));
         let mut exclusions = Vec::new();
         let mut uncovered = Vec::new();
         let mut renders = Vec::new();
 
-        let hulls = self.hulls;
-        let poses = self.poses;
+        // Keep a body-sized fallback report ready before reserving larger
+        // buffers. HullMask has no allocation-failure channel, and an empty
+        // mask would let every observation integrate unsuppressed, so the body-sized report is the one allocation here
+        // that is not fallible: if even `hulls.len()` windows cannot be
+        // allocated, the global allocator aborts the process rather than
+        // this function emitting an unsuppressed plan. The allocation is
+        // proportional to the caller's own hull slice, which is larger.
+        // It is the only infallible allocation in this function itself; the
+        // sweep below also calls `Hull::place_at`, whose per-placement part
+        // vector in `auga_core` is allocated infallibly too (a known core
+        // follow-up, out of this module's scope).
+
+        uncovered.reserve_exact(hulls.len());
+        let output_count = volume_count.and_then(|count| {
+            usize::try_from(n)
+                .ok()?
+                .checked_add(1)?
+                .checked_mul(hulls.len())
+                .map(|render_count| (count, render_count))
+        });
+        let budget_exceeded =
+            volume_count.is_none_or(|count| count > HullPolicyParams::MAX_TOTAL_VOLUMES);
+        let reservations_ok = if budget_exceeded {
+            false
+        } else if let Some((volume_capacity, render_capacity)) = output_count {
+            exclusions.try_reserve_exact(volume_capacity).is_ok()
+                && uncovered.try_reserve_exact(volume_capacity).is_ok()
+                && renders.try_reserve_exact(render_capacity).is_ok()
+        } else {
+            false
+        };
+        if !reservations_ok {
+            push_budget_windows(&mut uncovered, hulls, &plan);
+            return HullMask::new(
+                &plan,
+                exclusions,
+                uncovered,
+                renders,
+                self.params.occupied_weight_q16,
+            );
+        }
 
         // The declared envelope is the one assumption the sub-step sweep
         // bound rests on — the same one `PoseBuffer`'s σ rests on.
@@ -494,7 +614,9 @@ impl<'a> MocapHull<'a> {
                     match self.params.gap {
                         // Coverage is removed and the window is
                         // *reported*. No last known pose is substituted.
-                        // The CPU masked integrator suppresses observations over this window.
+                        // The CPU masked integrator and the GPU integrator's
+                        // suppression preflight suppress observations over
+                        // this window.
                         GapPolicy::DropCoverage => uncovered.push(UncoveredWindow {
                             body,
                             from: a,

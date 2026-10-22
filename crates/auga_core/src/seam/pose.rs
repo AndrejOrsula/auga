@@ -1691,8 +1691,9 @@ impl SensorMount {
 /// the mount with the tracked-body pose:
 /// **`T_world←sensor(t) = T_world←body(t) · T_body←sensor`**.
 ///
-/// The returned [`FrameTransformUncertainty`] carries every term that reaches
-/// fusion weight, none dropped:
+/// The returned [`FrameTransformUncertainty`] carries every uncertainty term
+/// of the resolution, none dropped (which of them fusion weights today is
+/// stated on that type):
 /// - `pose_covariance`: the pose-buffer answer's σ (translation `sigma_t`,
 ///   rotation `sigma_r`) as a 6×6 diagonal, **plus** the lever-arm coupling
 ///   — body rotational uncertainty acting on the mount offset `L` adds

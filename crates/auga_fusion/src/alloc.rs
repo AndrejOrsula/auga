@@ -40,6 +40,27 @@
 use auga_core::Timestamp;
 use auga_core::map::{BlockId, Map, MapError};
 
+/// Failure to reserve storage for block marks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub enum AllocError {
+    /// The requested mark count cannot be represented as bytes.
+    #[error("block mark allocation size overflow")]
+    CapacityOverflow,
+    /// The allocator could not reserve its mark buffer.
+    #[error("block mark allocation failed")]
+    ReserveFailed,
+}
+
+/// The byte size of `count` marks, refused above the `isize::MAX` limit
+/// every Rust allocation is held to, so an unrepresentable request is a
+/// typed overflow rather than a failed reservation.
+fn mark_bytes(count: usize) -> Result<usize, AllocError> {
+    count
+        .checked_mul(core::mem::size_of::<BlockId>())
+        .filter(|&bytes| bytes <= isize::MAX.unsigned_abs())
+        .ok_or(AllocError::CapacityOverflow)
+}
+
 /// Statistics returned by one [`BlockAllocator::compact`] call.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[non_exhaustive]
@@ -84,9 +105,9 @@ pub struct CompactStats {
 /// .unwrap();
 ///
 /// let mut alloc = BlockAllocator::with_mark_capacity(16);
-/// assert!(alloc.mark_point(&map, [0.12, -0.34, 0.10]));
-/// assert!(alloc.mark_point(&map, [0.13, -0.34, 0.10])); // same block: deduped
-/// assert!(!alloc.mark_point(&map, [5.0, 0.0, 0.0])); // out of bounds: counted
+/// assert!(alloc.mark_point(&map, [0.12, -0.34, 0.10]).unwrap());
+/// assert!(alloc.mark_point(&map, [0.13, -0.34, 0.10]).unwrap()); // same block: deduped
+/// assert!(!alloc.mark_point(&map, [5.0, 0.0, 0.0]).unwrap()); // out of bounds: counted
 /// let stats = alloc.compact(&mut map, Timestamp::ORIGIN).unwrap();
 /// assert_eq!(stats.newly_allocated, 1);
 /// assert_eq!(alloc.rejected_out_of_bounds(), 1);
@@ -134,19 +155,20 @@ impl BlockAllocator {
     /// non-finite or lattice-overflowing point is rejected and counted
     /// separately ([`Self::rejected_unmappable`]). Rejection is total —
     /// nothing is clipped into range.
-    pub fn mark_point(&mut self, map: &Map, p: [f32; 3]) -> bool {
+    pub fn mark_point(&mut self, map: &Map, p: [f32; 3]) -> Result<bool, AllocError> {
         match map.locate(p) {
             Ok((id, _)) => {
+                self.try_reserve_marks(1)?;
                 self.marks.push(id);
-                true
+                Ok(true)
             }
             Err(MapError::OutOfBounds { .. }) => {
                 self.rejected_out_of_bounds = self.rejected_out_of_bounds.saturating_add(1);
-                false
+                Ok(false)
             }
             Err(_) => {
                 self.rejected_unmappable = self.rejected_unmappable.saturating_add(1);
-                false
+                Ok(false)
             }
         }
     }
@@ -156,15 +178,36 @@ impl BlockAllocator {
     /// Bounds are enforced at compact time (rejected ids are counted).
     /// This — together with [`Self::mark_ids`] — is the GPU-feed seam: a
     /// mark kernel that touches blocks directly produces ids, not points.
-    pub fn mark_id(&mut self, id: BlockId) {
+    pub fn mark_id(&mut self, id: BlockId) -> Result<(), AllocError> {
+        self.try_reserve_marks(1)?;
         self.marks.push(id);
+        Ok(())
     }
 
     /// Phase 1 for a batch of block ids, e.g. the readback of a device
     /// mark buffer (the GPU-feed seam — see the module docs). Order and
     /// duplicates are irrelevant; compact sorts and dedups.
-    pub fn mark_ids(&mut self, ids: &[BlockId]) {
+    pub fn mark_ids(&mut self, ids: &[BlockId]) -> Result<(), AllocError> {
+        self.try_reserve_marks(ids.len())?;
         self.marks.extend_from_slice(ids);
+        Ok(())
+    }
+
+    /// Reserves enough room for `additional` marks without changing the
+    /// current mark set.
+    pub fn try_reserve_marks(&mut self, additional: usize) -> Result<(), AllocError> {
+        let _ = mark_bytes(additional)?;
+        self.marks
+            .try_reserve(additional)
+            .map_err(|_| AllocError::ReserveFailed)
+    }
+
+    pub(crate) fn clear_marks(&mut self) {
+        self.marks.clear();
+    }
+
+    pub(crate) fn push_reserved(&mut self, id: BlockId) {
+        self.marks.push(id);
     }
 
     /// The marks collected since the last successful [`Self::compact`],
@@ -295,12 +338,14 @@ mod tests {
     fn compact_sorts_dedups_and_reports() {
         let mut map = unbounded_map(8);
         let mut alloc = BlockAllocator::new();
-        alloc.mark_ids(&[
-            BlockId::new(2, 0, 0),
-            BlockId::new(-1, 5, 3),
-            BlockId::new(2, 0, 0), // duplicate
-            BlockId::new(0, 0, 0),
-        ]);
+        alloc
+            .mark_ids(&[
+                BlockId::new(2, 0, 0),
+                BlockId::new(-1, 5, 3),
+                BlockId::new(2, 0, 0), // duplicate
+                BlockId::new(0, 0, 0),
+            ])
+            .expect("reserve marks");
         let stats = alloc
             .compact(&mut map, Timestamp::ORIGIN)
             .expect("under capacity");
@@ -325,7 +370,7 @@ mod tests {
         );
 
         // Re-marking allocated blocks is a no-op reported as such.
-        alloc.mark_id(BlockId::new(2, 0, 0));
+        alloc.mark_id(BlockId::new(2, 0, 0)).expect("reserve mark");
         let stats = alloc
             .compact(&mut map, Timestamp::ORIGIN)
             .expect("no new blocks");
@@ -338,11 +383,13 @@ mod tests {
     fn compact_succeeds_at_exact_map_capacity() {
         let mut map = unbounded_map(3);
         let mut alloc = BlockAllocator::new();
-        alloc.mark_ids(&[
-            BlockId::new(0, 0, 0),
-            BlockId::new(1, 0, 0),
-            BlockId::new(2, 0, 0),
-        ]);
+        alloc
+            .mark_ids(&[
+                BlockId::new(0, 0, 0),
+                BlockId::new(1, 0, 0),
+                BlockId::new(2, 0, 0),
+            ])
+            .expect("reserve marks");
 
         let stats = alloc
             .compact(&mut map, Timestamp::ORIGIN)
@@ -357,11 +404,13 @@ mod tests {
     fn exhaustion_is_checked_before_any_mutation() {
         let mut map = unbounded_map(2);
         let mut alloc = BlockAllocator::new();
-        alloc.mark_ids(&[
-            BlockId::new(0, 0, 0),
-            BlockId::new(1, 0, 0),
-            BlockId::new(2, 0, 0),
-        ]);
+        alloc
+            .mark_ids(&[
+                BlockId::new(0, 0, 0),
+                BlockId::new(1, 0, 0),
+                BlockId::new(2, 0, 0),
+            ])
+            .expect("reserve marks");
         let err = alloc.compact(&mut map, Timestamp::ORIGIN);
         assert_eq!(err, Err(MapError::PoolExhausted { capacity: 2 }));
         assert!(map.is_empty(), "no partial batch");
@@ -369,7 +418,7 @@ mod tests {
         assert_eq!(alloc.discarded_pool_exhausted(), 3);
 
         // A subsequent smaller batch can use the same allocator and map.
-        alloc.mark_id(BlockId::new(0, 0, 0));
+        alloc.mark_id(BlockId::new(0, 0, 0)).expect("reserve mark");
         let stats = alloc
             .compact(&mut map, Timestamp::ORIGIN)
             .expect("smaller retry succeeds");
@@ -390,11 +439,13 @@ mod tests {
         })
         .expect("valid params");
         let mut alloc = BlockAllocator::new();
-        alloc.mark_ids(&[
-            BlockId::new(0, 0, 0),
-            BlockId::new(1, 0, 0),
-            BlockId::new(99, 0, 0),
-        ]);
+        alloc
+            .mark_ids(&[
+                BlockId::new(0, 0, 0),
+                BlockId::new(1, 0, 0),
+                BlockId::new(99, 0, 0),
+            ])
+            .expect("reserve marks");
 
         assert_eq!(
             alloc.compact(&mut map, Timestamp::ORIGIN),
@@ -408,10 +459,28 @@ mod tests {
     fn unmappable_points_are_counted_separately() {
         let map = unbounded_map(2);
         let mut alloc = BlockAllocator::new();
-        assert!(!alloc.mark_point(&map, [f32::NAN, 0.0, 0.0]));
-        assert!(!alloc.mark_point(&map, [3.0e10, 0.0, 0.0]));
+        assert!(
+            !alloc
+                .mark_point(&map, [f32::NAN, 0.0, 0.0])
+                .expect("mark point")
+        );
+        assert!(
+            !alloc
+                .mark_point(&map, [3.0e10, 0.0, 0.0])
+                .expect("mark point")
+        );
         assert_eq!(alloc.rejected_unmappable(), 2);
         assert_eq!(alloc.rejected_out_of_bounds(), 0);
         assert!(alloc.marks().is_empty());
+    }
+
+    #[test]
+    fn mark_byte_count_overflow_is_typed() {
+        // Real OOM is not fault-injected; only the size checks are pinned.
+        let size = core::mem::size_of::<BlockId>();
+        let limit = isize::MAX.unsigned_abs() / size;
+        assert_eq!(mark_bytes(limit), Ok(limit * size));
+        assert_eq!(mark_bytes(limit + 1), Err(AllocError::CapacityOverflow));
+        assert_eq!(mark_bytes(usize::MAX), Err(AllocError::CapacityOverflow));
     }
 }

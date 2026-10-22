@@ -433,7 +433,7 @@ fn validate_exclusion_family(
                 ));
             }
             previous_uncovered = Some(key);
-            if !matches!(record[21], 1..=9 | 255) {
+            if !matches!(record[21], 1..=10 | 255) {
                 return Err(pipeline_error("uncovered exclusion has an unknown reason"));
             }
         }
@@ -2376,6 +2376,7 @@ fn encode_exclusion_records(mask: &HullMask) -> Vec<u8> {
             auga_fusion::dynamics::UncoveredReason::Interval(
                 auga_core::GapReason::Unassessable,
             ) => 9,
+            auga_fusion::dynamics::UncoveredReason::PlanBudgetExceeded => 10,
             _ => 255,
         });
     }
@@ -3874,6 +3875,27 @@ mod tests {
         let none = MocapHull::new(&[], &poses, params).plan(from, until);
         assert!(none.exclusions().is_empty() && none.uncovered().is_empty());
         assert!(!has_exclusion_records(&none));
+
+        let two_hulls = [hulls[0].clone(), hulls[0].clone()];
+        let budget_params = HullPolicyParams::new(
+            Duration::from_nanos(1),
+            HullPolicyParams::MAX_SUBSTEPS,
+            GapPolicy::DropCoverage,
+            HullPolicyParams::SUPPRESS,
+        )
+        .expect("budget params");
+        let budget_window = (Timestamp::from_nanos(0), Timestamp::from_nanos(500_001));
+        let over_budget = MocapHull::new(&two_hulls, &poses, budget_params)
+            .plan(budget_window.0, budget_window.1);
+        let encoded = encode_exclusion_records(&over_budget);
+        // Both hulls share one body, so the fallback reports one window.
+        assert_eq!(encoded.len(), 22);
+        for record in encoded.chunks_exact(22) {
+            assert_eq!(record[0], 2);
+            assert_eq!(&record[5..13], &budget_window.0.as_nanos().to_le_bytes());
+            assert_eq!(&record[13..21], &budget_window.1.as_nanos().to_le_bytes());
+            assert_eq!(record[21], 10);
+        }
     }
 
     #[test]
@@ -4022,9 +4044,9 @@ mod tests {
 
     #[test]
     #[cfg(feature = "ros")]
-    fn exclusion_exports_accept_reason_codes_six_through_nine_and_reject_unknown_codes() {
+    fn exclusion_exports_accept_reason_codes_six_through_ten_and_reject_unknown_codes() {
         let products = replay_session(&fixture(true)).expect("fixture");
-        for reason in [6_u8, 7, 8, 9, 0, 10, 254] {
+        for reason in [6_u8, 7, 8, 9, 10, 0, 11, 254] {
             let mut families = products.export.families.clone();
             // Hand-derived pipeline layout: one 61-byte volume, then four
             // 22-byte uncovered records. Each uncovered reason is byte 21.
@@ -4032,7 +4054,7 @@ mod tests {
             families[1].records[82] = reason;
             families[1].hash = family_hash(2, &families[1].records);
             let result = rebuilt_fixture_export(&products, families);
-            if (6..=9).contains(&reason) {
+            if (6..=10).contains(&reason) {
                 let export = result.unwrap_or_else(|err| panic!("reason {reason}: {err}"));
                 assert!(export.bytes.starts_with(b"AUGAEXP/1"));
             } else {
