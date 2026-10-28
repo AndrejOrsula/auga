@@ -6,6 +6,7 @@
 
 pub mod clock;
 pub mod command;
+pub mod ext_depth;
 mod fnv;
 pub mod mocap;
 /// ROS 2 views of terrain and tracking health.

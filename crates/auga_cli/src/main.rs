@@ -8,6 +8,7 @@
 
 mod calibrate;
 mod capture;
+mod dem_live;
 mod inspect_report;
 mod live;
 mod pivot_artifact;
@@ -130,6 +131,86 @@ enum Command {
         /// Output export path (must not already exist).
         #[arg(long)]
         output: PathBuf,
+    },
+    /// Subscribes to `--key`, integrates every valid frame into a TSDF whose
+    /// voxel is `--resolution`, and publishes the measured DEM cells on
+    /// `--topic` once a producer's batch settles (no frame for
+    /// `--settle-ms`) or the newest frame stamp has advanced `--period-ms`
+    /// past the last cloud. No clock is read: the period and
+    /// `--stale-after-ms` run on frame stamps. When the stream pauses, the
+    /// frames received so far are published once after `--settle-ms`; then
+    /// no further cloud is published and no cell turns Stale until frames
+    /// resume, and the last cloud's stamp shows its age. Without
+    /// `--connect`/`--listen`
+    /// the session is configured from `ZENOH_CONFIG`. Maturity:
+    /// demonstrator; variances omit range, pose and calibration uncertainty.
+    DemLive {
+        /// DEM cell and TSDF voxel edge, metres.
+        #[arg(long, default_value_t = 0.025)]
+        resolution: f32,
+        /// TSDF truncation band, voxels.
+        #[arg(long, default_value_t = 4.0)]
+        truncation_voxels: f32,
+        /// TSDF block-pool capacity.
+        #[arg(long, default_value_t = 65_536)]
+        block_capacity: usize,
+        /// Integrator weight cap.
+        #[arg(long, default_value_t = 100)]
+        w_max: u16,
+        /// Frame-stamp interval after which a cloud is due even while frames
+        /// keep arriving, milliseconds.
+        #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
+        period_ms: u64,
+        /// Receive silence after which a batch counts as complete and a
+        /// cloud is published, milliseconds.
+        #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u64).range(1..))]
+        settle_ms: u64,
+        /// Age, measured from the newest frame stamp, after which a
+        /// measured cell is reported Stale; never when omitted.
+        #[arg(long)]
+        stale_after_ms: Option<u64>,
+        /// Point-cloud topic.
+        #[arg(long, default_value = "/auga/cloud")]
+        topic: String,
+        /// TF frame id of the cloud.
+        #[arg(long, default_value = "map")]
+        frame_id: String,
+        /// ROS domain id.
+        #[arg(long, default_value_t = 0)]
+        domain: u32,
+        /// Zenoh key expression of the depth frames.
+        #[arg(long, default_value = auga_io::ext_depth::KEY_EXPR)]
+        key: String,
+        /// Zenoh mode with explicit endpoints: `peer` or `client`.
+        #[arg(long, default_value = "peer")]
+        mode: String,
+        /// Zenoh endpoint to connect to (repeatable), e.g. tcp/127.0.0.1:7447.
+        #[arg(long)]
+        connect: Vec<String>,
+        /// Zenoh endpoint to listen on (repeatable).
+        #[arg(long)]
+        listen: Vec<String>,
+        /// Receive queue, frames; the oldest is dropped when full. Each
+        /// queued frame is at most `auga_io::ext_depth::MAX_FRAME_BYTES`
+        /// (about 64 MiB); a `ZENOH_CONFIG` session keeps its own
+        /// `max_message_size` only where that is tighter. At most
+        /// `auga_io::ext_depth::MAX_QUEUE` (4096).
+        #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..=4096))]
+        queue: u16,
+        /// Stop after this many accepted frames.
+        #[arg(long)]
+        max_frames: Option<u64>,
+        /// Stop after this many clouds offered to the publisher (an empty
+        /// or dropped cloud does not count).
+        #[arg(long)]
+        max_clouds: Option<u64>,
+        /// Stop after this many seconds without an integrated frame,
+        /// counted in `--settle-ms` receive timeouts (no clock is read).
+        /// Refused frames do not reset the count, but they arrive instead
+        /// of a timeout, so a gapless flood of refused traffic delays the
+        /// exit; stop such a run with a signal.
+        #[arg(long)]
+        idle_exit_s: Option<u64>,
     },
 }
 
@@ -341,6 +422,45 @@ fn run(cli: &Cli) -> Result<(), String> {
             .map_err(|e| e.to_string())
         }
         Command::PublishReplay { session } => publish_replay::run(session),
+        Command::DemLive {
+            resolution,
+            truncation_voxels,
+            block_capacity,
+            w_max,
+            period_ms,
+            settle_ms,
+            stale_after_ms,
+            topic,
+            frame_id,
+            domain,
+            key,
+            mode,
+            connect,
+            listen,
+            queue,
+            max_frames,
+            max_clouds,
+            idle_exit_s,
+        } => dem_live::run(&dem_live::Options {
+            resolution_m: *resolution,
+            truncation_voxels: *truncation_voxels,
+            block_capacity: *block_capacity,
+            w_max: *w_max,
+            period: std::time::Duration::from_millis(*period_ms),
+            stale_after: stale_after_ms.map(std::time::Duration::from_millis),
+            topic: topic.clone(),
+            frame_id: frame_id.clone(),
+            domain: *domain,
+            key: key.clone(),
+            mode: mode.clone(),
+            connect: connect.clone(),
+            listen: listen.clone(),
+            queue: usize::from(*queue),
+            settle: std::time::Duration::from_millis(*settle_ms),
+            max_frames: *max_frames,
+            max_clouds: *max_clouds,
+            idle_exit: idle_exit_s.map(std::time::Duration::from_secs),
+        }),
     }
 }
 

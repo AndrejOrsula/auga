@@ -126,7 +126,7 @@ fn scrambled_marks_give_identical_slots_and_state_hash() {
 
     let run = |seed: u64| {
         let mut map = bounded_map();
-        let mut alloc = BlockAllocator::with_mark_capacity(64);
+        let mut alloc = BlockAllocator::with_mark_capacity(64).expect("reserve marks");
         for (n, batch) in [&batch1, &batch2].into_iter().enumerate() {
             let mut points = batch.clone();
             shuffle(&mut points, seed + n as u64);
@@ -164,7 +164,7 @@ fn steady_state_workload_never_grows_pool_or_mark_buffer() {
     let mut map = bounded_map();
     let pool_capacity = map.block_capacity();
     // Worst-case marks per batch here: 60 point marks. Pre-size to that.
-    let mut alloc = BlockAllocator::with_mark_capacity(60);
+    let mut alloc = BlockAllocator::with_mark_capacity(60).expect("reserve marks");
     let mark_capacity = alloc.mark_capacity();
 
     for round in 0..50 {
@@ -256,7 +256,7 @@ fn fresh_block_metadata_uses_compaction_timestamp() {
 /// `Vec` never holds more elements than its capacity).
 #[test]
 fn mark_capacity_reports_the_reserved_buffer() {
-    let mut alloc = BlockAllocator::with_mark_capacity(64);
+    let mut alloc = BlockAllocator::with_mark_capacity(64).expect("reserve marks");
     assert!(alloc.mark_capacity() >= 64, "{}", alloc.mark_capacity());
     for x in 0..100 {
         alloc.mark_id(BlockId::new(x, 0, 0)).expect("reserve mark");

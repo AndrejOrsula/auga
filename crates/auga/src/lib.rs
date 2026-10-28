@@ -11,6 +11,7 @@
 #![warn(missing_docs)]
 
 pub mod config;
+pub mod dem_live;
 pub mod inspect;
 pub mod pipeline;
 pub mod run;

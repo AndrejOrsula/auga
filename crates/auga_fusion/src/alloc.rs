@@ -104,7 +104,7 @@ pub struct CompactStats {
 /// })
 /// .unwrap();
 ///
-/// let mut alloc = BlockAllocator::with_mark_capacity(16);
+/// let mut alloc = BlockAllocator::with_mark_capacity(16).unwrap();
 /// assert!(alloc.mark_point(&map, [0.12, -0.34, 0.10]).unwrap());
 /// assert!(alloc.mark_point(&map, [0.13, -0.34, 0.10]).unwrap()); // same block: deduped
 /// assert!(!alloc.mark_point(&map, [5.0, 0.0, 0.0]).unwrap()); // out of bounds: counted
@@ -136,15 +136,17 @@ impl BlockAllocator {
     /// usually far smaller). A large enough buffer never reallocates —
     /// the steady-state no-allocation property tests rely on this.
     ///
+    /// # Errors
+    ///
+    /// [`AllocError::CapacityOverflow`] when `capacity` marks cannot be
+    /// represented as an allocation size; [`AllocError::ReserveFailed`]
+    /// when the buffer cannot be reserved.
+    ///
     /// [`Aabb::worst_case_block_count`]: auga_core::map::Aabb::worst_case_block_count
-    #[must_use]
-    pub fn with_mark_capacity(capacity: usize) -> Self {
-        Self {
-            marks: Vec::with_capacity(capacity),
-            rejected_out_of_bounds: 0,
-            rejected_unmappable: 0,
-            discarded_pool_exhausted: 0,
-        }
+    pub fn with_mark_capacity(capacity: usize) -> Result<Self, AllocError> {
+        let mut alloc = Self::new();
+        alloc.try_reserve_marks(capacity)?;
+        Ok(alloc)
     }
 
     /// Phase 1 for a world point: marks the block containing `p`, bounds
@@ -482,5 +484,15 @@ mod tests {
         assert_eq!(mark_bytes(limit), Ok(limit * size));
         assert_eq!(mark_bytes(limit + 1), Err(AllocError::CapacityOverflow));
         assert_eq!(mark_bytes(usize::MAX), Err(AllocError::CapacityOverflow));
+    }
+
+    #[test]
+    fn unrepresentable_mark_capacity_is_typed_not_a_panic() {
+        assert_eq!(
+            BlockAllocator::with_mark_capacity(usize::MAX).err(),
+            Some(AllocError::CapacityOverflow)
+        );
+        let alloc = BlockAllocator::with_mark_capacity(64).expect("reserve marks");
+        assert!(alloc.marks().is_empty());
     }
 }

@@ -668,7 +668,7 @@ impl DemView {
         let trunc = map.truncation_distance();
         let side = i64::from(VOXELS_PER_SIDE);
 
-        let mut touched: Vec<DemColumn> = Vec::with_capacity(footprints.len() * 64);
+        let mut touched: Vec<DemColumn> = Vec::with_capacity(footprints.len().saturating_mul(64));
         let mut run_start = 0_usize;
         for &(bx, by) in footprints {
             // Advance to this footprint's run (both sequences ascend).

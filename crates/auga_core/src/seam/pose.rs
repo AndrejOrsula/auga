@@ -956,9 +956,14 @@ impl PoseBuffer {
         };
         // The anchor interval must be a continuous track that has not already
         // falsified the declaration σ rests on. Same cause, same reported
-        // meaning as on the interpolation path ([`PoseError::Gap`]):
-        // continuing from a step no declared body could have taken would be a
-        // guess, not a model.
+        // meaning as on the interpolation path ([`PoseError::Gap`]): an
+        // anchor spanning a dropout wider than `max_extrapolation` is two
+        // tracks, not a velocity, and continuing from a step no declared body
+        // could have taken would be a guess, not a model. Compared on the
+        // integer stamps, exactly as `at` decides a bracketing gap.
+        if nanos_between(s1.stamp, s0.stamp) > i128::from(self.max_extrapolation.as_nanos()) {
+            return Err(PoseError::Gap);
+        }
         let iv = Interval::between(s0, s1);
         if !self.envelope_holds(series, interval) {
             return Err(PoseError::Gap);
@@ -1996,6 +2001,54 @@ mod tests {
             poses.at(body(), stamp_ms(-11)),
             Err(PoseError::Extrapolation)
         ));
+    }
+
+    #[test]
+    fn extrapolation_refuses_an_anchor_interval_spanning_a_dropout() {
+        // Both anchor intervals span 100 ms, wider than the 10 ms bridging
+        // bound: a dropout, not a velocity. Slow motion keeps the declared
+        // envelope satisfied, so only the span check can refuse.
+        let mut poses = PoseBuffer::new().with_max_extrapolation(Duration::from_millis(10));
+        poses
+            .ingest(sample(0, [0.0; 3], 0.0))
+            .expect("valid pose sample");
+        poses
+            .ingest(sample(100, [0.001, 0.0, 0.0], 0.001))
+            .expect("valid pose sample");
+
+        assert!(matches!(
+            poses.at(body(), stamp_ms(105)),
+            Err(PoseError::Gap)
+        ));
+        assert!(matches!(
+            poses.at(body(), stamp_ms(-5)),
+            Err(PoseError::Gap)
+        ));
+        // Interpolation across the same interval is refused the same way.
+        assert!(matches!(
+            poses.at(body(), stamp_ms(50)),
+            Err(PoseError::Gap)
+        ));
+    }
+
+    #[test]
+    fn extrapolation_accepts_an_anchor_interval_at_the_bridging_bound() {
+        let mut poses = PoseBuffer::new().with_max_extrapolation(Duration::from_millis(10));
+        poses
+            .ingest(sample(0, [0.0; 3], 0.0))
+            .expect("valid pose sample");
+        poses
+            .ingest(sample(10, [0.001, 0.0, 0.0], 0.001))
+            .expect("valid pose sample");
+
+        assert!(
+            poses.at(body(), stamp_ms(15)).is_ok(),
+            "the bound is inclusive"
+        );
+        assert!(
+            poses.at(body(), stamp_ms(-5)).is_ok(),
+            "the bound is inclusive"
+        );
     }
 
     #[test]
