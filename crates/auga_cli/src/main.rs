@@ -132,18 +132,16 @@ enum Command {
         #[arg(long)]
         output: PathBuf,
     },
-    /// Subscribes to `--key`, integrates every valid frame into a TSDF whose
-    /// voxel is `--resolution`, and publishes the measured DEM cells on
-    /// `--topic` once a producer's batch settles (no frame for
-    /// `--settle-ms`) or the newest frame stamp has advanced `--period-ms`
-    /// past the last cloud. No clock is read: the period and
-    /// `--stale-after-ms` run on frame stamps. When the stream pauses, the
-    /// frames received so far are published once after `--settle-ms`; then
-    /// no further cloud is published and no cell turns Stale until frames
-    /// resume, and the last cloud's stamp shows its age. Without
-    /// `--connect`/`--listen`
-    /// the session is configured from `ZENOH_CONFIG`. Maturity:
-    /// demonstrator; variances omit range, pose and calibration uncertainty.
+    /// Subscribes to depth --key and --change-key on the same session.
+    /// Integrates valid depth into a TSDF whose voxel is --resolution and
+    /// publishes measured DEM cells on --topic after both queues settle for
+    /// --settle-ms, or the newest accepted input stamp advances --period-ms.
+    /// No clock is read. Cloud stamps and --stale-after-ms use depth stamps.
+    /// Change hints retain measured heights as Stale until a strictly later
+    /// depth pixel re-observes their column. Disable hints with --no-change.
+    /// Without --connect/--listen, the session uses ZENOH_CONFIG.
+    /// Maturity: demonstrator; variances omit range, pose and calibration
+    /// uncertainty.
     DemLive {
         /// DEM cell and TSDF voxel edge, metres.
         #[arg(long, default_value_t = 0.025)]
@@ -157,7 +155,17 @@ enum Command {
         /// Integrator weight cap.
         #[arg(long, default_value_t = 100)]
         w_max: u16,
-        /// Frame-stamp interval after which a cloud is due even while frames
+        /// Contradiction decay λ, within [0, 1]: on a voxel sign flip
+        /// the stored weight is multiplied by λ before averaging. 1 is
+        /// neutral; lower values let newer evidence of a changed surface
+        /// replace the older one sooner.
+        #[arg(long, default_value_t = 1.0)]
+        contradiction_lambda: f32,
+        /// Clear a change-marked column's earlier evidence when a later depth
+        /// frame observes it, so the new surface replaces the old one.
+        #[arg(long)]
+        change_reset: bool,
+        /// Input-stamp interval after which a cloud is due even while inputs
         /// keep arriving, milliseconds.
         #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
         period_ms: u64,
@@ -181,6 +189,13 @@ enum Command {
         /// Zenoh key expression of the depth frames.
         #[arg(long, default_value = auga_io::ext_depth::KEY_EXPR)]
         key: String,
+        /// Change-report key expression; reports mark measured cells Stale
+        /// until a strictly later depth pixel re-observes their column.
+        #[arg(long, default_value = auga_io::ext_change::KEY_EXPR)]
+        change_key: String,
+        /// Disable external change reports.
+        #[arg(long)]
+        no_change: bool,
         /// Zenoh mode with explicit endpoints: `peer` or `client`.
         #[arg(long, default_value = "peer")]
         mode: String,
@@ -190,8 +205,8 @@ enum Command {
         /// Zenoh endpoint to listen on (repeatable).
         #[arg(long)]
         listen: Vec<String>,
-        /// Receive queue, frames; the oldest is dropped when full. Each
-        /// queued frame is at most `auga_io::ext_depth::MAX_FRAME_BYTES`
+        /// Capacity of each depth/change receive queue; oldest dropped when
+        /// full. Each queued sample is at most `auga_io::ext_depth::MAX_FRAME_BYTES`
         /// (about 64 MiB); a `ZENOH_CONFIG` session keeps its own
         /// `max_message_size` only where that is tighter. At most
         /// `auga_io::ext_depth::MAX_QUEUE` (4096).
@@ -204,9 +219,9 @@ enum Command {
         /// or dropped cloud does not count).
         #[arg(long)]
         max_clouds: Option<u64>,
-        /// Stop after this many seconds without an integrated frame,
+        /// Stop after this many seconds without an accepted frame or change report,
         /// counted in `--settle-ms` receive timeouts (no clock is read).
-        /// Refused frames do not reset the count, but they arrive instead
+        /// Refused inputs do not reset the count, but they arrive instead
         /// of a timeout, so a gapless flood of refused traffic delays the
         /// exit; stop such a run with a signal.
         #[arg(long)]
@@ -427,6 +442,8 @@ fn run(cli: &Cli) -> Result<(), String> {
             truncation_voxels,
             block_capacity,
             w_max,
+            contradiction_lambda,
+            change_reset,
             period_ms,
             settle_ms,
             stale_after_ms,
@@ -434,6 +451,8 @@ fn run(cli: &Cli) -> Result<(), String> {
             frame_id,
             domain,
             key,
+            change_key,
+            no_change,
             mode,
             connect,
             listen,
@@ -446,12 +465,16 @@ fn run(cli: &Cli) -> Result<(), String> {
             truncation_voxels: *truncation_voxels,
             block_capacity: *block_capacity,
             w_max: *w_max,
+            contradiction_lambda: *contradiction_lambda,
+            change_reset: *change_reset,
             period: std::time::Duration::from_millis(*period_ms),
             stale_after: stale_after_ms.map(std::time::Duration::from_millis),
             topic: topic.clone(),
             frame_id: frame_id.clone(),
             domain: *domain,
             key: key.clone(),
+            change_key: change_key.clone(),
+            no_change: *no_change,
             mode: mode.clone(),
             connect: connect.clone(),
             listen: listen.clone(),

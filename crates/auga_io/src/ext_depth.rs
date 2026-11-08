@@ -460,7 +460,7 @@ mod subscriber {
         /// it was dropped without being copied. Only a session whose
         /// configuration was not capped by [`cap_receive`] can deliver
         /// one.
-        #[error("payload of {len} bytes on {key} exceeds the frame cap")]
+        #[error("payload of {len} bytes on {key} exceeds the payload cap")]
         Oversize {
             /// The key expression.
             key: String,
@@ -615,6 +615,7 @@ mod subscriber {
     #[derive(Debug)]
     pub struct ExtDepthSubscriber {
         subscriber: Subscriber<RingChannelHandler<Sample>>,
+        max_bytes: usize,
     }
 
     impl ExtDepthSubscriber {
@@ -631,6 +632,15 @@ mod subscriber {
             session: &zenoh::Session,
             key: &str,
             capacity: usize,
+        ) -> Result<Self, SubscribeError> {
+            Self::declare_capped(session, key, capacity, super::MAX_FRAME_BYTES)
+        }
+
+        pub(crate) fn declare_capped(
+            session: &zenoh::Session,
+            key: &str,
+            capacity: usize,
+            max_bytes: usize,
         ) -> Result<Self, SubscribeError> {
             // zenoh sizes the ring with an infallible `with_capacity`.
             if capacity > MAX_QUEUE {
@@ -652,7 +662,10 @@ mod subscriber {
                     key: key.to_owned(),
                     source_text: e.to_string(),
                 })?;
-            Ok(Self { subscriber })
+            Ok(Self {
+                subscriber,
+                max_bytes,
+            })
         }
 
         /// The next payload with its key, or `None` when `timeout` elapses.
@@ -678,7 +691,7 @@ mod subscriber {
                     key.try_reserve_exact(key_str.len())
                         .map_err(|_| SubscribeError::Allocation { len: key_str.len() })?;
                     key.push_str(key_str);
-                    if len > super::MAX_FRAME_BYTES {
+                    if len > self.max_bytes {
                         return Err(SubscribeError::Oversize { key, len });
                     }
                     let mut payload = Vec::new();

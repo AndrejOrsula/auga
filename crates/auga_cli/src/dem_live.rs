@@ -1,14 +1,20 @@
-//! The command reads no clock. A cloud is published when new
-//! frames have been integrated and either the receive queue has been quiet
-//! for `settle` (a producer's batch is complete) or the newest frame stamp
-//! is at least `period` past the last published one. Every stamp in the map
-//! and on the wire is a frame stamp; every wait is a bounded receive timeout.
+//! The command reads no clock. Accepted frames and change
+//! reports trigger publication after queue silence of `settle`, or when
+//! the newest accepted input stamp is `period` past the last published input.
+//! After each depth wait, change input is drained immediately before deciding
+//! whether to publish. The change queue stays locked through publication: a
+//! report delivered to it before that lock is handled first (unless dropped
+//! on overflow). Callbacks blocked during publication, and reports delivered
+//! after it, are handled for the next publication. This is a queue-delivery
+//! guarantee, not a network-arrival deadline. Cloud/map stamps remain depth
+//! stamps. Every wait is a receive timeout.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
 use std::time::Duration;
 
 use auga::dem_live::{DemLive, DemLiveParams, count_cells};
+use auga_io::ext_change::{self, ExtChangeSubscriber};
 use auga_io::ext_depth::{
     ExtDepthSubscriber, SubscribeError, decode, env_session_config, session_config,
 };
@@ -21,12 +27,16 @@ pub(super) struct Options {
     pub truncation_voxels: f32,
     pub block_capacity: usize,
     pub w_max: u16,
+    pub contradiction_lambda: f32,
+    pub change_reset: bool,
     pub period: Duration,
     pub stale_after: Option<Duration>,
     pub topic: String,
     pub frame_id: String,
     pub domain: u32,
     pub key: String,
+    pub change_key: String,
+    pub no_change: bool,
     pub mode: String,
     pub connect: Vec<String>,
     pub listen: Vec<String>,
@@ -41,6 +51,9 @@ pub(super) struct Options {
 #[derive(Debug, Default)]
 struct Totals {
     accepted: u64,
+    changes_accepted: u64,
+    changes_refused: u64,
+    newest_input: Option<i64>,
     refused: BTreeMap<&'static str, u64>,
     integrate_failed: u64,
     seq_gaps: u64,
@@ -63,6 +76,8 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
         truncation_voxels: options.truncation_voxels,
         block_capacity: options.block_capacity,
         w_max: options.w_max,
+        contradiction_lambda: options.contradiction_lambda,
+        change_reset: options.change_reset,
         stale_after: options
             .stale_after
             .map(|d| {
@@ -102,12 +117,25 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
 fn run_session(options: &Options, session: &RosSession, live: &mut DemLive) -> Result<(), String> {
     let subscriber = ExtDepthSubscriber::declare(session.zenoh(), &options.key, options.queue)
         .map_err(|e| e.to_string())?;
+    let change_subscriber = if options.no_change {
+        None
+    } else {
+        Some(
+            ExtChangeSubscriber::declare(session.zenoh(), &options.change_key, options.queue)
+                .map_err(|e| e.to_string())?,
+        )
+    };
     let topic =
         RosTopic::new(options.domain, &options.topic, POINT_CLOUD2).map_err(|e| e.to_string())?;
     let mut publisher = session.declare(&topic).map_err(|e| e.to_string())?;
     eprintln!(
-        "dem-live listening key={} publishing {} resolution_m={} frame_id={}",
+        "dem-live listening key={} change_key={} publishing {} resolution_m={} frame_id={}",
         options.key,
+        if options.no_change {
+            "disabled"
+        } else {
+            &options.change_key
+        },
         topic.key_expr(),
         live.resolution_m(),
         options.frame_id
@@ -124,6 +152,7 @@ fn run_session(options: &Options, session: &RosSession, live: &mut DemLive) -> R
         {
             break;
         }
+        let mut depth_activity = false;
         let received = match subscriber.recv_timeout(options.settle) {
             Ok(received) => received,
             Err(error @ (SubscribeError::Oversize { .. } | SubscribeError::Allocation { .. })) => {
@@ -137,38 +166,61 @@ fn run_session(options: &Options, session: &RosSession, live: &mut DemLive) -> R
                     eprintln!("frame refused ({reason}, first of its kind): {error}");
                 }
                 *count += 1;
-                continue;
+                depth_activity = true;
+                None
             }
             Err(error) => return Err(error.to_string()),
         };
-        let due = if let Some((_key, payload)) = received {
-            // Only an integrated frame ends an idle spell: refused traffic
-            // must not keep the command alive.
-            if receive(live, &mut totals, &payload) {
-                idle = Duration::ZERO;
-            }
-            let newest = live.newest().map(auga_core::Timestamp::as_nanos);
-            match (newest, last_published) {
-                (Some(n), Some(l)) => n.saturating_sub(l) >= period_ns,
-                (Some(_), None) => false,
-                (None, _) => false,
-            }
-        } else {
-            idle = idle.saturating_add(options.settle);
-            if options.idle_exit.is_some_and(|limit| idle >= limit) {
-                break;
-            }
-            true
-        };
-        if due && totals.pending > 0 {
-            cloud_index += 1;
-            publish(options, live, &mut publisher, &mut totals, cloud_index);
-            last_published = live.newest().map(auga_core::Timestamp::as_nanos);
+        let depth_activity = depth_activity || received.is_some();
+        if let Some((_key, payload)) = received
+            && receive(live, &mut totals, &payload)
+        {
+            idle = Duration::ZERO;
+        }
+        let accepted_changes = totals.changes_accepted;
+        let exit = with_changes(
+            change_subscriber.as_ref(),
+            live,
+            &mut totals,
+            |live, totals, change_activity| {
+                let activity = depth_activity || change_activity;
+                if totals.changes_accepted > accepted_changes {
+                    idle = Duration::ZERO;
+                }
+                let due = if activity {
+                    match (totals.newest_input, last_published) {
+                        (Some(n), Some(l)) => n.saturating_sub(l) >= period_ns,
+                        _ => false,
+                    }
+                } else {
+                    idle = idle.saturating_add(options.settle);
+                    if options.idle_exit.is_some_and(|limit| idle >= limit) {
+                        return true;
+                    }
+                    true
+                };
+                if due && totals.pending > 0 {
+                    cloud_index += 1;
+                    publish(options, live, &mut publisher, totals, cloud_index);
+                    last_published = totals.newest_input;
+                }
+                false
+            },
+        )?;
+        if exit {
+            break;
         }
     }
     if totals.pending > 0 {
-        cloud_index += 1;
-        publish(options, live, &mut publisher, &mut totals, cloud_index);
+        with_changes(
+            change_subscriber.as_ref(),
+            live,
+            &mut totals,
+            |live, totals, _| {
+                cloud_index += 1;
+                publish(options, live, &mut publisher, totals, cloud_index);
+            },
+        )?;
     }
     let _ = publisher.drain(Duration::from_secs(5));
     let accepted_puts = publisher.finish().map_err(|e| e.to_string())?;
@@ -176,7 +228,7 @@ fn run_session(options: &Options, session: &RosSession, live: &mut DemLive) -> R
     let mut stdout = std::io::stdout().lock();
     writeln!(
         stdout,
-        "frames_accepted={} frames_refused={} integrate_failed={} seq_gaps={} serials_untracked={} clouds_offered={} clouds_dropped={} accepted_puts={} blocks={} resolution_m={}",
+        "frames_accepted={} frames_refused={} integrate_failed={} seq_gaps={} serials_untracked={} clouds_offered={} clouds_dropped={} accepted_puts={} blocks={} resolution_m={} change_reports_accepted={} change_reports_refused={} change_marked_columns={} change_stale_cells={}",
         totals.accepted,
         totals.refused.values().sum::<u64>(),
         totals.integrate_failed,
@@ -187,8 +239,36 @@ fn run_session(options: &Options, session: &RosSession, live: &mut DemLive) -> R
         accepted_puts,
         live.blocks(),
         live.resolution_m(),
+        totals.changes_accepted,
+        totals.changes_refused,
+        live.change_marked_columns(),
+        live.change_stale_cells(),
     )
     .map_err(|e| e.to_string())
+}
+
+/// Handle the bounded queue snapshot and publish in the same critical section.
+/// Continuous traffic cannot extend this drain: callbacks wait for its return.
+fn with_changes<R>(
+    subscriber: Option<&ExtChangeSubscriber>,
+    live: &mut DemLive,
+    totals: &mut Totals,
+    handle: impl FnOnce(&mut DemLive, &mut Totals, bool) -> R,
+) -> Result<R, String> {
+    let Some(subscriber) = subscriber else {
+        return Ok(handle(live, totals, false));
+    };
+    subscriber
+        .with_pending(|payloads, refused| {
+            totals.changes_refused = totals.changes_refused.saturating_add(refused);
+            let mut activity = refused > 0;
+            for (_key, payload) in payloads {
+                activity = true;
+                receive_change(live, totals, &payload);
+            }
+            handle(live, totals, activity)
+        })
+        .map_err(|e| e.to_string())
 }
 
 /// Decodes and integrates one payload, counting every outcome; `true` when
@@ -219,6 +299,11 @@ fn receive(live: &mut DemLive, totals: &mut Totals, payload: &[u8]) -> bool {
     match live.integrate(&frame) {
         Ok(_) => {
             totals.accepted += 1;
+            totals.newest_input = Some(
+                totals
+                    .newest_input
+                    .map_or(frame.stamp_ns, |n| n.max(frame.stamp_ns)),
+            );
             totals.pending += 1;
             if totals.provenance.as_deref() != Some(frame.provenance.as_str()) {
                 eprintln!("provenance serial={} {:?}", frame.serial, frame.provenance);
@@ -235,6 +320,38 @@ fn receive(live: &mut DemLive, totals: &mut Totals, payload: &[u8]) -> bool {
             false
         }
     }
+}
+
+/// Accepts a report as publish-triggering input, including empty reports.
+fn receive_change(live: &mut DemLive, totals: &mut Totals, payload: &[u8]) -> bool {
+    let report = match ext_change::decode(payload) {
+        Ok(report) => report,
+        Err(error) => {
+            totals.changes_refused += 1;
+            eprintln!("change report refused ({}): {error}", error.reason());
+            return false;
+        }
+    };
+    if let Err(error) = live.apply_change(&report) {
+        totals.changes_refused += 1;
+        eprintln!(
+            "change report refused source={} seq={}: {error}",
+            report.source, report.seq
+        );
+        return false;
+    }
+    totals.changes_accepted += 1;
+    totals.pending += 1;
+    totals.newest_input = Some(
+        totals
+            .newest_input
+            .map_or(report.stamp_ns, |n| n.max(report.stamp_ns)),
+    );
+    eprintln!(
+        "change provenance source={} {:?}",
+        report.source, report.provenance
+    );
+    true
 }
 
 /// Rebuilds the DEM, publishes its cloud and prints one period line.
@@ -279,7 +396,7 @@ fn publish(
         .collect::<Vec<_>>()
         .join(",");
     eprintln!(
-        "cloud={cloud_index} stamp_ns={} frames={} refused=[{refused}] integrate_failed={} seq_gaps={} observed={} stale={} unobserved={} points={points} blocks={}",
+        "cloud={cloud_index} stamp_ns={} frames={} refused=[{refused}] integrate_failed={} seq_gaps={} observed={} stale={} unobserved={} points={points} blocks={} change_reports_accepted={} change_reports_refused={} change_marked_columns={} change_stale_cells={} change_reset_columns={}",
         live.newest().map_or(0, auga_core::Timestamp::as_nanos),
         totals.accepted,
         totals.integrate_failed,
@@ -288,5 +405,10 @@ fn publish(
         counts.stale,
         counts.unobserved,
         live.blocks(),
+        totals.changes_accepted,
+        totals.changes_refused,
+        live.change_marked_columns(),
+        live.change_stale_cells(),
+        live.reset_columns(),
     );
 }

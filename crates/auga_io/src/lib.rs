@@ -6,6 +6,7 @@
 
 pub mod clock;
 pub mod command;
+pub mod ext_change;
 pub mod ext_depth;
 mod fnv;
 pub mod mocap;

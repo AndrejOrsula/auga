@@ -108,6 +108,8 @@ fn params() -> DemLiveParams {
         block_capacity: 4096,
         w_max: 100,
         stale_after: None,
+        contradiction_lambda: 1.0,
+        change_reset: false,
     }
 }
 
@@ -252,6 +254,271 @@ fn tilted_plane_crosses_zenoh_and_publishes_within_tolerance() {
     drop(subscriber);
     drop(cloud_rx);
     drop(publishers);
+    consumer.close().unwrap();
+    producer.close().unwrap();
+}
+
+fn baseline_depth_cloud(frames: &[ExtDepthFrame]) -> Vec<u8> {
+    use auga_core::map::{Map, MapParams};
+    use auga_core::{Duration as CoreDuration, Timestamp};
+    use auga_fusion::cpu::{CpuIntegrator, IntegratorParams};
+    use auga_fusion::dem::{DemSigmaInputs, DemView, DemViewParams};
+    let p = params();
+    let mut map = Map::new(MapParams {
+        voxel_size: p.resolution_m,
+        truncation_voxels: p.truncation_voxels,
+        block_capacity: p.block_capacity,
+        bounds: None,
+    })
+    .unwrap();
+    let mut integrator = CpuIntegrator::new(IntegratorParams {
+        w_max: p.w_max,
+        w_provider: 1,
+    })
+    .unwrap();
+    let mut newest = Timestamp::ORIGIN;
+    for f in frames {
+        let observation = auga::dem_live::observation_from_frame(f).unwrap();
+        integrator.integrate(&mut map, &observation).unwrap();
+        newest = newest.max(observation.stamp);
+    }
+    let mut view = DemView::new(
+        DemViewParams {
+            stale_after: CoreDuration::from_secs(i64::MAX / 1_000_000_000),
+            sigma: DemSigmaInputs::new(0.0, 0.0, 0.0).unwrap(),
+        },
+        newest,
+    )
+    .unwrap();
+    let cells = view.rebuild(&map);
+    let window = auga_io::ros::DemWindow::covering(cells.cells(), f64::from(RESOLUTION))
+        .unwrap()
+        .unwrap();
+    let cloud = auga_io::ros::point_cloud2(
+        &window,
+        cells.cells(),
+        auga_io::ros::header(newest, "map").unwrap(),
+    )
+    .unwrap();
+    auga_io::ros::encode(&RosMessage::PointCloud2(cloud)).unwrap()
+}
+
+#[test]
+fn change_loopback_preserves_baseline_cloud_bytes_and_only_marks_covered_points() {
+    use auga_core::{DemCell, DemColumn, GeometryEvidence};
+    use auga_io::ext_change::{self, ExtChangeReport, ExtChangeSubscriber};
+    let endpoint = format!("tcp/127.0.0.1:{}", free_port());
+    let producer = RosSession::open(
+        session_config("peer", &[], std::slice::from_ref(&endpoint)).unwrap(),
+        0,
+    )
+    .unwrap();
+    let consumer = RosSession::open(
+        session_config("peer", std::slice::from_ref(&endpoint), &[]).unwrap(),
+        0,
+    )
+    .unwrap();
+    let depth_rx = ExtDepthSubscriber::declare(consumer.zenoh(), KEY_EXPR, 16).unwrap();
+    // Both input subscribers share this one consumer session.
+    let change_rx =
+        ExtChangeSubscriber::declare(consumer.zenoh(), ext_change::KEY_EXPR, 16).unwrap();
+    let depth_tx = ExtDepthPublisher::declare(producer.zenoh(), "auga/ext/depth/test/101").unwrap();
+    let change_tx =
+        ExtDepthPublisher::declare(producer.zenoh(), "auga/ext/change/test/42").unwrap();
+    let frame = plane_frame(101, 0, [0.0, 0.0, 1.0], 0.0);
+    let mut live = DemLive::new(params()).unwrap();
+    let mut arrived = false;
+    for _ in 0..ROUNDS {
+        depth_tx.put(encode(&frame).unwrap()).unwrap();
+        if let Some((_, payload)) = depth_rx.recv_timeout(POLL).unwrap() {
+            live.integrate(&decode(&payload).unwrap()).unwrap();
+            arrived = true;
+            break;
+        }
+    }
+    assert!(arrived, "depth never arrived");
+    assert!(change_rx.recv_timeout(Duration::ZERO).unwrap().is_none());
+    let before = live.dem().unwrap();
+    let original = live.point_cloud(&before, "map").unwrap().unwrap();
+    let bytes = auga_io::ros::encode(&RosMessage::PointCloud2(original.clone())).unwrap();
+    assert_eq!(
+        bytes,
+        baseline_depth_cloud(std::slice::from_ref(&frame)),
+        "no-report cloud must match the expected result"
+    );
+    // Pick an extracted Observed column actually hit by a pixel, so the
+    // subsequent later frame is a real re-observation of this column.
+    let obs = auga::dem_live::observation_from_frame(&frame).unwrap();
+    let GeometryEvidence::DepthMap {
+        intrinsics, view, ..
+    } = &obs.evidence
+    else {
+        panic!("depth");
+    };
+    let column = frame
+        .depth
+        .iter()
+        .enumerate()
+        .find_map(|(i, &z)| {
+            let u = (i % W as usize) as f64 + 0.5;
+            let v = (i / W as usize) as f64 + 0.5;
+            let p = view
+                .transform_point([
+                    (u - intrinsics.cx()) / intrinsics.fx() * f64::from(z),
+                    (v - intrinsics.cy()) / intrinsics.fy() * f64::from(z),
+                    f64::from(z),
+                ])
+                .map(|c| c as f32);
+            let s = f64::from(RESOLUTION);
+            let col = DemColumn::new(
+                (f64::from(p[0]) / s).floor() as i64,
+                (f64::from(p[1]) / s).floor() as i64,
+            );
+            before
+                .iter()
+                .any(|(c, cell)| *c == col && matches!(cell, DemCell::Observed { .. }))
+                .then_some(col)
+        })
+        .unwrap();
+    let s = f64::from(RESOLUTION);
+    let x = (column.x as f64 + 0.5) * s;
+    let y = (column.y as f64 + 0.5) * s;
+    let b = [x - s * 0.25, x + s * 0.25, -y - s * 0.25, -y + s * 0.25];
+    let report = ExtChangeReport {
+        source: 42,
+        seq: 1,
+        stamp_ns: frame.stamp_ns + 1,
+        provenance: "loopback change".into(),
+        boxes: vec![b],
+    };
+    let mut arrived = false;
+    for _ in 0..ROUNDS {
+        change_tx.put(ext_change::encode(&report).unwrap()).unwrap();
+        if let Some((_, payload)) = change_rx.recv_timeout(POLL).unwrap() {
+            live.apply_change(&ext_change::decode(&payload).unwrap())
+                .unwrap();
+            arrived = true;
+            break;
+        }
+    }
+    assert!(arrived, "change never arrived");
+    let after = live.dem().unwrap();
+    let changed = live.point_cloud(&after, "map").unwrap().unwrap();
+    assert_eq!(before.len(), after.len());
+    for ((c, a), (d, b)) in before.iter().zip(&after) {
+        assert_eq!(c, d);
+        if *c == column {
+            let DemCell::Observed { estimate, age } = *a else {
+                panic!("observed");
+            };
+            assert_eq!(*b, DemCell::Stale { estimate, age });
+        } else {
+            assert_eq!(a, b);
+        }
+    }
+    assert_eq!(live.change_stale_cells(), 1);
+    let mut changed_points = 0;
+    for (a, b) in original
+        .data
+        .chunks_exact(20)
+        .zip(changed.data.chunks_exact(20))
+    {
+        assert_eq!(&a[..16], &b[..16], "geometry and variance preserved");
+        let f = |bytes: &[u8]| f32::from_le_bytes(bytes.try_into().unwrap());
+        let covered = (f64::from(f(&a[0..4])) - x).abs() < s * 0.25
+            && (f64::from(f(&a[4..8])) - y).abs() < s * 0.25;
+        assert_eq!(f(&b[16..20]), if covered { 2.0 } else { 1.0 });
+        changed_points += usize::from(covered);
+    }
+    assert_eq!(changed_points, 1);
+    let mut later = frame.clone();
+    later.stamp_ns = report.stamp_ns + 1;
+    later.seq += 1;
+    // Drain any propagation retries before sending the later frame.
+    while depth_rx.recv_timeout(Duration::ZERO).unwrap().is_some() {}
+    let mut arrived = false;
+    for _ in 0..ROUNDS {
+        depth_tx.put(encode(&later).unwrap()).unwrap();
+        if let Some((_, payload)) = depth_rx.recv_timeout(POLL).unwrap() {
+            let received = decode(&payload).unwrap();
+            if received.stamp_ns == later.stamp_ns {
+                live.integrate(&received).unwrap();
+                arrived = true;
+                break;
+            }
+        }
+    }
+    assert!(arrived, "later depth never arrived");
+    assert_eq!(live.change_marked_columns(), 0);
+    assert!(matches!(
+        live.dem()
+            .unwrap()
+            .iter()
+            .find(|(c, _)| *c == column)
+            .unwrap()
+            .1,
+        DemCell::Observed { .. }
+    ));
+    drop(change_rx);
+    drop(depth_rx);
+    drop(change_tx);
+    drop(depth_tx);
+    consumer.close().unwrap();
+    producer.close().unwrap();
+}
+
+#[test]
+fn change_subscriber_refuses_oversize_and_remains_usable() {
+    use auga_io::ext_change::{self, ExtChangeReport, ExtChangeSubscriber};
+    let endpoint = format!("tcp/127.0.0.1:{}", free_port());
+    let producer = RosSession::open(
+        session_config("peer", &[], std::slice::from_ref(&endpoint)).unwrap(),
+        0,
+    )
+    .unwrap();
+    let consumer = RosSession::open(
+        session_config("peer", std::slice::from_ref(&endpoint), &[]).unwrap(),
+        0,
+    )
+    .unwrap();
+    let rx = ExtChangeSubscriber::declare(consumer.zenoh(), ext_change::KEY_EXPR, 2).unwrap();
+    let tx = ExtDepthPublisher::declare(producer.zenoh(), "auga/ext/change/oversize/1").unwrap();
+    let mut refused = false;
+    for _ in 0..ROUNDS {
+        tx.put(vec![0; ext_change::MAX_REPORT_BYTES + 1]).unwrap();
+        assert!(rx.recv_timeout(POLL).unwrap().is_none());
+        if rx
+            .with_pending(|payloads, count| {
+                assert_eq!(payloads.count(), 0, "oversize payload was retained");
+                count
+            })
+            .unwrap()
+            > 0
+        {
+            refused = true;
+            break;
+        }
+    }
+    assert!(refused, "oversize report never arrived");
+    let report = ExtChangeReport {
+        source: 1,
+        seq: 1,
+        stamp_ns: 1,
+        provenance: "empty".into(),
+        boxes: vec![],
+    };
+    let mut accepted = false;
+    for _ in 0..ROUNDS {
+        tx.put(ext_change::encode(&report).unwrap()).unwrap();
+        if let Some((_, payload)) = rx.recv_timeout(POLL).unwrap() {
+            assert_eq!(ext_change::decode(&payload).unwrap(), report);
+            accepted = true;
+            break;
+        }
+    }
+    assert!(accepted, "subscriber did not recover");
+    drop(rx);
+    drop(tx);
     consumer.close().unwrap();
     producer.close().unwrap();
 }
