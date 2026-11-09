@@ -232,4 +232,34 @@ fn help_names_both_change_options_and_default_key() {
     assert!(help.contains("--change-key"));
     assert!(help.contains("auga/ext/change/**"));
     assert!(help.contains("--no-change"));
+    assert!(help.contains("--node-name"));
+    assert!(help.contains("auga_dem_live"));
+    assert!(help.contains("--no-graph"));
+}
+
+#[test]
+fn dem_live_graph_name_is_validated_and_opt_out_uses_legacy_path() {
+    for no_graph in [false, true] {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_auga"));
+        command.args([
+            "dem-live",
+            "--listen",
+            "tcp/127.0.0.1:0",
+            "--node-name",
+            "/invalid",
+            "--no-change",
+            "--idle-exit-s",
+            "1",
+        ]);
+        if no_graph {
+            command.arg("--no-graph");
+        }
+        let output = command.output().unwrap();
+        assert_eq!(output.status.success(), no_graph, "{output:?}");
+        if no_graph {
+            assert!(String::from_utf8_lossy(&output.stdout).contains("clouds_offered=0"));
+        } else {
+            assert!(String::from_utf8_lossy(&output.stderr).contains("invalid ROS node name"));
+        }
+    }
 }

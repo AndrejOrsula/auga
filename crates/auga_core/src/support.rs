@@ -226,12 +226,18 @@ pub struct ValidityMask {
 
 impl ValidityMask {
     /// Builds a mask from explicit per-sample flags.
+    ///
+    /// **Allocation bound:** the mask stores `flags.len().div_ceil(64)`
+    /// words: at most one eighth of the bytes of the `flags` slice the
+    /// caller already holds, plus one 8-byte word. A caller sizing a mask
+    /// from an untrusted count rather than from a held slice uses the
+    /// fallible [`try_from_fn`](Self::try_from_fn) instead.
     #[must_use]
     pub fn from_bools(flags: &[bool]) -> Self {
         let mut bits = vec![0_u64; flags.len().div_ceil(64)];
         for (i, &valid) in flags.iter().enumerate() {
-            if valid {
-                bits[i / 64] |= 1 << (i % 64);
+            if valid && let Some(word) = bits.get_mut(i / 64) {
+                *word |= 1 << (i % 64);
             }
         }
         Self {

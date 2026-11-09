@@ -169,7 +169,13 @@ impl NatNetDecoder {
         stamp: Timestamp,
     ) -> Result<DecodedNatNetPoses, SourceError> {
         Self::validate_frame_number(frame)?;
+        // At most one sample per rigid body of the already-parsed frame,
+        // reserved fallibly up front, so `push` below
+        // never reallocates.
         let mut poses = Vec::new();
+        poses
+            .try_reserve_exact(frame.rigid_bodies.len())
+            .map_err(|_| allocation_failed("pose samples", frame.rigid_bodies.len()))?;
         let mut dropped_body_ids = 0;
         let mut dropped_non_finite_translations = 0;
         for rb in &frame.rigid_bodies {
@@ -218,7 +224,17 @@ impl NatNetDecoder {
         stamp: Timestamp,
     ) -> Result<Observation, SourceError> {
         Self::validate_frame_number(frame)?;
+        // One sample per marker of the already-parsed frame, reserved
+        // fallibly up front.
+        let total = frame
+            .marker_sets
+            .iter()
+            .try_fold(0_usize, |sum, ms| sum.checked_add(ms.markers.len()))
+            .ok_or_else(|| allocation_failed("marker samples", usize::MAX))?;
         let mut markers = Vec::new();
+        markers
+            .try_reserve_exact(total)
+            .map_err(|_| allocation_failed("marker samples", total))?;
         for ms in &frame.marker_sets {
             for &p in &ms.markers {
                 markers.push(MarkerSample {
@@ -293,6 +309,12 @@ impl NatNetDecoder {
         let stamp = Self::stamp(&frame)?;
         self.decode_markers_parsed_frame(&frame, stamp)
     }
+}
+
+/// A decode-time allocation failure reported as a decode error naming the
+/// storage that could not be reserved.
+fn allocation_failed(what: &str, count: usize) -> SourceError {
+    SourceError::Decode(format!("cannot reserve storage for {count} {what}"))
 }
 
 #[cfg(test)]

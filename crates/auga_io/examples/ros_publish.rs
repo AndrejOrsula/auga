@@ -14,7 +14,8 @@
 //! rmw_zenohd
 //!
 //! # another: a stock consumer, with the type named explicitly because this
-//! # module declares no liveliness token (see `ros::transport`)
+//! # example defaults to token-free publication (see `ros::transport`);
+//! # pass --node-name auga_probe to enable graph discovery
 //! ros2 topic echo --no-daemon /auga/dem grid_map_msgs/msg/GridMap
 //!
 //! # another: this example
@@ -84,6 +85,7 @@ usage: cargo run --example ros_publish --features ros -- [options]
   --seconds   how long to publish               (default: 15)
   --router    zenoh endpoint to connect to      (default: tcp/localhost:7447)
   --domain    ROS domain id                     (default: 0)
+  --node-name ROS graph node name               (default: no graph tokens)
   --fixed-timestamp NANOS
               pin the attachment's source_timestamp instead of reading the
               host clock; this does not pin timestamps or other bytes in
@@ -276,6 +278,7 @@ struct Options {
     router: String,
     domain: u32,
     fixed_timestamp: Option<i64>,
+    node_name: Option<String>,
 }
 
 fn options() -> Options {
@@ -287,6 +290,7 @@ fn options() -> Options {
     let mut router = "tcp/localhost:7447".to_owned();
     let mut domain = 0_u32;
     let mut fixed_timestamp = None;
+    let mut node_name = None;
 
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -308,6 +312,7 @@ fn options() -> Options {
             "--seconds" => seconds = value.parse().expect("--seconds takes an integer"),
             "--router" => router = value,
             "--domain" => domain = value.parse().expect("--domain takes an integer"),
+            "--node-name" => node_name = Some(value),
             "--fixed-timestamp" => {
                 fixed_timestamp = Some(value.parse().expect("--fixed-timestamp takes an i64"));
             }
@@ -333,6 +338,7 @@ fn options() -> Options {
         router,
         domain,
         fixed_timestamp,
+        node_name,
     }
 }
 
@@ -396,7 +402,14 @@ fn main() {
     println!("[ros_publish] KEY  = {}", topic.key_expr());
     println!("[ros_publish] TYPE = {}", support.type_name);
 
-    let mut publisher = session.declare(&topic).expect("declare a publisher");
+    let node = opt
+        .node_name
+        .as_ref()
+        .map(|name| session.declare_node(name).expect("declare node"));
+    let mut publisher = node
+        .as_ref()
+        .map_or_else(|| session.declare(&topic), |node| node.declare(&topic))
+        .expect("declare a publisher");
     println!(
         "[ros_publish] publisher_gid={}",
         hex(&publisher.source_gid())

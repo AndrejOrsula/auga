@@ -1,5 +1,7 @@
-//! Cameras, decode, NatNet adapter, pose buffer, clock and record/replay
-//! for `auga`.
+//! NatNet adapter, mocap health, clock model, command channel, synthetic
+//! source, external depth/change ingest, ROS products and session
+//! record/replay for `auga`. (Camera decode is not included; the pose
+//! buffer lives in `auga_core::seam::pose`.)
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

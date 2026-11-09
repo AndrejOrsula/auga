@@ -36,6 +36,114 @@ use super::sink::{PublishError, RosMessage, RosPublisher};
 /// its return type changed from 77 to 33 bytes with the current format.
 pub const ATTACHMENT_LEN: usize = 8 + 8 + 1 + 16;
 
+/// Explicit RELIABLE / VOLATILE / KEEP_LAST 10, default remaining policies.
+///
+/// Measured with both stock `rmw_zenoh_cpp` 0.2.0 and 0.2.11.
+/// This graph advertisement does not change the data transport settings.
+pub const GRAPH_QOS: &str = "1:2:1,10:,:,:,,";
+
+/// Maximum accepted node-name length in ASCII bytes (local API bound).
+pub const MAX_NODE_NAME_LEN: usize = 255;
+
+/// Validates a root-namespace ROS node name: `[A-Za-z_][A-Za-z0-9_]*`.
+///
+/// # Errors
+///
+/// [`TransportError::InvalidNodeName`] for an empty, non-ASCII, malformed,
+/// or longer than [`MAX_NODE_NAME_LEN`] name. Namespace/enclave paths are
+/// not node names and are refused.
+pub fn validate_node_name(name: &str) -> Result<(), TransportError> {
+    let valid_first = name
+        .bytes()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == b'_');
+    if name.len() > MAX_NODE_NAME_LEN
+        || !valid_first
+        || !name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+    {
+        return Err(TransportError::InvalidNodeName);
+    }
+    Ok(())
+}
+
+/// `zid` must be the session id as zenoh prints it (1–32 hexadecimal digits).
+/// # Errors
+///
+/// [`TransportError::InvalidNodeName`] or [`TransportError::InvalidGraphId`].
+pub fn node_liveliness_key(
+    domain_id: u32,
+    zid: &str,
+    node_id: u64,
+    node_name: &str,
+) -> Result<String, TransportError> {
+    validate_node_name(node_name)?;
+    validate_graph_zid(zid)?;
+    Ok(format!(
+        "@ros2_lv/{domain_id}/{zid}/{node_id}/{node_id}/NN/%/%/{node_name}"
+    ))
+}
+
+/// Uses the topic's domain and type support and [`GRAPH_QOS`]. As with
+/// [`RosTopic::key_expr`], custom type support is the caller's responsibility.
+/// # Errors
+///
+/// [`TransportError::InvalidNodeName`], [`TransportError::InvalidGraphId`],
+/// or [`TransportError::GraphKeyTooLarge`] if key allocation fails.
+pub fn publisher_liveliness_key(
+    zid: &str,
+    node_id: u64,
+    entity_id: u64,
+    node_name: &str,
+    topic: &RosTopic,
+) -> Result<String, TransportError> {
+    validate_node_name(node_name)?;
+    validate_graph_zid(zid)?;
+    if entity_id == 0 {
+        return Err(TransportError::InvalidGraphId);
+    }
+    let mut key = format!(
+        "@ros2_lv/{}/{zid}/{node_id}/{entity_id}/MP/%/%/{node_name}/%",
+        topic.domain_id
+    );
+    let extra = topic
+        .topic
+        .len()
+        .checked_add(topic.support.mangled_name.len())
+        .and_then(|len| len.checked_add(topic.support.type_hash.len()))
+        .and_then(|len| len.checked_add(GRAPH_QOS.len() + 3))
+        .ok_or(TransportError::GraphKeyTooLarge)?;
+    key.try_reserve_exact(extra)
+        .map_err(|_| TransportError::GraphKeyTooLarge)?;
+    for (index, segment) in topic.topic.split('/').enumerate() {
+        if index != 0 {
+            key.push('%');
+        }
+        key.push_str(segment);
+    }
+    for segment in [
+        topic.support.mangled_name,
+        topic.support.type_hash,
+        GRAPH_QOS,
+    ] {
+        key.push('/');
+        key.push_str(segment);
+    }
+    Ok(key)
+}
+
+fn validate_graph_zid(zid: &str) -> Result<(), TransportError> {
+    if zid.is_empty() || zid.len() > 32 || !zid.bytes().all(|c| c.is_ascii_hexdigit()) {
+        return Err(TransportError::InvalidGraphId);
+    }
+    Ok(())
+}
+
+fn next_graph_id(counter: &AtomicU64) -> Result<u64, TransportError> {
+    counter
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |id| id.checked_add(1))
+        .map_err(|_| TransportError::GraphIdsExhausted)
+}
+
 /// Two queued samples bound hand-off memory; one additional put may be in flight.
 const HANDOFF_DEPTH: usize = 2;
 
@@ -154,6 +262,18 @@ pub const fn type_support_for(message: &RosMessage) -> RosTypeSupport {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum TransportError {
+    /// Node names must match `[A-Za-z_][A-Za-z0-9_]*`, and at most 255 bytes.
+    #[error("invalid ROS node name: expected [A-Za-z_][A-Za-z0-9_]*, 1–255 ASCII bytes")]
+    InvalidNodeName,
+    /// A graph zid is malformed or publisher entity id zero was requested.
+    #[error("invalid graph id: expected a zenoh hexadecimal zid and nonzero publisher entity id")]
+    InvalidGraphId,
+    /// A graph id counter cannot advance without reusing an id.
+    #[error("ROS graph ids exhausted")]
+    GraphIdsExhausted,
+    /// A publisher token's key length or allocation cannot be represented.
+    #[error("ROS graph key too large to allocate")]
+    GraphKeyTooLarge,
     /// The topic name is not usable in a key expression.
     #[error("invalid ROS topic {topic:?}: {what}")]
     InvalidTopic {
@@ -165,7 +285,7 @@ pub enum TransportError {
     /// The zenoh session could not be opened or configured.
     #[error("zenoh session: {0}")]
     Session(String),
-    /// The publisher could not be declared.
+    /// A publisher or graph token could not be declared.
     #[error("declare publisher on {key}: {source_text}")]
     Declare {
         /// The key expression that was refused.
@@ -342,6 +462,7 @@ pub struct RosSession {
     session: zenoh::Session,
     domain_id: u32,
     declaration_counter: Arc<AtomicU64>,
+    node_counter: Arc<AtomicU64>,
 }
 
 impl RosSession {
@@ -361,6 +482,7 @@ impl RosSession {
             session,
             domain_id,
             declaration_counter: Arc::new(AtomicU64::new(0)),
+            node_counter: Arc::new(AtomicU64::new(0)),
         })
     }
 
@@ -406,6 +528,37 @@ impl RosSession {
     #[must_use]
     pub const fn zenoh(&self) -> &zenoh::Session {
         &self.session
+    }
+
+    /// Announces a root-namespace, root-enclave ROS node until handle drop.
+    ///
+    /// Node ids start at zero and are shared by session clones, separately
+    /// from the publisher GID counter. Publishers have per-node entity ids
+    /// starting at one; declaring nodes never consumes a GID declaration.
+    /// # Errors
+    ///
+    /// Invalid names, exhausted graph ids, or [`TransportError::Declare`]
+    /// if zenoh refuses the node token.
+    pub fn declare_node(&self, name: &str) -> Result<RosNode, TransportError> {
+        validate_node_name(name)?;
+        let id = next_graph_id(&self.node_counter)?;
+        let key = node_liveliness_key(self.domain_id, &self.session.zid().to_string(), id, name)?;
+        let token = self
+            .session
+            .liveliness()
+            .declare_token(key.as_str())
+            .wait()
+            .map_err(|error| TransportError::Declare {
+                key,
+                source_text: error.to_string(),
+            })?;
+        Ok(RosNode {
+            session: self.clone(),
+            id,
+            name: name.to_owned(),
+            entity_counter: AtomicU64::new(1),
+            _token: token,
+        })
     }
 
     /// Declares a publisher for `topic`.
@@ -470,6 +623,56 @@ impl RosSession {
     }
 }
 
+/// An announced ROS node in the root namespace and enclave.
+///
+/// Owns its node token; dropping the handle withdraws it. Its publishers
+/// independently own their publisher tokens and must be finished or dropped
+/// to withdraw those tokens. Closing the session withdraws both kinds.
+#[derive(Debug)]
+pub struct RosNode {
+    session: RosSession,
+    id: u64,
+    name: String,
+    entity_counter: AtomicU64,
+    _token: zenoh::liveliness::LivelinessToken,
+}
+
+impl RosNode {
+    /// # Errors
+    ///
+    /// [`TransportError::Declare`] on a domain mismatch or a failed
+    /// declaration, or a graph key/id error. Failure drops any partial token.
+    pub fn declare(&self, topic: &RosTopic) -> Result<ZenohRosPublisher, TransportError> {
+        if topic.domain_id != self.session.domain_id {
+            return Err(TransportError::Declare {
+                key: topic.key_expr(),
+                source_text: "topic and node ROS domains differ".to_owned(),
+            });
+        }
+        let entity_id = next_graph_id(&self.entity_counter)?;
+        let key = publisher_liveliness_key(
+            &self.session.session.zid().to_string(),
+            self.id,
+            entity_id,
+            &self.name,
+            topic,
+        )?;
+        let token = self
+            .session
+            .session
+            .liveliness()
+            .declare_token(key.as_str())
+            .wait()
+            .map_err(|error| TransportError::Declare {
+                key,
+                source_text: error.to_string(),
+            })?;
+        let mut publisher = self.session.declare(topic)?;
+        publisher.graph_token = Some(token);
+        Ok(publisher)
+    }
+}
+
 /// A [`RosPublisher`] over one zenoh key.
 ///
 /// One publisher carries one topic and therefore one message type; a
@@ -477,6 +680,7 @@ impl RosSession {
 /// the wrong type hash.
 #[derive(Debug)]
 pub struct ZenohRosPublisher {
+    graph_token: Option<zenoh::liveliness::LivelinessToken>,
     sender: Option<SyncSender<Sample>>,
     worker: Option<JoinHandle<()>>,
     shared: Arc<HandoffState>,
@@ -506,6 +710,7 @@ impl ZenohRosPublisher {
                 source_text: error.to_string(),
             })?;
         Ok(Self {
+            graph_token: None,
             sender: Some(sender),
             worker: Some(worker),
             shared,
@@ -730,6 +935,7 @@ impl Drop for ZenohRosPublisher {
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
+        self.graph_token.take();
     }
 }
 
@@ -755,6 +961,77 @@ mod tests {
         DiagnosticArray, Float32MultiArray, GridMap, GridMapInfo, Header, MultiArrayLayout, Point,
         PointCloud2, Pose, Quaternion, Time,
     };
+
+    #[test]
+    fn graph_keys_match_measured_stock_shapes_with_explicit_qos() {
+        let zid = "ecedb70627d54765149038c9e1a2cda9";
+        assert_eq!(GRAPH_QOS, "1:2:1,10:,:,:,,");
+        assert_eq!(
+            node_liveliness_key(0, zid, 0, "_ros2cli_1").unwrap(),
+            "@ros2_lv/0/ecedb70627d54765149038c9e1a2cda9/0/0/NN/%/%/_ros2cli_1"
+        );
+        let topic = RosTopic::new(0, "/probe/cloud", POINT_CLOUD2).unwrap();
+        assert_eq!(
+            publisher_liveliness_key(zid, 0, 4, "_ros2cli_1", &topic).unwrap(),
+            "@ros2_lv/0/ecedb70627d54765149038c9e1a2cda9/0/4/MP/%/%/_ros2cli_1/%probe%cloud/sensor_msgs::msg::dds_::PointCloud2_/RIHS01_9198cabf7da3796ae6fe19c4cb3bdd3525492988c70522628af5daa124bae2b5/1:2:1,10:,:,:,,"
+        );
+        let nested = RosTopic::new(7, "/auga/cloud", POINT_CLOUD2).unwrap();
+        let key = publisher_liveliness_key(zid, 9, 1, "auga", &nested).unwrap();
+        assert!(key.starts_with(
+            "@ros2_lv/7/ecedb70627d54765149038c9e1a2cda9/9/1/MP/%/%/auga/%auga%cloud/"
+        ));
+        let percent = RosTopic::new(0, "/auga%/cloud", POINT_CLOUD2).unwrap();
+        assert!(
+            publisher_liveliness_key(zid, 0, 1, "auga", &percent)
+                .unwrap()
+                .contains("/%auga%%cloud/")
+        );
+    }
+
+    #[test]
+    fn graph_node_names_and_ids_are_refused_without_panics() {
+        for name in [
+            "", "1auga", "/auga", "a/b", "a-b", "a%", "a*", "a b", "a\n", "äuga",
+        ] {
+            assert_eq!(
+                validate_node_name(name),
+                Err(TransportError::InvalidNodeName)
+            );
+            assert_eq!(
+                node_liveliness_key(0, "abc", 0, name),
+                Err(TransportError::InvalidNodeName)
+            );
+        }
+        assert!(validate_node_name(&"a".repeat(MAX_NODE_NAME_LEN)).is_ok());
+        assert_eq!(
+            validate_node_name(&"a".repeat(MAX_NODE_NAME_LEN + 1)),
+            Err(TransportError::InvalidNodeName)
+        );
+        for name in ["auga", "_", "_auga_123", "Auga0"] {
+            assert!(validate_node_name(name).is_ok());
+        }
+        let topic = RosTopic::new(0, "/auga/cloud", POINT_CLOUD2).unwrap();
+        assert_eq!(
+            publisher_liveliness_key("abc", 0, 0, "auga", &topic),
+            Err(TransportError::InvalidGraphId)
+        );
+        for zid in ["", "a/b", "gg", "123456789012345678901234567890123"] {
+            assert_eq!(
+                node_liveliness_key(0, zid, 0, "auga"),
+                Err(TransportError::InvalidGraphId)
+            );
+        }
+        let counter = AtomicU64::new(u64::MAX - 1);
+        assert_eq!(next_graph_id(&counter), Ok(u64::MAX - 1));
+        assert_eq!(
+            next_graph_id(&counter),
+            Err(TransportError::GraphIdsExhausted)
+        );
+        assert_eq!(
+            next_graph_id(&counter),
+            Err(TransportError::GraphIdsExhausted)
+        );
+    }
 
     fn test_publisher(
         put: impl FnMut(Sample) -> Result<(), String> + Send + 'static,

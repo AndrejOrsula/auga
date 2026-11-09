@@ -72,6 +72,51 @@ pub enum HealthError {
     /// A declared policy value is not usable.
     #[error("invalid health policy: {0}")]
     InvalidPolicy(&'static str),
+    /// Scratch storage sized by the observation could not be reserved.
+    ///
+    /// An infallible input-sized allocation counts as a
+    /// panic, so the per-observation scratch the monitor needs (the frame's
+    /// marker labels, or the body IDs of a stale pose repeat) is reserved
+    /// fallibly before anything is folded. The observation is refused whole
+    /// and the monitor is left unchanged.
+    #[error("cannot reserve scratch storage for {what} on source {source_id}")]
+    AllocationFailed {
+        /// The source.
+        source_id: u32,
+        /// What the storage was for.
+        what: &'static str,
+    },
+}
+
+/// Per-observation values [`MocapHealthMonitor::observe`] computes before it
+/// mutates anything, so every fallible step precedes the first write.
+#[derive(Debug, Clone, Copy)]
+enum Prepared {
+    /// A stale pose repeat: how many of its samples repeat a body.
+    DuplicateBodies(u64),
+    /// A markers payload: its distinct labels.
+    DistinctLabels(usize),
+    /// Nothing to prepare.
+    Nothing,
+}
+
+/// Collects `items` into a sorted vector whose storage of exactly `len`
+/// entries is reserved fallibly first; `None` when it cannot be reserved.
+/// `len` is the caller's count of `items`, so the vector never reallocates.
+fn sorted_scratch<T: Ord>(items: impl Iterator<Item = T>, len: usize) -> Option<Vec<T>> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(len).ok()?;
+    out.extend(items.take(len));
+    out.sort_unstable();
+    Some(out)
+}
+
+/// The number of distinct values in a sorted slice.
+fn count_distinct_sorted<T: PartialEq>(sorted: &[T]) -> usize {
+    match sorted.first() {
+        None => 0,
+        Some(_) => 1 + sorted.windows(2).filter(|w| w.first() != w.get(1)).count(),
+    }
 }
 
 /// The thresholds a caller **declares** before health can be judged.
@@ -1055,11 +1100,13 @@ impl MocapHealthMonitor {
     ///
     /// [`HealthError::WrongSource`] when the observation is from another
     /// source; [`HealthError::TooManyBodies`] when the observation's new
-    /// bodies would exceed the declared table bound. Neither is swallowed:
-    /// mis-attributed health and silently dropped bodies are both worse than a
-    /// refusal.
+    /// bodies would exceed the declared table bound;
+    /// [`HealthError::AllocationFailed`] when the scratch storage the
+    /// observation needs (one entry per marker label or per repeated body)
+    /// cannot be reserved. None is swallowed: mis-attributed health and
+    /// silently dropped bodies are both worse than a refusal.
     ///
-    /// **Both refusals are all-or-nothing.** Every check that can fail runs
+    /// **Every refusal is all-or-nothing.** Every check that can fail runs
     /// before anything is mutated, so a refused observation leaves the monitor
     /// byte-identical to what it was: no half-folded frame, no counter
     /// advanced past evidence that was then rejected, no poisoned monitor for
@@ -1101,6 +1148,17 @@ impl MocapHealthMonitor {
         {
             self.check_body_budget(samples)?;
         }
+        // Per-observation scratch is reserved here, before anything is
+        // mutated, so an allocation failure is refused like the checks above.
+        let prepared = match &obs.payload {
+            Payload::Poses(samples) if stale_poses => {
+                Prepared::DuplicateBodies(self.duplicate_body_count(samples)?)
+            }
+            Payload::Markers(markers) => {
+                Prepared::DistinctLabels(self.distinct_label_count(markers)?)
+            }
+            _ => Prepared::Nothing,
+        };
         // A payload of an already-closed frame is judged at the monitor's
         // current instant: its older stamp never rewinds `latest_stamp`, so it
         // cannot make stored evidence look fresher than it is.
@@ -1121,15 +1179,22 @@ impl MocapHealthMonitor {
         match &obs.payload {
             Payload::Poses(samples) => {
                 self.fold_frame(obs);
-                if stale_poses {
-                    self.count_duplicate_bodies(samples);
+                if let Prepared::DuplicateBodies(duplicates) = prepared {
+                    self.continuity.duplicate_bodies =
+                        self.continuity.duplicate_bodies.saturating_add(duplicates);
                 } else {
                     self.fold_poses(obs, samples);
                 }
             }
             Payload::Markers(markers) => {
                 self.fold_frame(obs);
-                self.fold_markers(obs, markers, !closed_frame);
+                let distinct_labels = match prepared {
+                    Prepared::DistinctLabels(count) => count,
+                    // Unreachable: a markers payload always prepares its
+                    // label count above. Kept total, never `expect`ed.
+                    _ => 0,
+                };
+                self.fold_markers(obs, markers, distinct_labels, !closed_frame);
             }
             // `Payload` is `#[non_exhaustive]`. Anything that is not tracking
             // evidence is counted and flagged, never folded into a tracking
@@ -1564,20 +1629,45 @@ impl MocapHealthMonitor {
         }
     }
 
-    fn count_duplicate_bodies(&mut self, samples: &[auga_core::RigidBodySample]) {
-        let mut seen = BTreeSet::new();
-        for sample in samples {
-            if !seen.insert(sample.body) {
-                self.continuity.duplicate_bodies =
-                    self.continuity.duplicate_bodies.saturating_add(1);
-            }
-        }
+    /// How many samples of a stale pose repeat name a body an earlier sample
+    /// of the same payload already named. Read-only; the scratch is reserved
+    /// fallibly (one entry per sample).
+    fn duplicate_body_count(
+        &self,
+        samples: &[auga_core::RigidBodySample],
+    ) -> Result<u64, HealthError> {
+        let ids = sorted_scratch(samples.iter().map(|s| s.body.get()), samples.len()).ok_or(
+            HealthError::AllocationFailed {
+                source_id: self.source.get(),
+                what: "repeated pose bodies",
+            },
+        )?;
+        let distinct = count_distinct_sorted(&ids);
+        Ok(u64::try_from(ids.len().saturating_sub(distinct)).unwrap_or(u64::MAX))
+    }
+
+    /// Distinct labels in *this* frame only: a per-frame quantity, so no
+    /// unbounded label set is retained. Read-only; the scratch is reserved
+    /// fallibly (one entry per labelled marker).
+    fn distinct_label_count(
+        &self,
+        markers: &[auga_core::MarkerSample],
+    ) -> Result<usize, HealthError> {
+        let labelled = markers.iter().filter(|m| m.label.is_some()).count();
+        let labels = sorted_scratch(markers.iter().filter_map(|m| m.label), labelled).ok_or(
+            HealthError::AllocationFailed {
+                source_id: self.source.get(),
+                what: "marker labels",
+            },
+        )?;
+        Ok(count_distinct_sorted(&labels))
     }
 
     fn fold_markers(
         &mut self,
         obs: &Observation,
         markers: &[auga_core::MarkerSample],
+        distinct_labels: usize,
         update_latest: bool,
     ) {
         let labelled = markers.iter().filter(|m| m.label.is_some()).count();
@@ -1585,13 +1675,8 @@ impl MocapHealthMonitor {
         self.markers.total.fold(markers.len(), update_latest);
         self.markers.labelled.fold(labelled, update_latest);
         self.markers.unlabelled.fold(unlabelled, update_latest);
-        // Distinct labels in *this* frame only: a per-frame quantity, so no
-        // unbounded label set is retained.
-        let mut labels: Vec<u32> = markers.iter().filter_map(|m| m.label).collect();
-        labels.sort_unstable();
-        labels.dedup();
         if update_latest || self.markers.latest_stamp.is_none() {
-            self.markers.distinct_labels_latest = Some(labels.len());
+            self.markers.distinct_labels_latest = Some(distinct_labels);
             self.markers.latest_stamp = Some(obs.stamp);
         }
     }
@@ -3980,6 +4065,23 @@ mod tests {
         assert!(r.bodies.iter().all(|b| b.body != BodyId::new(TOOL)));
     }
 
+    /// An empty poses payload for a closed frame repeats no body: the
+    /// duplicate count stays zero (the scratch for it is empty).
+    #[test]
+    fn an_empty_closed_frame_counts_no_duplicates() {
+        let mut m = tracking();
+        m.observe(&poses(1, 0, vec![sample(ROVER, 0, 1e-3)]))
+            .expect("folds");
+        m.observe(&poses(2, 8_000_000, vec![sample(ROVER, 8_000_000, 1e-3)]))
+            .expect("folds");
+        m.observe(&poses(1, 0, Vec::new()))
+            .expect("an empty closed frame folds");
+
+        let r = m.report();
+        assert_eq!(r.continuity.duplicate_bodies, 0);
+        assert_eq!(r.continuity.out_of_order, 1);
+    }
+
     #[test]
     fn registry_accessors_track_registered_sources() {
         let mut registry = MocapHealthRegistry::new();
@@ -4072,5 +4174,31 @@ mod tests {
             .observe(&poses(1, 0, vec![sample(ROVER, 0, 1e-3)]))
             .expect("folds");
         assert_ne!(registry.digest(), registered);
+    }
+
+    #[test]
+    fn scratch_reservation_failure_is_reported_not_aborted() {
+        // `usize::MAX` u32 entries overflow the address space, so the
+        // reservation itself fails (capacity overflow) without allocating.
+        assert_eq!(sorted_scratch(core::iter::empty::<u32>(), usize::MAX), None);
+    }
+
+    #[test]
+    fn scratch_is_sorted_and_takes_only_the_declared_count() {
+        assert_eq!(
+            sorted_scratch([3_u32, 1, 2, 1].into_iter(), 4),
+            Some(vec![1, 1, 2, 3])
+        );
+        assert_eq!(
+            sorted_scratch([3_u32, 1, 2].into_iter(), 2),
+            Some(vec![1, 3])
+        );
+    }
+
+    #[test]
+    fn distinct_counting_over_sorted_values() {
+        assert_eq!(count_distinct_sorted::<u32>(&[]), 0);
+        assert_eq!(count_distinct_sorted(&[5_u32]), 1);
+        assert_eq!(count_distinct_sorted(&[1_u32, 1, 2, 3, 3, 3]), 3);
     }
 }

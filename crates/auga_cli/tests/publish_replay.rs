@@ -190,6 +190,9 @@ fn help_documents_publish_replay_and_required_positional_session() {
     assert!(command_help.status.success(), "{command_help:?}");
     let command_stdout = String::from_utf8(command_help.stdout).unwrap();
     assert!(command_stdout.contains("<SESSION>"), "{command_stdout}");
+    assert!(command_stdout.contains("--node-name"), "{command_stdout}");
+    assert!(command_stdout.contains("auga_replay"), "{command_stdout}");
+    assert!(command_stdout.contains("--no-graph"), "{command_stdout}");
     assert!(
         command_stdout.contains("publish-replay"),
         "{command_stdout}"
@@ -256,4 +259,43 @@ fn valid_replay_publishes_each_snapshot_to_all_three_topics() {
         stdout.contains("snapshots=24 scheduled_samples=24 skipped_deadlines=0 gap_observations=0 accepted_puts_dem=24 accepted_puts_cloud=24 accepted_puts_health=24 subscriber_receipts=unmeasured"),
         "unexpected publication summary: {stdout}"
     );
+}
+
+#[test]
+fn replay_graph_name_is_validated_and_opt_out_uses_legacy_path() {
+    let temp = TempDir::new();
+    let session_path = temp.path().join("graph-options.augases");
+    fs::write(&session_path, valid_replay_session()).unwrap();
+    let config_path = temp.path().join("zenoh.json5");
+    fs::write(
+        &config_path,
+        r"{
+        listen: { endpoints: [] }, connect: { endpoints: [] },
+        scouting: { multicast: { enabled: false }, gossip: { enabled: false } }
+    }",
+    )
+    .unwrap();
+    let invalid = run_bounded(
+        &[
+            "publish-replay",
+            session_path.to_str().unwrap(),
+            "--node-name",
+            "/invalid",
+        ],
+        Some(&config_path),
+    );
+    assert!(!invalid.status.success(), "{invalid:?}");
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid ROS node name"));
+    let legacy = run_bounded(
+        &[
+            "publish-replay",
+            session_path.to_str().unwrap(),
+            "--node-name",
+            "/ignored",
+            "--no-graph",
+        ],
+        Some(&config_path),
+    );
+    assert!(legacy.status.success(), "{legacy:?}");
+    assert!(String::from_utf8_lossy(&legacy.stdout).contains("accepted_puts_cloud=24"));
 }

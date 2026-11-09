@@ -57,6 +57,7 @@
 #[cfg(feature = "config")]
 extern crate self as auga_core;
 
+pub mod camera;
 #[cfg(feature = "config")]
 pub mod config;
 mod descriptor;

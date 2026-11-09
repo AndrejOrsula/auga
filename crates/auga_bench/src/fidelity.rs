@@ -236,14 +236,47 @@ impl DemScene {
     /// Bed elevation at `(x, y)`, clamping to the footprint edge so a column
     /// centre a hair outside the bed still returns the nearest defined height
     /// rather than a gap (the evaluated region is deep inside the bed, so this
-    /// only guards the boundary numerically).
+    /// only guards the boundary numerically). A footprint whose half-extent is
+    /// at or below the clamp's `1e-9` m nudge returns its centre height for
+    /// every non-`NaN` coordinate instead (see `clamp_inside`).
+    ///
+    /// On a finite footprint `±∞` clamps to the edge like any other far
+    /// coordinate. A `NaN` coordinate has no height and gives `NaN`, as
+    /// [`InclinedPlane`](crate::analytic::InclinedPlane) does for the same
+    /// input; so does any point [`Dem::height_at`] still refuses after the
+    /// clamp, such as an infinite coordinate on the infinite footprint
+    /// [`Dem::load`] admits. A fabricated `0.0` would score as a real truth
+    /// height; `NaN` makes any RMS it reaches non-finite, so a
+    /// gate fails rather than passes on it.
     fn height_clamped(&self, x: f64, y: f64) -> f64 {
         let (hx, hy) = self.dem.footprint();
-        // Nudge strictly inside so `height_at`'s open upper bound accepts it.
-        let eps = 1e-9;
-        let xc = x.clamp(-hx + eps, hx - eps);
-        let yc = y.clamp(-hy + eps, hy - eps);
-        self.dem.height_at(xc, yc).unwrap_or(0.0)
+        self.dem
+            .height_at(clamp_inside(x, hx), clamp_inside(y, hy))
+            .unwrap_or(f64::NAN)
+    }
+}
+
+/// Clamps `v` into `[-half + ε, half - ε]` (`ε = 1e-9` m), nudged inside
+/// [`Dem::height_at`]'s closed footprint so rounding in its grid mapping
+/// cannot carry an edge coordinate past the last row or column. Where `half`
+/// is so large that subtracting `ε` rounds back to `half`, the bound is the
+/// edge itself, which `height_at` still accepts.
+///
+/// A half-extent at or below `ε` (a full width at or below `2ε`;
+/// [`Dem::load`] accepts any positive extent) leaves no such interval, so
+/// every non-`NaN` coordinate maps to the footprint centre instead of handing
+/// `f64::clamp` reversed bounds (a panic). The centre height comes from the
+/// DEM's stored samples (bilinearly interpolated where the centre falls
+/// between them), though the centre is not the nearest point to a far
+/// query. `NaN` stays `NaN`.
+fn clamp_inside(v: f64, half: f64) -> f64 {
+    const EPS: f64 = 1e-9;
+    if v.is_nan() {
+        v
+    } else if half > EPS {
+        v.clamp(-half + EPS, half - EPS)
+    } else {
+        0.0
     }
 }
 
@@ -763,6 +796,59 @@ mod tests {
             matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("samples for 25601 pixels")),
             "got {result:?}"
         );
+    }
+
+    #[test]
+    fn dem_scene_has_no_height_at_a_nan_coordinate() {
+        let scene = DemScene::new(committed_analytic_dem().expect("dem loads"));
+        assert!(scene.dem_height(0.0, 0.0).is_finite());
+        // Clamped onto the footprint edge, still defined.
+        for (x, y) in [
+            (1e9, -1e9),
+            (f64::INFINITY, 0.0),
+            (0.0, f64::NEG_INFINITY),
+            (f64::NEG_INFINITY, f64::INFINITY),
+        ] {
+            assert!(scene.dem_height(x, y).is_finite(), "({x}, {y}) clamps");
+        }
+        for (x, y) in [(f64::NAN, 0.0), (0.0, f64::NAN), (f64::NAN, f64::NAN)] {
+            assert!(scene.dem_height(x, y).is_nan(), "({x}, {y}) has no height");
+        }
+    }
+
+    #[test]
+    fn dem_scene_clamps_into_a_footprint_narrower_than_the_nudge() {
+        let root = std::env::temp_dir().join(format!(
+            "auga-bench-dem-narrow-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        std::fs::create_dir_all(&root).expect("create scratch dir");
+        // One row, two columns over a 1 nm × 1 nm bed: both half-extents are
+        // below the 1e-9 m nudge, so the clamp interval would be reversed.
+        std::fs::write(
+            root.join("dem.meta"),
+            "rows 1\ncols 2\narena_x 1e-9\narena_y 1e-9\n",
+        )
+        .expect("write dem.meta");
+        let payload: Vec<u8> = [0.25f64, 0.75]
+            .iter()
+            .flat_map(|h| h.to_le_bytes())
+            .collect();
+        std::fs::write(root.join("dem.f64"), payload).expect("write dem.f64");
+        let dem = Dem::load(&root);
+        std::fs::remove_dir_all(&root).expect("remove scratch dir");
+        assert!(!root.exists(), "scratch dir removed");
+        let scene = DemScene::new(dem.expect("a positive footprint loads"));
+
+        for (x, y) in [(0.0, 0.0), (1.0, -1.0), (f64::INFINITY, 0.0)] {
+            let h = scene.dem_height(x, y);
+            assert!(
+                (h - 0.5).abs() < 1e-12,
+                "({x}, {y}) clamps to the centre: {h}"
+            );
+        }
+        assert!(scene.dem_height(f64::NAN, 0.0).is_nan());
     }
 
     #[test]

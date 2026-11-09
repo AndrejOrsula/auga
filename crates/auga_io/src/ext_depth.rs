@@ -723,8 +723,16 @@ mod subscriber {
         ///
         /// # Errors
         ///
+        /// [`SubscribeError::Config`] for a `key` longer than
+        /// [`MAX_KEY_LEN`] bytes, checked before the key is copied;
         /// [`SubscribeError::Declare`] when zenoh refuses the declaration.
         pub fn declare(session: &zenoh::Session, key: &str) -> Result<Self, SubscribeError> {
+            if key.len() > MAX_KEY_LEN {
+                return Err(SubscribeError::Config(format!(
+                    "key of {} bytes exceeds {MAX_KEY_LEN}",
+                    key.len()
+                )));
+            }
             let publisher = session
                 .declare_publisher(key.to_owned())
                 .wait()
@@ -1019,6 +1027,8 @@ mod tests {
             super::ExtDepthSubscriber::declare(&session, "auga/ext/depth/**", super::MAX_QUEUE);
         assert!(ok.is_ok());
         drop(ok);
+        let refused = super::ExtDepthPublisher::declare(&session, &long);
+        assert!(matches!(refused, Err(super::SubscribeError::Config(_))));
         session.close().wait().unwrap();
     }
 

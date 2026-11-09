@@ -289,19 +289,15 @@ impl SurfaceEvidenceSource for CalibratedContactSet {
         if self.samples.is_empty() {
             return Err(ContactError::NoSamples);
         }
-        let xyz: Vec<[f32; 3]> = self.samples.iter().map(ContactSample::position).collect();
-        let normals: Vec<[f32; 3]> = self.samples.iter().map(ContactSample::normal).collect();
-        let position_covariance: Vec<Covariance3> = self
-            .samples
-            .iter()
-            .map(ContactSample::position_covariance)
-            .collect();
-        let normal_angular_std_dev: Vec<PositiveFinite<f32>> = self
-            .samples
-            .iter()
-            .map(ContactSample::normal_angular_std_dev)
-            .collect();
-        let validity = ValidityMask::from_bools(&vec![true; self.samples.len()]);
+        // Reserve each per-sample buffer fallibly
+        // before it is filled, so a contact set too large for memory is an
+        // error, not an abort.
+        let xyz = collect_exact(&self.samples, ContactSample::position)?;
+        let normals = collect_exact(&self.samples, ContactSample::normal)?;
+        let position_covariance = collect_exact(&self.samples, ContactSample::position_covariance)?;
+        let normal_angular_std_dev =
+            collect_exact(&self.samples, ContactSample::normal_angular_std_dev)?;
+        let validity = ValidityMask::try_from_fn(self.samples.len(), |_| true)?;
         Ok(GeometryObs {
             provider: self.provider,
             stamp: self.stamp,
@@ -318,6 +314,23 @@ impl SurfaceEvidenceSource for CalibratedContactSet {
             validity,
         })
     }
+}
+
+/// Maps every sample into a vector whose storage is reserved fallibly first.
+///
+/// # Errors
+///
+/// [`ContactError::Invalid`] carrying [`InvalidValue::AllocationFailed`] when
+/// the storage cannot be reserved.
+fn collect_exact<T>(
+    samples: &[ContactSample],
+    f: impl Fn(&ContactSample) -> T,
+) -> Result<Vec<T>, ContactError> {
+    let mut out = Vec::new();
+    out.try_reserve_exact(samples.len())
+        .map_err(|_| InvalidValue::AllocationFailed)?;
+    out.extend(samples.iter().map(f));
+    Ok(out)
 }
 
 // The compile-time proof

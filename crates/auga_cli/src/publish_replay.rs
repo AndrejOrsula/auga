@@ -8,7 +8,7 @@ use auga::pipeline::{ReplayTimeline, replay_timeline};
 use auga_io::ros::transport::{DIAGNOSTIC_ARRAY, GRID_MAP, POINT_CLOUD2, RosSession, RosTopic};
 
 /// Reads and validates a complete timeline before opening the ROS transport.
-pub(super) fn run(session_path: &Path) -> Result<(), String> {
+pub(super) fn run(session_path: &Path, node_name: &str, no_graph: bool) -> Result<(), String> {
     let bytes = fs::read(session_path)
         .map_err(|error| format!("cannot read {}: {error}", session_path.display()))?;
     let timeline = replay_timeline(&bytes).map_err(|error| error.to_string())?;
@@ -19,7 +19,7 @@ pub(super) fn run(session_path: &Path) -> Result<(), String> {
     })?;
     let counts = publish_and_close(
         session,
-        |session| publish_timeline(session, &timeline, first_stamp),
+        |session| publish_timeline(session, &timeline, first_stamp, node_name, no_graph),
         |session| session.close().map_err(|error| error.to_string()),
     )?;
     print_summary(&timeline, counts)
@@ -100,11 +100,29 @@ fn publish_timeline(
     session: &RosSession,
     timeline: &ReplayTimeline,
     first_stamp: i64,
+    node_name: &str,
+    no_graph: bool,
 ) -> Result<AcceptedPuts, PublishFailure> {
+    let node = if no_graph {
+        None
+    } else {
+        Some(
+            session
+                .declare_node(node_name)
+                .map_err(|error| PublishFailure {
+                    counts: AcceptedPuts::default(),
+                    cause: format!("cannot declare ROS node: {error}"),
+                })?,
+        )
+    };
     let declare = |topic: &str, support| {
         RosTopic::new(0, topic, support)
             .map_err(|error| error.to_string())
-            .and_then(|topic| session.declare(&topic).map_err(|error| error.to_string()))
+            .and_then(|topic| {
+                node.as_ref()
+                    .map_or_else(|| session.declare(&topic), |node| node.declare(&topic))
+                    .map_err(|error| error.to_string())
+            })
     };
     let mut dem = declare("/auga/dem", GRID_MAP).map_err(|cause| PublishFailure {
         counts: AcceptedPuts::default(),

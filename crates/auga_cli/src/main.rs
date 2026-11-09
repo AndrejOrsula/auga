@@ -31,6 +31,15 @@ use auga_core::config::demo::DemoConfig;
 use auga_io::mocap::health::SourceMocapHealth;
 use clap::{Parser, Subcommand};
 
+/// Upper bound of `dem-live --queue`: the subscriber's own
+/// [`auga_io::ext_depth::MAX_QUEUE`], so the CLI range cannot drift from the
+/// limit `ExtDepthSubscriber::declare` enforces. The assertion is checked at
+/// compile time and makes the widening below lossless; `--queue` is a `u16`.
+const DEM_LIVE_MAX_QUEUE: i64 = {
+    assert!(auga_io::ext_depth::MAX_QUEUE <= u16::MAX as usize);
+    auga_io::ext_depth::MAX_QUEUE as i64
+};
+
 /// Top-level argument parser.
 #[derive(Parser, Debug)]
 #[command(
@@ -122,6 +131,13 @@ enum Command {
     PublishReplay {
         /// Input AUGASES session path.
         session: PathBuf,
+        /// Root-namespace ROS graph node name (1–255 ASCII letters/digits/_;
+        /// first character must be a letter or _).
+        #[arg(long, default_value = "auga_replay")]
+        node_name: Box<str>,
+        /// Publish without ROS graph liveliness tokens.
+        #[arg(long)]
+        no_graph: bool,
     },
     /// Export replayed products as deterministic AUGAEXP/1 bytes.
     Export {
@@ -143,6 +159,13 @@ enum Command {
     /// Maturity: demonstrator; variances omit range, pose and calibration
     /// uncertainty.
     DemLive {
+        /// Root-namespace ROS graph node name (1–255 ASCII letters/digits/_;
+        /// first character must be a letter or _).
+        #[arg(long, default_value = "auga_dem_live")]
+        node_name: Box<str>,
+        /// Publish without ROS graph liveliness tokens.
+        #[arg(long)]
+        no_graph: bool,
         /// DEM cell and TSDF voxel edge, metres.
         #[arg(long, default_value_t = 0.025)]
         resolution: f32,
@@ -210,7 +233,7 @@ enum Command {
         /// (about 64 MiB); a `ZENOH_CONFIG` session keeps its own
         /// `max_message_size` only where that is tighter. At most
         /// `auga_io::ext_depth::MAX_QUEUE` (4096).
-        #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..=4096))]
+        #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..=DEM_LIVE_MAX_QUEUE))]
         queue: u16,
         /// Stop after this many accepted frames.
         #[arg(long)]
@@ -436,8 +459,14 @@ fn run(cli: &Cli) -> Result<(), String> {
             )
             .map_err(|e| e.to_string())
         }
-        Command::PublishReplay { session } => publish_replay::run(session),
+        Command::PublishReplay {
+            session,
+            node_name,
+            no_graph,
+        } => publish_replay::run(session, node_name, *no_graph),
         Command::DemLive {
+            node_name,
+            no_graph,
             resolution,
             truncation_voxels,
             block_capacity,
@@ -461,6 +490,8 @@ fn run(cli: &Cli) -> Result<(), String> {
             max_clouds,
             idle_exit_s,
         } => dem_live::run(&dem_live::Options {
+            node_name: node_name.clone(),
+            no_graph: *no_graph,
             resolution_m: *resolution,
             truncation_voxels: *truncation_voxels,
             block_capacity: *block_capacity,
@@ -896,6 +927,19 @@ mod tests {
             std::process::id(),
             NEXT.fetch_add(1, Ordering::Relaxed)
         ))
+    }
+
+    #[test]
+    fn dem_live_queue_range_is_the_subscriber_limit() {
+        use clap::Parser;
+        let max = auga_io::ext_depth::MAX_QUEUE;
+        let at_max = max.to_string();
+        let over = (max + 1).to_string();
+        assert!(super::Cli::try_parse_from(["auga", "dem-live", "--queue", &at_max]).is_ok());
+        let refused = super::Cli::try_parse_from(["auga", "dem-live", "--queue", &over])
+            .expect_err("a queue above MAX_QUEUE is refused");
+        assert_eq!(refused.kind(), clap::error::ErrorKind::ValueValidation);
+        assert!(super::Cli::try_parse_from(["auga", "dem-live", "--queue", "0"]).is_err());
     }
 
     #[test]

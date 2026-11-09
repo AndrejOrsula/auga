@@ -34,6 +34,8 @@ pub(super) struct Options {
     pub topic: String,
     pub frame_id: String,
     pub domain: u32,
+    pub node_name: Box<str>,
+    pub no_graph: bool,
     pub key: String,
     pub change_key: String,
     pub no_change: bool,
@@ -127,7 +129,19 @@ fn run_session(options: &Options, session: &RosSession, live: &mut DemLive) -> R
     };
     let topic =
         RosTopic::new(options.domain, &options.topic, POINT_CLOUD2).map_err(|e| e.to_string())?;
-    let mut publisher = session.declare(&topic).map_err(|e| e.to_string())?;
+    let node = if options.no_graph {
+        None
+    } else {
+        Some(
+            session
+                .declare_node(&options.node_name)
+                .map_err(|e| e.to_string())?,
+        )
+    };
+    let mut publisher = node
+        .as_ref()
+        .map_or_else(|| session.declare(&topic), |node| node.declare(&topic))
+        .map_err(|e| e.to_string())?;
     eprintln!(
         "dem-live listening key={} change_key={} publishing {} resolution_m={} frame_id={}",
         options.key,

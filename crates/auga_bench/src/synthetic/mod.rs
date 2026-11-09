@@ -120,6 +120,10 @@ pub struct Dem {
 impl Dem {
     /// Bilinearly sampled bed elevation at world `(x, y)`, or `None` outside
     /// the bed footprint `[−arena_x/2, arena_x/2] × [−arena_y/2, arena_y/2]`.
+    ///
+    /// Also `None`, never a panic, where floating-point rounding of the grid
+    /// mapping lands past the stored grid: with more than 2⁵³ rows or columns
+    /// the bound `cols − 1` is not exact in `f64`.
     #[must_use]
     pub fn height_at(&self, x: f64, y: f64) -> Option<f64> {
         if !x.is_finite() || !y.is_finite() {
@@ -132,13 +136,18 @@ impl Dem {
         }
         let x0 = u.floor() as usize;
         let y0 = v.floor() as usize;
-        let x1 = (x0 + 1).min(self.cols - 1);
-        let y1 = (y0 + 1).min(self.rows - 1);
+        let x1 = x0.saturating_add(1).min(self.cols.saturating_sub(1));
+        let y1 = y0.saturating_add(1).min(self.rows.saturating_sub(1));
         let fx = u - x0 as f64;
         let fy = v - y0 as f64;
-        let at = |r: usize, c: usize| self.data[r * self.cols + c];
-        let top = at(y0, x0) * (1.0 - fx) + at(y0, x1) * fx;
-        let bot = at(y1, x0) * (1.0 - fx) + at(y1, x1) * fx;
+        let at = |r: usize, c: usize| {
+            r.checked_mul(self.cols)
+                .and_then(|i| i.checked_add(c))
+                .and_then(|i| self.data.get(i))
+                .copied()
+        };
+        let top = at(y0, x0)? * (1.0 - fx) + at(y0, x1)? * fx;
+        let bot = at(y1, x0)? * (1.0 - fx) + at(y1, x1)? * fx;
         Some(top * (1.0 - fy) + bot * fy)
     }
 
@@ -1160,6 +1169,24 @@ mod tests {
             matches!(result, Err(SyntheticError::Parse(ref message)) if message.contains("DEM byte size overflow")),
             "got {result:?}"
         );
+    }
+
+    #[test]
+    #[cfg(target_pointer_width = "64")]
+    fn dem_height_past_the_stored_grid_is_none_not_a_panic() {
+        // 2^53 + 3 columns: `cols - 1` rounds up to 2^53 + 4 in f64, so the
+        // edge passes the range check with a column index past the grid. The
+        // payload is deliberately short; no real file of this size exists.
+        let dem = Dem {
+            rows: 1,
+            cols: (1usize << 53) + 3,
+            arena_x: 1.0,
+            arena_y: 1.0,
+            data: vec![0.0; 2],
+        };
+        assert_eq!(dem.height_at(0.5, 0.0), None);
+        assert_eq!(dem.height_at(0.0, 0.0), None);
+        assert_eq!(dem.height_at(-0.5, 0.0), Some(0.0));
     }
 
     #[test]

@@ -28,8 +28,10 @@ pub use sink::{
     RosSink, SinkStats,
 };
 pub use transport::{
-    ATTACHMENT_LEN, DIAGNOSTIC_ARRAY, GRID_MAP, POINT_CLOUD2, RosSession, RosTopic, RosTypeSupport,
-    SourceTimestamp, TransportError, ZenohRosPublisher, rmw_attachment, type_support_for,
+    ATTACHMENT_LEN, DIAGNOSTIC_ARRAY, GRAPH_QOS, GRID_MAP, MAX_NODE_NAME_LEN, POINT_CLOUD2,
+    RosNode, RosSession, RosTopic, RosTypeSupport, SourceTimestamp, TransportError,
+    ZenohRosPublisher, node_liveliness_key, publisher_liveliness_key, rmw_attachment,
+    type_support_for, validate_node_name,
 };
 
 use auga_core::Timestamp;
