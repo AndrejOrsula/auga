@@ -1,6 +1,6 @@
 [package]
 name = "auga_core"
-description = "Core types, traits, SE(3)+time, map model and config for auga"
+description = "Shared SE(3), time, map and configuration types"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -8,11 +8,15 @@ license.workspace = true
 
 [features]
 default = ["config", "persist", "serde"]
+# `Pose` and `Rotation` await a wire format. Nalgebra’s serde feature is off.
 serde = ["dep:serde"]
+# Optional schema, validation, canonical TOML and hashing.
 config = ["serde", "dep:auga_derive", "dep:toml"]
+# Callers supply `Read`/`Write`. Persistence needs no filesystem, async, network or clock.
 persist = ["config"]
 
 [dependencies]
+# Pure-Rust `asin` keeps geodesics repeatable.
 libm = { workspace = true }
 auga_derive = { path = "../auga_derive", version = "0.1.0", optional = true }
 blake3 = { workspace = true }

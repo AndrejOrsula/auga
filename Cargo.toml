@@ -16,16 +16,21 @@ edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0 OR MIT"
 
+# Central dependency versions keep builds reproducible.
 [workspace.dependencies]
+# The std-only feature set supports wasm32 without nalgebra macros.
 nalgebra = { version = "0.35", default-features = false, features = ["std"] }
 serde = { version = "1", features = ["derive"] }
 thiserror = "2"
 
+# Pure-Rust trig keeps dynamics hashes stable across platforms.
 libm = { version = "0.2", default-features = false }
 
 natnet = { version = "0.1", default-features = false }
 
+# With `pure`, Cargo lists upstream `cc` but builds no native code.
 blake3 = { version = "1", default-features = false, features = ["pure", "std"] }
+# Omit `color` to avoid Windows `*-sys` dependencies.
 clap = { version = "4", default-features = false, features = [
     "derive",
     "error-context",
@@ -36,15 +41,19 @@ clap = { version = "4", default-features = false, features = [
 ] }
 proc-macro2 = "1"
 quote = "1"
-syn = "2"
-toml = "0.9"
+syn = "3"
+toml = "1.2"
 
+# wgpu avoids CubeCL’s CUDA, HIP and MLIR dependencies.
 cubecl = { version = "0.10", default-features = false, features = ["wgpu"] }
+# Match cubecl-wgpu 0.10. Call `request_adapter` first because CubeCL can panic without an adapter.
 wgpu = { version = "29", default-features = false }
 
+# TCP avoids native `ring`. Revisit if another transport is required.
 zenoh = { version = "1", default-features = false, features = ["transport_tcp"] }
 
 [workspace.lints.rust]
+# Include member tests, benches and examples.
 unsafe_code = "forbid"
 
 [workspace.lints.clippy]

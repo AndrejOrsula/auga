@@ -22,6 +22,22 @@ const HTML_GAP_ROWS: usize = 200;
 /// kept on top of this, so thinning never bridges a gap.
 const HTML_SAMPLE_BUDGET: usize = 20_000;
 
+/// The last recorded clock-model snapshot, or that none was recorded.
+fn latest_clock(model: Option<&auga_core::ClockModel>) -> String {
+    model.map_or_else(
+        || "none recorded".to_owned(),
+        |m| {
+            format!(
+                "offset {} s, drift {} ppm, confidence {}, updated at {} s",
+                num(m.offset.as_secs_f64(), 6),
+                num(m.drift_ppm, 3),
+                num(m.confidence.get(), 3),
+                num(m.updated.as_secs_f64(), 3)
+            )
+        },
+    )
+}
+
 fn num(value: f64, decimals: usize) -> String {
     if value.is_finite() {
         format!("{value:.decimals$}")
@@ -200,6 +216,11 @@ pub fn render_text(inspection: &SessionInspection, name: &str) -> String {
         foreign_source_count(e.foreign_source),
         e.other
     );
+    let _ = writeln!(
+        out,
+        "  clock model   {}",
+        latest_clock(inspection.latest_clock.as_ref())
+    );
 
     match &inspection.config {
         Ok(config) => text_config(&mut out, config),
@@ -278,7 +299,7 @@ fn text_config(out: &mut String, config: &DeploymentConfig) {
     let _ = writeln!(out, "  nominal rate  {} Hz", num(source.nominal_rate_hz, 1));
     let _ = writeln!(
         out,
-        "  clock         tier {}, basis {}, σ {} ms",
+        "  clock         tier {}, basis {}, σ {} ms (first frame's report)",
         config.clock.observed_tier,
         field(&config.clock.observed_basis),
         num(config.clock.observed_sigma_secs * 1000.0, 3)
@@ -1141,7 +1162,7 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
             html.push_str(&row(
                 "clock evidence",
                 &format!(
-                    "tier {} · {} · σ {} ms",
+                    "tier {} · {} · σ {} ms (first frame's report)",
                     config.clock.observed_tier,
                     config.clock.observed_basis,
                     num(config.clock.observed_sigma_secs * 1000.0, 3)
@@ -1167,6 +1188,10 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
             "{} total · {} clock · {} pose · {} marker · {} image · {} depth · {} illumination · {} foreign · {} other",
             e.total, e.clock, e.pose_observations, e.marker_observations, e.images, e.depth, e.illumination, foreign_source_count(e.foreign_source), e.other
         ),
+    ));
+    html.push_str(&row(
+        "latest clock model",
+        &latest_clock(inspection.latest_clock.as_ref()),
     ));
     html.push_str("</table></div>");
 
@@ -1391,6 +1416,7 @@ mod tests {
                 foreign_source,
                 ..auga::EventCounts::default()
             },
+            latest_clock: None,
             track: None,
             health: None,
             replay: ReplayVerdict::Refused("invalid config".to_owned()),
@@ -1429,6 +1455,7 @@ mod tests {
                 images,
                 ..auga::EventCounts::default()
             },
+            latest_clock: None,
             track: None,
             health: None,
             replay: ReplayVerdict::Refused("invalid config".to_owned()),
@@ -1476,6 +1503,7 @@ mod tests {
             stream_hash: Ok(String::new()),
             config: Err("fixture".to_owned()),
             events: auga::EventCounts::default(),
+            latest_clock: None,
             track: None,
             health: None,
             replay: ReplayVerdict::Refused("fixture".to_owned()),
@@ -1601,6 +1629,7 @@ mod tests {
             stream_hash: Ok(String::new()),
             config: Err("fixture".to_owned()),
             events: auga::EventCounts::default(),
+            latest_clock: None,
             track: Some(body),
             health: None,
             replay: ReplayVerdict::Refused("fixture".to_owned()),
@@ -1640,6 +1669,7 @@ mod tests {
             stream_hash: Ok(String::new()),
             config: Err("test fixture".to_owned()),
             events: auga::EventCounts::default(),
+            latest_clock: None,
             track: Some(track),
             health: None,
             replay: ReplayVerdict::Refused("test fixture".to_owned()),
@@ -1667,6 +1697,7 @@ mod tests {
             stream_hash: Err(format!("unreadable{forged}")),
             config: Err(format!("bad{forged}")),
             events: auga::EventCounts::default(),
+            latest_clock: None,
             track: None,
             health: Some(Err(format!("refused{forged}"))),
             replay: ReplayVerdict::Refused(format!("no pose{forged}")),

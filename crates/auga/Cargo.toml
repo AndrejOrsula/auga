@@ -1,6 +1,6 @@
 [package]
 name = "auga"
-description = "Facade for auga: feature-gated re-exports and pipeline assembly"
+description = "Pipeline assembly and optional features"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

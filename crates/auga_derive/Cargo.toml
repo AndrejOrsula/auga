@@ -1,6 +1,6 @@
 [package]
 name = "auga_derive"
-description = "Procedural macros for auga: #[derive(ConfigSchema)] / #[param(...)]"
+description = "Derive ConfigSchema from #[param(...)] fields"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

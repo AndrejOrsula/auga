@@ -15,7 +15,7 @@
 //! payloads (images and depth) and, when there are none, states that no
 //! terrain was measured, so every map cell stays `Unobserved`.
 
-use auga_core::{Payload, SessionEvent, SourceId, Timestamp};
+use auga_core::{ClockModel, Payload, SessionEvent, SourceId, Timestamp};
 use auga_io::mocap::health::SourceMocapHealth;
 use auga_io::session::{SessionReplayer, stream_hash};
 
@@ -60,6 +60,12 @@ pub struct SessionInspection {
     pub config: Result<DeploymentConfig, String>,
     /// Events by kind.
     pub events: EventCounts,
+    /// The last clock-model snapshot in stream order for the recorded
+    /// source (for any source when the config does not parse); `None` when
+    /// the session records none. The header's clock fields describe the
+    /// first frame's report only, so a take whose estimator converged
+    /// later shows it here, not there.
+    pub latest_clock: Option<ClockModel>,
     /// The configured body's track; `None` when the config does not parse
     /// (there is no body to select).
     pub track: Option<BodyTrack>,
@@ -262,6 +268,7 @@ pub fn inspect_session(bytes: &[u8]) -> Result<SessionInspection, InspectError> 
     let header = replayer.header();
     let config = DeploymentConfig::from_toml(&header.config_toml).map_err(|e| e.to_string());
     let events = count_events(replayer.events(), config.as_ref().ok());
+    let latest_clock = latest_clock(replayer.events(), config.as_ref().ok());
     let track = config
         .as_ref()
         .ok()
@@ -295,9 +302,22 @@ pub fn inspect_session(bytes: &[u8]) -> Result<SessionInspection, InspectError> 
             .map_err(|e| e.to_string()),
         config,
         events,
+        latest_clock,
         track,
         health,
         replay,
+    })
+}
+
+/// The last [`SessionEvent::Clock`] model for the configured source, or for
+/// any source when there is no config to name one.
+fn latest_clock(events: &[SessionEvent], config: Option<&DeploymentConfig>) -> Option<ClockModel> {
+    let wanted = config.map(|config| SourceId::new(config.source.source_id));
+    events.iter().rev().find_map(|event| match event {
+        SessionEvent::Clock { source, model } if wanted.is_none_or(|w| w == *source) => {
+            Some(*model)
+        }
+        _ => None,
     })
 }
 
@@ -844,6 +864,35 @@ mod tests {
         ];
         let counts = count_events(&events, Some(&config()));
         assert_eq!(counts.foreign_source, Some(2));
+    }
+
+    #[test]
+    fn the_latest_clock_model_is_the_last_one_for_the_recorded_source() {
+        let model = |offset_nanos: i64| ClockModel {
+            offset: auga_core::Duration::from_nanos(offset_nanos),
+            drift_ppm: 0.0,
+            confidence: auga_core::Probability::new(0.5).expect("probability"),
+            updated: Timestamp::ORIGIN,
+        };
+        let recorded = SourceId::new(config().source.source_id);
+        let other = SourceId::new(config().source.source_id.wrapping_add(1));
+        let events = vec![
+            SessionEvent::Clock {
+                source: recorded,
+                model: model(1),
+            },
+            SessionEvent::Clock {
+                source: recorded,
+                model: model(2),
+            },
+            SessionEvent::Clock {
+                source: other,
+                model: model(3),
+            },
+        ];
+        assert_eq!(latest_clock(&events, Some(&config())), Some(model(2)));
+        assert_eq!(latest_clock(&events, None), Some(model(3)));
+        assert_eq!(latest_clock(&[], Some(&config())), None);
     }
 
     #[test]

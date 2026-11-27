@@ -1,22 +1,25 @@
 [package]
 name = "auga_fusion"
-description = "CubeCL kernels, fusion engine and derived views for auga"
+description = "CPU/GPU fusion and derived map views"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
 
 [features]
+# CI runs on CPU.
 gpu = ["dep:cubecl", "dep:wgpu"]
 
 [dependencies]
 auga_core = { path = "../auga_core", version = "0.1.0" }
 cubecl = { workspace = true, optional = true }
 thiserror = { workspace = true }
+# Pure-Rust `acos` keeps observability angles repeatable.
 libm = { workspace = true }
 wgpu = { workspace = true, optional = true }
 
 [dev-dependencies]
+# `tests/change.rs` hashes detector output the same way as map state.
 blake3 = { workspace = true }
 auga_bench = { path = "../auga_bench" }
 

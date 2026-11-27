@@ -1,6 +1,6 @@
 [package]
 name = "auga_cli"
-description = "Command-line interface for auga: run, replay, calibrate, export, inspect"
+description = "CLI for recording, replay, inspection, calibration and export"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

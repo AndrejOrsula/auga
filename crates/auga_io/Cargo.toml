@@ -1,6 +1,6 @@
 [package]
 name = "auga_io"
-description = "NatNet adapter, mocap health, clock model, command channel, synthetic source, external depth/change ingest, ROS products and session record/replay for auga"
+description = "NatNet, depth and change input; session I/O and ROS 2 output"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,7 @@ ros = ["dep:zenoh"]
 [dependencies]
 auga_core = { path = "../auga_core", version = "0.1.0" }
 blake3 = { workspace = true }
+# Commands use NatNet’s read-only request API.
 natnet = { workspace = true, features = ["net"] }
 zenoh = { workspace = true, optional = true }
 thiserror = { workspace = true }
@@ -20,6 +21,7 @@ thiserror = { workspace = true }
 auga_bench = { path = "../auga_bench" }
 auga_fusion = { path = "../auga_fusion", version = "0.1.0" }
 
+# Running the example needs a router. Workspace tests only build it.
 [[example]]
 name = "ros_publish"
 required-features = ["ros"]

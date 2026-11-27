@@ -400,6 +400,52 @@ fn replay_and_export_refuse_existing_outputs_without_changing_them() {
     }
 }
 
+/// Wait for `auga run` to bind `127.0.0.1:port` before sending a loopback
+/// frame. Binding follows MODELDEF; a fixed delay lost the test frame.
+fn wait_for_child_data_socket(port: u16) {
+    match data_socket_polls(port, 5_000) {
+        Ok(Some(_)) => {}
+        Ok(None) => panic!("auga run did not bind 127.0.0.1:{port} within 5,000 polls"),
+        Err(_) => thread::sleep(StdDuration::from_millis(60)),
+    }
+}
+
+/// Polls `/proc/net/udp` up to `max_polls` times, 2 ms apart, for a UDP
+/// socket bound on `127.0.0.1:port`. `Ok(Some(n))` means it was seen after
+/// `n` sleeps; `Ok(None)` means it never appeared; `Err` means the table
+/// could not be read.
+fn data_socket_polls(port: u16, max_polls: u32) -> std::io::Result<Option<u32>> {
+    let local = format!(
+        "{:08X}:{port:04X}",
+        u32::from_ne_bytes(Ipv4Addr::LOCALHOST.octets())
+    );
+    for polls in 0..max_polls {
+        let table = std::fs::read_to_string("/proc/net/udp")?;
+        if table
+            .lines()
+            .skip(1)
+            .any(|line| line.split_whitespace().nth(1) == Some(local.as_str()))
+        {
+            return Ok(Some(polls));
+        }
+        thread::sleep(StdDuration::from_millis(2));
+    }
+    Ok(None)
+}
+
+/// The first poll can see the socket before the child reports ready. Confirm
+/// the process is alive and the socket remains bound before sending data.
+#[cfg(target_os = "linux")]
+#[test]
+fn child_data_socket_wait_sees_a_bound_loopback_socket() {
+    let server = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 2), 0)).unwrap();
+    let port = server.local_addr().unwrap().port();
+    assert_eq!(data_socket_polls(port, 3).unwrap(), None);
+    let child = UdpSocket::bind(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)).unwrap();
+    assert_eq!(data_socket_polls(port, 5_000).unwrap(), Some(0));
+    drop(child);
+}
+
 #[test]
 fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
     let command_server =
@@ -453,7 +499,7 @@ fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
         command_server.send_to(&info_datagram, peer).unwrap();
         let (_, peer) = command_server.recv_from(&mut request).unwrap();
         command_server.send_to(&modeldef_datagram, peer).unwrap();
-        thread::sleep(StdDuration::from_millis(60));
+        wait_for_child_data_socket(data_port);
         let source = SyntheticServer::new(Version::V4_1, 0);
         data_server
             .send_to(
@@ -863,7 +909,7 @@ fn run_loopback_take_with_bodies_configured(
         command_server.send_to(&info_datagram, peer).unwrap();
         let (_, peer) = command_server.recv_from(&mut request).unwrap();
         command_server.send_to(&modeldef_datagram, peer).unwrap();
-        thread::sleep(StdDuration::from_millis(60));
+        wait_for_child_data_socket(data_port);
         let source = SyntheticServer::new(Version::V4_1, 0);
         for (frame, time, bodies) in sent_frames {
             let wire = source.datagram(frame, time, &bodies).unwrap();
@@ -1247,16 +1293,16 @@ fn run_zero_valid_poses_writes_session_but_exits_nonzero() {
         run_short_loopback_take("run_zero_poses", 1, 4096, &[(0, 0.0, false)]);
     assert!(!run.status.success(), "{run:?}");
     let stdout = String::from_utf8(run.stdout).unwrap();
+    let stderr = String::from_utf8(run.stderr).unwrap();
     assert!(
         stdout.contains("recorded frames=1 valid_poses=0"),
-        "{stdout}"
+        "stdout: {stdout}\nstderr: {stderr}"
     );
-    assert!(stdout.contains("stop=frame_limit"), "{stdout}");
     assert!(
-        String::from_utf8(run.stderr)
-            .unwrap()
-            .contains("no valid pose")
+        stdout.contains("stop=frame_limit"),
+        "stdout: {stdout}\nstderr: {stderr}"
     );
+    assert!(stderr.contains("no valid pose"), "stderr: {stderr}");
     let image = std::fs::read(session_path).unwrap();
     assert!(SessionReplayer::open(&image).is_ok());
 }
@@ -2393,6 +2439,20 @@ fn inspect_reports_a_recorded_session_and_writes_html() {
         "{stdout}"
     );
     assert!(stdout.contains("every map cell is Unobserved"), "{stdout}");
+    // The header carries the first frame's clock report; the most recent
+    // clock-model snapshot appears beside it.
+    assert!(
+        stdout.contains(
+            "  clock         tier 2, basis unestimated:insufficient_samples, σ 5.000 ms (first frame's report)"
+        ),
+        "{stdout}"
+    );
+    assert!(
+        stdout.contains(
+            "  clock model   offset 0.000000 s, drift 0.000 ppm, confidence 0.500, updated at 0.000 s"
+        ),
+        "{stdout}"
+    );
     assert!(
         stdout.contains(&format!("HTML report written to {}", html.display())),
         "{stdout}"
@@ -2405,6 +2465,10 @@ fn inspect_reports_a_recorded_session_and_writes_html() {
     assert!(report.starts_with("<!doctype html>"), "{report}");
     assert!(report.contains("default-src 'none'"), "{report}");
     assert!(report.contains("ACCEPTED"), "{report}");
+    assert!(
+        report.contains("<tr><th>latest clock model</th><td>offset 0.000000 s, drift 0.000 ppm, confidence 0.500, updated at 0.000 s</td></tr>"),
+        "{report}"
+    );
     // Self-contained: nothing is fetched from anywhere.
     assert!(!report.contains("http://") && !report.contains("https://"));
     remove_file_if_present(&html);
