@@ -15,7 +15,7 @@ pub(super) fn run(session_path: &Path, node_name: &str, no_graph: bool) -> Resul
     let first_stamp = validate_timeline(&timeline)?;
 
     let session = RosSession::open_from_env(0).map_err(|_| {
-        "cannot open ROS domain 0 session; set ZENOH_CONFIG to a readable Zenoh JSON, JSON5 or YAML configuration file (.json, .json5, .yaml or .yml) and check its endpoints".to_owned()
+        "cannot open a ROS session on domain 0. Set ZENOH_CONFIG to a readable Zenoh configuration (.json, .json5, .yaml, or .yml) and check its endpoints.".to_owned()
     })?;
     let counts = publish_and_close(
         session,
@@ -37,11 +37,11 @@ fn publish_and_close<S>(
         (Ok(counts), Ok(())) => Ok(counts),
         (Err(failure), Ok(())) => Err(failure.message()),
         (Ok(counts), Err(close_error)) => Err(format!(
-            "publication completed with accepted puts dem={} cloud={} health={}; session close failed: {close_error}",
+            "publication finished with accepted puts dem={} cloud={} health={}; could not close the session: {close_error}",
             counts.dem, counts.cloud, counts.health
         )),
         (Err(failure), Err(close_error)) => Err(format!(
-            "{}; session close failed: {close_error}",
+            "{}; could not close the session: {close_error}",
             failure.message()
         )),
     }
@@ -89,7 +89,7 @@ struct PublishFailure {
 impl PublishFailure {
     fn message(self) -> String {
         format!(
-            "publication failed after accepted puts dem={} cloud={} health={}: {}",
+            "publication failed after these accepted puts dem={} cloud={} health={}: {}",
             self.counts.dem, self.counts.cloud, self.counts.health, self.cause
         )
     }
@@ -257,7 +257,7 @@ mod tests {
             }),
             Ok(()),
             Err(
-                "publication failed after accepted puts dem=2 cloud=1 health=0: publish failed"
+                "publication failed after these accepted puts dem=2 cloud=1 health=0: publish failed"
                     .to_owned(),
             ),
         );
@@ -268,7 +268,7 @@ mod tests {
         assert_close_behavior(
             Ok(counts()),
             Err("close failed".to_owned()),
-            Err("publication completed with accepted puts dem=2 cloud=1 health=0; session close failed: close failed".to_owned()),
+            Err("publication finished with accepted puts dem=2 cloud=1 health=0; could not close the session: close failed".to_owned()),
         );
     }
 
@@ -280,7 +280,7 @@ mod tests {
                 cause: "publish failed".to_owned(),
             }),
             Err("close failed".to_owned()),
-            Err("publication failed after accepted puts dem=2 cloud=1 health=0: publish failed; session close failed: close failed".to_owned()),
+            Err("publication failed after these accepted puts dem=2 cloud=1 health=0: publish failed; could not close the session: close failed".to_owned()),
         );
     }
 }

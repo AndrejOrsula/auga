@@ -1,5 +1,4 @@
-//! [`RefDiffChangeDetector`]: the reference-image differencing detector and
-//! its configuration, degrade-safe rules and diagnostics.
+//! Reference-image differencing detector, configuration, and diagnostics.
 
 use auga_core::map::Aabb;
 use auga_core::seam::ingest::{ImageBuf, Observation, Payload, PixelFormat};
@@ -13,18 +12,11 @@ use super::regions::{self, ImageBox};
 /// Largest accepted radius for the square residual-averaging window.
 pub const MAX_WINDOW_RADIUS: u32 = 16;
 
-/// Tuning of the detector, with the number that justifies each value.
+/// Configuration for the detector.
 ///
-/// No default in [`ChangeConfig::spike_defaults`] is fitted against the
-/// fixture. Five of the seven are derived from the **imaging arithmetic**
-/// (`window_radius`, `residual_threshold`, `min_region_pixels`,
-/// `all_fraction`, `min_reference_std`); the remaining two — `max_regions`
-/// and `max_saturated_fraction` — are **operational budgets**, not imaging
-/// numbers, and are documented as such. See each field.
-///
-/// There is deliberately no `Default` impl: the values only mean anything
-/// together with an 8-bit imager and a stated window, so the constructor is
-/// named after what it is.
+/// There is no `Default` implementation. Use [`ChangeConfig::spike_defaults`]
+/// for the documented 8-bit camera configuration, or provide values for the
+/// imager and window in use.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ChangeConfig {
     /// Radius of the square averaging window, in pixels (`2` ⇒ 5 × 5), at
@@ -57,11 +49,21 @@ pub struct ChangeConfig {
 }
 
 impl ChangeConfig {
-    /// No value here was chosen by looking at
-    /// the fixture; five come from imaging arithmetic and
-    /// two are stated operational budgets.
+    /// Configuration for an 8-bit imager with a 5 × 5 residual window.
     ///
-    /// The cap does not bind on the committed fixture groups; the largest non-degraded row has two regions.
+    /// The values are:
+    ///
+    /// * `window_radius = 2`, averaging residuals over 25 pixels.
+    /// * `residual_threshold = 1.0` reference grey level, the 8-bit
+    ///   quantisation floor when `gain = 1` in the round-off bound
+    ///   `½·(1 + 1/gain)`.
+    /// * `min_region_pixels = 16`, a 4 × 4 minimum region.
+    /// * `all_fraction = 0.25`, the scene-wide change threshold.
+    /// * `max_regions = 16`, the operational limit for re-measurement regions.
+    /// * `min_reference_std = 2.0` grey levels, twice the round-off bound.
+    /// * `max_saturated_fraction = 0.25`, the maximum clipped-pixel fraction
+    ///   before the detector gives up fitting a photometric relation. Clipped
+    ///   pairs are excluded individually before this limit is checked.
     #[must_use]
     pub const fn spike_defaults() -> Self {
         Self {
@@ -405,9 +407,8 @@ impl ChangeDetector for RefDiffChangeDetector {
             return self.degrade(DegradeReason::ForeignSource);
         }
         let Payload::Image(image) = &obs.payload else {
-            // Includes `Payload::Illumination`: the sample is a documented
-            // empty stub, so it is accepted and ignored, and the honest
-            // answer for an observation carrying no scene imagery is `All`.
+            // `Payload::Illumination` has no fields. Without scene imagery,
+            // the detector returns `All`.
             return self.degrade(DegradeReason::NotAnImage);
         };
         let current = match to_mono(image) {
@@ -450,18 +451,13 @@ const LUMA_G: u32 = 183;
 /// See [`LUMA_R`].
 const LUMA_B: u32 = 18;
 
-/// Converts an [`ImageBuf`] to an 8-bit monochrome frame.
+/// Converts an [`ImageBuf`] to 8-bit monochrome.
 ///
-/// [`PixelFormat::Mono8`] is copied; [`PixelFormat::Rgb8`] is reduced with the
-/// fixed-point Rec.709 luma above. That reduction happens in the *encoded*
-/// domain, which is an approximation of luminance for a gamma-encoded source.
-///
-/// **Disclosed: no committed fixture exercises the `Rgb8`
-/// path.** Both fixture groups are `Mono8`, so every measured number in this
-/// evaluation uses the Mono8 copy branch; `Rgb8` is covered only by the unit
-/// test below, not by any end-to-end measurement. No fixture was added for it
-/// — the prototype evaluates temporal differencing, not colour
-/// conversion — but nothing here should be read as measured for `Rgb8` input.
+/// [`PixelFormat::Mono8`] is copied. [`PixelFormat::Rgb8`] uses the fixed-point
+/// Rec.709 luma weights above. The conversion runs in the encoded domain, so
+/// it only approximates luminance for gamma-encoded input. The committed
+/// end-to-end fixtures use `Mono8`; the `Rgb8` path has unit-test coverage but
+/// no end-to-end measurement.
 fn to_mono(image: &ImageBuf) -> Result<MonoFrame, DegradeReason> {
     let (w, h) = (image.width(), image.height());
     let expected = (w as usize)
@@ -532,16 +528,10 @@ fn box_mean_over_threshold(
     for v in 0..h {
         for u in 0..w {
             let i = v * w + u;
-            // A clipped pixel is not evidence either way, so it is never
-            // flagged on its own account. **Measured, so the reader knows how
-            // much this line is doing:** on the committed fixture it is not
-            // load-bearing — letting a clipped centre pixel be flagged changes
-            // no reported number, because its box mean never crosses the
-            // threshold anyway. It is a correctness statement about what a
-            // saturated sample means, not a tuning knob, and its *other* half
-            // — the dilution of a window that straddles a highlight — is a
-            // measured false-negative channel (see
-            // `clipped_pixels_are_a_measured_false_negative_channel`).
+            // A clipped pixel is not flagged on its own. On the committed
+            // fixture, allowing it to be flagged changes no reported number;
+            // a window straddling a highlight can still produce the measured
+            // false-negative in `clipped_pixels_are_a_measured_false_negative_channel`.
             let clipped = match (reference.get(i), current.get(i)) {
                 (Some(&a), Some(&b)) => saturated(a, b),
                 _ => true,
@@ -897,8 +887,8 @@ mod tests {
         assert_eq!(d.last_report().degraded, Some(DegradeReason::ForeignSource));
     }
 
-    /// A contentless `Payload::Illumination` is accepted and ignored; the
-    /// honest answer for an observation with no scene imagery is `All`.
+    /// A contentless `Payload::Illumination` is accepted and ignored. An
+    /// observation with no scene image returns `All`.
     #[test]
     fn an_illumination_sample_is_accepted_and_ignored() {
         let mut d = detector();

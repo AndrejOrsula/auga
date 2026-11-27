@@ -1,19 +1,21 @@
-//! The session runner and the DEM accuracy evaluation.
+//! Session integration and DEM accuracy evaluation.
 //!
-//! One accuracy run is three explicit stages, each usable on its own (the
-//! golden test composes them around hand-picked evidence):
+//! The harness exposes each stage separately. The golden test composes them
+//! using hand-picked evidence:
 //!
-//! 1. **Evidence** — exact analytic observations from
-//!    [`crate::analytic::generate`] (the harness's depth path renders
-//!    nadir views with [`NadirCamera`]);
+//! 1. [`crate::analytic::generate`] creates exact analytic observations. The
+//!    depth path renders nadir views with [`NadirCamera`].
+//! 2. [`integrate_session`] runs the real [`CpuIntegrator`] with explicit
+//!    parameters. [`extract_dem`] builds the real [`DemView`] over every
+//!    allocated block.
+//! 3. [`evaluate_dem`] compares `Observed` cells with
+//!    [`AnalyticScene::dem_height`] at each column centre.
 //!
-//! - RMS/percentiles are computed over **`Observed` cells only** — a gap
-//!   has no height to score — but the `Unobserved` and `Stale` counts and
-//!   fractions of the evaluated region are ALWAYS carried in the same
-//!   [`DemAccuracy`] and printed by its `Display`; no consumer can read
-//!   the error numbers without seeing the gaps.
-//! - A region with zero `Observed` cells yields `errors: None`, never a
-//!   fabricated statistic and never `NaN`.
+//! - RMS and percentiles use `Observed` cells only because gaps have no height
+//!   to score. [`DemAccuracy`] also carries and prints the `Unobserved` and
+//!   `Stale` counts and fractions for the evaluated region.
+//! - With no `Observed` cells, the result reports `errors: None`, not zero or
+//!   `NaN`.
 
 use auga_core::map::{Map, MapParams};
 use auga_core::{
@@ -31,10 +33,9 @@ use crate::analytic::AnalyticScene;
 /// (forward) maps to world `−z`, `+x` stays world `+x`, `+y` maps to
 /// world `−y`.
 ///
-/// The rotation is the **exact rational quaternion** `(w, x, y, z) =
-/// (0, 1, 0, 0)` — π about the x axis — deliberately not
-/// [`Rotation::from_axis_angle`], whose `sin`/`cos` last-ulp behaviour is
-/// a libm property the tier-1 golden must not depend on.
+/// The exact rational quaternion `(w, x, y, z) = (0, 1, 0, 0)` rotates π about
+/// x. It avoids `Rotation::from_axis_angle`, whose `sin`/`cos` rounding depends
+/// on libm and could vary the tier-1 golden across platforms.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NadirCamera {
     /// Image width, pixels.
@@ -115,7 +116,7 @@ impl SessionParams {
 pub struct SessionOutput {
     /// The fused map.
     pub map: Map,
-    /// Field-wise sum of every observation's [`IntegrateStats`].
+    /// Field-wise sum of each observation's [`IntegrateStats`].
     pub stats: IntegrateStats,
     /// Number of observations integrated.
     pub observations: usize,
@@ -357,7 +358,7 @@ pub struct DemAccuracy {
     /// never extracted at all.
     pub unobserved: usize,
     /// Error statistics over the `Observed` cells; `None` iff
-    /// `observed == 0` — never a fabricated number.
+    /// `observed == 0`.
     pub errors: Option<ErrorStats>,
 }
 
@@ -392,10 +393,8 @@ impl DemAccuracy {
 
 /// `part / total`, with `0/0 → 0.0`.
 ///
-/// `pub(super)` so [`crate::accuracy::gt_points`] reports its
-/// point-population fractions through this one definition: the two
-/// harnesses have different populations, and the *convention* for turning a
-/// count into a fraction is deliberately not one of the differences.
+/// Shared by cell and point accuracy reports so both use the same fraction
+/// convention.
 pub(super) fn fraction(part: usize, total: usize) -> f64 {
     if total == 0 {
         0.0
@@ -546,8 +545,22 @@ fn root_mean_square(values: &[f64]) -> f64 {
     scale * mean_scaled_squares.sqrt()
 }
 
-//DEM classification rejects heights that cannot be represented as finite f32
-//values before they enter accuracy statistics.
+/// Scores the view's DEM against closed-form truth over `region`.
+/// The `voxel_size` argument is retained for compatibility; truth lookup
+/// uses the voxel size stored in `region` so indices and coordinates agree.
+///
+/// `DemView` heights come from `classify`, which marks unrepresentable
+/// crossings `Unobserved(HeightNotRepresentable)`. This function reads no
+/// other DEM height source, so another height check would be redundant.
+/// `AnalyticScene::dem_height` has no finiteness contract; a non-finite truth
+/// value can still produce a non-finite statistic.
+///
+/// # Errors
+///
+/// [`AccuracyError::VoxelSizeMismatch`] if `region` or `voxel_size` uses a
+/// voxel size different from the map that populated `view`, or if `view` is
+/// unpopulated; [`AccuracyError::InvalidParams`] if result buffers cannot be
+/// reserved.
 pub fn evaluate_dem(
     view: &DemView,
     scene: &impl AnalyticScene,
@@ -588,10 +601,6 @@ pub fn evaluate_dem(
         let (x, y) = ((column.x as f64 + 0.5) * v, (column.y as f64 + 0.5) * v);
         match view.cell(column) {
             Some(DemCell::Observed { estimate, .. }) => {
-                // Unchecked on purpose, not by omission: `classify` is the
-                // whole writer set of this height and it validates — see
-                // this function's doc for why a guard here would be dead
-                // code and why the open inlet is `scene.dem_height`.
                 signed.push(f64::from(estimate.height) - scene.dem_height(x, y));
             }
             Some(DemCell::Stale { .. }) => stale += 1,

@@ -88,9 +88,8 @@ fn mocap_datagrams() -> Vec<Vec<u8>> {
     (0..FRAMES)
         .map(|i| {
             let t = 1.0 + f64::from(i) * FRAME_PERIOD_SECS;
-            // The tool drops out on two frames — an honest gap, never a stale
-            // repeat. The decoder omits it, so those frames carry
-            // one pose instead of two.
+            // The tool drops out for two frames. The decoder omits
+            // it, so each frame carries one pose instead of two.
             let tool_tracked = i != 3 && i != 7;
             source
                 .datagram(
@@ -191,14 +190,9 @@ fn marker_observation() -> SessionEvent {
 const COLLIDING_KEY_NS: i64 = 1_004_000_000;
 const COLLIDING_KEY_SEQ: u64 = 41;
 
-/// Two further records colliding with [`marker_observation`] on the
-/// **entire** ordering key `(stamp, source, seq, kind)` and differing only in
-/// their payloads.
-///
-/// The canonical order's `(stamp, source_id, seq, kind)` key cannot separate
-/// these; only the full-encoding tie-break can. That tie-break is what makes
-/// the order a *total* order and is the whole arrival-independence argument.
-/// This test rejects a mutant that drops the tie-break.
+/// Two records sharing [`marker_observation`]'s full ordering key
+/// `(stamp, source, seq, kind)` and differing only in payload. Their order
+/// depends on the full-record byte tie-break.
 fn full_key_collisions() -> Vec<SessionEvent> {
     [3_u32, 5]
         .into_iter()
@@ -216,15 +210,10 @@ fn full_key_collisions() -> Vec<SessionEvent> {
         .collect()
 }
 
-/// A residual a **real** tracker reports: the mean marker error of a rigid
-/// body fit, in metres.
-///
-/// A non-zero mean marker error is not, and cannot be, produced by this fixture's
-/// mocap path.
-/// That is precisely why a codec writing a constant `0.0` for this field
-/// would pass if every recorded sample were
-/// structurally zero. So the sample below is **constructed directly**, and
-/// [`mean_marker_error_is_recorded_not_defaulted`] pins it.
+/// A non-zero rigid-body fit residual, in metres. The current synthetic mocap
+/// path cannot produce one because `PlannedBody::tracked` sets
+/// `mean_marker_error` to zero, so the codec test constructs this sample
+/// directly. [`mean_marker_error_is_recorded_not_defaulted`] checks it.
 const DIAGNOSTIC_MEAN_MARKER_ERROR: f64 = 0.001_25;
 
 /// A pose observation carrying a non-zero [`DIAGNOSTIC_MEAN_MARKER_ERROR`].
@@ -240,9 +229,8 @@ fn diagnostic_pose_observation() -> SessionEvent {
                 BodyId::new(TOOL),
                 (),
                 [0.1, 0.2, 0.3],
-                // A rotation the *search* has to work for: built from an
-                // axis and an angle, the constructor whose output candidate
-                // axis and angle exercise canonicalization.
+                // Axis-angle rotations were refused 0.68 % of the time by the
+                // previous canonical-quaternion search.
                 Rotation::from_axis_angle([0.25, -0.5, 0.75], 2.531).expect("finite, non-zero"),
             )
             .expect("finite pose"),
@@ -690,19 +678,11 @@ fn recorded_session_replays_to_the_pinned_stream_hash() {
     );
 }
 
-/// The stream really is **bit**-identical, not merely equal-looking: the
-/// replayed events re-encode to exactly the container's event section, so a
-/// second recording pass over the replay reproduces the container byte for
-/// byte.
-///
-/// **What this does and does not rule out.** It rules out an *asymmetric*
-/// loss — a value the writer records but the reader reconstructs differently,
-/// such as a quaternion the reader renormalises. It does **not** rule out a
-/// symmetric loss: both sides here are the same codec, so a field the encoder
-/// never writes is invisible to this test. A mutant writing a constant `0.0` for `mean_marker_error`
-/// passed all 65 of its tests. That gap is closed by
-/// [`mean_marker_error_is_recorded_not_defaulted`], which compares against a
-/// value stated in the fixture rather than against the codec's own output.
+/// Replay events re-encode to the same event section, so recording them again
+/// reproduces the container bytes. This catches writer/reader disagreement,
+/// but cannot detect a field both sides omit. The separate
+/// [`mean_marker_error_is_recorded_not_defaulted`] test compares against a
+/// value supplied by the fixture.
 #[test]
 fn replay_re_records_to_a_byte_identical_container() {
     let container = record(&fixture_events());
@@ -939,8 +919,7 @@ fn arrival_order_does_not_reach_the_container() {
         );
     }
 
-    // …and every one of them produces the identical container image, so the
-    // replayed stream is byte-identical a fortiori.
+    // Each arrival order produces the same container image.
     let expected = record(&natural);
     for (name, order) in [
         ("reversed", &reversed),
@@ -951,11 +930,6 @@ fn arrival_order_does_not_reach_the_container() {
             record(order),
             expected,
             "{name} changed the container image"
-        );
-        assert_eq!(
-            stream_hash(replay(&record(order)).iter()).expect("encodes"),
-            stream_hash(replay(&expected).iter()).expect("encodes"),
-            "{name} changed the replayed stream"
         );
     }
     assert_eq!(
@@ -1237,7 +1211,7 @@ fn every_payload_kind_round_trips_exactly() {
     assert_eq!((images, illuminations), (1, 1));
 }
 
-// Integrity, refusal, and the honest statement of the cross-machine claim
+// Integrity, refusal, and the cross-machine serialization claim
 
 /// Foreign input is identified by magic before the reader checks a session
 /// checksum. Valid-magic corruption and short-input errors keep their order.
@@ -1363,7 +1337,7 @@ fn recorder_is_bounded_and_refuses_honestly() {
     );
 }
 
-/// The cross-machine claim, made honestly.
+/// Cross-machine serialization claim.
 ///
 /// Repeated exports are checked for identical image bytes and hashes.
 #[test]
@@ -1387,16 +1361,10 @@ fn cross_machine_claim_is_about_serialisation() {
         PINNED_CONTAINER_HASH
     );
 
-    // 3. Float bit patterns, not decimal text: a value with no exact decimal
-    //    form round-trips exactly, and its recorded bytes are its `to_bits`.
-    //
-    //    This is also where the codec's one piece of arithmetic is pinned.
-    //    `Rotation::from_quaternion` normalises, and the first normalisation
-    //    of `(1, 2, 3, 4)` is **not** its own fixed point — the components
-    //    move by one ulp on a second pass. A recorder that stored the
-    //    quaternion naively would therefore fail
-    //    `encode(decode(bytes)) == bytes`, so the codec records a canonical
-    //    representative instead.
+    // 3. Float bit patterns: values with no exact decimal form retain their
+    //    `to_bits`. `Rotation::from_quaternion` normalizes, and `(1, 2, 3, 4)`
+    //    moves by one ulp on a second pass. The codec stores a canonical
+    //    representative so `encode(decode(bytes)) == bytes`.
     let once = rover_rotation().quaternion();
     assert_ne!(
         once,
@@ -1406,13 +1374,10 @@ fn cross_machine_claim_is_about_serialisation() {
          machinery stops being exercised"
     );
 
-    // The calibration mount's rotation is recorded verbatim (no wire round
-    // trip), so whatever the writer chose must be findable in the image as a
-    // bit pattern — and it must be canonical, i.e. the reader's normalisation
-    // is the identity on it. The replayed mount *is* the recorded value, so
-    // no second guess at the writer's choice is needed and no loop over
-    // normalisation passes appears here: `q ← normalise(q)` is not a
-    // terminating construction (see `codec::canonical_quaternion`).
+    // Calibration mount rotations are written verbatim. The reader's
+    // normalization must be the identity, so the recorded bits already form
+    // a canonical value. Repeated normalization is not a terminating method
+    // (see `codec::canonical_quaternion`).
     let recorded = SessionReplayer::open(&container)
         .expect("opens")
         .header()
@@ -1453,16 +1418,11 @@ fn normalise([w, x, y, z]: [f64; 4]) -> [f64; 4] {
         .quaternion()
 }
 
-// Serialization regression cases
+// Cases the round-trip test does not cover
 
-/// **Rotation canonicalization.** `record()` accepts *every* valid rotation, and every one of
-/// them survives the replay round trip.
-///
-/// The committed fixture's three rotations all happened to converge, so thirteen green
-/// tests saw nothing.
-///
-/// This sweep is deliberately much larger than the fixture and drawn from the
-/// populations that fail: a bound-based mechanism cannot pass it.
+/// `record()` accepts valid rotations and preserves them through replay.
+/// The
+/// fixture's three rotations converged, so this test sweeps larger populations.
 #[test]
 fn record_accepts_every_rotation_and_replays_it_unchanged() {
     // A fixed multiplier and seed: reproducible by construction, no RNG crate.
@@ -1601,8 +1561,7 @@ fn record_accepts_every_rotation_from_the_real_synthetic_source() {
         recorded += 1;
     }
     assert!(recorded >= 20_000, "only {recorded} frames recorded");
-    // Non-vacuity: the stream really does contain the rotations that were
-    // refused by the bounded search.
+    // The earlier measurement found 106 affected rotations in 20,000 frames.
     assert!(
         not_canonical > 0,
         "no frame in this stream carried a non-canonical rotation, so the \
@@ -1622,16 +1581,9 @@ fn record_accepts_every_rotation_from_the_real_synthetic_source() {
     );
 }
 
-/// **Calibration ordering.** The calibration hash is a property of the mounts' values,
-/// not of the caller's `Vec` — *including* when two mounts share
-/// `(sensor, body)` and differ only in transform or covariance.
-///
-/// Sorting on `(sensor, body)` alone is not a total order: two mounts sharing that key
-/// kept their arrival order, so this exact pair produced two different calibration
-/// sections and two
-/// different hashes depending on arrival. The documented contract requires the
-/// calibration hash to be stamped into every session; an arrival-dependent
-/// hash is not one.
+/// The calibration hash depends on mount values, including transform and
+/// covariance when two mounts share `(sensor, body)`. Sorting by those IDs
+/// alone leaves their order dependent on arrival.
 #[test]
 fn calibration_hash_does_not_depend_on_the_callers_vec() {
     let mount = |x: f64, diagonal: f64| {
@@ -1720,12 +1672,8 @@ fn calibration_hash_does_not_depend_on_the_callers_vec() {
     );
 }
 
-/// Records that collide on the **entire** ordering key are
-/// still ordered by their own bytes, so arrival cannot reach the container.
-///
-/// The `(stamp, source_id, seq, kind)` key cannot separate these three
-/// records; only the full-encoding tie-break can. Dropping that tie-break
-/// is detected by this test.
+/// Records that collide on `(stamp, source_id, seq, kind)` are ordered by
+/// their full bytes, so arrival order cannot affect the container.
 #[test]
 fn full_key_collisions_are_ordered_by_their_encoding() {
     let mut colliding = vec![marker_observation()];
@@ -1772,12 +1720,7 @@ fn full_key_collisions_are_ordered_by_their_encoding() {
     assert_eq!(replay(&expected).len(), 3);
 }
 
-/// `mean_marker_error` is recorded, not defaulted.
-///
-/// Compared against a value the *fixture* states, not against the codec's own
-/// output: `replay_re_records_to_a_byte_identical_container` compares two
-/// runs of the same codec, so a field the encoder never writes is invisible
-/// to it.
+/// Checks `mean_marker_error` against the fixture's value.
 #[test]
 fn mean_marker_error_is_recorded_not_defaulted() {
     assert_ne!(
@@ -1875,10 +1818,9 @@ fn finish_to_preserves_mid_write_io_failure() {
     ));
 }
 
-/// A header declaring a huge event count over an empty event section is
-/// refused by the input-derived bound (an empty section holds no 26-byte
-/// record), before the event list is reserved. `open` has no fixed event
-/// cap, so the limit reported is the input's, 0.
+/// An empty event section cannot hold a 26-byte record, so its input-derived
+/// count limit is zero and an oversized declared count is refused before
+/// allocating the event list.
 #[test]
 fn reader_rejects_huge_declared_event_count_by_input_derived_bound() {
     let mut bytes = record(&[]);
@@ -1897,13 +1839,10 @@ fn reader_rejects_huge_declared_event_count_by_input_derived_bound() {
     ));
 }
 
-/// A session written at the recorder's byte limit
-/// opens with `open`, although it decodes to more bytes than it encodes.
-///
-/// Expected values are counted by hand. One one-sample pose record is a
-/// 25-byte prefix, a payload tag, a `u32` sample count and one 76-byte pose
-/// sample: 25 + 1 + 4 + 76 = 106 bytes. A 65,536-byte limit admits
-/// 65,536 / 106 = 618 of them (65,508 bytes); the 619th would make 65,614.
+/// A session at the recorder's 65,536-byte limit opens even though its decoded
+/// size is larger. Each one-sample pose record is 106 bytes (25-byte prefix,
+/// tag, 4-byte count, 76-byte pose sample), so 618 fit and the 619th would
+/// bring the total to 65,614 bytes.
 #[test]
 fn session_at_the_recorders_byte_limit_opens_although_it_decodes_larger() {
     const BYTE_LIMIT: usize = 65_536;

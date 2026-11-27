@@ -700,9 +700,8 @@ fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
     assert_eq!(replay_bytes, replay_repeat_bytes);
     assert_eq!(replay_bytes, export_bytes);
 
-    // This is the run-derived oracle. The supplemental fixture above proves
-    // the same product family encoders, but cannot prove that run wrote the
-    // corrected observations that the compiled consumers then read.
+    // Compare products from the actual run; the fixture above tests only the
+    // encoders, not the observations that run wrote.
     let replay_export = parse_export(&replay_bytes).unwrap();
     let exported_export = parse_export(&export_bytes).unwrap();
     assert_eq!(replay_export, exported_export);

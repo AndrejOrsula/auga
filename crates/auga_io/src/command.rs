@@ -1,10 +1,9 @@
-//! Send-free Motive property planning at the `auga` boundary.
-//! Tier-1 camera `Enabled`, `Video Mode` and streaming asset writes are
-//! represented by [`Tier1Write`], which requires a canary and re-read. Tier-2
-//! properties (including transmission settings, Live/Edit, recording,
-//! calibration and asset definitions) are refused unless an explicit
-//! [`Tier2Grant`] is supplied; `auga` does not mint grants. This module owns no
-//! socket and sends no commands.
+//! Plans Motive property writes at the `auga` boundary. Tier-1
+//! camera `Enabled`, `Video Mode` and streaming asset writes use
+//! [`Tier1Write`], which requires a canary and re-read. Tier-2 properties,
+//! including transmission settings, Live/Edit, recording, calibration and
+//! asset definitions, require an explicit [`Tier2Grant`]. `auga` does not
+//! issue grants. This module owns no socket and sends no commands.
 
 pub use natnet::command::{
     CanaryStep, CommandError, CommandResponse, ProgressLog, ProgressPhase, ProgressRecord,
@@ -12,10 +11,9 @@ pub use natnet::command::{
     Verified, WriteTier, classify_property, connect_request, get_property, request_modeldef,
 };
 
-/// Structures a **Tier-1** per-camera `Enabled` write across `serials` as the
-/// canary-first + re-read obligation. The camera streaming ids are
-/// resolved by the caller from a decoded [`ModelDef`](natnet::ModelDef) — never
-/// hard-coded.
+/// Plans a **Tier-1** `Enabled` write for each camera in `serials`, with the
+/// canary-first and re-read requirement. The caller resolves streaming
+/// IDs from a decoded [`ModelDef`](natnet::ModelDef).
 ///
 /// # Errors
 ///
@@ -28,7 +26,7 @@ pub fn plan_camera_enable(serials: Vec<String>, enabled: bool) -> Result<Tier1Wr
     Tier1Write::camera_enabled(serials, enabled)
 }
 
-/// Structures a **Tier-1** per-camera `Video Mode` write across `serials`.
+/// Plans a **Tier-1** `Video Mode` write for each camera in `serials`.
 ///
 /// # Errors
 ///
@@ -41,9 +39,8 @@ pub fn plan_camera_video_mode(serials: Vec<String>, mode: i64) -> Result<Tier1Wr
     Tier1Write::camera_video_mode(serials, mode)
 }
 
-/// Attempts a property write through the ergonomic path — the auga-boundary
-/// proof that a **Tier-2** (or unsanctioned) property is refused. Tier-1
-/// properties yield the obligation-carrying [`Tier1Write`]; everything else is
+/// Plans a property write. Tier-1 properties return an obligation-carrying
+/// [`Tier1Write`]. Tier-2 and unsanctioned properties return
 /// [`CommandError::Tier2Refused`].
 ///
 /// # Errors

@@ -5,20 +5,16 @@ use crate::seam::ingest::Observation;
 
 /// What a change detector reports for one observation.
 ///
-/// A **hint**, nothing more: it may gate expensive providers, feed a
-/// vision-motion dynamics policy and sharpen the staleness rule, but it
-/// must never by itself write geometry. There is no `Default`; the
-/// safe degraded answer is stated explicitly as [`ChangeMask::All`].
-/// `#[non_exhaustive]`: image-space regions may join the world-space ones
-/// without breaking downstream matches.
+/// A change detector may use this mask to gate expensive providers, inform
+/// a vision-motion dynamics policy or adjust staleness. It never writes
+/// geometry by itself. There is no `Default`; use [`ChangeMask::All`]
+/// when the detector cannot determine what changed. `#[non_exhaustive]`:
+/// image-space regions can be represented without changing downstream matches.
 ///
-/// **Stub:** only the world-space variants exist today, and the first
-/// implementor did not change that. `auga_fusion::change::RefDiffChangeDetector`
-/// computes image-space regions and reports them in its **own**
-/// `ChangeReport` diagnostics rather than through this enum, so a consumer
-/// holding only a `ChangeMask` still sees world boxes or [`All`](Self::All).
-/// The marker stays because the enum really is missing that arm, not
-/// because a schedule is pending.
+/// **Stub:** this enum currently holds world-space regions only.
+/// `auga_fusion::change::RefDiffChangeDetector` computes image-space regions
+/// but reports them in its `ChangeReport` diagnostics. Consumers of
+/// `ChangeMask` therefore receive world-space boxes or [`All`](Self::All).
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum ChangeMask {
@@ -31,21 +27,18 @@ pub enum ChangeMask {
 
 /// The change seam.
 ///
-/// Change detection gates expensive work and feeds the
-/// vision-motion dynamics policy — and it must stay a **hint that never
-/// writes geometry**. No code path may turn a [`ChangeMask`] into a
-/// surface, a free-space claim or a fused value; it only ever gates or
-/// suspends work that real measurements then perform.
+/// The detector gates expensive work and informs the vision-motion
+/// dynamics policy. Its result is only a hint: it cannot create a surface,
+/// claim free space or write a fused value. Real measurements perform that
+/// work.
 ///
-/// Contract:
+/// A qualified detector follows these rules:
 ///
-/// - Illumination-aware: an illumination change (the sun-sim moving) is
-///   not terrain change; the detector keys off the observed illumination
-///   state.
-/// - Degrades safely: when unsure — moving camera, no reference — the
-///   answer is [`ChangeMask::All`], which is correct and merely forfeits
-///   the optimisation.
-/// - Disabled — not simulated — when no qualified scene imagery exists.
+/// - It uses observed illumination state, so a sun-simulator change does
+///   not count as terrain change.
+/// - It returns [`ChangeMask::All`] when uncertain, such as when the camera
+///   moves or no reference is available. This skips the optimization safely.
+/// - It stays disabled when no qualified scene imagery is available.
 pub trait ChangeDetector: Send {
     /// Updates the detector with one observation and reports what changed.
     fn update(&mut self, obs: &Observation) -> ChangeMask;

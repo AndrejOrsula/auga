@@ -293,8 +293,8 @@ pub enum DescriptorError {
 
 /// Device identity as recorded *values* — never consulted for dispatch.
 ///
-/// This is where deployment names like a camera model, a Motive version or
-/// a lab rig label belong.
+/// Store deployment details such as a camera model, Motive version or rig
+/// label here. Unknown values are `None`; they are not inferred.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct DeviceProvenance {
     /// Manufacturer name, if known.
@@ -331,10 +331,9 @@ impl CalibrationRef {
 /// What a source is and what it may be used for.
 ///
 /// `capabilities` drives dispatch ([`SourceDescriptor::ingest_path`]);
-/// `provenance` records identity for sessions, health and provenance
-/// reporting. Rate and calibration are declarations from configuration and
-/// qualification, not measurements — absence means "not established", never
-/// a default.
+/// `provenance` records identity for session and health reports. Rate and
+/// calibration come from configuration and qualification, not measurement.
+/// Missing values remain unspecified.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SourceDescriptor {
     /// The session-level identity of the source.

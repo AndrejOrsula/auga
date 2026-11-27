@@ -1,26 +1,26 @@
 //! Map persistence: [`Map::save`] / [`Map::load`] over the
 //! `std::io` [`Write`](io::Write)/[`Read`](io::Read) *traits*.
 //!
-//! Persistence is distinct from session recording: terrain persists between
-//! sessions, a multi-session reshaping campaign must resume where it
-//! stopped, and a finished map is an artifact worth shipping. This module
-//! owns only the *byte serialisation* of a [`Map`]; the caller owns where
-//! the bytes go. There are no filesystem paths, no async, no network and no
-//! clock here — trait-parameterised byte I/O is exactly the seam
-//! the architecture assigns to `auga_core`, and the `persist`
-//! feature keeps even this surface out of the `--no-default-features` /
-//! wasm32 builds.
+//! Map persistence lets a multi-session campaign resume from a saved map.
+//! This module serialises [`Map`] bytes; the caller chooses their destination.
+//! The API uses `Read` and `Write` only, with no filesystem paths, async
+//! operations, network access or clock. The `persist` feature also excludes
+//! these APIs from `--no-default-features` and wasm32 builds.
 //!
-//! # A loaded map is a prior, not an assertion
+//! # Loading a prior
 //!
-//! Loading never re-creates the saved map's authority:
+//! A load uses the caller's current geometry and expected source provenance.
+//! It checks both before returning the map:
 //!
 //! - **Provenance mismatch rejects.** A stored voxel size, truncation or
 //!   bounds that disagrees with the caller's current [`MapParams`] is an
-//!   error — the map is never silently resampled or reinterpreted. - **Weights are attenuated.** Every loaded fusion weight is scaled by an
-//!   *explicit* [`AttenuationFactor`] — there is no default and no implicit
-//!   1.0, so loading a prior at full weight is a visible caller decision,
-//!   never an accident.
+//!   error. The map is not resampled or reinterpreted. The stored
+//!   [`MapSourceProvenance`] must also match what the caller expects. It
+//!   identifies the sessions, calibrations and session-time spans that built
+//!   the map.
+//! - **Weights are attenuated.** Every loaded fusion weight is scaled by an
+//!   explicit [`AttenuationFactor`]. There is no default or implicit 1.0,
+//!   so loading at full weight requires a caller decision.
 //!
 //! # Format v2 (versioned, all multi-byte fields little-endian)
 //!
@@ -570,20 +570,21 @@ fn first_differing_field(
 
 /// The weight-attenuation factor applied to a loaded prior.
 ///
-/// A validated fraction in `[0, 1]`; there is deliberately **no `Default`
-/// impl and no implicit 1.0** — loading a prior at full weight must be an
-/// explicit caller decision. `1.0` is "resume at full weight,
-/// stated"; `0.0` is "keep the geometry record but trust none of it"
-/// (every weight becomes 0, i.e. unobserved).
+/// A validated fraction in `[0, 1]`. There is no `Default` implementation
+/// or implicit 1.0, so the caller chooses the load weight explicitly.
+/// `1.0` resumes at full weight; `0.0` keeps the geometry record and sets
+/// every weight to 0, making every voxel unobserved.
 ///
 /// # Rounding and the floor rule
 ///
 /// An attenuated weight is `round(w · factor)` computed in `f64`, rounding
 /// to nearest with ties away from zero (inputs are non-negative, so ties
-/// round up) — then **floored at 1 for any nonzero input weight when the
-/// factor is nonzero**. The floor keeps an observed voxel observed at the
-/// minimum representable confidence. The single exception is `factor == 0`,
-/// which is the explicit request to discard all prior confidence.
+/// round up). The result is **floored at 1 for every nonzero input weight
+/// when the factor is nonzero**. A weight of 0 means the voxel was never
+/// observed ([`Voxel::weight`]). Rounding a small nonzero weight to 0 would
+/// erase that observation, so the floor preserves it at the minimum
+/// representable confidence. `factor == 0` explicitly discards all prior
+/// confidence.
 ///
 /// ```
 /// use auga_core::map::AttenuationFactor;
@@ -811,22 +812,27 @@ impl Map {
     /// Deserialises a map saved by [`Map::save`], returning it together
     /// with its [`MapProvenance`].
     ///
-    /// The factor actually applied is recorded in
-    /// the returned provenance; the provenance's
+    /// The stored geometry must match `expected` [`MapParams`] exactly. A
+    /// different voxel size, truncation or bounds rejects the load without
+    /// resampling. The stored source must match `expected_source`
+    /// span for span. Each fusion weight is scaled by the explicit
+    /// `attenuation` factor (see [`AttenuationFactor`]), so fresh observations
+    /// can update prior terrain. The returned provenance records the factor
+    /// actually applied. The provenance's
     /// [`state_hash`](MapProvenance::state_hash) identifies the map **as
     /// saved**, before attenuation, and its
     /// [`source`](MapProvenance::source) is the verified source provenance.
     ///
-    /// The returned map is built with `expected` (in particular the
-    /// caller's `block_capacity` sizes the pool). Exactly the stream's
-    /// `header · span records · block records · checksum` bytes are
+    /// The map uses `expected`, including its `block_capacity` to size the
+    /// pool. It consumes exactly the stream's `header · span records ·
+    /// block records · checksum` bytes,
     /// consumed; trailing bytes in `r` are left unread. The stored span
     /// count is compared with `expected_source` before any span is read,
     /// so nothing is allocated from it.
     ///
     /// # Errors
     ///
-    /// Every failure returns *no* map — never a partial one:
+    /// Errors return no map. The reader reports errors for:
     ///
     /// - [`PersistError::BadMagic`] / [`PersistError::UnsupportedVersion`] /
     ///   [`PersistError::InvalidHeader`] — not a readable map stream;

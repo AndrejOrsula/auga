@@ -1,11 +1,9 @@
 //! Minimal pure-`std` SHA-256 (FIPS 180-4) for capture hashing.
 //!
-//! `blake3` (already in the tree) is
-//! the *map-state* hash and deliberately not reused here — capture
-//! evidence must be checkable with stock command-line tooling on any
-//! machine. The implementation is the textbook one; the unit tests pin
-//! the FIPS 180-4 vectors plus a >1-block and an exactly-one-block-pad
-//! case.
+//! Capture and manifest hashes use SHA-256 so evidence can be checked with
+//! the standard `sha256sum` utility. The format pins SHA-256 and forbids new
+//! dependencies. `blake3` is reserved for map-state hashes. Tests cover the
+//! FIPS 180-4 vectors, a multi-block message, and a one-block padding case.
 
 /// Streaming SHA-256 hasher.
 #[derive(Clone)]

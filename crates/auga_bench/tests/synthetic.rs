@@ -7,8 +7,9 @@
 //!    depth-convention (along optical axis) residual closes to `f32`
 //!    precision; the full-vector residual is reported with its cause.
 //!
-//! Plus an honest twin-fidelity check of the rendered surface against the
-//! **analytic** DEM.
+//! A further check compares the rendered surface with the **analytic** DEM at
+//! mesh-discretization scale. This is neither an `f32` nor a real-world
+//! accuracy claim.
 
 #![allow(
     clippy::unwrap_used,
@@ -75,8 +76,7 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
 fn rendered_depth_reprojects_to_heightfield_within_float_precision() {
     let fx = SessionFixture::load_committed().expect("committed fixture loads");
 
-    // f32 quantisation bound at this scene's depth range (~12.6 m): one f32
-    // ulp is 12.6 · 2⁻²³ ≈ 1.5e-6 m; a few ulp is the honest precision floor.
+    // At ~12.6 m depth, one f32 ulp is 12.6 · 2⁻²³ ≈ 1.5e-6 m.
     const F32_DEPTH_BOUND_M: f64 = 5.0e-6;
     // The full-vector residual carries, in addition, a fixed sub-pixel term:
     // Cycles' data-pass primary-sample sits a constant ≈ 1.5e-3 px off the
@@ -294,8 +294,9 @@ fn synthetic_source_rejects_timestamp_overflow() {
     ));
 }
 
-/// Honest twin-fidelity: the rendered surface agrees with the analytic DEM over
-/// bed-hitting pixels to mesh-discretization level.
+/// Compares rendered bed pixels with the analytic DEM at mesh-discretization
+/// scale. The result is synthetic evidence, not an f32 or real-world accuracy
+/// claim.
 #[test]
 fn rendered_surface_matches_analytic_dem_to_discretization() {
     let fx = SessionFixture::load_committed().expect("load");
@@ -339,9 +340,9 @@ fn rendered_surface_matches_analytic_dem_to_discretization() {
         p95 * 1e3,
         max * 1e3
     );
-    // A generous, honest bound: the rendered mesh (piecewise-linear displaced
-    // grid) vs the analytic heightfield differ by mesh discretization, not by
-    // a geometry bug. A convention flip would blow this by metres.
+    // The piecewise-linear displaced mesh differs from the analytic
+    // heightfield through mesh discretization. A convention flip would cause
+    // metre-scale error.
     assert!(
         median <= 0.02,
         "median bed residual {median:.4} m too large — convention bug?"

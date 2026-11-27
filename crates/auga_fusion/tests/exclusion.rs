@@ -1,34 +1,6 @@
-//! Tests use closed-form analytic geometry and a synthetic pose buffer.
-//!
-//! Run with `--nocapture` for the evidence lines.
-//!
-//! # The exclusion comparison, and why it takes three arms
-//!
-//! The test is a *comparison*: an analytic
-//! positive-geometry fixture must **enter** the static map with exclusion
-//! disabled and be **absent** with it enabled. One arm proves nothing —
-//! a fixture absent in both arms is a broken fixture, and one present in
-//! both is a broken gate. So [`the_entity_enters_the_static_map_with_exclusion_disabled`]
-//! and [`the_entity_is_absent_from_the_static_map_with_exclusion_enabled`]
-//! are two halves of one measurement over **one** fixture and **one**
-//! integrator call, differing in exactly one argument.
-//!
-//! So what removes the entity is the suppression currency,
-//! not the presence of a mask, and not the fixture.
-//!
-//! # What the green comparison result does **not** establish
-//!
-//! It shows the exclusion mechanism works on a fixture **where the
-//! policy's bound holds**.
-//!
-//! - [`an_observation_inside_a_reported_gap_window_is_suppressed`] — the
-//!   `GapPolicy::DropCoverage` residual, now suppressed over its report.
-//! - [`a_falsified_bracket_is_reported_and_its_observation_suppressed`] — the
-//!   interval gate reports the falsification and emits no bound; the
-//!   boundary-render union still misses the entity.
-//!
-//! These tests also make clear that the CPU consumer suppresses the whole
-//! observation, not just the entity's spatial returns.
+//! The exclusion comparison checks one fixture with exclusion disabled, suppressed,
+//! and report-only. Separate tests cover time indexing, update-pass refusal,
+//! free-space evidence, DEM state, and reported coverage loss.
 
 #![allow(
     clippy::unwrap_used,
@@ -409,10 +381,34 @@ fn worst_error(measured: &[(DemColumn, f32)], plane: &InclinedPlane) -> f64 {
     })
 }
 
+fn assert_core_surface(
+    patch: &auga_fusion::dem::DemPatch,
+    expected: &InclinedPlane,
+    other: &InclinedPlane,
+    expected_name: &str,
+    other_name: &str,
+) -> (usize, f64, f64) {
+    let core = heights_in(patch, CORE_X, CORE_Y);
+    assert!(!core.is_empty(), "the core rectangle must contain columns");
+    let expected_error = worst_error(&core, expected);
+    let other_error = worst_error(&core, other);
+    assert!(
+        expected_error < 1e-4,
+        "every core column must report the {expected_name} surface: worst error \
+         {expected_error:.7} m over {} columns",
+        core.len()
+    );
+    assert!(
+        other_error > 0.5,
+        "the core columns must be far from the {other_name} surface: {other_error:.4} m"
+    );
+    (core.len(), expected_error, other_error)
+}
+
 // Exclusion off — the fixture ENTERS the static map with exclusion off
 
-/// This arm is what makes arm two a
-/// measurement rather than an empty map.
+/// Confirms that the analytic entity surface enters the map when the mask
+/// is empty. This control makes the suppressed arm measurable.
 #[test]
 fn the_entity_enters_the_static_map_with_exclusion_disabled() {
     let arm = run_arm(&HullMask::empty());
@@ -446,23 +442,8 @@ fn the_entity_enters_the_static_map_with_exclusion_disabled() {
     );
 
     let (_, patch) = dem_of(&arm.map, ts(ENTITY_MS));
-    let core = heights_in(&patch, CORE_X, CORE_Y);
-    assert!(
-        !core.is_empty(),
-        "the core rectangle must contain columns, or this arm measures nothing"
-    );
-    let err_entity = worst_error(&core, &entity_top());
-    let err_terrain = worst_error(&core, &terrain());
-    assert!(
-        err_entity < 1e-4,
-        "every core column must report the ENTITY surface: worst error {err_entity:.7} m over \
-         {} columns",
-        core.len()
-    );
-    assert!(
-        err_terrain > 0.5,
-        "and must be nowhere near the terrain surface: worst error {err_terrain:.4} m"
-    );
+    let (core_count, err_entity, err_terrain) =
+        assert_core_surface(&patch, &entity_top(), &terrain(), "ENTITY", "TERRAIN");
 
     println!(
         "Exclusion off (exclusion DISABLED): {entity_elements} entity elements, \
@@ -471,28 +452,14 @@ fn the_entity_enters_the_static_map_with_exclusion_disabled() {
         arm.entity_stats.fused_updates,
         arm.blocks_after_terrain,
         arm.blocks_after_entity,
-        core.len(),
+        core_count,
     );
 }
 
 // Exclusion enabled — the same fixture is ABSENT with exclusion on
 
-/// **Exclusion enabled.** Same fixture, same integrator, same call — one
-/// argument changed to the `MocapHull` mask at
-/// [`HullPolicyParams::SUPPRESS`]. The entity's every element is refused
-/// **in the mark phase**, so:
-///
-/// - no block is allocated for it (`blocks` unchanged),
-/// - no voxel update runs (`fused_updates == 0`),
-/// - the map-state hash is **byte-identical** to the hash before the entity
-///   observation was offered — the entity was not fused and filtered, it
-///   was never written,
-/// - and the DEM over the entity's footprint falls back to the terrain it
-///   was surveyed with.
-///
-/// A failure would print the surviving counter and the two hashes: e.g.
-/// `excluded_elements 0 of 143`, `fused_updates 5120`, or two differing
-/// 64-hex-digit map-state hashes.
+/// With suppression enabled, the same entity observation must be refused
+/// before it changes map state; core DEM columns should remain terrain.
 #[test]
 fn the_entity_is_absent_from_the_static_map_with_exclusion_enabled() {
     let arm = run_arm(&entity_mask(HullPolicyParams::SUPPRESS));
@@ -530,35 +497,23 @@ fn the_entity_is_absent_from_the_static_map_with_exclusion_enabled() {
     );
 
     let (_, patch) = dem_of(&arm.map, ts(ENTITY_MS));
-    let core = heights_in(&patch, CORE_X, CORE_Y);
-    assert!(!core.is_empty(), "the core rectangle must contain columns");
-    let err_terrain = worst_error(&core, &terrain());
-    let err_entity = worst_error(&core, &entity_top());
-    assert!(
-        err_terrain < 1e-4,
-        "every core column must report the TERRAIN surface: worst error {err_terrain:.7} m"
-    );
-    assert!(
-        err_entity > 0.5,
-        "and must be nowhere near the entity surface: worst error {err_entity:.4} m"
-    );
+    let (core_count, err_terrain, err_entity) =
+        assert_core_surface(&patch, &terrain(), &entity_top(), "TERRAIN", "ENTITY");
 
     println!(
         "Exclusion enabled (exclusion ENABLED, SUPPRESS): {} of {entity_elements} elements refused \
          in the mark phase, {} fused updates, blocks {} -> {}, map-state hash unchanged \
-         ({}), {} core columns report the terrain to {err_terrain:.7} m",
+         ({}), {} core columns report the terrain to {err_terrain:.7} m \
+         (entity is {err_entity:.4} m away)",
         arm.entity_stats.excluded_elements,
         arm.entity_stats.fused_updates,
         arm.blocks_after_terrain,
         arm.blocks_after_entity,
         &arm.hash_after_entity[..16],
-        core.len(),
+        core_count,
     );
 }
 
-/// The two arms are the same fixture: the columns outside the entity's
-/// reach are **byte-identical** between them, so arm two is not "the gate
-/// deleted everything" and arm one is not "the entity is everywhere".
 #[test]
 fn the_two_arms_differ_only_where_the_entity_is() {
     let off = run_arm(&HullMask::empty());
@@ -633,9 +588,8 @@ fn the_two_arms_differ_only_where_the_entity_is() {
 /// This is what separates "the suppression currency removed the entity"
 /// from "having a mask at all removed the entity", and it is why arm two's
 /// result is attributable to the gate rather than to the fixture. It is
-/// also the honest statement of the contract: the strength is the policy's
-/// configured claim, and this integrator honours it rather than silently
-/// overriding it.
+/// The mask's configured strength controls suppression; the integrator does
+/// not override that setting.
 #[test]
 fn a_report_only_mask_is_byte_identical_to_no_mask_at_all() {
     let none = run_arm(&HullMask::empty());
@@ -1419,7 +1373,7 @@ fn neither_exclusion_nor_free_space_evidence_creates_a_zero_crossing() {
     );
 }
 
-// Cell-state honesty: Observed | Stale | Unobserved, and age-driven σ
+// Cell states: Observed | Stale | Unobserved, and age-driven σ
 
 /// The three-way transition on one column, and the age term's exact
 /// arithmetic.
@@ -1453,8 +1407,7 @@ fn cell_states_transition_and_sigma_inflates_with_age() {
     .expect("valid view params");
 
     // A dirty set that includes one footprint the map has no block for:
-    // the honest `NeverObserved` arm, in the same patch as the measured
-    // ones rather than in a separate fixture.
+    // a `NeverObserved` arm in the same patch as the measured columns.
     let mut blocks: Vec<BlockId> = arm.map.iter_sorted().map(|(id, _, _)| id).collect();
     let never = BlockId::new(64, 64, 0);
     assert!(

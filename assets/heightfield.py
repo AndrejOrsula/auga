@@ -1,9 +1,8 @@
-"""Shared deterministic bed heightmap and exact DEM model for the arena twin.
+"""Shared bed heightmap and exact DEM model for the arena scene.
 
-`author_arena.py` and the external drivers use the same field. Values in
-[0, 1] map through Blender's DISPLACE modifier: 0.5 is zero elevation, and
-`(value - mid_level) * strength` gives vertical displacement in metres.
-Only NumPy is required beyond Blender's bundled Python.
+`author_arena.py` and external drivers use this field. Blender's DISPLACE
+modifier maps 0.5 to zero elevation and `(value - mid_level) * strength` to
+vertical displacement in metres. Requires NumPy beyond Blender's Python.
 """
 
 from __future__ import annotations
@@ -37,20 +36,15 @@ def _grid(res_x: int = BED_RES_X, res_y: int = BED_RES_Y):
 def heightmap(mode: str = "undisturbed",
               res_x: int = BED_RES_X,
               res_y: int = BED_RES_Y) -> np.ndarray:
-    """Deterministic scalar field in [0, 1] (0.5 == flat) for the given mode.
+    """Return the seeded [0, 1] heightfield for `undisturbed` or `trench`.
 
- Modes:
- * ``undisturbed`` — the committed default bed: gentle regolith undulation.
- * ``trench`` — undisturbed bed with a cut trench + spoil berm,
- emulating an excavation pass (cut/fill).
-
- Deterministic: fixed seed, pure function of (mode, res).
+ Value 0.5 is flat. `trench` adds a cut and spoil berm to the undisturbed
+ regolith field. Output depends only on mode and resolution.
  """
     uu, vv = _grid(res_x, res_y)
     rng = np.random.default_rng(20260807)
 
-    # Base regolith undulation: a few fixed low-frequency sinusoids + mild,
-    # seeded value noise. Amplitudes chosen to stay well inside [0, 1].
+    # Combine low-frequency undulation with seeded smooth value noise.
     field = (
         0.06 * np.sin(2.0 * np.pi * (1.5 * uu + 0.3))
         + 0.05 * np.sin(2.0 * np.pi * (2.1 * vv + 0.15))
@@ -73,8 +67,7 @@ def heightmap(mode: str = "undisturbed",
     field = field + 0.04 * noise
 
     if mode == "trench":
-        # A straight cut trench across the bed (in v), with raised spoil berms
-        # on both sides — an unmistakable excavation signature (cut + fill).
+        # Cut at u=0.42, bounded along v, with berms on either side.
         cut_center = 0.42
         w = 0.06
         d = np.exp(-((uu - cut_center) ** 2) / (2 * w * w))
@@ -88,15 +81,12 @@ def heightmap(mode: str = "undisturbed",
     elif mode != "undisturbed":
         raise ValueError(f"unknown heightfield mode: {mode!r}")
 
-    # Map relief into [0, 1] with 0.5 == flat, clamped for safety.
+    # Map relief to [0, 1], with 0.5 representing flat ground.
     return np.clip(0.5 + field, 0.0, 1.0)
 
 
 def dem_from_heightmap(hm: np.ndarray,
                        strength: float = DISPLACE_STRENGTH,
                        midlevel: float = DISPLACE_MIDLEVEL) -> np.ndarray:
-    """Convert a [0,1] heightmap to metric bed elevation [m] (the exact DEM).
-
- Mirrors Blender's DISPLACE modifier: z = (value - mid_level) * strength.
- """
+    """Convert the heightmap to metric bed elevation using Blender's modifier."""
     return (hm.astype(np.float64) - midlevel) * strength

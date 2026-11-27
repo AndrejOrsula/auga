@@ -816,8 +816,8 @@ fn encode_payload(out: &mut Vec<u8>, payload: &Payload) -> Result<(), SessionFor
             }
         }
         Payload::Illumination(_) => {
-            // `IlluminationSample` is a documented stub with no fields; the
-            // tag alone is the whole honest content.
+            // `IlluminationSample` is a stub with no fields, so only its tag
+            // is encoded.
             put_u8(out, PAYLOAD_ILLUMINATION);
         }
         // `Payload` is `#[non_exhaustive]`: a new kind is
@@ -1110,12 +1110,10 @@ mod tests {
     /// the reader reconstructs bit for bit — for every rotation, and it never
     /// refuses.
     ///
-    /// Repeated normalization with a fixed pass bound can fail to converge.
-    /// `q ← normalise(q)` with a bound of 8 and returned `UnstableRotation`
-    /// past it, which rejected ~0.5–1.2 % of ordinary rotations; the
-    /// committed fixture happened to contain only rotations that converge, so
-    /// the fixture alone never exposed it. The sweeps below are wide enough that a
-    /// mechanism which fails on a fraction of a percent cannot hide.
+    /// Repeated normalization with an 8-pass bound rejected ~0.5–1.2 % of
+    /// ordinary rotations. The committed fixture contained only rotations
+    /// that converged. These sweeps cover
+    /// larger populations.
     #[test]
     fn canonical_quaternion_is_canonical_for_every_rotation() {
         let mut rng = Lcg(0x2026_0807_0001);

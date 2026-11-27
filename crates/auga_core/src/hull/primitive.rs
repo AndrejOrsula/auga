@@ -1,12 +1,10 @@
 //! Box, cylinder, capsule and sphere hulls support validated construction,
 //! outward-rounded inflation, containment and exact support functions.
 //!
-//! **Local frame convention, stated once.** Every primitive is centred on its
-//! own origin, and every primitive with an axis (cylinder, capsule) has that
-//! axis along its local **+Z**. Orientation in the body frame is expressed by
-//! the part's rotation ([`HullPart::offset_rotation`](super::HullPart)), never
-//! by a per-shape axis field — one convention, no second way to say the same
-//! thing.
+//! Every primitive is centred at its own origin. Cylinders and capsules use
+//! local +Z as their axis; the part rotation
+//! ([`HullPart::offset_rotation`](super::HullPart)) sets orientation in the
+//! body frame.
 
 use super::HullError;
 

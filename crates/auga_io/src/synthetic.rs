@@ -1,22 +1,22 @@
-//! Deterministic, sans-io NatNet source for exercising the pose pipeline. It converts caller-supplied `World` poses to Motive wire values,
-//! serializes with [`natnet::SyntheticServer`], then decodes through the same
-//! negotiated path as live ingest. Round trips retain `f32` wire precision;
-//! scheduled dropouts decode as gaps, and the injected timestamp offset is
-//! available to clock-estimation tests. Poses are supplied per call, never
+//! Deterministic, sans-I/O NatNet source for exercising the pose pipeline. It converts caller-supplied `World` poses to Motive wire values,
+//! serializes them with [`natnet::SyntheticServer`], then decodes through the
+//! negotiated path used for live ingest. Round trips retain `f32` wire
+//! precision. Scheduled dropouts decode as gaps, and clock-estimation tests
+//! can use the injected timestamp offset. Poses are supplied per call, never
 //! cached; [`PoseBuffer`](auga_core::PoseBuffer) answers `at(t)` queries.
 //!
 //! [`PlannedTracking`] and [`PlannedMarkerSet`] add tracker residuals and
 //! reconstructed marker sets for health-path tests. The checked
-//! `natnet` serializer emits their wire representation; no `natnet` changes or
-//! decode shortcuts are involved.
+//! `natnet` serializer emits their wire representation, with no `natnet`
+//! changes or decode shortcuts.
 
 use auga_core::{Body, BodyId, Observation, Pose, Rotation, SourceError, SourceId, World};
 use natnet::{MarkerSet, PlannedBody, SyntheticServer, Version};
 
 use crate::mocap::NatNetDecoder;
 
-/// Converts a `World` Z-up point into Motive's Y-up native frame:
-/// `(X, Y, Z) → (X, Z, -Y)` — the inverse of
+/// Converts a point from the `World` Z-up frame to Motive's Y-up frame:
+/// `(X, Y, Z) → (X, Z, -Y)`. This reverses
 /// [`world_point_from_motive`](crate::mocap::world_point_from_motive).
 #[must_use]
 pub fn motive_point_from_world(p: [f64; 3]) -> [f32; 3] {
@@ -24,8 +24,9 @@ pub fn motive_point_from_world(p: [f64; 3]) -> [f32; 3] {
     [p[0] as f32, p[2] as f32, -p[1] as f32]
 }
 
-/// The inverse change-of-frame quaternion `(w, x, y, z)`: −90° about X,
-/// `(cos 45°, −sin 45°, 0, 0)` — the inverse of the decoder's `q_change`.
+/// Returns the inverse change-of-frame quaternion `(w, x, y, z)`, a −90°
+/// rotation about X: `(cos 45°, −sin 45°, 0, 0)`. This inverts the decoder's
+/// `q_change`.
 const fn inverse_change_of_frame_quat() -> [f64; 4] {
     const H: f64 = core::f64::consts::FRAC_1_SQRT_2;
     [H, -H, 0.0, 0.0]
@@ -43,9 +44,10 @@ fn quat_mul(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
     ]
 }
 
-/// Converts a `World`-frame [`Rotation`] into a Motive-native NatNet
-/// orientation quaternion `[x, y, z, w]`: `q_motive = q_change⁻¹ ⊗ q_world`,
-/// the inverse of [`world_rotation_from_motive`](crate::mocap::world_rotation_from_motive).
+/// Converts a `World`-frame [`Rotation`] to a Motive-native NatNet
+/// orientation quaternion `[x, y, z, w]` using
+/// `q_motive = q_change⁻¹ ⊗ q_world`. This reverses
+/// [`world_rotation_from_motive`](crate::mocap::world_rotation_from_motive).
 #[must_use]
 pub fn motive_orientation_from_world(rotation: &Rotation) -> [f32; 4] {
     let q_world = rotation.quaternion(); // [w, x, y, z]
@@ -54,9 +56,9 @@ pub fn motive_orientation_from_world(rotation: &Rotation) -> [f32; 4] {
     [x as f32, y as f32, z as f32, w as f32]
 }
 
-/// The [`BodyId`] → NatNet streaming-id mapping, the inverse of
-/// [`body_id_for`](crate::mocap::body_id_for) for non-negative IDs; negative
-/// streaming IDs do not identify a [`BodyId`].
+/// Maps a [`BodyId`] to a NatNet streaming ID. For non-negative IDs, this
+/// reverses [`body_id_for`](crate::mocap::body_id_for). Negative streaming IDs
+/// do not identify a [`BodyId`].
 ///
 /// NatNet streaming ids are signed `i32`; body ids above `i32::MAX` cannot be
 /// represented and return [`natnet::Error::LengthOverflow`].
@@ -68,17 +70,18 @@ pub fn wire_id_for(body: BodyId) -> natnet::Result<i32> {
     })
 }
 
-/// One body's planned state in a synthetic frame, **with** the residual the
-/// tracker reports for it.
+/// One body's planned state in a synthetic frame, including the tracker
+/// residual.
+///
+/// This lets health-path tests exercise the residual health product.
 ///
 /// `mean_marker_error` is `f32` because that is the wire type: the value
 /// round-trips into
 /// [`RigidBodySample::mean_marker_error`](auga_core::RigidBodySample) exactly
-/// (`f32` → `f64` is lossless), so a test can assert on the planned number
-/// rather than on a tolerance.
+/// (`f32` → `f64` is lossless), so tests can assert the planned value exactly.
 ///
-/// No `PartialEq`: [`Pose`] deliberately has none, because comparing two
-/// rotations component-wise is not a meaningful equality.
+/// This type has no `PartialEq`, matching [`Pose`]. Comparing rotations
+/// component-wise is not meaningful equality.
 #[derive(Debug, Clone, Copy)]
 pub struct PlannedTracking {
     /// The body.
@@ -114,11 +117,10 @@ impl PlannedTracking {
     }
 }
 
-/// A planned named marker set: reconstructed centroids in the `World` frame.
+/// A named set of reconstructed marker centroids in the `World` frame.
 ///
-/// Positions are converted `World` → Motive on the way out,
-/// exactly like poses, so decoding them back reproduces the `World`
-/// coordinates to `f32` wire precision.
+/// Positions are converted from `World` to Motive and
+/// back, like poses, with `f32` wire precision.
 #[derive(Debug, Clone, Copy)]
 pub struct PlannedMarkerSet<'a> {
     /// The NatNet marker-set name (e.g. `SYNTHETIC wand`, or the catch-all
@@ -129,6 +131,9 @@ pub struct PlannedMarkerSet<'a> {
     pub markers: &'a [[f64; 3]],
 }
 
+/// A sans-I/O synthetic NatNet source. It fixes the protocol version, camera
+/// clock and injected offset, converts `World` poses to wire values, then
+/// decodes them through [`NatNetDecoder`].
 #[derive(Debug, Clone, Copy)]
 pub struct SyntheticNatNetSource {
     server: SyntheticServer,
@@ -138,8 +143,8 @@ pub struct SyntheticNatNetSource {
 impl SyntheticNatNetSource {
     const MAX_DATAGRAM_PAYLOAD: usize = 65_535;
 
-    /// A source emitting `version` bytes with a `high_res_clock_frequency`
-    /// camera clock and an injected software-clock `offset_secs`.
+    /// Creates a source with the given protocol `version`, camera clock
+    /// `high_res_clock_frequency` and software-clock offset `offset_secs`.
     #[must_use]
     pub fn new(
         source: SourceId,
@@ -154,6 +159,7 @@ impl SyntheticNatNetSource {
         }
     }
 
+    /// Returns the injected software-clock offset, in seconds.
     #[must_use]
     pub fn clock_offset_secs(&self) -> f64 {
         self.server.clock_offset_secs
@@ -190,13 +196,11 @@ impl SyntheticNatNetSource {
         self.server.datagram(frame_number, true_time_secs, &planned)
     }
 
-    /// Serializes one scheduled frame carrying **residuals and markers** to a
-    /// real NatNet datagram.
+    /// Serializes one scheduled NatNet datagram with residuals and markers.
     ///
-    /// The superset of [`datagram`](Self::datagram): each body carries the
-    /// `mean_marker_error` the tracker reports, and named marker sets carry
-    /// reconstructed centroids. `bodies` and `marker_sets` are emitted in the
-    /// order given; the bytes are a pure function of the arguments.
+    /// Each body carries its `mean_marker_error`, and each named marker set
+    /// carries reconstructed centroids. `bodies` and `marker_sets` keep their
+    /// supplied order, making the output bytes a pure function of the inputs.
     #[must_use = "handle the checked NatNet encoding result"]
     pub fn planned_datagram(
         &self,
@@ -287,8 +291,8 @@ impl SyntheticNatNetSource {
         Ok(())
     }
 
-    /// Decodes an emitted datagram back into a tracking [`Observation`]
-    /// (`Payload::Poses`) via the strict negotiated decoder — dropouts omitted.
+    /// Decodes a datagram into a tracking [`Observation`] (`Payload::Poses`)
+    /// with the strict negotiated decoder. Dropouts are omitted.
     ///
     /// # Errors
     ///
@@ -298,8 +302,8 @@ impl SyntheticNatNetSource {
         self.decoder.decode_frame(datagram)
     }
 
-    /// Decodes an emitted datagram into a **markers** [`Observation`]
-    /// (`Payload::Markers`) via the same strict negotiated decoder.
+    /// Decodes a datagram into a marker [`Observation`] (`Payload::Markers`)
+    /// with the same strict negotiated decoder.
     ///
     /// # Errors
     ///
@@ -451,7 +455,8 @@ mod tests {
         }
     }
 
-    /// A dropout produces a gap even when the plan contains residuals and markers.
+    /// A dropout still produces a gap when the plan also carries residuals
+    /// and markers; the wider plan preserves behavior.
     #[test]
     fn a_dropout_is_still_a_gap_in_a_widened_plan() {
         let src = SyntheticNatNetSource::new(SourceId::new(1), Version::V4_1, 1_000_000, 0.0);

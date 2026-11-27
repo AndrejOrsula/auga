@@ -2,8 +2,6 @@
 //!
 //! This module computes the observability map; it does not provide health products or sinks.
 //!
-//! This module computes the observability map; it does not provide health products or sinks.
-//!
 //! A sample is a source frame at its acquisition instant. Its
 //! [`ResolvedView`] already contains the sensor pose resolved at that instant
 //! by `sensor_pose_at`; this module never queries or caches a pose. A DEM

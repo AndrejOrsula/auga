@@ -69,7 +69,7 @@ fn foreign_source_count(value: Option<u64>) -> String {
 
 fn gap_summary(track: &BodyTrack, decimals: usize) -> String {
     format!(
-        "maximum run {} frames; longest recovered duration {} s",
+        "longest run {} frames; longest recovered duration {} s",
         track.longest_gap_frames,
         opt(track.longest_gap_secs, decimals)
     )
@@ -150,7 +150,7 @@ fn validity(value: TrackingValidity) -> String {
     }
 }
 
-/// Whether the recorded source looks synthetic (loopback endpoint).
+/// Whether either configured server address starts with the IPv4 loopback prefix.
 fn loopback(config: &DeploymentConfig) -> bool {
     config.identity.server_endpoint.starts_with("127.") || config.source.server.starts_with("127.")
 }
@@ -184,9 +184,9 @@ pub fn render_text(inspection: &SessionInspection, name: &str) -> String {
         "  config hash   {} ({})",
         inspection.config_hash,
         if inspection.config_hash_matches {
-            "matches the recorded config"
+            "matches saved config"
         } else {
-            "DOES NOT MATCH the recorded config"
+            "mismatch with saved config"
         }
     );
     match &inspection.stream_hash {
@@ -201,7 +201,7 @@ pub fn render_text(inspection: &SessionInspection, name: &str) -> String {
     let e = inspection.events;
     let _ = writeln!(
         out,
-        "  events        {} total: {} clock, {} pose frames, {} marker frames, {} image, {} depth, {} illumination, {} foreign source, {} other",
+        "  events        {} total: {} clock, {} pose frames, {} marker frames, {} images, {} depth, {} illumination, {} foreign source, {} other",
         e.total,
         e.clock,
         e.pose_observations,
@@ -221,7 +221,7 @@ pub fn render_text(inspection: &SessionInspection, name: &str) -> String {
     match &inspection.config {
         Ok(config) => text_config(&mut out, config),
         Err(error) => {
-            let _ = writeln!(out, "\nRecorded config does not parse: {}", field(error));
+            let _ = writeln!(out, "\nInvalid saved config: {}", field(error));
         }
     }
     if let Some(track) = &inspection.track {
@@ -234,7 +234,7 @@ pub fn render_text(inspection: &SessionInspection, name: &str) -> String {
             inspection.track.as_ref().and_then(|t| t.origin),
         ),
         Some(Err(error)) => {
-            let _ = writeln!(out, "\nHealth fold refused the session: {}", field(error));
+            let _ = writeln!(out, "\nHealth summary failed: {}", field(error));
         }
         None => {}
     }
@@ -242,16 +242,19 @@ pub fn render_text(inspection: &SessionInspection, name: &str) -> String {
     if inspection.terrain_payloads() == 0 {
         let _ = writeln!(
             out,
-            "  0 terrain-capable payloads. The path tracks the body.\n  Terrain: every map cell is Unobserved."
+            "  With 0 image or depth payloads, every map cell is Unobserved."
         );
     } else {
         let _ = writeln!(
             out,
-            "  {} image/depth payloads. Terrain not evaluated.",
+            "  {} image or depth payloads. Terrain not evaluated.",
             inspection.terrain_payloads()
         );
     }
-    let _ = writeln!(out, "\nSee the replay verdict for validation.");
+    let _ = writeln!(
+        out,
+        "\nExit 0 means the recording opened. Check the replay verdict."
+    );
     out
 }
 
@@ -267,7 +270,7 @@ fn text_config(out: &mut String, config: &DeploymentConfig) {
         field(&id.protocol_version),
         id.high_res_clock_frequency,
         if loopback(config) {
-            "  [loopback: synthetic, not Motive]"
+            "  [loopback endpoint]"
         } else {
             ""
         }
@@ -312,7 +315,7 @@ fn track_notes(track: &BodyTrack) -> Vec<String> {
     let mut notes = Vec::new();
     if track.series_truncated {
         notes.push(format!(
-            "the per-frame series (map, charts, scrubber) stops at {} frames{}; counts cover every frame",
+            "Map, plots and slider show the first {} frames{}. Counts include every frame",
             track.frames.len(),
             track
                 .frames
@@ -322,7 +325,7 @@ fn track_notes(track: &BodyTrack) -> Vec<String> {
     }
     if track.gaps_truncated {
         notes.push(format!(
-            "{} of {} gaps are listed, exact up to t = {} s; the timeline does not draw later time",
+            "Showing {} of {} gaps. Tracking after {} s is unmarked",
             track.gaps.len(),
             track.gap_count,
             opt(track.gaps_listed_until_secs, 2)
@@ -330,7 +333,7 @@ fn track_notes(track: &BodyTrack) -> Vec<String> {
     }
     if track.nonfinite_frames > 0 {
         notes.push(format!(
-            "{} frames carried a non-finite position for the body; they count as untracked, and replay refuses such a session",
+            "{} frames have non-finite positions. They count as untracked and prevent replay",
             track.nonfinite_frames
         ));
     }
@@ -357,7 +360,7 @@ fn text_track(out: &mut String, track: &BodyTrack) {
     );
     let _ = writeln!(
         out,
-        "  tracked       {} frames, {} of frames since first seen; {}",
+        "  tracked       {} frames ({} of frames since first seen); {}",
         track.tracked_frames,
         pct(s.valid_fraction),
         track.first_seen_secs.map_or_else(
@@ -403,7 +406,7 @@ fn text_track(out: &mut String, track: &BodyTrack) {
         let _ = writeln!(
             out,
             "  {:>4}  {:>16}  {:>13}  {:>8}  {:>13}",
-            "#", "last tracked s", "recovered s", "frames", "duration s"
+            "#", "last tracked (s)", "recovered (s)", "frames", "duration (s)"
         );
         for (index, gap) in track.gaps.iter().take(TEXT_GAP_ROWS).enumerate() {
             let _ = writeln!(
@@ -632,7 +635,7 @@ fn top_view(inspection: &SessionInspection, frames: &[&FrameSample]) -> (String,
     if let Some((wx0, wy0, wx1, wy1)) = window {
         let _ = write!(
             svg,
-            r##"<rect x="{}" y="{}" width="{}" height="{}" fill="url(#hatch)" stroke="#59657a" stroke-dasharray="6 4"/><text x="{}" y="{}" class="lbl">ROS map window · {}</text>"##,
+            r##"<rect x="{}" y="{}" width="{}" height="{}" fill="url(#hatch)" stroke="#59657a" stroke-dasharray="6 4"/><text x="{}" y="{}" class="lbl">ROS map window: {}</text>"##,
             num(view.px(wx0), 1),
             num(view.py(wy1), 1),
             num((wx1 - wx0) * scale, 1),
@@ -809,7 +812,7 @@ fn timeline(track: &BodyTrack) -> String {
             if listed_end < span {
                 let _ = write!(
                     svg,
-                    r##"<rect x="{}" y="10" width="{}" height="22" fill="#3a4250"><title>after {} s: beyond the {} listed gaps, not drawn</title></rect>"##,
+                    r##"<rect x="{}" y="10" width="{}" height="22" fill="#3a4250"><title>Tracking after {} s is unmarked (listed gaps: {})</title></rect>"##,
                     num(x(listed_end), 1),
                     num(x(span) - x(listed_end), 1),
                     num(listed_end, 2),
@@ -1003,7 +1006,7 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
         if accepted { "ok" } else { "bad" },
         esc(&verdict),
         if synthetic {
-            r#"<span class="badge warn">synthetic loopback source — not Motive</span>"#
+            r#"<span class="badge warn">loopback endpoint</span>"#
         } else {
             ""
         },
@@ -1018,12 +1021,12 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
         html.push_str(&tile("pose frames", &track.pose_frames.to_string(), ""));
         let good = s.valid_fraction.is_some_and(|v| v >= 0.95);
         html.push_str(&tile(
-            "tracked since first seen",
+            "tracked frames",
             &pct(s.valid_fraction),
             if good { "good" } else { "alert" },
         ));
         html.push_str(&tile(
-            &format!("tracking gaps · {}", gap_summary(track, 2)),
+            &format!("tracking gaps: {}", gap_summary(track, 2)),
             &track.gap_count.to_string(),
             if track.gap_count == 0 { "good" } else { "" },
         ));
@@ -1033,7 +1036,7 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
             "",
         ));
         html.push_str(&tile(
-            "path measured",
+            "measured path length",
             &format!("{} m", num(s.path_length_m, 2)),
             "",
         ));
@@ -1064,8 +1067,8 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
     let (top, view) = top_view(inspection, &drawn);
     let _ = write!(
         html,
-        r#"<div class="card"><h2>Top view — World X–Y (Z-up), metres</h2>{top}
-<div class="legend"><span><i class="sw" style="background:#4fc3f7"></i>tracked path</span><span><i class="sw" style="background:#ffb74d"></i>gap (unmeasured connector)</span><span><i class="sw" style="background:#66bb6a"></i>start</span><span><i class="sw" style="background:#ef5350"></i>end</span><span><i class="sw" style="background:repeating-linear-gradient(45deg,#3a4250 0 2px,#141821 2px 6px);border:1px dashed #59657a"></i>ROS window, {}</span></div>
+        r#"<div class="card"><h2>Top view (world XY, Z up, metres)</h2>{top}
+<div class="legend"><span><i class="sw" style="background:#4fc3f7"></i>tracked path</span><span><i class="sw" style="background:#ffb74d"></i>gap connector (unmeasured)</span><span><i class="sw" style="background:#66bb6a"></i>start</span><span><i class="sw" style="background:#ef5350"></i>end</span><span><i class="sw" style="background:repeating-linear-gradient(45deg,#3a4250 0 2px,#141821 2px 6px);border:1px dashed #59657a"></i>ROS window: {}</span></div>
 <div class="scrub"><input id="scrub" type="range" min="0" max="{}" value="0" aria-label="time"><span id="readout">Choose a time</span></div></div>"#,
         terrain_label(inspection),
         drawn.len().saturating_sub(1)
@@ -1085,7 +1088,7 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
 <div class="card"><h2>Height</h2>{}</div><div class="card"><h2>Speed</h2>{}</div>"#,
             timeline(track),
             series_chart(&drawn, span, "height z", "m", &z),
-            series_chart(&drawn, span, "speed between drawn samples", "m/s", &speed),
+            series_chart(&drawn, span, "speed between plotted samples", "m/s", &speed),
         );
     }
 
@@ -1102,9 +1105,9 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
             "{} ({})",
             inspection.config_hash,
             if inspection.config_hash_matches {
-                "matches recorded config"
+                "matches saved config"
             } else {
-                "DOES NOT MATCH recorded config"
+                "does not match saved config"
             }
         ),
     ));
@@ -1166,7 +1169,7 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
                 ),
             ));
         }
-        Err(error) => html.push_str(&row("recorded config", &format!("does not parse: {error}"))),
+        Err(error) => html.push_str(&row("recorded config", &format!("invalid: {error}"))),
     }
     let e = inspection.events;
     html.push_str(&row(
@@ -1225,7 +1228,7 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
             html.push_str(&row("markers", &marker_count(health.markers.total)));
         }
         Some(Err(error)) => html.push_str(&row("fold", &format!("refused: {error}"))),
-        None => html.push_str(&row("fold", "not run: the recorded config does not parse")),
+        None => html.push_str(&row("fold", "skipped: invalid saved config")),
     }
     html.push_str("</table>");
     if let ReplayVerdict::Accepted(d) = &inspection.replay {
@@ -1268,13 +1271,13 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
     }
 
     let terrain = if inspection.terrain_payloads() == 0 {
-        "The path tracks the body. With no image or depth payloads, every map cell is <b>Unobserved</b>."
+        "Without image or depth data, every map cell is <b>Unobserved</b>."
     } else {
-        "Image or depth payloads are present. Terrain was not evaluated."
+        "Image or depth data recorded. Terrain not evaluated."
     };
     let _ = write!(
         html,
-        r#"<div class="card note"><p>{terrain}</p><p>The replay badge shows whether <code>auga replay</code> accepts the session. Times are corrected seconds since the first recorded pose frame.</p></div>"#
+        r#"<div class="card note"><p>{terrain}</p><p>The badge shows whether <code>auga replay</code> accepts this session. Times are corrected seconds from the first recorded pose frame.</p></div>"#
     );
 
     // Scrubber data: numbers only, so no session string reaches the script.
@@ -1419,7 +1422,7 @@ mod tests {
         let text = render_text(&known, "fixture");
         assert!(
             text.lines().any(|line| line
-                == "  events        0 total: 0 clock, 0 pose frames, 0 marker frames, 0 image, 0 depth, 0 illumination, 0 foreign source, 0 other"),
+                == "  events        0 total: 0 clock, 0 pose frames, 0 marker frames, 0 images, 0 depth, 0 illumination, 0 foreign source, 0 other"),
             "{text}"
         );
         let html = render_html(&known, "fixture");
@@ -1448,7 +1451,21 @@ mod tests {
             replay: ReplayVerdict::Refused("invalid config".to_owned()),
         };
 
-        let html = render_html(&make_inspection(0), "fixture");
+        let empty = make_inspection(0);
+        let text = render_text(&empty, "fixture");
+        assert!(
+            text.contains(
+                "\nTerrain\n  With 0 image or depth payloads, every map cell is Unobserved."
+            ),
+            "{text}"
+        );
+        let html = render_html(&empty, "fixture");
+        assert!(
+            html.contains(
+                "<p>Without image or depth data, every map cell is <b>Unobserved</b>.</p>"
+            ),
+            "{html}"
+        );
         assert!(html.contains("terrain Unobserved"), "{html}");
         assert!(!html.contains("terrain not evaluated"), "{html}");
 
@@ -1647,7 +1664,7 @@ mod tests {
         );
         track.longest_gap_frames = 4169;
         track.longest_gap_secs = Some(1.790);
-        let expected = "maximum run 4169 frames; longest recovered duration 1.790 s";
+        let expected = "longest run 4169 frames; longest recovered duration 1.790 s";
         let inspection = SessionInspection {
             format_version: 1,
             config_hash: String::new(),
@@ -1667,7 +1684,7 @@ mod tests {
 
         let html = render_html(&inspection, "fixture");
         assert!(
-            html.contains("maximum run 4169 frames; longest recovered duration 1.79 s"),
+            html.contains("longest run 4169 frames; longest recovered duration 1.79 s"),
             "{html}"
         );
         assert!(!html.contains("4169 frames (1.790 s)"), "{html}");
@@ -1765,7 +1782,7 @@ mod tests {
             full.contains(r##"width="704.0" height="22" fill="#2e7d32""##),
             "{full}"
         );
-        assert!(!full.contains("beyond the"), "{full}");
+        assert!(!full.contains("is unmarked"), "{full}");
         // Truncated at 5 s: green stops at the midpoint, the rest is drawn
         // as not listed.
         let cut = track(vec![gap], 11, Some(5.0));
@@ -1775,11 +1792,14 @@ mod tests {
             "{svg}"
         );
         assert!(
-            svg.contains("after 5.00 s: beyond the 1 listed gaps"),
+            svg.contains("Tracking after 5.00 s is unmarked (listed gaps: 1)"),
             "{svg}"
         );
         let notes = track_notes(&cut);
         assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(notes[0].contains("exact up to t = 5.00 s"), "{notes:?}");
+        assert!(
+            notes[0].contains("Tracking after 5.00 s is unmarked"),
+            "{notes:?}"
+        );
     }
 }

@@ -196,15 +196,15 @@ pub fn apply_factor_q16(w: u16, factor_q16: u32) -> u16 {
     q
 }
 
-/// Recency attenuation: `w_eff = rnd(w · r / 65536)`. Thin,
-/// intention-named wrapper over [`apply_factor_q16`].
+/// Applies recency attenuation: `w_eff = rnd(w · r / 65536)`.
+/// Delegates to [`apply_factor_q16`].
 #[must_use]
 pub fn attenuate_weight(w: u16, r_q16: u32) -> u16 {
     apply_factor_q16(w, r_q16)
 }
 
-/// Contradiction decay: `W' = rnd(W · λ / 65536)`. Thin,
-/// intention-named wrapper over [`apply_factor_q16`].
+/// Applies contradiction decay: `W' = rnd(W · λ / 65536)`.
+/// Delegates to [`apply_factor_q16`].
 #[must_use]
 pub fn decay_weight(weight: u16, lambda_q16: u32) -> u16 {
     apply_factor_q16(weight, lambda_q16)
@@ -218,7 +218,7 @@ pub fn decay_weight(weight: u16, lambda_q16: u32) -> u16 {
 /// # Errors
 ///
 /// [`ResponseError::InvalidParams`] when either input is non-finite or
-/// non-positive — there is no honest `W_max` for a rate nobody measured.
+/// non-positive. Both the observation rate and forgetting time must be valid.
 ///
 /// ```
 /// use auga_fusion::response::derive_w_max;
@@ -243,10 +243,10 @@ pub fn derive_w_max(target_forget_seconds: f64, obs_rate_hz: f64) -> Result<u16,
     Ok(w.clamp(1.0, f64::from(u16::MAX)) as u16)
 }
 
-/// Validated runtime form of the change-response triad: the fixed-point
-/// values the integrator consumes on every update. Constructed neutral
-/// ([`ResponseParams::NEUTRAL`]), by field literal + [`validate`], or from
-/// a schema'd config ([`ResponseParams::from_config`]).
+/// Validated fixed-point response parameters consumed by the integrator on
+/// every update. Use [`ResponseParams::NEUTRAL`], validate a field literal
+/// with [`validate`], or convert a schema'd config with
+/// [`ResponseParams::from_config`].
 ///
 /// [`validate`]: ResponseParams::validate
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -270,9 +270,7 @@ pub struct ResponseParams {
 }
 
 impl ResponseParams {
-    /// `τ` and `horizon` are 10⁹ s (10¹⁸ ns): any age below
-    /// ≈ 2.1 h quantises to a zero exponent, and no session-scale age
-    /// exceeds the horizon.
+    /// Parameters that make every response factor the arithmetic identity and disable carving.
     pub const NEUTRAL: Self = Self {
         tau: Duration::from_nanos(1_000_000_000_000_000_000),
         horizon: Duration::from_nanos(1_000_000_000_000_000_000),

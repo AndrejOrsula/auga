@@ -12,16 +12,12 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-# Reuse the exact-render plumbing verbatim (one source of truth for the
-# deterministic render configuration, the compositor wiring and the EXR
-# decode); only the camera rig and the committed pass set differ here.
+# Reuse render configuration, compositor and EXR decoding.
 import render_synthetic_session as rss  # noqa: E402
 
 
-# Three slightly offset nadir viewpoints (metres). The lateral offsets
-# decorrelate per-view pixel-association error so fusing all three averages it
-# down, a standard three-view sampling rationale, scaled to this smaller
-# imaged patch.
+# Small lateral offsets reduce correlation between pixel-association
+# errors across views, scaled to this smaller imaged patch.
 _NADIR_OFFSETS = [(0.0, 0.0), (-0.008, -0.006), (0.006, -0.008)]
 
 
@@ -50,14 +46,12 @@ def _args():
 
 
 def make_nadir_camera(scene, lens_mm):
-    """A fresh perspective pinhole camera looking straight down (world −Z).
+    """Create a perspective pinhole camera aimed at nadir (world −Z).
 
- Blender's camera local frame looks along −Z with +Y up; leaving
- `rotation_euler = (0, 0, 0)` therefore aims it at nadir. The
- `camera_extrinsics` helper then maps it to the optical frame the Rust side
- expects (R_world_from_opt = diag(1, −1, −1) = quaternion (0, 1, 0, 0)),
- which is precisely the analytic `NadirCamera` pose — no convention drift
- between this rendered fixture and the analytic reference.
+ Blender's zero rotation looks along local −Z with +Y up. The `camera_extrinsics` helper
+ maps this to the optical frame expected by Rust:
+ `R_world_from_opt = diag(1, −1, −1)`, quaternion `(0, 1, 0, 0)`, matching
+ the analytic `NadirCamera` pose.
  """
     cam_data = bpy.data.cameras.new("Cam_Nadir_Fidelity_data")
     cam_data.type = "PERSP"
@@ -121,16 +115,12 @@ def main():
         passes = rss.load_multilayer(hits[0])
         depth = passes["depth"][:, :, 0]
 
-        # A primary ray that hit scene geometry (Cycles writes a huge Z at the
-        # background/sky). The enclosed nadir patch hits the bed everywhere.
+        # Mask background/sky, where Cycles writes a very large Z value.
         valid = np.isfinite(depth) & (depth > 0.0) & (depth < 1.0e6)
         depth_out = np.where(valid, depth, 0.0).astype("<f4")
         valid_out = valid.astype(np.uint8)
 
-        # Committed pass set is intentionally lean: the fidelity measurement
-        # needs only planar metric depth + validity + the camera model. RGB,
-        # normals and the Position pass are NOT committed (they stay in the
-        # unversioned EXR); the reprojection/surface checks live in the Rust tests.
+        # Store only depth and validity; other passes remain in the EXR.
         rss.write_bin(
             os.path.join(opts["fixture"], f"frame_{fi}.depth_f32"), depth_out)
         rss.write_bin(

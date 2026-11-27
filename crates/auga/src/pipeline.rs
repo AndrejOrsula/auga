@@ -1,7 +1,6 @@
-//! Replay `AUGASES` sessions into deterministic `AUGAEXP/1` products.
-//!
-//! Replay uses recorded corrected timestamps and raw observations. It does
-//! not rerun clock estimation or trust derived results stored in the input.
+//! Replay `AUGASES` sessions into deterministic `AUGAEXP/1` products using
+//! recorded corrected timestamps and raw observations. Replay does not rerun
+//! clock estimation or use derived results stored in the input.
 
 use std::{collections::BTreeMap, fmt, num::NonZeroUsize};
 
@@ -33,8 +32,8 @@ use auga_io::ros::{
     sink::RosMessage,
 };
 
-/// Replay/product failure. Invalid provenance and empty positive-oracle
-/// products are refused rather than replaced with fabricated defaults.
+/// Replay or product generation failed. Replay requires valid provenance and
+/// positive-oracle products with records; it does not invent defaults.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ExportError {
@@ -1835,17 +1834,12 @@ impl CadenceRate {
 /// The pose-retention bound under which replay keeps every pose
 /// sample of `body` that the session carries.
 ///
-/// Replay plans exclusions over the whole session after ingesting all of it,
-/// so it queries instants anywhere in the session; the live default (10 s
-/// before the newest sample, at most 65,536 samples) would evict history the
-/// export still asks for. The bound is sized from the session itself: the window is the
-/// span from the first to the last pose stamp of `body` (the window is
-/// inclusive, so the first sample is kept), and the count is the number of
-/// `body`'s pose samples — the largest per-body count of the buffer, which
-/// ingests no other body. A repeated stamp replaces its sample, so the count
-/// may exceed what is stored; that only loosens the bound. A session without
-/// such a sample gets the tightest legal bound and is refused later for
-/// having no valid pose.
+/// Replay plans exclusions across the full session, so the live buffer's
+/// 10-second, 65,536-sample defaults could evict poses the export needs. Size
+/// the bound from this body's first and last pose stamps and its sample count.
+/// The window is inclusive. Repeated stamps can make the count larger than
+/// the stored sample count, which only loosens the bound. A missing body gets
+/// the tightest legal bound and is refused later for having no valid pose.
 fn replay_pose_retention(events: &[SessionEvent], body: BodyId) -> (Duration, NonZeroUsize) {
     let mut span: Option<(Timestamp, Timestamp)> = None;
     let mut count = 0_usize;

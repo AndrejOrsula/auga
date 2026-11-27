@@ -1,21 +1,21 @@
-//! The exact same machinery runs: the observations are built as
+//! Both experiments use the same machinery: observations are built as
 //! [`GeometryEvidence::DepthMap`] with the identical `truth()` uncertainty
 //! model, fused by [`integrate_session`] with the neutral response triad
 //! (`w_max = 64`, `w_provider = 1`, `carve = false`), the DEM extracted by
 //! [`extract_dem`] and scored by [`evaluate_dem`] over `Observed` cells with
-//! the same honest gap accounting. Both experiments use the same fusion and
-//! DEM-scoring machinery, but their session geometry differs: this fixture
-//! uses 160×160 rendered frames at 880 px focal length, while the analytic
+//! the same gap counts and fractions. Their session geometry differs: this
+//! fixture uses 160×160 rendered frames at 880 px focal length. The analytic
 //! accuracy matrix uses 416×416 views at 1100 px. The scored regions differ too:
 //! this fixture evaluates the central `[-0.12, 0.12]²` m square, the analytic accuracy
-//! matrix `[-0.30, 0.30]²` m. Both use the exact nadir
-//! orientation quaternion `(0,1,0,0)`, so their orientation convention agrees;
-//! their camera positions are not the same.
+//! matrix `[-0.30, 0.30]²` m. Both use the exact nadir orientation quaternion
+//! `(0,1,0,0)`. Their camera positions differ.
 //!
-//! # Honesty
+//! # Scope
 //!
-//! This is the pipeline's own noise floor on *synthetic* geometry — never a
-//! real-world-accuracy claim. There is no sensor-noise model.
+//! This measures the pipeline's noise floor on synthetic geometry. It is not a
+//! real-world accuracy claim, and the fixture has no sensor-noise model. The
+//! measured RMS is reported as measured. A systematic bias is reported as a twin defect; the bound is not widened to
+//! force a pass.
 
 use std::path::{Path, PathBuf};
 
@@ -208,13 +208,11 @@ impl FidelitySession {
 /// The committed analytic DEM ([`Dem`]) exposed as an [`AnalyticScene`] so the
 /// accuracy evaluator can score against it.
 ///
-/// **Only [`AnalyticScene::dem_height`] is a substantive oracle** — it is the
-/// exact analytic heightfield the bed was displaced from
-/// (`heightfield.dem_from_heightmap`), bilinearly sampled, clamped to the bed
-/// footprint. The other trait methods exist solely to satisfy the trait;
-/// [`evaluate_dem`] calls none of them (the depth evidence comes from the
-/// renderer, never from this scene), so a heightfield-consistent stub (sdf =
-/// height above the surface, upward normal, no raycast) is honest here.
+/// [`AnalyticScene::dem_height`] samples the exact heightfield used to displace
+/// the bed (`heightfield.dem_from_heightmap`), bilinearly within the bed
+/// footprint. [`evaluate_dem`] does not call the other trait methods; depth
+/// evidence comes from the renderer. The other methods return `z - height`,
+/// an upward normal, and no raycast.
 #[derive(Debug, Clone)]
 pub struct DemScene {
     dem: Dem,

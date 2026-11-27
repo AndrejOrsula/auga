@@ -1,8 +1,9 @@
-//! Bounded, read-only NatNet raw capture, sanitization, and verification.
+//! Captures, sanitizes, and verifies bounded NatNet raw data in read-only
+//! mode.
 //!
-//! Requires explicit `--iface`, `--mode`, and `--endpoint`; only the unicast
-//! NAT_CONNECT hello may be transmitted. Decoding stops at the 4-byte
-//! id-and-size framing peek. No `SetProperty` path exists.
+//! The command requires explicit `--iface`, `--mode`, and `--endpoint`.
+//! Unicast capture may send only the NAT_CONNECT hello. Decoding reads only
+//! the 4-byte id-and-size frame header. No `SetProperty` path exists.
 
 #![forbid(unsafe_code)]
 
@@ -180,6 +181,7 @@ fn run(cmd: Command) -> Result<(), String> {
             // (case-insensitive names, hard links): none may replace the
             // input or another output.
             let digest = write_with_sha(OutputGuard::write, &subset, &s.subset_container)?;
+            // The manifest is also input to `verify`, so it gets a sidecar.
             let manifest_digest = write_with_sha(
                 OutputGuard::write,
                 &manifest,

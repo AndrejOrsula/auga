@@ -272,10 +272,8 @@ fn a_mocap_only_run_publishes_no_positive_terrain_cell() {
         )
         .expect("integrates");
 
-    // Fidelity of the restatement, asserted rather than printed. (The
-    // map-state hash below cannot do this job — it is the empty-map hash,
-    // which any fully suppressed fixture reproduces.)
-
+    // Pin the footprint independently of the empty-map hash. At
+    // ENTITY_STEP = 0.10, the expected count is 42 elements, not 143.
     let offered = element_count(&entity_obs());
     assert_eq!(
         offered, 143,

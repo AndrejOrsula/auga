@@ -1,14 +1,13 @@
-//! Type boundary between mocap markers and calibrated contact evidence.
+//! Keeps mocap markers separate from calibrated contact evidence.
 //!
 //! Marker centroids cannot produce terrain [`GeometryObs`]. The sealed
-//! [`SurfaceEvidenceSource`] has one implementation,
-//! [`CalibratedContactSet`], whose samples require a measured unit normal and
-//! angular uncertainty. Proximity alone does not establish which side of a
-//! surface is free.
+//! [`SurfaceEvidenceSource`] is implemented only by [`CalibratedContactSet`].
+//! Its samples require a measured unit normal and angular uncertainty. A point
+//! near a surface does not show which side is free.
 //!
-//! No current source or ingest path constructs calibrated contacts; that
-//! requires a calibrated tip and recorded contact protocol. Held-out
-//! evaluation-wand contacts remain outside fusion.
+//! No current source or ingest path constructs calibrated contacts. That
+//! requires a calibrated tip and a recorded contact protocol. Held-out
+//! evaluation-wand contacts stay outside fusion.
 
 use core::marker::PhantomData;
 
@@ -22,7 +21,7 @@ use auga_core::{
 /// refused, as `|‖n‖² − 1|`.
 ///
 /// `1e-6` on the squared norm is `≈5e-7` on the norm — three orders of
-/// magnitude above `f32` epsilon, so an honestly normalised `f32` normal
+/// magnitude above `f32` epsilon, so a correctly normalised `f32` normal
 /// passes, while a normal that was never normalised (or was scaled to carry a
 /// magnitude) does not. The normal is **never renormalised**: a caller that
 /// supplies a non-unit vector has not measured what it claims to have
@@ -344,7 +343,7 @@ pub const OBSERVATION_IS_SURFACE_EVIDENCE: bool =
     SurfaceEvidenceProbe::<Observation>::IS_SURFACE_EVIDENCE;
 
 /// Whether a calibrated contact set may. Compile-time `true` — the positive
-/// half that makes the negative half non-vacuous.
+/// half that confirms the negative cases are meaningful.
 pub const CALIBRATED_CONTACT_IS_SURFACE_EVIDENCE: bool =
     SurfaceEvidenceProbe::<CalibratedContactSet>::IS_SURFACE_EVIDENCE;
 

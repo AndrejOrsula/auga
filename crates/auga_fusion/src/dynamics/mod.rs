@@ -1,12 +1,11 @@
 //! Time-indexed exclusions for tracked bodies, built from configured hulls
 //! and pose history.
 //!
-//! # What this module produces, and what it can never produce
+//! # Outputs
 //!
-//! A tracked hull is a **`DynamicsPolicy` input, not a positive geometry
-//! provider**. Everything here therefore has exactly one shape:
-//! it *removes* input from static fusion, or it *reports* where an entity
-//! was. The three products are
+//! A tracked hull is input to a [`DynamicsPolicy`](auga_core::DynamicsPolicy). This module
+//! produces exclusion volumes, attenuation factors for static observations,
+//! and render geometry that includes placement uncertainty:
 //!
 //! 1. [`ExclusionVolume`]s carried by [`HullExclusion`] — one per hull per
 //!    covered sub-step, each with its own `[from, until]` interval;
@@ -17,32 +16,22 @@
 //!    consumer; [`render::render_hulls`] takes `&[Hull]`, places them itself,
 //!    and adds no sweep dilation.
 //!
-//! A fourth output is a *non*-product and is deliberately visible: the
-//! windows this policy could not honestly cover
-//! ([`HullMask::uncovered`]).
+//! The report also lists windows the policy could not cover
+//! ([`HullMask::uncovered`]), including [`PoseError::Gap`](auga_core::PoseError::Gap) refusals.
 //!
-//! Nothing here returns a height, a signed distance, a
-//! [`GeometryObs`](auga_core::GeometryObs), a [`DemCell`](auga_core::DemCell),
-//! a [`Voxel`](auga_core::Voxel), a free-space claim or a deposition
-//! inference, and the swept path is **not** retained after the entity
-//! leaves: outside every emitted `[from, until]` the attenuation factor is
-//! exactly [`RESP_ONE`](crate::response::RESP_ONE), the arithmetic
-//! identity, so the region falls back to whatever the static map's own
-//! evidence says.
+//! These outputs do not create heights, signed distances, geometry evidence,
+//! DEM cells, voxels, free-space claims, or deposition inferences. The swept
+//! path is not retained after an entity leaves. Outside every emitted
+//! `[from, until]`, the attenuation factor is exactly
+//! [`RESP_ONE`](crate::response::RESP_ONE), so static fusion uses its existing
+//! evidence.
 //!
 //! # A hull is not terrain
 //!
-//! There is no conversion from anything in this module into geometry
-//! evidence — it does not compile. On the channel this workspace builds on
-//! (`rust-toolchain.toml` says `channel = "1.98.1"`), `rustdoc` checks only
-//! that a `compile_fail` snippet *fails*, never that it failed for the
-//! annotated reason; the code check exists but is nightly-gated, so it runs
-//! only under nightly or `RUSTC_BOOTSTRAP=1` — and even there it asks only
-//! whether the annotated code is *among* the errors emitted. The two snippets below are therefore pinned by this one, which
-//! holds under either behaviour: it is the same program **minus the
-//! conversion line**, and it compiles and runs.
-//! (Same construction as
-//! [`PlacedHull`](auga_core::hull::PlacedHull)'s, for the same reason.)
+//! A [`HullMask`] cannot be converted into geometry evidence, and a
+//! [`HullRender`] cannot be converted into a [`DemCell`](auga_core::DemCell). The examples below
+//! show both rejected conversions. The compiling example confirms the source
+//! and target types are available in scope.
 //!
 //! ```
 //! use auga_core::{DemCell, GeometryObs};
@@ -84,24 +73,21 @@
 //!
 //! # The seam, and why nothing in `auga_core` had to move
 //!
-//! [`DynCtx`] carries only the instant, and its doc anticipates growing
-//! "when the first policy lands". This *is* the first policy, and it did
-//! not need the growth: [`DynamicsPolicy::mask`](auga_core::DynamicsPolicy::mask) takes `&mut self`, so the
-//! policy borrows its hull set and the [`PoseBuffer`](auga_core::PoseBuffer), and owns only the
-//! one instant it was last asked about
-//! ([`MocapHull::last_evaluated`]) — no pose, sample or placement, and no
-//! per-body state of any kind — and reads only `ctx.stamp` from the
-//! context.
+//! [`DynamicsPolicy::mask`](auga_core::DynamicsPolicy::mask) reads `ctx.stamp`. [`MocapHull`] borrows its hull
+//! set and [`PoseBuffer`](auga_core::PoseBuffer) and stores only the last evaluated instant. The
+//! frozen [`DynamicsMask`] carries exclusion volumes and the per-mask
+//! occupied-weight factor from [`HullPolicyParams::occupied_weight_q16`]; it
+//! does not carry coverage status, gap reasons, or render geometry. Read those
+//! details through [`MocapHull::plan`] or [`MocapHull::mask_detailed`].
 //!
 //! # Sub-stepping
 //!
-//! One pose per frame stretched across an interval is wrong by however far
-//! the body moved inside that interval. The policy therefore evaluates the
-//! window `[from, until]` as a [`SubStepPlan`] of at most
-//! [`HullPolicyParams::max_substep`]-long sub-steps, places the hull at
-//! **every sub-step boundary** through [`Hull::place_at`](auga_core::hull::Hull::place_at), and emits one exclusion per hull per sub-step
-//! whose interval is assessed, whose boundary placements are available and
-//! whose bounds are representable.
+//! The policy divides `[from, until]` into [`SubStepPlan`] intervals no longer
+//! than [`HullPolicyParams::max_substep`]. It places each hull at every
+//! boundary with [`Hull::place_at`](auga_core::hull::Hull::place_at) and a fresh [`PoseBuffer::at`](auga_core::PoseBuffer::at) query.
+//! For each sub-step it emits one exclusion per hull only when interval
+//! assessment succeeds, both boundary poses are available, and the bounds are
+//! representable.
 //!
 //! A sub-step's volume must contain the hull at every instant *inside* the
 //! sub-step, not only at its two boundaries. Let `e` be the nearer
@@ -129,50 +115,48 @@
 //! refuse the bound too. `Assessed` means sampled consistency, never proof
 //! of continuous motion.
 //!
-//! `at()` still answers exact samples without checking adjacent motion.
-//! The interval gate closes that bypass: the 0/10/20 ms, 5 m excursion
-//! fixture in `tests/dynamics.rs` now emits no exclusion and reports
-//! `Interval(Falsified)`. Its stationary and 2 m/s twins retain their bound.
-//! `no_fixed_probe_of_the_pose_seam_sees_the_falsified_bracket` keeps the
-//! instrument: fixed point probes answer identically in both worlds while
-//! the interval query and `plan` distinguish them. Inspecting only brackets
-//! adjacent to the sub-step boundaries also misses an interior falsification.
-//!
-//! The bridge magnitude remains `(v_max + ω_max·max_reach)·h/2`, checked
-//! independently against its closed form in `tests/dynamics.rs`.
+//! Exact-sample queries through `at()` do not check motion between samples.
+//! The interval assessment catches samples that falsify the declared bound,
+//! including falsification inside a sub-step. The bridge dilation is
+//! `(v_max + ω_max·max_reach)·h/2`, where `h` is the sub-step duration.
 //!
 //! # Tracking gaps
 //!
-//! A [`PoseError::Gap`](auga_core::PoseError::Gap) returns no pose, and this policy never bridges
-//! one: every placement goes through [`PoseBuffer::at`](auga_core::PoseBuffer::at), which refuses
-//! across a gap, so no exclusion is ever computed from a pose interpolated
-//! across a gap.
+//! [`PoseBuffer::at`](auga_core::PoseBuffer::at) returns no pose across a [`PoseError::Gap`](auga_core::PoseError::Gap), so the
+//! policy never derives an exclusion from a pose interpolated across a gap.
+//! With [`GapPolicy::DropCoverage`], it emits no volume for that body and
+//! reports the window and refusal reason in [`HullMask::uncovered`].
 //!
-//! ## The residual, stated plainly
+//! An uncovered window provides no attenuation, while the entity may still
+//! be physically present. Returns from a sensor that observes it can therefore
+//! enter static fusion as terrain unless the consumer handles the report. The mask
+//! excludes geometry that requires the body's pose, but cannot remove
+//! evidence from sensors that do not require it. Each [`UncoveredWindow`]
+//! identifies the body, interval, and refusal reason.
 //!
-//! During a tracking gap, the mask applies no attenuation. Observations
-//! whose geometry requires the missing pose are not fused, but other sensors
-//! may still fuse the entity as terrain. Each lost sub-step is reported as an
-//! [`UncoveredWindow`] carrying the body, interval and reason.
+//! The CPU masked integrator and GPU suppression preflight skip whole
+//! observations stamped in a reported window. Because the window has no
+//! spatial region, they can also discard unrelated evidence at that instant.
+//! The frozen seam does not apply this suppression. The policy reports lost
+//! coverage; it cannot make a volume safe when the declared envelope was
+//! falsified or could not be assessed.
 //!
-//! # Attenuation, and its relationship to contradiction decay
+//! A mask covers an entity only while pose coverage is valid and the declared
+//! motion bound holds; a gap can leave the entity unmasked.
 //!
-//! [`HullMask::weight_factor_q16`] multiplies the **observation** weight
-//! `w` of a static update landing inside an active exclusion, exactly as
-//! `r(age)` does, through the very same primitive
-//! ([`apply_factor_q16`](crate::response::apply_factor_q16)). Contradiction
-//! decay multiplies the **stored** weight `W` on a confident sign
-//! flip. Different operand, different trigger, no duplication: nothing in
-//! this module calls [`decay_weight`](crate::response::decay_weight) or
-//! touches a stored weight.
+//! # Attenuation and contradiction decay
 //!
-//! At the default [`HullPolicyParams::SUPPRESS`] the factor inside an
-//! occupied volume is `0`, and [`fuse_voxel`](crate::cpu::fuse_voxel)
-//! documents `w == 0` as a no-op returning `prev` — so the strongest thing
-//! this policy can do to the static map is leave it exactly as it was.
-//! Outside every `[from, until]` the factor is
-//! [`RESP_ONE`](crate::response::RESP_ONE), whose weight application is the
-//! exact identity.
+//! [`HullMask::weight_factor_q16`] scales the incoming observation weight
+//! `w` inside an active exclusion using [`apply_factor_q16`](crate::response::apply_factor_q16),
+//! the same primitive used by `r(age)`. Contradiction decay instead
+//! scales stored weight `W` after a confident sign flip. This module does not
+//! call [`decay_weight`](crate::response::decay_weight) or alter stored weight.
+//!
+//! The default [`HullPolicyParams::SUPPRESS`] factor is `0`, so
+//! [`fuse_voxel`](crate::cpu::fuse_voxel) leaves the previous voxel unchanged
+//! when an observation lands inside an exclusion. Outside every emitted
+//! `[from, until]`, the factor is [`RESP_ONE`](crate::response::RESP_ONE),
+//! whose weight application is the identity.
 
 mod mask;
 mod policy;

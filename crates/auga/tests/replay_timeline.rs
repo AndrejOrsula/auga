@@ -83,64 +83,29 @@ fn record_observation(recorder: &mut SessionRecorder, seq: u64, stamp: i64, has_
         .unwrap();
 }
 
-fn record_other_body_observation(recorder: &mut SessionRecorder, seq: u64, stamp: i64) {
+fn record_pose_observation(
+    recorder: &mut SessionRecorder,
+    seq: u64,
+    stamp: i64,
+    bodies: &[BodyId],
+) {
     let stamp = Timestamp::from_nanos(stamp);
-    recorder
-        .record(&SessionEvent::Observation(Observation {
-            source: SourceId::new(1),
-            seq,
+    let poses = bodies
+        .iter()
+        .map(|&body| RigidBodySample {
+            body,
             stamp,
-            payload: Payload::Poses(vec![RigidBodySample {
-                body: BodyId::new(BODY + 1),
-                stamp,
-                pose: Pose::<Body, World>::from_parts(
-                    BodyId::new(BODY + 1),
-                    (),
-                    [0.0, 0.0, 0.0],
-                    Rotation::identity(),
-                )
+            pose: Pose::<Body, World>::from_parts(body, (), [0.0, 0.0, 0.0], Rotation::identity())
                 .expect("finite pose"),
-                mean_marker_error: 0.001,
-            }]),
-        }))
-        .unwrap();
-}
-
-fn record_mixed_body_observation(recorder: &mut SessionRecorder, seq: u64, stamp: i64) {
-    let stamp = Timestamp::from_nanos(stamp);
-    let selected = BodyId::new(BODY);
-    let other = BodyId::new(BODY + 1);
+            mean_marker_error: 0.001,
+        })
+        .collect();
     recorder
         .record(&SessionEvent::Observation(Observation {
             source: SourceId::new(1),
             seq,
             stamp,
-            payload: Payload::Poses(vec![
-                RigidBodySample {
-                    body: selected,
-                    stamp,
-                    pose: Pose::<Body, World>::from_parts(
-                        selected,
-                        (),
-                        [0.0, 0.0, 0.0],
-                        Rotation::identity(),
-                    )
-                    .expect("finite pose"),
-                    mean_marker_error: 0.001,
-                },
-                RigidBodySample {
-                    body: other,
-                    stamp,
-                    pose: Pose::<Body, World>::from_parts(
-                        other,
-                        (),
-                        [0.0, 0.0, 0.0],
-                        Rotation::identity(),
-                    )
-                    .expect("finite pose"),
-                    mean_marker_error: 0.001,
-                },
-            ]),
+            payload: Payload::Poses(poses),
         }))
         .unwrap();
 }
@@ -315,8 +280,13 @@ fn gap_counter_includes_pose_observations_without_the_selected_body() {
     let mut recorder = SessionRecorder::new(header).unwrap();
     record_clock(&mut recorder, 0);
     record_observation(&mut recorder, 0, 0, true);
-    record_other_body_observation(&mut recorder, 1, 1_000_000_000);
-    record_mixed_body_observation(&mut recorder, 2, 2_000_000_000);
+    record_pose_observation(&mut recorder, 1, 1_000_000_000, &[BodyId::new(BODY + 1)]);
+    record_pose_observation(
+        &mut recorder,
+        2,
+        2_000_000_000,
+        &[BodyId::new(BODY), BodyId::new(BODY + 1)],
+    );
     record_observation(&mut recorder, 3, 3_000_000_000, true);
     let timeline = replay_timeline(&recorder.finish().unwrap()).unwrap();
     assert_eq!(timeline.gap_observations, 1);

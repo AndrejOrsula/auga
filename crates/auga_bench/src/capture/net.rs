@@ -14,12 +14,10 @@
 //!
 //! # Timing scope
 //!
-//! [`run_capture`] reads `std::time::Instant` to bound the capture by
-//! wall duration and to stamp per-packet receive times. This is the
-//! documented wall-clock exemption: `auga_bench` is evidence tooling,
-//! not library code on the integration path; the clock reads live in this
-//! module (and nowhere else in `capture`), and the timestamps leave the
-//! tool only as *data* inside the container.
+//! [`run_capture`] uses `std::time::Instant` to enforce the duration bound
+//! and stamp received packets. This clock read is limited
+//! to evidence tooling; no other capture module reads a clock. Receive times
+//! are stored as data in the container.
 
 use std::io;
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
@@ -28,6 +26,8 @@ use std::time::{Duration, Instant};
 use super::container::PacketRecord;
 use super::frame;
 
+/// It lives beside the engine, not in `synthetic`, and is pinned byte-for-byte
+/// by `hello_matches_the_recipe_wire_bytes` and the unicast loopback test.
 pub fn connect_hello() -> Vec<u8> {
     let payload = b"Ping\0";
     let mut d = Vec::with_capacity(4 + payload.len());
@@ -125,7 +125,9 @@ pub enum CaptureError {
         /// The underlying error.
         source: io::Error,
     },
-    /// A datagram arrived from a non-IPv4 source.
+    /// A datagram arrived from a non-IPv4 source. The engine uses IPv4-bound
+    /// sockets; if this occurs, capture aborts rather than recording a
+    /// fabricated `0.0.0.0:0` source address.
     NonIpv4Source {
         /// The address the datagram actually came from.
         from: std::net::SocketAddr,
@@ -329,9 +331,6 @@ pub fn run_capture(cfg: &CaptureConfig) -> Result<Capture, CaptureError> {
                 let recv_mono_ns = u64::try_from(elapsed.as_nanos()).unwrap_or(u64::MAX);
                 let source = match src {
                     std::net::SocketAddr::V4(v4) => v4,
-                    // Cannot occur on an IPv4-bound socket — but never
-                    // fabricate a provenance default (0.0.0.0:0) on an
-                    // evidence record: abort loudly instead.
                     std::net::SocketAddr::V6(_) => {
                         return Err(CaptureError::NonIpv4Source { from: src });
                     }
@@ -432,7 +431,7 @@ mod tests {
         let t = Telemetry::over(&records);
         assert_eq!(t.runts, 1);
         assert_eq!(t.declared_size_mismatches, 1);
-        // 12 honest frames + 1 size liar all peek as id 7.
+        // Twelve well-formed frames and one size-mismatched frame peek as id 7.
         assert_eq!(t.per_message_id, vec![(7, 13)]);
     }
 

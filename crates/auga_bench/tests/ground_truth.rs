@@ -1,6 +1,6 @@
-//! These are the process-level proofs that a ground-truth file exists and can be
-//! loaded: a real file, written to disk, opened by
-//! [`auga_bench::ground_truth::load`].
+//! Process-level tests write a ground-truth artifact, load it from disk through
+//! [`auga_bench::ground_truth::load`], and check its contents. They do not
+//! evaluate accuracy.
 
 #![allow(
     clippy::unwrap_used,

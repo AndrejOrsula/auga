@@ -454,6 +454,8 @@ pub fn verify(
             manifest.entries.len()
         )));
     }
+    // `subset_index` must cover 0..n in order, and `full_index` must be a
+    // strictly ascending, duplicate-free subsequence of the full capture.
     let mut prev_full: Option<usize> = None;
     for (i, e) in manifest.entries.iter().enumerate() {
         if e.subset_index != i {
@@ -638,8 +640,8 @@ mod tests {
             assert!(err.to_string().contains("not a selection rule"), "{err}");
         }
 
-        // A hand-picked subsequence: drop the middle frame of the subset
-        // while keeping hashes, indices and the bijection honest.
+        // Drop the middle frame while keeping hashes, indices, and the
+        // bijection consistent.
         let records = decode_container(&s.subset_container).expect("subset parses");
         let picked: Vec<PacketRecord> = records
             .iter()
@@ -688,8 +690,10 @@ mod tests {
         assert!(verify(&other_full, &s.subset_container, &s.manifest).is_err());
     }
 
-    /// Under the count-only guard this passed
-    /// `verify` with exit 0; the bijection check must refuse it.
+    /// Replaces a subset record with a packet absent from the full capture,
+    /// recomputes `subset_container_sha256`, and repeats a verified
+    /// `subset_index` to hide the forged record. The count-only check accepted
+    /// this forgery; the bijection check must refuse it.
     #[test]
     fn duplicate_subset_index_forgery_fails_verification() {
         let full = full_image();
@@ -704,8 +708,8 @@ mod tests {
             "3 frames + no cmd replies in this fixture"
         );
 
-        // Forge a packet absent from the full capture: ID 7 declares 14 bytes,
-        // but its "FORGED-INJECTED" payload is 15 bytes.
+        // This packet is absent from the full capture: id 7, declared size 14,
+        // with a 15-byte payload.
         let mut forged_bytes = vec![0x07, 0x00, 0x0e, 0x00];
         forged_bytes.extend_from_slice(b"FORGED-INJECTED");
         let mut subset_records = decode_container(&s.subset_container).expect("subset parses");
@@ -716,9 +720,8 @@ mod tests {
         };
         let forged_subset = encode_container(&subset_records).expect("encode forged subset");
 
-        // Re-emit the manifest exactly as the attack did: honest
-        // container hashes, but entry list [0 from 0, 1 from 1, 0 from 0]
-        // — the duplicated subset_index hides the forged record 2.
+        // Keep valid container hashes but set entries to [0 from 0, 1 from 1,
+        // 0 from 0]. The duplicate subset_index hides forged record 2.
         let mut forged_manifest = s.manifest.clone();
         forged_manifest.subset_sha256 = hex(&sha256(&forged_subset));
         forged_manifest.entries[2] = forged_manifest.entries[0].clone();

@@ -1,4 +1,4 @@
-//! Optional CubeCL backend compared with the CPU reference.
+//! Optional CubeCL backend for the CPU integrator's observation contract.
 //!
 //! `GpuIntegrator::integrate_masked` takes the richer [`crate::dynamics::HullMask`].
 //! An observation stamped inclusively in an uncovered window is suppressed
@@ -36,6 +36,9 @@
 //!
 //! # Runtime choice
 //!
+//! `cubecl 0.10` with the **wgpu runtime** (WGSL, for example over
+//! Vulkan), preferred for portability; the
+//! cuda/hip stacks stay out of the resolve (`default-features = false`).
 //! A direct, version-matched `wgpu = "29"` dependency exists solely for
 //! the fallible device probe: cubecl-wgpu 0.10's own init path
 //! (`request_adapter_with_preference`, cubecl-wgpu-0.10.0
@@ -53,18 +56,11 @@
 //!
 //! # Autotune and the golden path
 //!
-//! Nothing needs disabling — **the direct launch path cannot reach
-//! autotune by construction** in cubecl 0.10. Autotune lives in
-//! `cubecl-runtime`'s `tune` module (`LocalTuner`/`TunableSet`,
-//! cubecl-runtime-0.10.0 `src/tune/`) and is engaged only by explicitly
-//! constructed tunable sets (as cubecl-matmul/reduce do). The
-//! `#[cube(launch)]`-generated path used here — generated `launch` →
-//! `KernelLauncher::launch` → `ComputeClient::launch` — contains no
-//! reference to the tuner (verified by inspection of cubecl-core 0.10.0
-//! and cubecl-wgpu 0.10.0: neither names `Tuner`/`autotune` outside the
-//! tune module itself). Kernel selection is therefore static per source:
-//! no measured-performance variant choice, no tuning cache, nothing
-//! machine-state-dependent in kernel identity. This keeps kernel identity independent of measured performance and machine state.
+//! The direct `#[cube(launch)]` path in cubecl 0.10 does not use autotune.
+//! Autotuning requires an explicitly constructed tunable set; the generated
+//! launch path calls `KernelLauncher::launch` and `ComputeClient::launch`
+//! without a tuner. Kernel selection is therefore static for each source and
+//! does not depend on measured performance or a tuning cache.
 //!
 //! # Structure
 //!
@@ -90,18 +86,17 @@
 //! [`BlockAllocator::compact`](crate::alloc::BlockAllocator::compact).
 //! No device-side allocation exists.
 //!
-//! The CPU update pass visits every pre-compact-marked candidate —
-//! including out-of-bounds blocks compact rejected — and skips the
-//! unallocated ones via `Map::block_mut` returning `None`, with no count
-//! and no metadata effect. The GPU integrator **filters identically**: the
-//! candidate snapshot (sorted, deduplicated, bounds-rejections already
-//! counted by compact) is filtered by exactly the same predicate —
-//! `Map::block(id).is_some()` — at buffer-assembly time, before upload.
-//! A visited-and-skipped block updates nothing and records nothing on the
-//! CPU; a filtered-out block uploads nothing and records nothing here.
-//! The two are observationally identical on every output (map state,
-//! stats, metadata); this is the "or filter identically" option of the
-//! note, chosen and stated.
+//! # Visitation semantics
+//!
+//! The CPU update pass visits all marked candidates, including candidates
+//! rejected during compaction, and skips unallocated blocks when
+//! `Map::block_mut` returns `None`. The GPU pass filters its sorted,
+//! deduplicated candidate snapshot with `Map::block(id).is_some()` before
+//! assembling upload buffers. Compaction has already counted bounds
+//! rejections. Both paths therefore leave map state, statistics, and metadata
+//! unchanged for an unallocated candidate.
+//!
+//! # CPU/GPU parity tolerances
 //!
 //! All *integer* arithmetic (the fixed-point law) is textually identical
 //! and bit-exact. Divergence enters only through geometry: the CPU
@@ -134,13 +129,16 @@
 //! - `weight` and `sources` must match **exactly** in Class A (they are
 //!   the class membership test), and a voxel whose per-update `d_fixed`
 //!   streams happen to agree exactly is **bit-exact end to end** — the
-//!   integer updates are bit-exact once both backends accept the input.
+//!   integer updates remain bit-exact when both backends accept the same input.
+//!
+//! These worst-case analytical bounds are conservative. Two runs with the same input and device
+//! must also produce bit-identical GPU output.
 //!
 //! # Weight model, provider bits, rejected evidence
 //!
 //! Identical to [`crate::cpu`] at this phase: `w = w_provider` only,
 //! provider bit = raw id (`> 7` rejected), `Normals` and non-`World`
-//! frames rejected with the same honesty rationale. `rgb` is untouched —
+//! frames follow the CPU backend's unsupported-evidence rules. `rgb` is untouched —
 //! the kernel never writes rgb words.
 
 pub mod geom;

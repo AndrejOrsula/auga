@@ -66,7 +66,7 @@ fn run_bounded(args: &[&str], zenoh_config: Option<&Path>) -> Output {
     }
 }
 
-fn invalid_singleton_session() -> Vec<u8> {
+fn replay_config() -> DeploymentConfig {
     let mut config = DeploymentConfig::example();
     config.body.id = 7;
     config.identity = auga::config::IdentityConfig {
@@ -80,63 +80,10 @@ fn invalid_singleton_session() -> Vec<u8> {
     config.clock.observed_tier = 2;
     "unestimated:insufficient_samples".clone_into(&mut config.clock.observed_basis);
     config.clock.observed_sigma_secs = 0.005;
-    let header = SessionHeader::new(
-        ConfigHash::of(&config).unwrap(),
-        config.canonical_toml().unwrap(),
-    );
-    let mut recorder = SessionRecorder::new(header).unwrap();
-    recorder
-        .record(&SessionEvent::Clock {
-            source: SourceId::new(1),
-            model: ClockModel {
-                offset: CoreDuration::ZERO,
-                drift_ppm: 0.0,
-                confidence: Probability::new(0.5).unwrap(),
-                updated: Timestamp::ORIGIN,
-            },
-        })
-        .unwrap();
-    let stamp = Timestamp::ORIGIN;
-    recorder
-        .record(&SessionEvent::Observation(Observation {
-            source: SourceId::new(1),
-            seq: 0,
-            stamp,
-            payload: Payload::Poses(vec![RigidBodySample {
-                body: BodyId::new(7),
-                stamp,
-                pose: Pose::<Body, World>::from_parts(
-                    BodyId::new(7),
-                    (),
-                    [0.0; 3],
-                    Rotation::identity(),
-                )
-                .expect("finite pose"),
-                mean_marker_error: 0.001,
-            }]),
-        }))
-        .unwrap();
-    recorder.finish().unwrap()
+    config
 }
 
-fn valid_replay_session() -> Vec<u8> {
-    let mut config = DeploymentConfig::example();
-    config.body.id = 7;
-    config.ros.rate_hz = 10.0;
-    config.pose.max_extrapolation_ms = 3_000;
-    config.health.max_frame_interval_ms = 5_000;
-    config.health.down_after_ms = 10_000;
-    config.identity = auga::config::IdentityConfig {
-        application_name: "loopback".to_owned(),
-        server_version: "1.0.0.0".to_owned(),
-        protocol_version: "4.1.0.0".to_owned(),
-        high_res_clock_frequency: 1_000_000,
-        modeldef_digest: "00".repeat(32),
-        server_endpoint: "127.0.0.1:1510".to_owned(),
-    };
-    config.clock.observed_tier = 2;
-    "unestimated:insufficient_samples".clone_into(&mut config.clock.observed_basis);
-    config.clock.observed_sigma_secs = 0.005;
+fn session_with_pose_count(config: DeploymentConfig, pose_count: u64) -> Vec<u8> {
     let header = SessionHeader::new(
         ConfigHash::of(&config).unwrap(),
         config.canonical_toml().unwrap(),
@@ -153,7 +100,7 @@ fn valid_replay_session() -> Vec<u8> {
             },
         })
         .unwrap();
-    for seq in 0..24_u64 {
+    for seq in 0..pose_count {
         let nanos = i64::try_from(seq).unwrap() * 100_000_000;
         let stamp = Timestamp::from_nanos(nanos);
         recorder
@@ -177,6 +124,19 @@ fn valid_replay_session() -> Vec<u8> {
             .unwrap();
     }
     recorder.finish().unwrap()
+}
+
+fn invalid_singleton_session() -> Vec<u8> {
+    session_with_pose_count(replay_config(), 1)
+}
+
+fn valid_replay_session() -> Vec<u8> {
+    let mut config = replay_config();
+    config.ros.rate_hz = 10.0;
+    config.pose.max_extrapolation_ms = 3_000;
+    config.health.max_frame_interval_ms = 5_000;
+    config.health.down_after_ms = 10_000;
+    session_with_pose_count(config, 24)
 }
 
 #[test]

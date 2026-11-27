@@ -562,8 +562,7 @@ fn sweep_buffer(dtheta: f64, rotating: bool, envelope_margin: f64) -> PoseBuffer
 fn reported_sigma_bounds_the_error_at_every_inter_sample_displacement() {
     for rotating in [true, false] {
         for &dtheta in &SWEEP_RAD {
-            // A truthful declaration, with 5% margin (an envelope is a claim
-            // about the body; the honest one contains its motion).
+            // The declared envelope exceeds the simulated motion by 5%.
             let buf = sweep_buffer(dtheta, rotating, 1.05);
             let omega = dtheta / SWEEP_H_S;
             for alpha in [0.01_f64, 0.25, 0.5, 0.75, 0.99] {

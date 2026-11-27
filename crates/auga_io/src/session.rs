@@ -86,8 +86,8 @@ use codec::{CALIBRATION_RECORD_MAX_LEN, Cursor, DecodeBudget, RecordKey};
 /// The session-stream magic: `b"AUGASES\0"`.
 pub const MAGIC: [u8; 8] = *b"AUGASES\0";
 
-/// The container format version this module writes. The reader accepts
-/// version 1 only when its calibration section is empty, plus this version 2.
+/// Version written by this module. The reader also accepts version 1 when
+/// its calibration section is empty.
 pub const FORMAT_VERSION: u32 = 2;
 
 /// Fixed header size in bytes.
@@ -101,19 +101,13 @@ pub const CHECKSUM_LEN: usize = 32;
 /// [`finish`](SessionRecorder::finish), so the header stays a fixed size.
 const EVENT_COUNT_OFFSET: usize = 8 + 4 + 4 + 32 + 32 + 4 + 4;
 
-/// Default bound on the number of events one [`SessionRecorder`] accepts
-/// before it refuses further writes.
-///
-/// The recorder buffers accepted, encoded events until `finish` sorts them
-/// into canonical order, so the buffer is **explicitly bounded** rather than
-/// unbounded: 4 Mi events is over eleven hours of a 100 Hz mocap
-/// stream, and exceeding it is reported as [`SessionError::Storage`], never
-/// silently dropped.
+/// Default maximum of 4 Mi events per [`SessionRecorder`]. Events remain
+/// buffered until `finish` sorts them. At 100 Hz, the limit covers more than
+/// eleven hours. A write beyond the limit returns [`SessionError::Storage`].
 pub const DEFAULT_MAX_EVENTS: usize = 4 << 20;
 
-/// Default bound on the total encoded event bytes one [`SessionRecorder`]
-/// accepts (1 GiB). The companion of [`DEFAULT_MAX_EVENTS`] for payload-heavy
-/// sources, where an event count alone bounds nothing useful.
+/// Default maximum of 1 GiB of encoded event bytes per [`SessionRecorder`].
+/// This also limits payload-heavy sessions whose event count is small.
 pub const DEFAULT_MAX_BYTES: usize = 1 << 30;
 
 /// A 32-byte BLAKE3 digest produced by this module: the calibration hash of a
@@ -150,28 +144,25 @@ impl fmt::Display for SessionHash {
     }
 }
 
-/// Everything a session records **besides** its event stream: the full
-/// config, the config hash and the calibration.
-///
-/// Session-scoped facts belong in the container header rather than the [`SessionEvent`] stream.
+/// Session-wide metadata stored in the container header: config text, its
+/// hash and sensor calibration. These values do not vary by event.
 #[derive(Debug, Clone)]
 pub struct SessionHeader {
-    /// Hash of the config the session ran under.
+    /// Caller-supplied hash of the config used for the session.
     pub config_hash: ConfigHash,
-    /// The **full** config as caller-supplied canonical TOML — the config
-    /// itself, not a summary of it, so a replay never has to guess what a hash
-    /// stood for. Its UTF-8 bytes are preserved verbatim; construction does
-    /// not canonicalize the text or verify that `config_hash` describes it.
+    /// Full caller-supplied config as UTF-8 TOML. Its bytes are preserved
+    /// verbatim. Construction does not canonicalize the text or verify that
+    /// `config_hash` describes it.
     pub config_toml: String,
-    /// The session's calibration: one [`SensorMount`] per mounted sensor.
-    /// Recorded verbatim, covariance included; never inferred from a pose.
+    /// Sensor mounts recorded with their transforms and covariance. No mount
+    /// is inferred from pose data.
     pub calibration: Vec<SensorMount>,
 }
 
 impl SessionHeader {
-    /// A header for a session running under the caller-supplied `config_hash`
-    /// and canonical `config_toml`, with no mounted sensors. Both are stored
-    /// as supplied; the hash-to-text match is not checked here.
+    /// Creates a header from the supplied config hash and TOML text, with no
+    /// sensor mounts. The values are stored as given; their match is not
+    /// checked here.
     #[must_use]
     pub fn new(config_hash: ConfigHash, config_toml: String) -> Self {
         Self {
@@ -181,35 +172,19 @@ impl SessionHeader {
         }
     }
 
-    /// The same header carrying `calibration`.
+    /// Adds the session's sensor calibration records.
     #[must_use]
     pub fn with_calibration(mut self, calibration: Vec<SensorMount>) -> Self {
         self.calibration = calibration;
         self
     }
 
-    /// The canonical bytes of the calibration section: the mounts in
-    /// ascending `(sensor, body)` order, ties broken by comparing the
-    /// records' **full encodings**, each bounded to 901 bytes.
-    ///
-    /// # Why the tie-break, and what it fixes
-    ///
-    /// Sorting on `(sensor, body)` alone is **not a total order**: two mounts
-    /// sharing that pair but differing in transform or covariance are
-    /// incomparable, so a stable sort leaves them in the caller's order and
-    /// an unstable one leaves them wherever it likes — either way the bytes,
-    /// and therefore the [`calibration_hash`](Self::calibration_hash), depend
-    /// on the caller's `Vec`. [`SessionHeader::calibration`] is a public
-    /// `Vec<SensorMount>` with no duplicate rejection, so that is reachable.
-    /// Canonical ordering makes output independent of input order.
-    ///
-    /// Comparing the full encodings after the key makes the order **total on
-    /// the values**: two records can only still tie if they are
-    /// byte-identical, and byte-identical records are interchangeable, so the
-    /// sorted sequence is unique. Two callers that supply the same mounts in
-    /// *any* order therefore produce the same bytes and the same hash — the
-    /// same argument, and the same mechanism, as the event section's
-    /// canonical order (see [`SessionRecorder`]).
+    /// Encodes calibration mounts in canonical order: ascending
+    /// `(sensor, body)`, then by each record's full encoding. The secondary
+    /// key handles duplicate sensor/body pairs with different transforms or
+    /// covariance, so the same set of mounts produces the same bytes and
+    /// [`calibration_hash`](Self::calibration_hash) regardless of input order.
+    /// Each record is at most 901 bytes.
     ///
     /// # Errors
     ///
@@ -256,12 +231,13 @@ impl SessionHeader {
         Ok(out)
     }
 
-    /// An empty calibration hashes the empty byte string; that is a real,
-    /// distinguishable value, not a missing one.
+    /// Returns the BLAKE3 hash of [`calibration_bytes`](Self::calibration_bytes).
+    /// An empty calibration hashes the empty byte string.
     ///
     /// # Errors
     ///
-    /// Returns the error from [`calibration_bytes`](Self::calibration_bytes).
+    /// Returns an error from [`calibration_bytes`](Self::calibration_bytes)
+    /// if encoding or hashing cannot complete.
     pub fn calibration_hash(&self) -> Result<SessionHash, SessionFormatError> {
         Ok(SessionHash(
             *blake3::hash(&self.calibration_bytes()?).as_bytes(),
@@ -269,34 +245,30 @@ impl SessionHeader {
     }
 }
 
-/// A malformed or unrecordable session container.
+/// A malformed, unsupported or unrecordable session container.
 ///
-/// `#[non_exhaustive]`: format versions add cases through a recorded
-/// decision, never by reinterpreting an existing one.
+/// This enum is non-exhaustive. Callers should handle known cases and include
+/// a fallback for errors added by later format versions.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SessionFormatError {
     /// A declared count, or the decoded size, exceeds what the reader admits
     /// for this input (see the module's "Limits" section).
     ///
-    /// `actual` and `limit` are in the unit `what` names. A "fixed cap"
-    /// below exists only on the crate-internal capped reader;
-    /// [`SessionReplayer::open`] applies none. Every `what` this variant can
-    /// carry:
+    /// `actual` and `limit` use the unit named by `what`. The public
+    /// [`SessionReplayer::open`] derives its limits from the input; a
+    /// crate-internal reader can also apply fixed caps. Possible `what` values:
     ///
-    /// - `"event count"` — events. `actual` is the header's declared event
-    ///   count; `limit` is the most events the reader admits: the event
-    ///   section's length in bytes divided by the 26-byte minimum event
-    ///   record, or a lower fixed cap.
-    /// - `"encoded event bytes"` — bytes. `actual` is the event section's
-    ///   length; `limit` is a fixed cap on it, so
-    ///   [`SessionReplayer::open`] never returns this.
+    /// - `"event count"`: `actual` is the count declared in the header.
+    ///   `limit` is the event-section byte length divided by the 26-byte
+    ///   minimum record, or a lower internal cap.
+    /// - `"encoded event bytes"`: `actual` is the event-section length and
+    ///   `limit` is an internal cap. Public `open` does not return this case.
     /// - `"config text"`, `"calibration records"`, `"decoded event bytes"`,
     ///   `"image data"`, `"depth samples"`, `"validity mask"`,
-    ///   `"pose samples"`, `"marker samples"` — decoded heap bytes. `actual`
-    ///   is the cumulative decoded bytes requested so far, the refused
-    ///   request included; `limit` is the session's decoded-byte budget:
-    ///   eight times the input length, or a lower fixed cap.
+    ///   `"pose samples"`, `"marker samples"`: `actual` is the cumulative
+    ///   decoded heap requested, including the refused request. `limit` is
+    ///   eight times the input length or a lower internal cap.
     #[error("session {what} budget exceeded: {actual} (limit {limit})")]
     BudgetExceeded {
         /// The bounded resource; one of the values listed on the variant.
@@ -340,8 +312,8 @@ pub enum SessionFormatError {
     /// A provenance tag or bounded string is invalid.
     #[error("invalid mount calibration provenance")]
     InvalidMountProvenance,
-    /// The reserved header word is not zero — a stream from a build that used
-    /// it for something this one does not understand.
+    /// The reserved header word is nonzero. This build requires zero because
+    /// it does not define any use for that field.
     #[error("reserved header field is {found}, expected 0")]
     ReservedNotZero {
         /// The value actually found.
@@ -360,8 +332,9 @@ pub enum SessionFormatError {
     /// The trailing BLAKE3 checksum does not match the stream's bytes.
     #[error("session checksum mismatch: corrupt input")]
     ChecksumMismatch,
-    /// The recorded calibration hash does not match the recorded calibration
-    /// records — corrupt input or a writer/reader layout drift.
+    /// The recorded calibration hash differs from the hash of the calibration
+    /// records. The input may be corrupt or its layout may differ from this
+    /// reader's format.
     #[error("calibration hash mismatch: stored {stored}, recomputed {computed}")]
     CalibrationHashMismatch {
         /// The hash recorded in the header.
@@ -369,7 +342,8 @@ pub enum SessionFormatError {
         /// The hash recomputed from the calibration section.
         computed: SessionHash,
     },
-    /// Rejecting non-canonical record order prevents malformed containers from being silently repaired.
+    /// Event records are not in canonical `(stamp, source_id, seq)` order.
+    /// The reader reports the first offending record and does not reorder input.
     #[error("non-canonical event order at record {index}")]
     NonCanonicalOrder {
         /// Zero-based index of the offending record.
@@ -381,12 +355,10 @@ pub enum SessionFormatError {
         /// Zero-based index of the offending record.
         index: usize,
     },
-    /// A record decodes, but this writer would encode the decoded value as
-    /// different bytes: a noncanonical quaternion representative, padding
-    /// bits set in a validity mask, or another encoding the canonical
-    /// writer never produces. Refused so that `encode(decode(bytes)) ==
-    /// bytes` holds for every accepted stream, not only for streams this
-    /// writer produced.
+    /// The record decodes, but canonical re-encoding changes its bytes. This
+    /// includes noncanonical quaternion representatives and set padding bits
+    /// in validity masks. Accepted records always satisfy
+    /// `encode(decode(bytes)) == bytes`.
     #[error("non-canonical encoding of {what} {index}")]
     NonCanonicalRecord {
         /// Which section the record belongs to.
@@ -431,10 +403,10 @@ pub enum SessionFormatError {
     /// format version was frozen.
     #[error("observation payload unsupported by format version {FORMAT_VERSION}")]
     UnsupportedPayload,
-    /// A **stored** rotation is degenerate (non-finite or near-zero norm) —
-    /// an orientation that carries no rotation is never fabricated. A read
-    /// error only: no live [`Rotation`](auga_core::Rotation) can be
-    /// degenerate, and `codec::canonical_quaternion` refuses nothing.
+    /// A stored rotation has a non-finite or near-zero norm. This error
+    /// applies to decoded input; live [`Rotation`](auga_core::Rotation)
+    /// values are valid, and `codec::canonical_quaternion` accepts every
+    /// such value.
     #[error("degenerate rotation: carries no orientation")]
     DegenerateRotation,
     /// A recorded pose or sensor mount has a non-finite translation.
@@ -454,17 +426,16 @@ pub enum SessionFormatError {
     },
 }
 
-/// Error from [`SessionRecorder::finish_to`], preserving format and writer
-/// failures as distinct cases.
-///
-/// `#[non_exhaustive]`, as [`SessionFormatError`].
+/// Error returned by [`SessionRecorder::finish_to`]. Format failures and
+/// destination write failures remain distinguishable. This enum is
+/// non-exhaustive.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum SessionFinishError {
     /// The recorder could not produce a valid container.
     #[error(transparent)]
     Format(#[from] SessionFormatError),
-    /// The destination failed; it may contain a partial session image.
+    /// The destination write failed. It may contain a partial session image.
     #[error("writing session stream failed: {0}")]
     Io(#[from] io::Error),
 }
@@ -481,45 +452,19 @@ impl From<SessionFormatError> for SessionError {
 
 // Recording
 
-/// The recording half of the session seam over the `AUGASES\0` container.
+/// Records events in the `AUGASES\0` container.
 ///
-/// # Canonical order is decided here, not at replay
+/// Events are buffered until `finish`, then sorted by
+/// `(stamp_ns, source_id, seq, kind)` and full record bytes. This gives the
+/// same byte order for the same events regardless of arrival order. The
+/// recorder's event count and encoded byte buffer are bounded by
+/// [`DEFAULT_MAX_EVENTS`] and [`DEFAULT_MAX_BYTES`] unless callers use
+/// [`with_limits`](Self::with_limits). Exceeding a bound returns
+/// [`SessionError::Storage`]; accepted events are retained. Split longer
+/// sessions into segments.
 ///
-/// The replay contract delivers events in `(stamp, source_id, seq)` order "on one
-/// logical clock", and also requires "ties broken by that tuple, **never
-/// by arrival**". This recorder therefore buffers the encoded records until
-/// `finish` sorts them, so the *bytes* — not merely the
-/// replayed sequence — are a pure function of the multiset of recorded
-/// events:
-///
-/// - the sort key is `(stamp_ns, source_id, seq, kind)`, all integers read
-///   back out of each record's own fixed prefix;
-/// - ties are broken by comparing the records' **full encodings**, which
-///   makes the order a *total* order on values. Two records can only tie
-///   after that if they are byte-identical, and byte-identical records are
-///   interchangeable, so the sorted sequence is unique;
-/// - therefore no insertion index, no stable-sort assumption and no arrival
-///   order can reach the output. `sort_unstable_by` is used deliberately:
-///   with a total order, stability is not a property the result depends on.
-///
-/// The committed test `arrival_order_does_not_reach_the_container` feeds
-/// three different arrival permutations of one event multiset and asserts the
-/// container images are byte-identical.
-///
-/// # Bounded, not unbounded
-///
-/// Reordering requires the encoded events to remain buffered until `finish`,
-/// so the buffer is explicitly capped ([`DEFAULT_MAX_EVENTS`],
-/// [`DEFAULT_MAX_BYTES`]) and a write past the cap is reported as
-/// [`SessionError::Storage`]. A caller that needs an unbounded session splits
-/// it into segments; this type never grows without limit and never drops an
-/// event it accepted.
-///
-/// # No clock, no RNG, no `HashMap`
-///
-/// Nothing on the record path reads a clock (the recorded stamps are data
-/// supplied by the caller), draws a random number, or iterates a hash
-/// container.
+/// The record path uses only caller-supplied timestamps and does not draw
+/// random values or iterate hash containers.
 ///
 /// ```
 /// use auga_core::config::ConfigHash;
@@ -563,12 +508,9 @@ pub struct SessionRecorder {
 }
 
 impl SessionRecorder {
-    /// A recorder for a session described by `header`, with the default
-    /// bounds ([`DEFAULT_MAX_EVENTS`], [`DEFAULT_MAX_BYTES`]).
-    ///
-    /// The header is encoded eagerly, so a config or calibration that does
-    /// not fit the container's `u32` counts fails **before** any event is
-    /// accepted rather than at `finish`.
+    /// Creates a recorder for `header` using [`DEFAULT_MAX_EVENTS`] and
+    /// [`DEFAULT_MAX_BYTES`]. The header is encoded immediately, so invalid
+    /// counts or allocation failures are reported before any event is recorded.
     ///
     /// # Errors
     ///
@@ -580,8 +522,8 @@ impl SessionRecorder {
         Self::with_limits(header, DEFAULT_MAX_EVENTS, DEFAULT_MAX_BYTES)
     }
 
-    /// A recorder with caller-chosen bounds. `max_events` and `max_bytes`
-    /// both apply; whichever is reached first stops accepting events.
+    /// Creates a recorder with caller-supplied event-count and encoded-byte
+    /// limits. Reaching either limit rejects the next event.
     ///
     /// # Errors
     ///
@@ -641,33 +583,29 @@ impl SessionRecorder {
         })
     }
 
-    /// Events accepted so far.
+    /// Number of events accepted so far.
     #[must_use]
     pub fn len(&self) -> usize {
         self.records.len()
     }
 
-    /// Whether no event has been accepted yet.
+    /// Returns `true` when no event has been accepted.
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.records.is_empty()
     }
 
-    /// Finishes the session and returns the complete container image.
+    /// Sorts the recorded events, appends the checksum, and returns the
+    /// complete container image. The image is returned only after construction
+    /// succeeds; the method does not write to a destination.
     ///
     /// # Errors
     ///
-    /// - [`SessionFormatError::AllocationFailed`] (`"event sort"`,
-    ///   `"session output"`) if the sorting index or the output image cannot
-    ///   be reserved;
-    /// - [`SessionFormatError::CountOverflow`] (`"event record"`) if the event
-    ///   count does not fit the format's `u64`, or (`"session bytes"`) if the
-    ///   image length overflows `usize` — both unreachable on any real
-    ///   platform, checked rather than assumed;
-    /// - [`SessionFormatError::Truncated`] (`"record prefix"`,
-    ///   `"session header"`) if a buffered record or the header buffer is
-    ///   shorter than its fixed prefix — unreachable for buffers this
-    ///   recorder built, checked rather than indexed.
+    /// Returns [`SessionFormatError::AllocationFailed`] if the sorting index
+    /// or output buffer cannot be reserved, [`CountOverflow`](SessionFormatError::CountOverflow)
+    /// if a count or size does not fit the format or host, or
+    /// [`Truncated`](SessionFormatError::Truncated) if an internal record or
+    /// header lacks its required prefix.
     pub fn finish(mut self) -> Result<Vec<u8>, SessionFormatError> {
         // Canonical order: a total order on the recorded values, so the
         // result does not depend on the order `record` saw them in.
@@ -702,10 +640,9 @@ impl SessionRecorder {
         Ok(out)
     }
 
-    /// Finishes the session directly into `writer`, keeping only the
-    /// recorder's bounded event buffer and a bounded sorting index in memory.
-    /// Bytes match [`finish`](Self::finish). A writer failure can leave a
-    /// partial image in the destination.
+    /// Writes the finished session directly to `writer`. Output bytes match
+    /// [`finish`](Self::finish), while avoiding a second complete image in
+    /// memory. A write failure can leave a partial image in the destination.
     ///
     /// # Memory
     ///
@@ -718,18 +655,10 @@ impl SessionRecorder {
     ///
     /// # Errors
     ///
-    /// - [`SessionFinishError::Format`] carrying
-    ///   [`SessionFormatError::AllocationFailed`] (`"event sort"`) if the
-    ///   sorting index cannot be reserved,
-    ///   [`SessionFormatError::CountOverflow`] (`"event record"`) if the event
-    ///   count does not fit the format's `u64`, or
-    ///   [`SessionFormatError::Truncated`] (`"record prefix"`,
-    ///   `"session header"`) if a buffered record or the header buffer is
-    ///   shorter than its fixed prefix — the last two unreachable, checked
-    ///   rather than assumed. No `"session output"` or `"session bytes"`
-    ///   error: this method builds no output image;
-    /// - [`SessionFinishError::Io`] for a destination failure, after which
-    ///   the destination may hold a partial image.
+    /// Returns [`SessionFinishError::Format`] for an allocation, count or
+    /// malformed internal record error. Returns [`SessionFinishError::Io`]
+    /// when a destination write fails; the destination may then contain only
+    /// part of the session.
     pub fn finish_to<W: Write>(mut self, mut writer: W) -> Result<(), SessionFinishError> {
         let mut keyed: Vec<(RecordKey, Vec<u8>)> = Vec::new();
         keyed
@@ -757,16 +686,14 @@ impl SessionRecorder {
 }
 
 impl Recorder for SessionRecorder {
-    /// Appends one event to the session record.
-    ///
-    /// The event is encoded immediately, so an unrecordable event is reported
-    /// at the call that produced it rather than at `finish`.
+    /// Encodes and appends one event. Encoding and storage errors are returned
+    /// by this call.
     ///
     /// # Errors
     ///
-    /// The underlying storage cause is carried in the error message.
-    ///
-    /// Returns an error when:
+    /// Returns [`SessionError::Storage`] for a full recorder, an allocation
+    /// failure, a count overflow or an event that cannot be encoded. The
+    /// error message retains the specific cause:
     ///
     /// - the recorder's event-count or event-byte bound is exhausted
     ///   (`"session recorder full: …"`);
@@ -774,9 +701,9 @@ impl Recorder for SessionRecorder {
     ///   (`"session recorder byte count overflow"`);
     /// - the record list cannot grow
     ///   (`"unable to reserve session event storage"`);
-    /// - the event cannot be encoded faithfully, or one of its encoding
-    ///   buffers cannot be reserved — the [`SessionFormatError`] message is
-    ///   carried through (`UnsupportedEvent`, `UnsupportedPayload`,
+    /// - the event cannot be encoded faithfully, or an encoding buffer cannot
+    ///   be reserved. The [`SessionFormatError`] message is retained for
+    ///   `UnsupportedEvent`, `UnsupportedPayload`,
     ///   `CountOverflow`, `AllocationFailed`).
     fn record(&mut self, event: &SessionEvent) -> Result<(), SessionError> {
         if self.records.len() >= self.max_events {
@@ -823,16 +750,12 @@ impl Recorder for SessionRecorder {
 
 // Replay
 
-/// The replay half of the session seam over the `AUGASES\0` container.
+/// Reads events from an `AUGASES\0` container.
 ///
-/// [`open`](Self::open) validates the whole image up front — magic, version,
-/// reserved word, checksum, calibration hash and **canonical record order** —
-/// so [`Replayer::next`] is infallible by construction and a corrupt session
-/// can never be half-replayed.
-///
-/// Events are delivered in the container's canonical
-/// `(stamp, source_id, seq)` order; because the writer already sorted, replay
-/// is a straight scan and adds no ordering opinion of its own.
+/// [`open`](Self::open) validates the complete stream, including its magic,
+/// version, checksum, calibration hash and canonical record order. It returns
+/// no replayer for a corrupt or incomplete session. Events are available in
+/// `(stamp, source_id, seq)` order.
 #[derive(Debug)]
 pub struct SessionReplayer {
     header: SessionHeader,
@@ -843,38 +766,30 @@ pub struct SessionReplayer {
 }
 
 impl SessionReplayer {
-    /// The fixed caps [`open`](Self::open) applies on top of the
-    /// input-derived bounds: none, so that it opens every session a
-    /// [`SessionRecorder`] writes within any limits it was given.
+    /// [`open`](Self::open) applies only bounds derived from the input, with no
+    /// additional fixed caps.
     const OPEN_CAPS: ReaderCaps = ReaderCaps::NONE;
 
-    /// Parses and fully validates a container image.
-    ///
-    /// Applies **no fixed cap** on events, encoded bytes or decoded bytes:
-    /// every bound derives from `bytes` itself — the declared event count
-    /// and every in-payload count against the bytes that can hold them, and
-    /// every decoded heap allocation against a budget of eight decoded bytes
-    /// per input byte — so any session a [`SessionRecorder`] writes opens,
-    /// memory permitting, whatever limits the recorder was given. See the
-    /// module's "Limits" section for the derivation. The checksum of a
-    /// valid-magic stream is verified before any other header field is
-    /// trusted. Nothing partial is returned.
+    /// Parses and validates the complete container image. There are no fixed
+    /// caps on events or encoded bytes. Counts are checked against available
+    /// input before allocation, and decoded heap allocations are limited to
+    /// eight bytes per input byte. The checksum of a stream with valid magic
+    /// is checked before header fields are used. No partial replayer is returned.
     ///
     /// # Errors
     ///
     /// [`SessionFormatError`]:
     ///
-    /// - `Truncated` for a stream shorter than its 8-byte magic, or a
-    ///   valid-magic stream cut short anywhere; `BadMagic` for a stream of
-    ///   at least 8 bytes with foreign magic; `ChecksumMismatch` for a
-    ///   corrupt valid-magic stream;
+    /// - `Truncated` when the stream is shorter than its 8-byte magic or ends
+    ///   before a section is complete; `BadMagic` when at least 8 bytes are
+    ///   present but the magic differs; `ChecksumMismatch` when a stream with
+    ///   valid magic has a bad checksum;
     /// - `UnsupportedVersion` and `ReservedNotZero` for a header this build
     ///   cannot read; `CountOverflow` for a count, or its byte length, that
     ///   does not fit this platform's `usize`;
-    /// - `BudgetExceeded` (`"event count"`, or a decoded-heap `what`; never
-    ///   `"encoded event bytes"`) for a declared count or decoded total the
-    ///   input cannot hold; `AllocationFailed` when a fallible reservation
-    ///   fails;
+    /// - `BudgetExceeded` for an event count or decoded-heap total that
+    ///   exceeds the input-derived limit; `AllocationFailed` when memory
+    ///   reservation fails;
     /// - `ConfigNotUtf8` and `CalibrationHashMismatch` for a corrupt config
     ///   or calibration section;
     /// - `NonCanonicalCalibrationOrder`, `NonCanonicalOrder` and
@@ -1105,53 +1020,46 @@ impl SessionReplayer {
         })
     }
 
-    /// The recorded header: full config, config hash and calibration.
+    /// Returns the recorded config text, config hash and calibration.
     #[must_use]
     pub fn header(&self) -> &SessionHeader {
         &self.header
     }
 
-    /// The container format version the stream declared.
+    /// Returns the format version declared by the stream.
     #[must_use]
     pub fn format_version(&self) -> u32 {
         self.format_version
     }
 
-    /// The recorded config hash.
+    /// Returns the config hash stored in the header.
     #[must_use]
     pub fn config_hash(&self) -> ConfigHash {
         self.header.config_hash
     }
 
-    /// The recorded calibration hash, re-verified against the calibration
-    /// section at [`open`](Self::open).
+    /// Returns the calibration hash verified against the section by [`open`](Self::open).
     #[must_use]
     pub fn calibration_hash(&self) -> SessionHash {
         self.calibration_hash
     }
 
-    /// Whether the recorded [`ConfigHash`] is the BLAKE3 of the recorded
-    /// config text.
-    ///
-    /// Recording both the config **and** its hash makes this checkable rather
-    /// than assumed: `false` means the session was recorded with a hash that
-    /// does not describe its own config text, which a caller should treat as
-    /// broken provenance. It is reported, never repaired — recomputing the
-    /// hash would erase the evidence.
+    /// Checks whether the recorded [`ConfigHash`] equals the BLAKE3 hash of
+    /// the recorded config text. A `false` result indicates inconsistent
+    /// provenance. The stored hash is not changed.
     #[must_use]
     pub fn config_hash_matches_config(&self) -> bool {
         *blake3::hash(self.header.config_toml.as_bytes()).as_bytes()
             == *self.header.config_hash.as_bytes()
     }
 
-    /// The remaining events, in canonical order.
+    /// Returns the events not yet consumed, in canonical order.
     #[must_use]
     pub fn remaining(&self) -> &[SessionEvent] {
         self.events.get(self.next..).unwrap_or(&[])
     }
 
-    /// Every event in the session, in canonical order, without consuming the
-    /// replayer.
+    /// Returns all session events in canonical order without advancing replay.
     #[must_use]
     pub fn events(&self) -> &[SessionEvent] {
         &self.events
@@ -1166,18 +1074,13 @@ impl Replayer for SessionReplayer {
     }
 }
 
-// Stream hash
+// The stream hash
 
-/// BLAKE3 over the canonical encoding of an **ordered** session-event stream.
+/// Returns BLAKE3 over the canonical encoding of events in the supplied order.
 ///
-/// It hashes the events **in the order given**
-/// and re-sorts nothing — that is deliberate, because a hash that sorted its
-/// input would be blind to exactly the ordering defect the acceptance
-/// criterion exists to catch.
-///
-/// The encoding is the container's own record encoding, so the hash is
-/// architecture-independent for the same reasons the container is (see the
-/// [module documentation](self)).
+/// The function does not sort its input, so a different event order produces
+/// a different stream hash. It uses the same record encoding as the session
+/// container.
 ///
 /// # Errors
 ///
@@ -1210,11 +1113,9 @@ where
     Ok(SessionHash(*hasher.finalize().as_bytes()))
 }
 
-/// Decoded heap bytes the reader admits per input byte. A bound with more
-/// than twice the headroom of the worst decoded/encoded element ratio (about
-/// 3.4, a `SessionEvent` per 26-byte minimum record); derived in the module's
-/// "Limits" section and checked by
-/// `decode_budget_factor_bounds_every_decoded_to_encoded_ratio`.
+/// Maximum decoded heap bytes admitted per input byte. The factor covers the
+/// largest decoded-to-encoded ratio measured for session elements and is
+/// checked by `decode_budget_factor_bounds_every_decoded_to_encoded_ratio`.
 const DECODED_BYTES_PER_INPUT_BYTE: usize = 8;
 
 /// Fixed caps a reader applies **in addition to** the input-derived bounds
@@ -1362,8 +1263,7 @@ mod tests {
         container.len() - HEADER_LEN - CHECKSUM_LEN
     }
 
-    /// A short header returns a typed error instead of panicking on a slice
-    /// index.
+    /// A short header returns a typed truncation error instead of panicking.
     #[test]
     fn patch_event_count_refuses_a_short_header_instead_of_panicking() {
         let mut short = vec![0_u8; HEADER_LEN - 1];
@@ -1428,12 +1328,10 @@ mod tests {
         ));
     }
 
-    /// `open` accepts every session the recorder can write, including those
-    /// with `max_events` up to 10,000,000 and
-    /// `max_export_bytes` up to 1 GiB (`crates/auga/src/config.rs`), above
-    /// the recorder defaults. A session that large is too slow to build in a
-    /// debug test, so this proves the same at the bound level: `open` applies
-    /// no fixed cap, and its input-derived bounds alone admit such sessions.
+    /// `auga run` allows `max_events` up to 10,000,000 and
+    /// `max_export_bytes` up to 1 GiB (`crates/auga/src/config.rs`), above the
+    /// recorder defaults. A full-size debug fixture is too slow to build, so
+    /// this checks that input-derived bounds admit sessions beyond those defaults.
     #[test]
     fn open_applies_no_fixed_cap() {
         let open = SessionReplayer::OPEN_CAPS;
@@ -1453,12 +1351,10 @@ mod tests {
         assert!(open.decoded_limit(input) > DEFAULT_MAX_BYTES);
     }
 
-    /// Error values report `actual` and `limit` according to the
-    /// variant documents for each `what`. Expected numbers are counted by
-    /// hand: the one image event is a 25-byte prefix, a payload tag, width,
-    /// height, pixel format, data length and 3 data bytes = 25 + 1 + 4 + 4 +
-    /// 1 + 4 + 3 = 42 bytes, which holds 42 / 26 = 1 minimum record; the
-    /// config text `"[map]\n"` is 6 bytes.
+    /// Checks the units of `actual` and `limit` for each `what`. The image
+    /// event is 42 bytes (25-byte prefix + tag + dimensions + format + data
+    /// length + 3 data bytes), enough for one 26-byte minimum record. Config
+    /// text `"[map]\n"` is 6 bytes.
     #[test]
     fn budget_exceeded_fields_match_their_documented_units() {
         let container = one_image_container_with_config("[map]\n".to_owned());
@@ -1512,10 +1408,8 @@ mod tests {
         );
     }
 
-    /// The decode budget factor bounds every
-    /// decoded/encoded element ratio the module's "Limits" section derives,
-    /// measured by `size_of` on a 64-bit target against the codec's encoded
-    /// lengths.
+    /// Checks the decode budget against each decoded/encoded ratio from the
+    /// module's "Limits" section, using `size_of` on a 64-bit target.
     #[test]
     fn decode_budget_factor_bounds_every_decoded_to_encoded_ratio() {
         use core::mem::size_of;

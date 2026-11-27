@@ -106,8 +106,7 @@ fn points_obs(
 
 // Fixed-point update: the hand-computed bit-exact fixed-point update.
 
-/// Every expected value below is DERIVED BY HAND in this comment — none is
-/// computed by the code under test.
+/// Expected values are derived by hand, independently of the code under test.
 ///
 /// Setup: truncation = 0.1 m, `w_max = 64`, empty voxel, provider bit for
 /// id 3 = `0b1000`.

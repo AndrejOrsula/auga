@@ -1,6 +1,5 @@
 //! The twin's **rendered** nadir depth of the arena heightfield bed is fused
-//! through the REAL `CpuIntegrator` + `DemView` and the extracted DEM is scored
-//! against the exact analytic DEM.
+//! through `CpuIntegrator` and `DemView`, then scored against the exact analytic DEM.
 
 #![allow(
     clippy::unwrap_used,
@@ -14,11 +13,9 @@ use auga_bench::fidelity::{
 };
 use auga_core::{Duration, ProviderId};
 
-/// The highest sub-mm bound the twin-fusion RMS is allowed to reach. Summing an
-/// analytic-fusion term and a discretization term in quadrature stays well
-/// under half a millimetre. A twin that injected a *second error source* (a
-/// convention bug, a systematic bias) would blow past this by millimetres.
-/// This is 20× tighter than the 1 mm RMS limit itself — the check is not vacuous.
+/// The quadrature sum of the fixture's error sources stays below 0.5 mm. A convention bug
+/// or systematic bias would add a second error source and exceed the bound.
+/// The bound is 20× tighter than the 1 mm RMS limit.
 const DISCRETIZATION_RMS_BOUND_M: f64 = 0.5e-3;
 
 /// A systematic bias (rendered surface consistently above/below truth) is the
@@ -38,8 +35,8 @@ const PINNED_MAP_HASH_10MM: &str =
 const PINNED_MAP_HASH_5MM: &str =
     "0f0e663189cd91c17dac34a7d2ad560abe58a193819cf66e78072bce420a50aa";
 
-/// THE twin-fidelity gate: fusing the twin's rendered depth is as accurate as
-/// fusing analytic depth — the twin is a faithful geometry source.
+/// Checks that fusing rendered depth matches analytic-depth fusion within the
+/// rendering-discretization bound.
 #[test]
 fn twin_rendered_depth_reproduces_analytic_a2a() {
     let session = FidelitySession::load_committed().expect("fidelity fixture loads");
@@ -115,7 +112,7 @@ fn twin_rendered_depth_reproduces_analytic_a2a() {
                 .expect("valid DEM counts")
                 * 100.0,
         );
-        // Honesty wiring: gaps always reported.
+        // The report includes gap counts.
         let text = report.to_string();
         assert!(
             text.contains("Unobserved"),

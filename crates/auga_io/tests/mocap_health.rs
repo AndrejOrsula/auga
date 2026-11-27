@@ -45,73 +45,37 @@ struct Scripted {
     wand_markers: usize,
 }
 
+const fn scripted(
+    frame: i32,
+    tool_tracked: bool,
+    rover_residual: f32,
+    wand_markers: usize,
+) -> Scripted {
+    Scripted {
+        frame,
+        tool_tracked,
+        rover_residual,
+        wand_markers,
+    }
+}
+
 /// The schedule. Frame numbers **4 and 5 are never emitted** (a two-frame
 /// drop); the tool is a scheduled dropout on frames 7, 8 and 9 (a three-frame
 /// tracking gap); the rover's residual spikes on frame 11; frame 9 carries no
 /// markers at all (a reported empty marker frame, which is not the same as
 /// never reporting one).
 const SCHEDULE: [Scripted; 10] = [
-    Scripted {
-        frame: 1,
-        tool_tracked: true,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 3,
-    },
-    Scripted {
-        frame: 2,
-        tool_tracked: true,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 3,
-    },
-    Scripted {
-        frame: 3,
-        tool_tracked: true,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 3,
-    },
+    scripted(1, true, NOMINAL_RESIDUAL, 3),
+    scripted(2, true, NOMINAL_RESIDUAL, 3),
+    scripted(3, true, NOMINAL_RESIDUAL, 3),
     // frames 4 and 5 dropped on the wire
-    Scripted {
-        frame: 6,
-        tool_tracked: true,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 3,
-    },
-    Scripted {
-        frame: 7,
-        tool_tracked: false,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 3,
-    },
-    Scripted {
-        frame: 8,
-        tool_tracked: false,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 3,
-    },
-    Scripted {
-        frame: 9,
-        tool_tracked: false,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 0,
-    },
-    Scripted {
-        frame: 10,
-        tool_tracked: true,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 3,
-    },
-    Scripted {
-        frame: 11,
-        tool_tracked: true,
-        rover_residual: SPIKE_RESIDUAL,
-        wand_markers: 3,
-    },
-    Scripted {
-        frame: 12,
-        tool_tracked: true,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 3,
-    },
+    scripted(6, true, NOMINAL_RESIDUAL, 3),
+    scripted(7, false, NOMINAL_RESIDUAL, 3),
+    scripted(8, false, NOMINAL_RESIDUAL, 3),
+    scripted(9, false, NOMINAL_RESIDUAL, 0),
+    scripted(10, true, NOMINAL_RESIDUAL, 3),
+    scripted(11, true, SPIKE_RESIDUAL, 3),
+    scripted(12, true, NOMINAL_RESIDUAL, 3),
 ];
 
 fn descriptor() -> SourceDescriptor {
@@ -429,18 +393,8 @@ fn a_delayed_closed_frame_pose_does_not_clear_the_current_body_gap() {
     let src = SyntheticNatNetSource::new(SourceId::new(SOURCE), Version::V4_1, 1_000_000, 0.0);
     let mut monitor = monitor();
 
-    let frame_1 = Scripted {
-        frame: 1,
-        tool_tracked: true,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 3,
-    };
-    let frame_2 = Scripted {
-        frame: 2,
-        tool_tracked: false,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 3,
-    };
+    let frame_1 = scripted(1, true, NOMINAL_RESIDUAL, 3);
+    let frame_2 = scripted(2, false, NOMINAL_RESIDUAL, 3);
     let frame_1_observations = observations(&src, &frame_1);
     for obs in &frame_1_observations {
         monitor.observe(obs).expect("frame 1 folds");
@@ -475,18 +429,8 @@ fn a_delayed_closed_frame_pose_does_not_clear_the_current_body_gap() {
 fn a_delayed_closed_frame_marker_does_not_replace_latest_marker_health() {
     let src = SyntheticNatNetSource::new(SourceId::new(SOURCE), Version::V4_1, 1_000_000, 0.0);
     let mut monitor = monitor();
-    let frame_1 = Scripted {
-        frame: 1,
-        tool_tracked: true,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 1,
-    };
-    let frame_2 = Scripted {
-        frame: 2,
-        tool_tracked: true,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 3,
-    };
+    let frame_1 = scripted(1, true, NOMINAL_RESIDUAL, 1);
+    let frame_2 = scripted(2, true, NOMINAL_RESIDUAL, 3);
     let mut old_markers = observations(&src, &frame_1)
         .into_iter()
         .find(|obs| matches!(obs.payload, Payload::Markers(_)))
@@ -552,18 +496,8 @@ fn a_delayed_closed_frame_marker_does_not_replace_latest_marker_health() {
 fn a_first_delayed_marker_payload_initializes_marker_latest_fields() {
     let src = SyntheticNatNetSource::new(SourceId::new(SOURCE), Version::V4_1, 1_000_000, 0.0);
     let mut monitor = monitor();
-    let frame_1 = Scripted {
-        frame: 1,
-        tool_tracked: true,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 2,
-    };
-    let frame_2 = Scripted {
-        frame: 2,
-        tool_tracked: true,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 0,
-    };
+    let frame_1 = scripted(1, true, NOMINAL_RESIDUAL, 2);
+    let frame_2 = scripted(2, true, NOMINAL_RESIDUAL, 0);
     let first = observations(&src, &frame_1);
     let delayed = &first[1];
     let mut delayed = delayed.clone();
@@ -634,18 +568,8 @@ fn a_first_delayed_marker_payload_initializes_marker_latest_fields() {
 fn a_withheld_closed_frame_marker_updates_cumulative_counts_only() {
     let src = SyntheticNatNetSource::new(SourceId::new(SOURCE), Version::V4_1, 1_000_000, 0.0);
     let mut monitor = monitor();
-    let frame_1 = Scripted {
-        frame: 1,
-        tool_tracked: true,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 0,
-    };
-    let frame_2 = Scripted {
-        frame: 2,
-        tool_tracked: true,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 3,
-    };
+    let frame_1 = scripted(1, true, NOMINAL_RESIDUAL, 0);
+    let frame_2 = scripted(2, true, NOMINAL_RESIDUAL, 3);
     let first = observations(&src, &frame_1);
     let second = observations(&src, &frame_2);
     for obs in [&first[0], &second[0], &second[1]] {
@@ -714,12 +638,7 @@ fn a_withheld_closed_frame_marker_updates_cumulative_counts_only() {
 #[test]
 fn a_datagram_delivered_twice_counts_each_named_body_once_per_frame() {
     let src = SyntheticNatNetSource::new(SourceId::new(SOURCE), Version::V4_1, 1_000_000, 0.0);
-    let frame = |frame: i32, tool_tracked: bool| Scripted {
-        frame,
-        tool_tracked,
-        rover_residual: NOMINAL_RESIDUAL,
-        wand_markers: 3,
-    };
+    let frame = |frame, tool_tracked| scripted(frame, tool_tracked, NOMINAL_RESIDUAL, 3);
     let [poses_1, markers_1] = observations(&src, &frame(1, true));
     let [poses_2, markers_2] = observations(&src, &frame(2, false));
     assert_eq!(poses_1.seq, 1, "a decoded poses payload names its frame");
@@ -822,14 +741,6 @@ fn the_dropout_and_the_spike_survive_record_then_replay() {
     assert_eq!(direct_digest, PINNED_HEALTH_DIGEST);
 }
 
-/// The determinism pin for the scripted session's health report.
-///
-/// FNV-1a 64 over every product, every body row, the rolled-up state and
-/// every reason flag — see `MocapHealthMonitor::digest`. It is a pure
-/// function of the recorded values, so it is stable across runs, builds and
-/// machines; any change to the fold, the schedule or the report shape must
-/// move it, and moving it deliberately means updating this literal.
-///
 /// FNV-1a 64 digest of every product, body row, rolled-up state and reason
 /// flag in the fixed schedule. The literal keeps the schedule deterministic.
 const PINNED_HEALTH_DIGEST: u64 = 3_219_520_874_727_925_565;
@@ -852,30 +763,10 @@ const PINNED_HEALTH_DIGEST: u64 = 3_219_520_874_727_925_565;
 fn a_state_held_across_a_frame_boundary_survives_the_canonical_replay_order() {
     /// Four consecutive frames, the rover spiking on every one of them.
     const SPIKING: [Scripted; 4] = [
-        Scripted {
-            frame: 1,
-            tool_tracked: true,
-            rover_residual: SPIKE_RESIDUAL,
-            wand_markers: 3,
-        },
-        Scripted {
-            frame: 2,
-            tool_tracked: true,
-            rover_residual: SPIKE_RESIDUAL,
-            wand_markers: 3,
-        },
-        Scripted {
-            frame: 3,
-            tool_tracked: true,
-            rover_residual: SPIKE_RESIDUAL,
-            wand_markers: 3,
-        },
-        Scripted {
-            frame: 4,
-            tool_tracked: true,
-            rover_residual: SPIKE_RESIDUAL,
-            wand_markers: 3,
-        },
+        scripted(1, true, SPIKE_RESIDUAL, 3),
+        scripted(2, true, SPIKE_RESIDUAL, 3),
+        scripted(3, true, SPIKE_RESIDUAL, 3),
+        scripted(4, true, SPIKE_RESIDUAL, 3),
     ];
 
     let src = SyntheticNatNetSource::new(SourceId::new(SOURCE), Version::V4_1, 1_000_000, 0.0);
@@ -961,24 +852,9 @@ fn a_state_held_across_a_frame_boundary_survives_the_canonical_replay_order() {
 fn a_foreign_payload_lands_in_its_own_frame_through_the_canonical_replay_order() {
     /// Three ordinary frames; the second also carries a foreign payload.
     const THREE: [Scripted; 3] = [
-        Scripted {
-            frame: 1,
-            tool_tracked: true,
-            rover_residual: NOMINAL_RESIDUAL,
-            wand_markers: 3,
-        },
-        Scripted {
-            frame: 2,
-            tool_tracked: true,
-            rover_residual: NOMINAL_RESIDUAL,
-            wand_markers: 3,
-        },
-        Scripted {
-            frame: 3,
-            tool_tracked: true,
-            rover_residual: NOMINAL_RESIDUAL,
-            wand_markers: 3,
-        },
+        scripted(1, true, NOMINAL_RESIDUAL, 3),
+        scripted(2, true, NOMINAL_RESIDUAL, 3),
+        scripted(3, true, NOMINAL_RESIDUAL, 3),
     ];
 
     let src = SyntheticNatNetSource::new(SourceId::new(SOURCE), Version::V4_1, 1_000_000, 0.0);

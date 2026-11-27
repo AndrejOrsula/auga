@@ -25,14 +25,11 @@ pub use fiducial::{AlignmentFailure, FiducialAligner, FiducialEstimate, Fiducial
 /// Default bounded-window length, in delay samples.
 pub const DEFAULT_WINDOW: usize = 512;
 
-/// Fewest delay samples the envelope will be fitted from.
+/// Minimum number of delay samples required for an envelope fit.
 ///
-/// Two points determine a line, so a fit from two is never wrong — it is
-/// merely unsupported: nothing has yet had the chance to lie *below* it, and
-/// the leave-one-out sensitivity that becomes σ would be measured against an
-/// empty set. Eight is the declared minimum at which the fit has both a
-/// support pair and witnesses; below it the source is honestly
-/// [`Unestimable::InsufficientSamples`], not "estimated with a wide σ".
+/// The fit needs a support pair and additional samples to measure leave-one-out
+/// sensitivity for σ. With fewer than eight samples, the estimator reports
+/// [`Unestimable::InsufficientSamples`].
 pub const MIN_ENVELOPE_SAMPLES: usize = 8;
 
 /// Floor on any reported stamp σ, seconds (1 ns).
@@ -45,11 +42,9 @@ pub const STAMP_SIGMA_FLOOR_SECS: f64 = 1e-9;
 /// Largest `|d|` over the whole window that still counts as "the source stamp
 /// is the arrival stamp", seconds (1 ns).
 ///
-/// No transport delivers an observation within a nanosecond of the instant its
-/// own stamp names; a delay scatter whose entire magnitude is below that is
-/// not a fast link, it is the same channel appearing twice — the degenerate
-/// regression of arrival time against itself. Detected and reported
-/// ([`Unestimable::DegenerateScatter`]), never fitted.
+/// If every delay magnitude in the window is below this threshold, the source
+/// stamp is treated as the arrival stamp and the fit is refused as
+/// [`Unestimable::DegenerateScatter`].
 pub const DEGENERATE_DELAY_SECS: f64 = 1e-9;
 
 /// Reference σ of the [`ClockModel::confidence`] convention, seconds.
@@ -62,8 +57,8 @@ pub const CONFIDENCE_REFERENCE_SECS: f64 = 5e-3;
 
 /// A malformed input to the clock estimator.
 ///
-/// Separate from [`Unestimable`], which is an honest *outcome*: these are
-/// caller errors, reported rather than absorbed into a plausible default.
+/// [`Unestimable`] describes an estimator outcome. `ClockError` reports
+/// invalid caller input or an unrepresentable mapping.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ClockError {
@@ -91,16 +86,14 @@ pub enum ClockError {
 
 // Tier classification
 
-/// The three stamp-quality tiers. **A first-class output**, not an
-/// internal detail: every source's tier is reported
-/// ([`SourceClockReport::tier`]).
+/// The three stamp-quality tiers. Every source's tier appears in
+/// [`SourceClockReport::tier`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ClockTier {
-    /// **Tier 1** — explicit hardware/session mapping. The source already
-    /// places its stamps on a synchronised timeline, so there is nothing to estimate;
-    /// σ is the caller's declared synchronisation bound
-    /// ([`ClockDeclaration::sync_sigma_secs`]), because how good a
-    /// grandmaster is cannot be read off the stream.
+    /// Tier 1: an explicit hardware/session mapping. The stamps already use
+    /// the synchronised timeline. σ is the caller's declared synchronisation
+    /// bound ([`ClockDeclaration::sync_sigma_secs`]); stream data cannot
+    /// establish the grandmaster's accuracy.
     HardwareSync,
     /// **Tier 2** — a usable independent source clock (RTCP SR for an RTP
     /// camera; the NatNet camera high-resolution clock here). Offset and
@@ -123,8 +116,8 @@ impl ClockTier {
     }
 }
 
-/// What was **observed** about a source's stamp channel — the evidence the
-/// tier is decided from (never a caller declaration of the tier itself).
+/// Observed evidence about a source's stamp channel, used to determine its
+/// tier.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct StampEvidence {
     /// A hardware-synchronised timeline has been explicitly mapped to the
@@ -155,8 +148,8 @@ impl StampEvidence {
     }
 }
 
-/// The two uncertainties the tier decision needs and **no estimator can
-/// measure for itself**, declared by the caller.
+/// Caller-declared uncertainty bounds used by tier classification and the
+/// arrival-only estimate. The estimator cannot measure them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClockDeclaration {
     /// 1-σ of the hardware/PTP synchronisation, seconds. Used only when the
@@ -217,14 +210,10 @@ impl DelaySample {
 /// see [`SourceClockReport::session_stamp`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct EnvelopeFit {
-    /// The fitted **minimum delay** at [`reference_secs`](Self::reference_secs),
-    /// seconds. This is the quantity a deliberately injected delay is
-    /// recovered as, so it is reported with the sign of a delay: positive
-    /// when the source-to-session delay is positive.
-    ///
-    /// **What it is, honestly.** A one-way measurement cannot separate a
-    /// clock offset from the minimum transport or propagation latency, so
-    /// this number is their sum.
+    /// The fitted minimum delay at [`reference_secs`](Self::reference_secs),
+    /// seconds. It is positive when the source-to-session delay is positive.
+    /// One-way data cannot separate clock offset from minimum transport or
+    /// propagation latency, so this value includes both.
     pub min_delay_secs: f64,
     /// Envelope slope, dimensionless (seconds of delay per second of source
     /// clock) — the clock-rate difference. `× 1e6` is
@@ -254,9 +243,8 @@ pub struct EnvelopeFit {
     pub span_secs: f64,
 }
 
-/// Why no offset was estimated for a source. Each variant is an honest
-/// outcome, and every one of them leads to an **inflated σ and no offset**,
-/// never to a plausible-looking number.
+/// Why the estimator did not estimate a source offset. Each outcome reports
+/// no offset and an inflated σ.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub enum Unestimable {
@@ -311,7 +299,7 @@ pub enum OffsetBasis {
     Unestimated(Unestimable),
 }
 
-/// The per-source clock report.
+/// A source's tier, offset basis, uncertainty, and frozen clock model.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SourceClockReport {
     /// The source this report is about.
@@ -331,13 +319,10 @@ pub struct SourceClockReport {
 }
 
 impl SourceClockReport {
-    /// The estimated offset — `None` when nothing was estimated.
-    ///
-    /// **This is the structural no-fabrication guarantee.** For an
-    /// unestimable source there is no number to read here; `model.offset` is
-    /// the identity (`Duration::ZERO`) precisely because the mapping is
-    /// "use the arrival time", and the whole honest content of the report
-    /// lives in [`stamp_std_dev`](Self::stamp_std_dev).
+    /// The estimated offset, or `None` when the estimator did not determine
+    /// one. For an unestimable source, `model.offset` is `Duration::ZERO` and
+    /// the mapping uses arrival time; [`stamp_std_dev`](Self::stamp_std_dev)
+    /// carries the reported uncertainty.
     #[must_use]
     pub const fn estimated_offset(&self) -> Option<Duration> {
         match self.basis {
@@ -370,14 +355,10 @@ impl SourceClockReport {
     /// t_session = source + offset + drift_ppm·1e−6 · source
     /// ```
     ///
-    /// # The one convention, stated once
-    ///
-    /// [`ClockModel::offset`] is the affine intercept that maps the source
-    /// clock to the session clock. For a delay-envelope fit `d(x) = a +
-    /// b(x − x_ref)`, the frozen fields are `offset = a − b·x_ref` and
-    /// `drift_ppm = b·1e6`; no fit reference is needed at use time.
-    /// What timestamp is supplied is a property of the source, and every tier
-    /// states it:
+    /// [`ClockModel::offset`] is the affine intercept from source time to
+    /// session time. For an envelope fit `d(x) = a + b(x − x_ref)`, the model
+    /// stores `offset = a − b·x_ref` and `drift_ppm = b·1e6`. The source stamp
+    /// used by each tier is:
     ///
     /// - **tier 1** — already synchronised; the affine model is the identity;
     /// - **tier 2** — the camera mid-exposure source stamp, mapped to session
@@ -385,12 +366,11 @@ impl SourceClockReport {
     /// - **tier 3, aligned** — the arrival stamp, corrected by
     ///   `−`[`FiducialEstimate::offset_secs`];
     /// - **tier 3, unestimated** — the arrival stamp, uncorrected. The
-    ///   mapping is the identity and the honest content is in
+    ///   mapping is the identity; its uncertainty is in
     ///   [`stamp_std_dev`](Self::stamp_std_dev).
     ///
-    /// The infallible method retains its historical precondition: callers must
-    /// provide finite values and a representable result. Operational receive
-    /// paths use [`Self::try_session_stamp`] and refuse otherwise.
+    /// Callers must provide finite values and a representable result.
+    /// Operational receive paths use [`Self::try_session_stamp`] to check this.
     #[must_use]
     pub fn session_stamp(&self, source_secs: f64) -> Timestamp {
         timestamp_from_secs(affine_secs(source_secs, &self.model))
@@ -398,10 +378,9 @@ impl SourceClockReport {
 
     /// Checked operational form of [`Self::session_stamp`].
     ///
-    /// Non-finite source values, non-finite model fields, a zero or negative
-    /// mapped rate (`1 + drift ≤ 0`, which would reverse time) and affine
-    /// results outside the signed nanosecond timeline are refused rather than
-    /// saturated into a plausible-looking timestamp.
+    /// Returns an error for non-finite source or model values, a mapped rate
+    /// at or below zero (`1 + drift ≤ 0`), or a result outside the signed
+    /// nanosecond timeline.
     pub fn try_session_stamp(&self, source_secs: f64) -> Result<Timestamp, ClockError> {
         if !source_secs.is_finite() {
             return Err(ClockError::Invalid(InvalidValue::NonFinite));
@@ -444,13 +423,11 @@ impl SourceClockReport {
 /// scatter tracks the *mean* delay and moves with every jitter spike; a
 /// median tracks the median and moves with half of them.
 ///
-/// **The direction it is not robust in, stated plainly.** A stamp that is
-/// spuriously *late* — a source clock stepping backwards, a stamp written
-/// after the fact — produces an anomalously small delay and does move the
-/// envelope, by exactly the size of the excursion. That is a source fault
-/// rather than transport noise, and it shows up as a large
-/// [`EnvelopeFit::support_sensitivity_secs`], which is fed straight into σ.
-/// No attempt is made to reject it silently.
+/// A spuriously late stamp, such as one written after the fact or after a
+/// source clock steps backwards, creates an unusually small delay and moves
+/// the envelope by the size of the excursion. This source fault increases
+/// [`EnvelopeFit::support_sensitivity_secs`] and therefore σ; the estimator
+/// does not silently reject it.
 ///
 /// # The fit
 ///
@@ -469,11 +446,10 @@ impl SourceClockReport {
 ///
 /// # Degeneracy
 ///
-/// Refused, never produced — see [`Unestimable`]: too few samples,
-/// a window with no span on the source clock, a non-finite stamp, and above
-/// all the **arrival-against-itself** case, where the entire delay scatter is
-/// smaller than [`DEGENERATE_DELAY_SECS`] and the source is reclassified as
-/// what it is, [`ClockTier::ArrivalOnly`].
+/// Degenerate fits are reported through [`Unestimable`]. These
+/// include too few samples, zero source-time span, non-finite stamps, and a
+/// delay scatter below [`DEGENERATE_DELAY_SECS`]. The last case is classified
+/// as [`ClockTier::ArrivalOnly`].
 #[derive(Debug, Clone)]
 pub struct ClockEstimator {
     source: SourceId,
@@ -618,9 +594,8 @@ impl ClockEstimator {
     }
 
     /// Records the outcome of a continuous fiducial alignment for this
-    /// source (tier 3 only). Both outcomes are recorded: a failure is an
-    /// honest report, not an absence. A manually supplied estimate with an
-    /// invalid offset or σ is recorded as
+    /// source (tier 3 only). Both success and failure are recorded. A
+    /// manually supplied estimate with an invalid offset or σ is recorded as
     /// [`AlignmentFailure::InvalidEstimate`].
     pub fn set_fiducial(&mut self, outcome: Result<FiducialEstimate, AlignmentFailure>) {
         self.fiducial = Some(match outcome {
@@ -666,10 +641,8 @@ impl ClockEstimator {
         let sigma = if sigma.is_finite() {
             sigma.max(STAMP_SIGMA_FLOOR_SECS)
         } else {
-            // A non-finite σ would be a claim about nothing; the floor is the
-            // smallest honest statement available. Unreachable from the
-            // branches above (each is finite by construction), guarded rather
-            // than assumed.
+            // The branches above produce finite values. Keep this fallback so
+            // the result remains finite if that invariant changes.
             STAMP_SIGMA_FLOOR_SECS
         };
         // Provably infallible: `sigma` is finite and at least
@@ -842,19 +815,13 @@ impl ClockEstimator {
             .sqrt()
     }
 
-    /// The **inflated** σ of the no-usable-stamp path.
+    /// The σ reported when no usable source stamp is available.
     ///
-    /// With arrival time only, the true source instant lies somewhere in
-    /// `[t_arrival − D, t_arrival]`, where `D` is the declared latency bound
-    /// — and nothing narrows it further. The reported mapping is the identity
-    /// (offset zero), so the error of that mapping is the unknown latency
-    /// itself. Taking it uniform on `[0, D]` — the maximum-entropy statement
-    /// of "somewhere in there" — its RMS about zero is `D/√3`, and that is
-    /// the reported 1-σ.
-    ///
-    /// Note what is deliberately *not* done: the mean of that same
-    /// distribution, `D/2`, is not applied as an offset. It would look like
-    /// an estimate and be a fabrication.
+    /// The source instant lies in `[t_arrival − D, t_arrival]`, where `D` is
+    /// the declared latency bound. The mapping remains the identity, so the
+    /// unknown latency is its error. Assuming latency is uniform on `[0, D]`,
+    /// its RMS about zero is `D/√3`, which is reported as 1-σ. No `D/2` offset
+    /// is applied because it is not an estimate.
     fn arrival_sigma(&self) -> f64 {
         self.declaration.latency_bound_secs.get() / 3.0_f64.sqrt()
     }
@@ -863,11 +830,9 @@ impl ClockEstimator {
 /// The [`ClockModel::confidence`] convention: `σ_ref / (σ_ref + σ)` with
 /// `σ_ref` = [`CONFIDENCE_REFERENCE_SECS`].
 ///
-/// **This is a stated convention, not a measured probability**, and it is
-/// written down here rather than buried so that no reader mistakes it for
-/// one. All it promises is what the field is for: strictly decreasing in σ,
-/// `0.5` when σ is 5 ms, never `1` (no clock
-/// is claimed perfect) and never `0`.
+/// This convention is not a measured probability. It decreases as σ grows,
+/// equals `0.5` when σ is 5 ms, and is always between
+/// zero and one.
 #[must_use]
 pub fn confidence_from_sigma(sigma_secs: f64) -> Probability {
     let c = if sigma_secs.is_finite() && sigma_secs >= 0.0 {
@@ -884,21 +849,17 @@ pub fn confidence_from_sigma(sigma_secs: f64) -> Probability {
 
 // NatNet glue
 
-/// The stamp evidence a decoded NatNet frame carries.
+/// Stamp evidence from a decoded NatNet frame.
 ///
-/// - NatNet ≥ 4.1 precision fields remain inspectable on the decoded frame.
-///   They do **not** become tier 1: the protocol fields do not establish the
-///   source/session origin mapping. An explicit caller mapping must set
-///   `hardware_sync`.
-/// - **Tier 2** when the server publishes a camera high-resolution clock: a
-///   non-zero SERVERINFO frequency. Deliberately *not* conditioned on the
-///   mid-exposure tick count being non-zero — zero is a legitimate tick count
-///   at the start of a session, and treating it as "no clock" would
-///   misclassify the first frame of every stream. A server that never
-///   populates the field is instead caught where it belongs, by the
-///   degeneracy detection in the fit
-///   ([`Unestimable::ZeroSourceSpan`]: every sample at the same abscissa).
-/// - **Tier 3** otherwise.
+/// NatNet ≥ 4.1 precision fields remain available on the frame, but do not
+/// establish the source-to-session origin mapping required for tier 1. The
+/// caller must set `hardware_sync` after supplying that mapping.
+///
+/// A non-zero SERVERINFO camera-clock frequency gives tier 2. Tick count zero
+/// is valid at session start and does not change the tier. If the server never
+/// populates the clock field, repeated source abscissae produce
+/// [`Unestimable::ZeroSourceSpan`] during fitting. A zero frequency gives tier
+/// 3.
 #[must_use]
 pub fn natnet_stamp_evidence(_frame: &FrameOfData, high_res_clock_frequency: u64) -> StampEvidence {
     let period = (high_res_clock_frequency > 0).then(|| 1.0 / (high_res_clock_frequency as f64));
@@ -918,10 +879,9 @@ pub fn natnet_stamp_evidence(_frame: &FrameOfData, high_res_clock_frequency: u64
 /// session instant auga took delivery; it is a caller argument because this
 /// module reads no clock.
 ///
-/// A tick count of zero is passed through as the sample it is, for the reason
-/// given in [`natnet_stamp_evidence`]: pre-filtering it would silently drop a
-/// legitimate first frame, and would hide a never-populated field that the
-/// fit reports honestly as [`Unestimable::ZeroSourceSpan`].
+/// A tick count of zero is passed through as a sample. Pre-filtering it would
+/// drop a legitimate first frame and hide a never-populated field, which the
+/// fit reports as [`Unestimable::ZeroSourceSpan`].
 #[must_use]
 pub fn natnet_delay_sample(
     frame: &FrameOfData,
@@ -1016,11 +976,9 @@ impl ClockRegistry {
             .collect()
     }
 
-    /// A 64-bit FNV-1a digest over the whole report table — the determinism
-    /// pin. Covers, per source in ascending order: the source id, the
-    /// tier number, the basis discriminant, the offset in nanoseconds, the
-    /// drift in ppm, the confidence and the stamp σ. Any change to any of
-    /// them moves the digest.
+    /// A 64-bit FNV-1a determinism digest over the report table. In
+    /// ascending source order it includes each source id, tier, basis tag,
+    /// offset in nanoseconds, drift in ppm, confidence, and stamp σ.
     #[must_use]
     pub fn digest(&self) -> u64 {
         let mut h = Fnv::new();

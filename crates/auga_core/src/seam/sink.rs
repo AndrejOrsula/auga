@@ -24,16 +24,13 @@ pub enum ProductKind {
 
 /// A concrete derived product handed to [`Sink::emit`].
 ///
-/// [`Product::Dem`]
-/// landed with the DEM view; **cloud, mesh, occupancy and health are still
-/// missing**, so a sink for one of those kinds cannot yet be driven
-/// through this seam.
+/// **Stub:** only [`Product::Dem`] is implemented. The point-cloud, mesh,
+/// occupancy and health variants are still missing, so sinks for those
+/// kinds cannot use this seam yet.
 ///
-/// The DEM arm carries [`DemProduct`] — the [`DemCell`](crate::DemCell)
-/// sum type, held in a container that checks its own ordering — and
-/// *not* a grid of heights: a consumer must still match
-/// [`DemCell`](crate::DemCell) before it can read a height, σ or
-/// provenance.
+/// The DEM arm carries [`DemProduct`], which checks column ordering and
+/// stores [`DemCell`](crate::DemCell) values. Consumers must match each
+/// cell before reading its height, σ or provenance.
 ///
 /// `#[non_exhaustive]`, so each new variant is a non-breaking addition and
 /// every downstream `match` already carries the arm that will absorb it.
@@ -45,11 +42,11 @@ pub enum Product {
 }
 
 impl Product {
-    /// Which [`ProductKind`] this value is.
+    /// Returns this value's [`ProductKind`].
     ///
-    /// A sink declares one kind through [`Sink::accepts`] but `emit`
-    /// receives the open [`Product`] type; without this, a sink handed a
-    /// product it does not accept could refuse it but never name it.
+    /// [`Sink::emit`] receives the open [`Product`] type, even though a
+    /// sink declares one kind through [`Sink::accepts`]. This method lets
+    /// the sink identify a product it does not accept.
     ///
     /// ```
     /// use auga_core::{DemProduct, Product, ProductKind};

@@ -421,9 +421,9 @@ fn mapping_out_of_range_recovers_after_window_turnover() {
         .with_window(8)
         .expect("non-zero window");
 
-    // The fit is valid in floating point but its intercept is about -10^12 s,
-    // outside the signed nanosecond session domain. It must remain an honest
-    // identity fallback until the bounded window no longer contains it.
+    // The fit is valid in floating point, but its intercept is about -10^12 s,
+    // outside the signed nanosecond session domain. Keep the identity fallback
+    // until the bounded window no longer contains it.
     for i in 0..8_i64 {
         estimator.observe(DelaySample {
             local_receive: Timestamp::from_nanos(20_000_000_000 + i * 1_000_000_000),
@@ -548,9 +548,8 @@ fn a_non_positive_rate_model_is_refused_at_use() {
 
 #[test]
 fn monotonic_local_reordered_source_max_falls_back_before_report() {
-    // Endpoint case: receives are monotonic and
-    // all fit in signed nanoseconds; the source maximum arrives second and
-    // is not the serialized newest-sample reference.
+    // Endpoint case: receives are monotonic and fit in signed nanoseconds.
+    // The source maximum arrives second, not at the serialized reference.
     let source_secs = [
         372_501_i64,
         831_477,

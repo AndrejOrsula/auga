@@ -114,11 +114,11 @@ fn exact_ratio_band_boundaries_pass() {
     assert_eq!(report.populations[1].verdict, PopulationVerdict::Pass);
 }
 
-#[test]
-fn gt_points_adapter_uses_floor_for_non_origin_cell_coordinates() {
-    use auga_core::ground_truth::GroundTruthFile;
+fn single_cell_view(
+    now: auga_core::Timestamp,
+    stale_after: auga_core::Duration,
+) -> auga_fusion::dem::DemView {
     use auga_core::map::{BlockId, Map, MapParams, SDF_FIXED_ONE, Voxel, VoxelIndex};
-    use auga_core::{Duration, Timestamp};
     use auga_fusion::dem::{DemSigmaInputs, DemView, DemViewParams};
 
     let mut map = Map::new(MapParams {
@@ -127,13 +127,15 @@ fn gt_points_adapter_uses_floor_for_non_origin_cell_coordinates() {
         block_capacity: 2,
         bounds: None,
     })
-    .unwrap();
+    .expect("valid single-cell map parameters");
     let id = BlockId::new(0, 0, 0);
-    let stamp = Timestamp::ORIGIN;
-    let block = map.allocate(id, stamp).unwrap();
+    let stamp = auga_core::Timestamp::ORIGIN;
+    let block = map
+        .allocate(id, stamp)
+        .expect("single-cell block fits map capacity");
     for (z, sdf) in [(5_u8, SDF_FIXED_ONE), (4, -SDF_FIXED_ONE)] {
         block.set_voxel(
-            VoxelIndex::new(0, 0, z).unwrap(),
+            VoxelIndex::new(0, 0, z).expect("surface-crossing voxel index is in range"),
             Voxel {
                 sdf,
                 weight: 1,
@@ -145,14 +147,24 @@ fn gt_points_adapter_uses_floor_for_non_origin_cell_coordinates() {
     map.record_observation(id, stamp);
     let mut view = DemView::new(
         DemViewParams {
-            stale_after: Duration::from_secs(1),
-            sigma: DemSigmaInputs::new(0.0, 0.0, 0.0).unwrap(),
+            stale_after,
+            sigma: DemSigmaInputs::new(0.0, 0.0, 0.0).expect("zero sigma inputs are valid"),
         },
-        stamp,
+        now,
     )
-    .unwrap();
+    .expect("valid single-cell DEM view parameters");
     view.rebuild(&map);
+    view
+}
 
+#[test]
+fn gt_points_adapter_uses_floor_for_non_origin_cell_coordinates() {
+    use auga_core::ground_truth::GroundTruthFile;
+
+    let view = single_cell_view(
+        auga_core::Timestamp::ORIGIN,
+        auga_core::Duration::from_secs(1),
+    );
     // x=0.06 m lies inside measured [0.0, 0.1); rounding would select column 1.
     let point = GT_POINT.replace(
         "position_m = [0.0, 0.0, 0.0]",
@@ -174,42 +186,12 @@ fn gt_points_adapter_uses_floor_for_non_origin_cell_coordinates() {
 #[test]
 fn gt_points_adapter_keeps_aged_dem_cells_stale() {
     use auga_core::ground_truth::GroundTruthFile;
-    use auga_core::map::{BlockId, Map, MapParams, SDF_FIXED_ONE, Voxel, VoxelIndex};
-    use auga_core::{Duration, Timestamp};
-    use auga_fusion::dem::{DemSigmaInputs, DemView, DemViewParams};
 
-    let mut map = Map::new(MapParams {
-        voxel_size: 0.1,
-        truncation_voxels: 1.0,
-        block_capacity: 2,
-        bounds: None,
-    })
-    .unwrap();
-    let id = BlockId::new(0, 0, 0);
-    let stamp = Timestamp::ORIGIN;
-    let block = map.allocate(id, stamp).unwrap();
-    for (z, sdf) in [(5_u8, SDF_FIXED_ONE), (4, -SDF_FIXED_ONE)] {
-        block.set_voxel(
-            VoxelIndex::new(0, 0, z).unwrap(),
-            Voxel {
-                sdf,
-                weight: 1,
-                sources: 0b1,
-                ..Voxel::default()
-            },
-        );
-    }
-    map.record_observation(id, stamp);
-    let stale_after = Duration::from_secs(1);
-    let mut view = DemView::new(
-        DemViewParams {
-            stale_after,
-            sigma: DemSigmaInputs::new(0.0, 0.0, 0.0).unwrap(),
-        },
-        stamp + stale_after + Duration::from_nanos(1),
-    )
-    .unwrap();
-    view.rebuild(&map);
+    let stale_after = auga_core::Duration::from_secs(1);
+    let view = single_cell_view(
+        auga_core::Timestamp::ORIGIN + stale_after + auga_core::Duration::from_nanos(1),
+        stale_after,
+    );
     let file = GroundTruthFile::parse(GT_POINT).unwrap();
     let report =
         evaluate_sigma_calibration_from_gt(&file, &view, 0.1, &[0.001, 1.0], 1, "dem-v1", 1.0)

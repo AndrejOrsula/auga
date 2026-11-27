@@ -237,7 +237,7 @@ pub struct MarkerSample {
 
 /// An observed illumination state.
 ///
-/// **Stub:** carries no fields yet.
+/// **Stub:** this type has no fields yet. Declaring the variant now keeps [`Payload`] stable.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct IlluminationSample {}
@@ -259,9 +259,9 @@ impl Default for IlluminationSample {
 
 /// The result of a non-blocking pull on a [`StreamSource`].
 ///
-/// A plain enum, not `core::task::Poll`: there is no waker and no async
-/// contract in the core. `Pending` is normal operation, not
-/// an error.
+/// Result of a synchronous source poll. `Pending` means no item is available
+/// yet; it is normal operation, not an error. The core has no async
+/// runtime or waker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[must_use]
 pub enum Poll<T> {
@@ -303,28 +303,25 @@ pub enum HealthState {
     /// Producing, but impaired (drops, clock divergence, partial data);
     /// contributions may be down-weighted or suspended.
     Degraded,
-    /// Not producing. Coverage decays honestly downstream
-    /// (`Stale` → `Unobserved`); fusion continues without it.
+    /// Not producing. Downstream coverage changes from `Stale` to
+    /// `Unobserved`; fusion continues without this source.
     Down,
 }
 
-/// The ingest seam: one contract every sensor is written against.
+/// Synchronous, non-blocking source contract.
 ///
-/// Sensors deliver observations through this source-neutral interface. ROS 2
-/// adapters map messages into [`Observation`].
+/// Sources stamp observations at mid-exposure using the adapter's clock
+/// model. [`descriptor`](Self::descriptor) declares capabilities for dispatch;
+/// dropped observations appear as `seq` gaps and source-health changes.
 ///
-/// Contract:
+/// The trait is runtime-agnostic. `auga_io` owns transport threads and sockets;
+/// no ROS types enter the core; ROS 2 sources map messages
+/// into [`Observation`].
 ///
-/// - [`poll`](Self::poll) is **non-blocking**; [`Poll::Pending`] is normal
-///   and not an error. Sources own their threads/sockets in `auga_io`; the
-///   core trait is a synchronous pull and stays runtime-agnostic.
-/// - Observations carry the **mid-exposure, clock-corrected** session
-///   stamp, assigned by the adapter's clock model.
-/// - [`descriptor`](Self::descriptor) is capability-based: dispatch
-///   reads roles, never vendor/model names.
-/// - Dropped data is reported via `seq` gaps and
-///   [`health`](Self::health) — reduced coverage is honest, hidden loss is
-///   not.
+/// `auga_bench::synthetic::SyntheticSource` implements this trait. The NatNet
+/// adapter, `auga_io::mocap::NatNetDecoder`, instead converts caller-supplied
+/// datagrams to observations through `decode_frame` or `decode_markers`; it
+/// does not implement polling or health reporting.
 pub trait StreamSource: Send {
     /// The stable identity of this source within the session.
     fn id(&self) -> SourceId;

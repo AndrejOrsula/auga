@@ -366,7 +366,7 @@ fn one_product_fans_out_to_two_sinks_that_decimate_independently() {
     assert!(slow.stats().accounts_for_every_offer());
 }
 
-// Refusals: the sink never fabricates a message it cannot honestly encode.
+// Refusals: the sink rejects messages it cannot encode.
 
 #[test]
 fn a_non_finite_measured_height_is_refused_at_the_dem_seam_and_nothing_is_published() {

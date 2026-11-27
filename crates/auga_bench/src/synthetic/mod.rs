@@ -1,14 +1,14 @@
 //! Pure-Rust replay of the committed Blender render fixture.
 //!
-//! The offline render writes RGB, planar metric depth, normals, world
-//! positions, and exact analytic DEM data under `fixtures/synthetic_session/`.
-//! This module emits RGB and depth through `StreamSource`; Blender and native
-//! dependencies are not part of the build.
+//! The offline render stores RGB, planar metric depth, normals, world
+//! positions, and exact analytic DEM data in `fixtures/synthetic_session/`.
+//! This module emits RGB and depth through `StreamSource`. The build does not
+//! require Blender or native dependencies.
 //!
 //! Reprojection is checked against the rendered Position pass. Background
-//! pixels are invalid, not zero-range measurements. The fixture has no sensor
-//! noise model, and its exact truth is not a real-world accuracy claim.
-//! Emitted observations are byte-deterministic for a given fixture and seed.
+//! pixels are invalid; they are not zero-range measurements. The fixture has
+//! no sensor-noise model, so its exact truth does not establish real-world
+//! accuracy. A fixture and seed produce byte-identical observations.
 
 use std::collections::HashSet;
 use std::io::Read;

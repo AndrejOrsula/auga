@@ -12,35 +12,35 @@ use super::mask::{HullExclusion, HullMask, HullRender, UncoveredReason, Uncovere
 use super::substep::SubStepPlan;
 use super::{DynamicsError, narrow_down, narrow_up};
 
-/// What the policy does for a sub-step whose pose the buffer will not
-/// answer.
-///
-/// [`DropCoverage`](Self::DropCoverage) reports the loss and emits no
-/// volume. The CPU masked integrator and the GPU integrator's suppression
-/// preflight suppress observations stamped inside a reported window; the
-/// frozen seam does not. This can
-/// over-exclude unrelated evidence because the report has no spatial region.
-/// The stance is an explicit argument of [`HullPolicyParams::new`].
+/// Chooses how the policy handles a sub-step whose pose cannot be resolved.
+/// An unassessed interval cannot support a bound based on the declared motion
+/// envelope, so [`DropCoverage`](Self::DropCoverage) emits no volume
+/// and reports the uncovered window. The CPU masked integrator and GPU
+/// suppression preflight skip observations stamped in that window. Since the
+/// report has no spatial region, this can also discard unrelated evidence;
+/// the frozen dynamics seam does not apply that suppression. Select the policy
+/// explicitly with [`HullPolicyParams::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GapPolicy {
-    /// **Remove coverage.** No volume for that body over that sub-step;
-    /// the window is reported in
-    /// [`HullMask::uncovered`](super::HullMask::uncovered) with the
-    /// refusal's own reason. No pose is reused, interpolated or invented.
+    /// Emits no volume for the body during that sub-step and reports the
+    /// window in [`HullMask::uncovered`](super::HullMask::uncovered) with the
+    /// refusal reason. The policy does not reuse, interpolate, or invent a
+    /// pose.
     ///
     /// The entity remains physically present. The CPU masked integrator and
-    /// the GPU integrator's suppression preflight suppress all observations
-    /// stamped in a reported window;
-    /// because windows have no spatial region, this can discard unrelated
-    /// evidence. The frozen seam does not apply this suppression.
-    /// Reporting coverage loss alone does not close that residual.
+    /// GPU suppression preflight skip all observations stamped in the window.
+    /// Because the window has no spatial region, unrelated evidence at that
+    /// instant can also be discarded. The frozen dynamics seam does not apply
+    /// this suppression, so reporting the gap alone does not close the
+    /// under-exclusion risk.
     DropCoverage,
 }
 
-/// Validated parameters of [`MocapHull`].
+/// Validated configuration for [`MocapHull`].
 ///
-/// The caller must choose and provide the under-exclusive gap policy explicitly.
+/// There is no `Default` implementation. Callers must choose the sub-step
+/// length, attenuation factor, and gap policy for their deployment.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct HullPolicyParams {
     max_substep: Duration,
@@ -52,13 +52,10 @@ pub struct HullPolicyParams {
 impl HullPolicyParams {
     /// Maximum number of hull/sub-step exclusion volumes planned in one call.
     pub const MAX_TOTAL_VOLUMES: usize = 1_000_000;
-    /// Largest accepted sub-step count: the facade schema's `hull.max_substeps`
-    /// maximum. It bounds the per-hull placement collection and the mask work
-    /// one plan can request to a finite size while keeping every documented
-    /// sizing valid: the `auga` export plans a whole session window in
-    /// `max_substep` steps, so a 180 s take at the 10 ms default needs about
-    /// 18,000, and the `loopback_motive` example asks for
-    /// `seconds · 100 + 1024`.
+    /// Largest sub-step count accepted by one plan. This bounds the number of
+    /// placements and the amount of mask work, regardless of the requested
+    /// window. The facade schema exposes the same limit as
+    /// `hull.max_substeps`.
     pub const MAX_SUBSTEPS: u32 = 1_000_000;
 
     /// Full suppression of static evidence inside an occupied volume:
@@ -129,9 +126,7 @@ impl HullPolicyParams {
         self.max_substep
     }
 
-    /// The cap on how many sub-steps one evaluation produces — the bound
-    /// that keeps a mask's allocation and work proportional to a
-    /// configured constant rather than to the caller's window.
+    /// Maximum number of sub-steps produced by one evaluation.
     #[must_use]
     pub const fn max_substeps(&self) -> u32 {
         self.max_substeps
@@ -150,15 +145,10 @@ impl HullPolicyParams {
     }
 }
 
-/// Replace `uncovered` with one [`UncoveredReason::PlanBudgetExceeded`]
-/// window per body in `hulls`, spanning `plan`'s **normalized** bounds.
-///
-/// A reversed request collapses to the instant `until` in
-/// [`SubStepPlan::new`], and suppression matches only
-/// `from <= stamp <= until`, so the raw request bounds would report a window
-/// nothing can fall inside. Several hulls may share a body; each body is
-/// reported once. The caller has reserved `hulls.len()` windows, the sort is
-/// in place, and every window is identical apart from its body.
+/// Replaces `uncovered` with one [`UncoveredReason::PlanBudgetExceeded`]
+/// window for each distinct body in `hulls`. Each window spans the normalized
+/// bounds in `plan`. Reversed requests use the single instant `until`, matching
+/// [`SubStepPlan::new`].
 fn push_budget_windows(uncovered: &mut Vec<UncoveredWindow>, hulls: &[Hull], plan: &SubStepPlan) {
     uncovered.clear();
     for hull in hulls {
@@ -259,7 +249,8 @@ mod tests {
         }
     }
 
-    /// The fallback reports the plan's normalized window. A reversed request collapses to the instant
+    /// The over-budget fallback reports the plan's normalized window. A
+    /// reversed request collapses to the instant
     /// `until` in [`SubStepPlan::new`]; the raw `[from, until]` with
     /// `from > until` would match no stamp under `from <= stamp <= until`.
     #[test]
@@ -334,13 +325,13 @@ mod tests {
     }
 }
 
-/// `MocapHull`: the dynamics policy that sweeps configured
-/// entity hulls through the pose buffer and reports time-indexed exclusion
-/// volumes.
+/// Evaluates configured hulls against pose history and reports time-indexed
+/// exclusion volumes.
 ///
-/// Borrows its hull set and its [`PoseBuffer`]; owns only the last instant
-/// it was asked about. **No pose, sample or placement survives a call**: every placement is a fresh [`PoseBuffer::at`] query at
-/// the instant it is labelled with.
+/// The policy borrows its hull set and [`PoseBuffer`]. It stores only the
+/// last instant evaluated. Every placement queries [`PoseBuffer::at`] at the
+/// instant recorded in that placement; poses, samples, and placements are not
+/// cached between calls.
 ///
 /// ```
 /// use auga_core::hull::{
@@ -454,19 +445,16 @@ impl<'a> MocapHull<'a> {
         self.last_evaluated
     }
 
-    /// Evaluates the window `[from, until]` and returns the full report.
+    /// Evaluates `[from, until]` and returns the full report. A reversed
+    /// window collapses to the instant `until` ([`SubStepPlan::new`]).
     ///
-    /// A reversed window collapses to the single instant `until`
-    /// ([`SubStepPlan::new`]); the policy never invents backwards coverage.
-    /// Total — every refusal is reported, none is an error and none is a
-    /// guess.
-    ///
-    /// Each sub-step requires `assess_interval` to answer `Assessed`, both
-    /// boundary placements to succeed, and representable bounds. Otherwise
-    /// it emits no volume and reports an uncovered window. Assessment reasons
-    /// take precedence over placement reasons. Future assessment variants
-    /// refuse the bound. `Assessed` is sampled consistency, not proof of
-    /// continuous motion. Boundary renders remain available independently.
+    /// Each sub-step produces a volume only when `assess_interval` returns
+    /// `Assessed`, both boundary placements succeed, and the bounds are
+    /// representable. Otherwise the report contains an uncovered window.
+    /// Assessment refusals take precedence over placement refusals. `Assessed`
+    /// confirms sampled consistency; it does not prove continuous motion.
+    /// Successful boundary renders remain in the report even when interval
+    /// assessment refuses the volume.
     ///
     /// **This method does not advance
     /// [`last_evaluated`](Self::last_evaluated)** — it evaluates exactly

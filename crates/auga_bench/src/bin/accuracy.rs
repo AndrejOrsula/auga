@@ -1,6 +1,6 @@
-//! Runs the analytic accuracy matrix through `CpuIntegrator` and `DemView`, then
-//! reports DEM accuracy, memory, and bench-only latency with environment
-//! labels. Exit status is nonzero if any scenario misses its target.
+//! Runs the analytic accuracy matrix through `CpuIntegrator` and `DemView`. Reports
+//! DEM accuracy, memory, and bench-only latency with environment labels. It
+//! returns a nonzero exit status if any scenario misses its target.
 
 #![forbid(unsafe_code)]
 

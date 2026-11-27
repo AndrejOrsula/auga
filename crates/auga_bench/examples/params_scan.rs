@@ -1,11 +1,8 @@
-//! Scans a capture for `FrameOfData::params` changes, especially bit 0
-//! (documented as recording). It reads files only; it opens no socket.
+//! Scan capture files for `FrameOfData::params` changes, including recording
+//! bit 0. Uses `SERVERINFO` when available; otherwise labels the assumed NatNet
+//! 4.1 version. Reads `natnet_capture` containers and headerless
+//! `u64 LE nanos | u32 LE len | bytes` headerless captures. Opens no sockets.
 //!
-//! The decoder uses `SERVERINFO` when available, otherwise assumes NatNet
-//! 4.1 and labels the assumption. Supports both `natnet_capture` containers
-//! and the headerless `u64 LE nanos | u32 LE len | bytes` lab capture.
-//!
-//! Usage:
 //!   cargo run --release -p auga_bench --example params_scan -- <file.aucap>
 //!   cargo run --release -p auga_bench --example params_scan -- --self-test
 
@@ -18,11 +15,10 @@ use std::process::ExitCode;
 use auga_bench::capture::container::{MAGIC, PacketRecord, decode_container, encode_container};
 use natnet::{Decoder, Message, Version, generate::SyntheticServer};
 
-/// The bit this whole exercise is about.
+/// NatNet bit 0, documented as recording.
 const RECORDING_BIT: u16 = 0x0001;
 
-/// The version assumed when a capture carries no SERVERINFO. Stated in the
-/// output whenever it is used, because an assumed decode is not a measured one.
+/// Fallback version, reported when a capture has no SERVERINFO.
 const FALLBACK_VERSION: Version = Version::new(4, 1, 0, 0);
 
 fn main() -> ExitCode {
@@ -55,7 +51,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// One decoded frame, reduced to the two fields this question needs.
+/// Frame fields used by the report.
 struct Frame {
     number: i32,
     params: u16,
@@ -68,11 +64,9 @@ struct Frame {
     marker_sets: usize,
 }
 
-/// The datagrams in a capture, whichever of the two recorders wrote it.
+/// Read packet datagrams from an `AUGACAP` container or a headerless raw capture.
 ///
-/// `natnet_capture` writes an `AUGACAP` container. Headerless captures
-/// use `u64 LE nanos | u32 LE len | len bytes` records with no source
-/// address. The scanner accepts both formats.
+/// Headerless raw captures use `u64 LE nanos | u32 LE len | len bytes` records with no source address.
 fn datagrams(bytes: &[u8]) -> Result<(Vec<Vec<u8>>, &'static str), String> {
     if bytes.starts_with(&MAGIC) {
         let records = decode_container(bytes).map_err(|e| format!("container: {e:?}"))?;
@@ -109,7 +103,7 @@ fn datagrams(bytes: &[u8]) -> Result<(Vec<Vec<u8>>, &'static str), String> {
     Ok((out, "headerless nanos|len|bytes stream"))
 }
 
-/// Decode every FrameOfData in `bytes`, and the bitstream version to use.
+/// Decode FrameOfData packets and select the NatNet version.
 fn decode(bytes: &[u8]) -> Result<(Vec<Frame>, Version, bool), String> {
     let (payloads, _format) = datagrams(bytes)?;
     let records: Vec<PacketRecord> = payloads
@@ -163,7 +157,7 @@ fn decode(bytes: &[u8]) -> Result<(Vec<Frame>, Version, bool), String> {
     Ok((frames, version, version_measured))
 }
 
-/// Human-readable report for one capture.
+/// Format the capture scan results.
 fn scan_file(path: &str) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|e| format!("read {path}: {e}"))?;
     let (frames, version, measured) = decode(&bytes)?;
@@ -321,12 +315,8 @@ fn synthetic_capture(params_by_frame: &[u16]) -> Result<Vec<u8>, String> {
     encode_container(&records).map_err(|error| error.to_string())
 }
 
-/// The instrument's own ablation.
-///
-/// A scanner that always answered "no transitions" would agree with every
-/// capture taken so far, which is exactly why it cannot be trusted on the
-/// strength of agreeing with them. So: plant a transition and require that it
-/// is found, then remove it and require that none is reported.
+/// Check that the scanner detects a planted transition and reports none when
+/// the transition is removed.
 fn self_test() -> Result<(), String> {
     let mut planted = vec![0x0000_u16; 200];
     for slot in planted.iter_mut().skip(80).take(40) {

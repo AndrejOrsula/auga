@@ -862,7 +862,9 @@ pub struct Dwell {
 /// [`Timestamp::checked_duration_since`] is a `checked_sub` on `i64`
 /// nanoseconds. A backwards step inside `i64` yields `Some(negative)`; a
 /// span too large for `i64` yields `None`. **`None` fails both gates**: the
-/// gap gate closes the candidate, and the duration gate refuses it.
+/// gap gate closes the candidate, and the duration gate refuses it. An
+/// unrepresentable span is not a measurement and cannot produce a point with
+/// `duration_s = inf`.
 ///
 /// Refusing is not dropping. The scan re-anchors as it does after any
 /// refusal, so a run whose *whole* extent overflows still publishes the
@@ -879,15 +881,10 @@ pub struct Dwell {
 ///
 /// # Complexity
 ///
-/// O(n²) worst case: a failed candidate re-anchors at `anchor + 1` rather
-/// than skipping the window, which is what lets a genuine dwell hidden
-/// behind a moving lead-in still be found. The pathological case is a long
-/// run that never satisfies the duration gate: every candidate is rescanned
-/// from the next sample. No wall-clock figure is quoted here because it is
-/// not reproducible from the parameters alone — it depends on the host and
-/// the build profile, and repeated measurement of n = 20 000 under such a
-/// config has returned a different figure each time it has been tried. This
-/// is an offline CLI path, not a real-time one.
+/// O(n²) worst case: a failed candidate re-anchors at the next sample, so a
+/// dwell behind a moving lead-in can still be found. A long run with no
+/// accepted candidate rescans from each sample. Runtime depends on the host
+/// and build profile; this offline CLI path is not real-time.
 ///
 /// # Errors
 ///
@@ -1674,6 +1671,31 @@ target = 20
         dwell_from_toml(DWELL_TOML)
     }
 
+    /// Two 60-sample contacts with the shared four-phase jitter pattern.
+    fn two_contact_pair(separation_m: f64, jitter_m: f64) -> Vec<TipSample> {
+        let phase = |i: usize| match i % 4 {
+            0 => [jitter_m, 0.0, 0.0],
+            1 => [0.0, jitter_m, 0.0],
+            2 => [-jitter_m, 0.0, 0.0],
+            _ => [0.0, -jitter_m, 0.0],
+        };
+        let mut samples: Vec<TipSample> = (0..60)
+            .map(|i| {
+                let j = phase(i);
+                sample(10 * i as i64, [1.0 + j[0], 1.0 + j[1], j[2]], 1e-4)
+            })
+            .collect();
+        samples.extend((0..60).map(|i| {
+            let j = phase(i);
+            sample(
+                600 + 10 * i as i64,
+                [1.0 + separation_m + j[0], 1.0 + j[1], j[2]],
+                1e-4,
+            )
+        }));
+        samples
+    }
+
     /// `n` samples at 100 Hz around `centre` starting at `start_ms`, with a
     /// deterministic ±1 mm jitter cycle (well inside the 5 mm radius).
     fn dwell_samples(start_ms: i64, centre: [f64; 3], n: usize) -> Vec<TipSample> {
@@ -1779,56 +1801,10 @@ target = 20
         assert_eq!(detect_dwells(&samples, &dwell_config()), vec![]);
     }
 
-    /// **An accepted window consumes its samples: the scan re-anchors at the
-    /// sample *after* the published window, never on its last sample.**
-    ///
-    /// Each of the three acceptance gates is pinned by a test in this module,
-    /// but the step the accept branch takes *afterwards* was pinned by
-    /// nothing: before this test, replacing `anchor = end + 1` with
-    /// `anchor = end` left the whole `auga_cli` suite green, while
-    /// `anchor = end + 2` is killed. The mutation is not equivalent. Under it
-    /// the last sample of a published window becomes the anchor of the next
-    /// candidate, so that sample is published **twice**. On this fixture the
-    /// sample in question is the **departure** sample: it entered the first
-    /// window under a radius test measured from the *previous* anchor, it
-    /// sits 1.5 mm from the first contact and 2.0 mm from the second, and it
-    /// was recorded while the tip was leaving the first. That is what the
-    /// second point gains.
-    ///
-    /// What that does to a published point follows from the definition of a
-    /// dwell — the centroid of its samples. Adding a sample at `t` to a mean
-    /// `m` over `n` samples moves the mean to `m + (t − m)/(n + 1)`. Here the
-    /// second contact's mean is `215.5/61` mm and the re-used sample sits at
-    /// 1.5 mm, so the published point moves `(1.5 − 215.5/61)/62` mm =
-    /// **−32.8 µm**, back toward the contact the tip was leaving, while its
-    /// `samples` count rises from 61 to 62 with no new measurement behind it.
-    /// This is an evaluation instrument whose per-point σ a later accuracy
-    /// claim reads, and neither of those is visible downstream. The two points
-    /// also stop being disjoint in time: `t_start` of the second becomes
-    /// exactly `t_end` of the first, and the second `duration_ns` grows by the
-    /// span it now shares.
-    ///
-    /// Fixture: 60 still samples at the origin; one departure sample 1.5 mm
-    /// out — inside the 5 mm radius, so it joins the first window and is
-    /// published with it; one at 5.5 mm, outside it, which closes that window;
-    /// then 60 samples of a second contact at 3.5 mm. Two points of 61
-    /// samples, and `61 + 61` is every sample in the fixture: the published
-    /// windows **partition** it.
-    ///
-    /// **Control — the same fixture with the departure sample removed.** The
-    /// first point loses exactly that sample (61 → 60) and the second point is
-    /// unchanged field for field, so what is asserted here is carried by that
-    /// one sample rather than by the two-contact shape. Under `anchor = end`
-    /// the control does not move at all, which is why a two-contact fixture
-    /// with no departure sample in it cannot see this defect.
-    ///
-    /// A second fixture built a different way — the `z` axis at 200 Hz under
-    /// its own parsed config, 6 mm radius — repeats all of it at 81 + 81.
-    ///
-    /// What it would fail on: an accept branch that re-anchors on the
-    /// published window's last sample or before it; any published window
-    /// re-using a sample of the window before it; two published points whose
-    /// spans touch.
+    /// An accepted window consumes every sample once and the next scan starts after it.
+    /// The departure sample belongs to the first contact; reusing it would change the
+    /// second centroid and make the point windows overlap. The control removes that
+    /// sample, and a second fixture checks the same rule on z at 200 Hz.
     #[test]
     fn an_accepted_window_consumes_its_samples_and_the_next_anchors_past_it() {
         let config = dwell_config();
@@ -1927,6 +1903,8 @@ target = 20
         assert_eq!(detect_dwells(&samples, &dwell_config()), vec![]);
     }
 
+    /// A drift with 1 mm steps stays within the 5 mm radius between neighbours, but
+    /// leaves the anchor radius after 50 ms, before the 500 ms minimum duration.
     #[test]
     fn a_slow_drift_is_not_a_dwell() {
         let drift: Vec<TipSample> = (0..60)
@@ -2338,6 +2316,9 @@ maturity = \"provisional\"\n",
         );
     }
 
+    /// Decimal midpoint literals on beds with nonzero origins pin assignment and its
+    /// one-ULP-below behavior. The expected lower cell differs because `cell_boundary`
+    /// can round to the decimal or one ULP below it.
     #[test]
     fn the_interior_boundary_is_the_upper_cell_on_a_bed_off_the_origin() {
         // (min, max, decimal midpoint, the cell one ULP below it belongs to)
@@ -2374,6 +2355,9 @@ maturity = \"provisional\"\n",
         }
     }
 
+    /// The 13 literal boundaries on [1.83, 3.785] pin upper-cell assignment and the
+    /// exact `cell_boundary` association. Four separator tuples refute alternatives
+    /// A–D; their inputs and expected values are recorded below.
     #[test]
     fn every_grid_boundary_assigns_to_its_upper_cell() {
         let (min, max, count) = (1.83_f64, 3.785_f64, 13u32);
@@ -2445,6 +2429,11 @@ maturity = \"provisional\"\n",
         }
     }
 
+    /// Radius equality is accepted; one ULP beyond is rejected. The origin
+    /// fixture makes distance bit-equal to `radius_m`, pinning `>` versus `>=`.
+    /// This checks that boundary only: general `fma` distances can differ by
+    /// an ULP. The 61-sample path returns to its anchor to isolate this check
+    /// from the half-radius displacement rule.
     #[test]
     fn the_dwell_radius_boundary_is_inclusive() {
         let config = dwell_config();
@@ -2472,6 +2461,9 @@ maturity = \"provisional\"\n",
         assert_eq!(detect_dwells(&beyond, &config), vec![]);
     }
 
+    /// Each config decimal is checked against an independent integer-nanosecond
+    /// threshold. The exact-bound and +1 ns cases distinguish inclusive gap handling
+    /// from both floor and ceil conversion, including the 4.1 s and 0.067 s cases.
     #[test]
     fn the_gap_threshold_is_the_decimal_the_config_declares() {
         // (literal as written in the config, its nanosecond count as an
@@ -2535,21 +2527,9 @@ max_gap_s = {literal}"
         }
     }
 
-    /// The same for the duration gate, which is inclusive ("at least"): a
-    /// window spanning exactly the declared decimal is a dwell, one
-    /// nanosecond short is not.
-    ///
-    /// The threshold is a decimal in a config string and the span is an
-    /// integer nanosecond literal, as above.
-    ///
-    /// What it would fail on: `ceil(min_duration_s × 1e9)` lands one
-    /// nanosecond above the decimal on **`0.067`** (`67000000.00000001`), so
-    /// the exactly-67 ms window is rejected where acceptance is asserted;
-    /// `floor` lands one nanosecond below on **`4.1`**
-    /// (`4099999999.9999995`), so the one-nanosecond-short window is
-    /// admitted where the NULL control asserts refusal. `0.5` and `0.3` are
-    /// integral under all three roundings and are here as controls — they
-    /// pin the operator, not the conversion.
+    /// Each config decimal is checked against an integer-nanosecond span. A window at
+    /// the threshold passes; one nanosecond below fails. The 4.1 s and 0.067 s rows
+    /// distinguish floor and ceil conversion.
     #[test]
     fn the_duration_threshold_is_the_decimal_the_config_declares() {
         for (literal, span_ns) in [
@@ -2598,6 +2578,10 @@ max_gap_s = 5.0"
         }
     }
 
+    /// Enumerate 10,000 decimal strings (`k / 10^j`, j = 0…9, k = 1…1000), the
+    /// config parsing route, and count floor, ceil, and nearest-rounding misses after
+    /// scaling to nanoseconds. Worked counterexamples and the named half-tie remain
+    /// asserted below.
     #[test]
     fn the_rounding_survey_reproduces_over_a_stated_population() {
         let (mut total, mut floor_misses, mut ceil_misses, mut round_misses) =
@@ -2664,10 +2648,6 @@ max_gap_s = 5.0"
     /// in `1..=2^53` is refused at config-validation time, by field name —
     /// not clamped to zero (which would make every gap over-long, or every
     /// duration acceptable) and not saturated.
-    ///
-    /// What it would fail on: a conversion that returned `0` for a
-    /// sub-nanosecond threshold, or that let `seconds × 1e9` saturate into
-    /// an `i64` cast for an over-large one.
     #[test]
     fn a_threshold_outside_nanosecond_resolution_is_refused_by_field() {
         let cases = [
@@ -2709,12 +2689,7 @@ max_gap_s = 5.0"
         assert_eq!(dwell.max_gap_ns, 1);
         assert_eq!(dwell.min_duration_ns, 1);
 
-        // **The cap's value, not merely that some large value is refused.**
-        // `9007199.254740992 s` is exactly 2^53 ns and `9007199.254740994 s`
-        // is exactly one f64 step above it. Without this pair, moving
-        // `MAX_THRESHOLD_NS` to any larger number leaves the suite green —
-        // and the "a two-sample window can never overflow" bound in
-        // `detect_dwells`' docs is a consequence of this exact value.
+        // Pin the cap at 2^53 ns and at one f64 step above it.
         let at_cap = config_toml("[sigma]\npenetration_m = 0.003")
             .replace("max_gap_s = 0.05", "max_gap_s = 9007199.254740992");
         assert_eq!(
@@ -2736,12 +2711,8 @@ max_gap_s = 5.0"
     /// **down** for `max_gap_s` and **up** for `min_duration_s` — the
     /// direction that refuses more in each case (module docs).
     ///
-    /// `1.5e-9 s` is 1.5 ns exactly. What it would fail on: the opposite
-    /// tie. With `max_gap_s` rounding up to 2 ns a 2 ns gap would be bridged
-    /// and the first assertion would see one dwell; with `min_duration_s`
-    /// rounding down to 1 ns a 1 ns window would be admitted and the second
-    /// would see one instead of none. The NULL control at the end shows the
-    /// fixtures are not vacuous: at 2 ns the duration gate does admit.
+    /// `1.5e-9 s` is exactly 1.5 ns. The assertions also check the 2 ns
+    /// gap and duration controls.
     #[test]
     fn a_half_nanosecond_tie_resolves_toward_refusal() {
         let gap = dwell_from_toml(
@@ -3096,8 +3067,7 @@ max_gap_s = 1e-6",
 
     // -- end to end over a real session ------------------------------------
 
-    /// A pivot artifact constructed directly (fields are honest: an
-    /// accepted-fit-shaped artifact for the capture tests).
+    /// Build an accepted-fit-shaped pivot artifact for capture tests.
     fn artifact(body: u32, tip_offset_m: [f64; 3], rms_m: f64) -> PivotArtifact {
         PivotArtifact {
             format_version: ARTIFACT_FORMAT_VERSION,
@@ -3308,6 +3278,9 @@ scatter_m = 0.001
             .sum()
     }
 
+    /// Returning circles and straight controls have matched speed, sample count, and
+    /// travelled distance. The assertions compare their outcomes and retain the
+    /// documented travel, excursion, scatter, and nearest-sample values.
     #[test]
     fn the_sweep_gate_is_on_displacement_not_travel() {
         let config = dwell_config();
@@ -3376,15 +3349,8 @@ scatter_m = 0.001
         }
     }
 
-    /// The NULL control is the same fixture at zero speed — a stationary run
-    /// of the same length and sample count — which publishes one point. That
-    /// is what shows the refusals are the traverse and not the fixture.
-    ///
-    /// What it would fail on: any net-displacement bound above
-    /// `radius_m − step`, which is what a departing window's last sample
-    /// reaches. At `min_samples = 5` and 100 Hz the tightest of these
-    /// traverses has `step = 0.099 mm` and a window spanning 4.95 mm, so a
-    /// bound anywhere above 0.99 `radius_m` would let all four back through.
+    /// Four measured speed, interval, and sample-count combinations now reject a
+    /// traverse. Stationary controls with matching settings still publish one dwell.
     #[test]
     fn a_traverse_publishes_nothing() {
         #[allow(
@@ -3426,46 +3392,9 @@ scatter_m = 0.001
         }
     }
 
-    /// **A traverse publishes exactly where its window closes on something
-    /// other than the radius, and an occlusion is such a something.**
-    ///
-    /// The proof in the module docs covers only *radius-closed, uniformly
-    /// sampled* windows. This test is the two ways out of that premise, and
-    /// the second is ordinary operator behaviour rather than a corner:
-    ///
-    /// - **terminal**: the trajectory ends inside half a radius of travel and
-    ///   the truncated window clears `min_duration_s` — one point;
-    /// - **gap-closed**: a 4 mm/s drag chopped by a 60 ms occlusion after
-    ///   every 60 samples — a dropout above the shipped 50 ms bound — leaves
-    ///   **ten** points at ten distinct positions the tip only passed through.
-    ///
-    /// Both honour the contract the module docs lead with, which this test
-    /// also asserts directly: **every published window's net displacement is
-    /// at most `radius_m/2`.** That is the statement a consumer may rely on,
-    /// and it is true for both fixtures.
-    ///
-    /// What it would fail on: the mistaken claim that a traverse can leave "at most
-    /// one" published point (the gapped fixture leaves ten); a claim that a
-    /// traverse can never publish (the terminal fixture publishes one); the
-    /// displacement gate being absent or widened, since then the gapped
-    /// fixture's windows would not be bounded by half a radius. The NULL
-    /// control for the gapped row is the **same gap pattern at zero speed**,
-    /// which also publishes ten points — all at one position — so what the
-    /// ten distinct positions measure is the drag and not the chopping.
-    ///
-    /// The last two blocks pin the **two operator levers separately**, one
-    /// variable each, because the module docs used to name only one of them
-    /// and named the wrong one for the inequality it stated. Varying only the
-    /// periodic interval — 10, 20, 40, 50, 51 ms — moves the outcome from one
-    /// terminal point to ten exactly at the 50 ms bound, so `max_gap_s`
-    /// controls whether gap-closed windows *exist*. Varying only
-    /// `min_duration_s` — 0.5 s against 0.7 s on the identical 60 ms-chopped
-    /// fixture — moves it from ten points to none, so `min_duration_s` and
-    /// `radius_m` control whether such a window can *qualify*:
-    /// `v · min_duration_s` against `radius_m/2` is 2.0 mm against 2.5 mm at
-    /// 0.5 s and 2.8 mm against 2.5 mm at 0.7 s. What these would fail on: any
-    /// instruction that puts `max_gap_s` inside the qualifying inequality,
-    /// since the 0.5/0.7 s rows move with `max_gap_s` held fixed.
+    /// Check the terminal-window case and gap-closed drag separately. The drag keeps
+    /// the 60 ms occlusion, ten distinct outputs, zero-speed control, interval
+    /// boundary, duration boundary, and per-window displacement bound.
     #[test]
     fn a_traverse_publishes_only_where_its_window_does_not_close_on_the_radius() {
         #[allow(clippy::cast_precision_loss, reason = "300 sample indices")]
@@ -3582,36 +3511,15 @@ scatter_m = 0.001
         }
     }
 
+    /// Sweep jitter, separation, and the re-merge region for a two-contact fixture.
+    /// Cases retain the lost-contact outcome, the midpoint phantom, the silent band,
+    /// and the non-monotone split/re-merge/split behavior.
     #[test]
     fn two_contacts_inside_the_radius_are_recovered_only_when_jitter_crosses_the_radius() {
         let config = dwell_config();
         // A pair of 60-sample contacts `separation_m` apart with a
         // four-phase ±`jitter_m` cycle applied to both.
-        let pair = |separation_m: f64, jitter_m: f64| -> Vec<TipSample> {
-            let phase = |i: usize| -> [f64; 3] {
-                match i % 4 {
-                    0 => [jitter_m, 0.0, 0.0],
-                    1 => [0.0, jitter_m, 0.0],
-                    2 => [-jitter_m, 0.0, 0.0],
-                    _ => [0.0, -jitter_m, 0.0],
-                }
-            };
-            let mut samples: Vec<TipSample> = (0..60)
-                .map(|i| {
-                    let j = phase(i);
-                    sample(10 * i as i64, [1.0 + j[0], 1.0 + j[1], j[2]], 1e-4)
-                })
-                .collect();
-            samples.extend((0..60).map(|i| {
-                let j = phase(i);
-                sample(
-                    600 + 10 * i as i64,
-                    [1.0 + separation_m + j[0], 1.0 + j[1], j[2]],
-                    1e-4,
-                )
-            }));
-            samples
-        };
+        let pair = two_contact_pair;
 
         // The jitter sweep at the documented 4 mm separation.
         for jitter_m in [0.0, 0.0001, 0.0002, 0.0003, 0.0005] {
@@ -3745,6 +3653,22 @@ scatter_m = 0.001
         }
     }
 
+    /// **The displacement bound is inclusive**, which is what theorem 1 — *any
+    /// trajectory confined to a ball of radius `radius_m/4` is accepted* —
+    /// rests on: an exactly-antipodal pair in such a ball has a net
+    /// displacement of exactly `radius_m/2`.
+    ///
+    /// The fixture anchors at the origin so the distance is the coordinate
+    /// itself (`sqrt(fl(x·x)) = |x|` for binary IEEE-754 round-to-nearest), and
+    /// `radius_m * 0.5` is exact, so equality is exact by construction. The
+    /// assertion pins the inclusive comparison; strict `<` would fail at the
+    /// boundary, and the one-ULP control checks refusal beyond it.
+    ///
+    /// This fixture is derived from [`MAX_NET_DISPLACEMENT_FRACTION`], so it
+    /// checks inclusivity, not the constant's value. Other tests reject
+    /// 0.45, 0.499, 0.51, and 0.55; the next `f64` above 0.5 survives. The
+    /// tested range therefore lies inside `(0.499, 0.51)`, not at an exact
+    /// bit pattern.
     #[test]
     fn the_net_displacement_bound_is_inclusive() {
         let config = dwell_config();
@@ -3779,89 +3703,13 @@ scatter_m = 0.001
         assert_eq!(detect_dwells(&beyond, &config), vec![]);
     }
 
-    /// **The pair's outcome map, measured rather than derived.**
-    ///
-    /// Three closed forms for "where does the pair first split" have now been
-    /// proposed for this module and all three were false: `(radius_m − s)/2`
-    /// alone, a three-row table built from two gates, and `max(j+, j_reach)`
-    /// built from three. The gates themselves survive — each describes one
-    /// comparison against one anchor — but their **composition** through a scan
-    /// that re-anchors on failure is a search, not an expression: which anchor
-    /// decides depends on the phase it lands on and on whether that anchor's
-    /// own truncated window then clears the displacement bound.
-    ///
-    /// So this test asserts the *measurement* instead. It is the artifact the
-    /// module docs point a reader at, and it is executed on every build.
-    ///
-    /// Outcome classes, **named for what the detector actually produces** and
-    /// not for what one separation happens to show: **0** nothing published;
-    /// **1** one point that is not the full merged window — measured, this is
-    /// either a **117-sample phantom** at or near the pair's midpoint or a
-    /// 57- or 60-sample point at the second contact, and which of those it is
-    /// varies with the separation; **2** one 120-sample midpoint phantom;
-    /// **3** two points.
-    ///
-    /// An earlier version of this test called class 1 "one 60-sample point at
-    /// the second contact". Re-derived from the separations this test sweeps as
-    /// it now stands — **seven** of them: 0.05, 0.5, 1.0, 1.5, 1.8, 1.9 and
-    /// 2.5 mm — that description matches **none** of them. At **four** (0.05,
-    /// 0.5, 1.0, 1.5 mm) class 1 is reached as a 117-sample phantom first and a
-    /// 57-sample point after; at **two** (1.8, 1.9 mm) only the 57-sample point
-    /// occurs; at 2.5 mm there is no class-1 outcome at all. The 60-sample
-    /// shape exists at 2.55 mm, which the shape block below asserts directly
-    /// and which this test does **not** sweep.
-    ///
-    /// **A count over a set is a
-    /// claim about the code beside it, and it has to be re-derived whenever
-    /// that set changes**, not carried. The class-1 block below asserts both
-    /// shapes, so the label cannot drift from the assertions again.
-    ///
-    /// Below `r(√3 − 1)/2` the order as `j` grows is **2 → 1 → 0** — midpoint
-    /// phantom, then one point, then silence — never class 3. The class
-    /// numbering above is not that order.
-    ///
-    /// What it would fail on, and what each block is for:
-    ///
-    /// - the two operator-facing consequences, which are the reason this is
-    ///   worth executing: **below `radius_m(√3 − 1)/2` ≈ 1.83 mm of separation
-    ///   the pair never splits at any amplitude**, and **at exactly
-    ///   `radius_m/2` = 2.5 mm it never splits either**. Both were measured
-    ///   over a 0.5 µm grid across 0.05…6.00 mm of separation; the rows below
-    ///   re-run a coarser sweep of the same thing. Any of the three refuted
-    ///   formulas predicts a split in at least one of these places;
-    /// - the 2.5 mm row is an **island**, so 2.45 mm and 2.55 mm are asserted
-    ///   to split on either side of it. Without those two the row would also
-    ///   pass under "nothing ever splits near 2.5 mm", which is false;
-    /// - all four outcome classes are asserted to occur, so the classifier
-    ///   itself cannot be vacuous.
+    /// Measure the pair outcome map over the asserted separation and jitter cases.
+    /// The table distinguishes no output, partial output, a merged midpoint point,
+    /// and two contacts. The island guards and class-1 shape examples remain below.
     #[test]
     fn the_pair_outcome_map_is_measured_not_derived() {
         let config = dwell_config();
-        let pair = |separation_m: f64, jitter_m: f64| -> Vec<TipSample> {
-            let phase = |i: usize| -> [f64; 3] {
-                match i % 4 {
-                    0 => [jitter_m, 0.0, 0.0],
-                    1 => [0.0, jitter_m, 0.0],
-                    2 => [-jitter_m, 0.0, 0.0],
-                    _ => [0.0, -jitter_m, 0.0],
-                }
-            };
-            let mut samples: Vec<TipSample> = (0..60)
-                .map(|i| {
-                    let j = phase(i);
-                    sample(10 * i as i64, [1.0 + j[0], 1.0 + j[1], j[2]], 1e-4)
-                })
-                .collect();
-            samples.extend((0..60).map(|i| {
-                let j = phase(i);
-                sample(
-                    600 + 10 * i as i64,
-                    [1.0 + separation_m + j[0], 1.0 + j[1], j[2]],
-                    1e-4,
-                )
-            }));
-            samples
-        };
+        let pair = two_contact_pair;
         let outcome = |s: f64, j: f64| -> u8 {
             let d = detect_dwells(&pair(s, j), &config);
             match d.len() {
@@ -3987,72 +3835,19 @@ scatter_m = 0.001
         }
     }
 
-    /// **The re-merge transition is a bounded alternating region, and its
-    /// window-independent facts are the flip positions and the flip count.**
-    ///
-    /// This test exists because a *width* does not survive contact with a
-    /// second observer. Three separate measurements put this transition at "≈3387 steps
-    /// wide" and agreed — by reusing one scan window that none of them wrote
-    /// down. 3387 was that window's lower rim (−3000 ULP, inside the flat
-    /// merged region and not a flip at all) plus the outermost real flip at
-    /// +388. Under a 10 001-step window the same recipe gives 5387. A quantity
-    /// that scales with a free parameter is a fact about the parameter.
-    ///
-    /// So the free parameter is varied *here*, and what is asserted is what
-    /// does not move:
-    ///
-    /// - the outcome changes exactly **7** times, at the seven `f64` offsets
-    ///   from `j+` named below — positions, not a width;
-    /// - the count is **7** over every window wide enough to contain the
-    ///   region, and the assertions below take it over three nested windows;
-    /// - a window **narrower** than the region under-counts — 5 flips at
-    ///   ±500 ULP — which is the mechanism by which the artifact arose, so it
-    ///   is asserted too rather than merely explained;
-    /// - beyond the region the outcome is constant on each side at every
-    ///   sampled offset out to **±10⁶ ULP**, which is what makes "bounded" a
-    ///   measured claim rather than an assumption from one scan.
-    ///
-    /// What it would fail on: any change that moves a flip, adds one, or makes
-    /// the region unbounded — and, specifically, on the reasoning that produced
-    /// the artifact, since a width computed from these positions would have to
-    /// name its window to be reproduced at all.
+    /// Locate every flip around the computed `j+` on the 3.5 mm pair. Nested windows,
+    /// a narrow-window control, shifted subsampling phases, and distant points check
+    /// the seven transitions and the bounded region. Four edge pairs remain controls.
     #[test]
     fn the_re_merge_transition_is_a_bounded_alternating_region() {
         let config = dwell_config();
-        let pair = |separation_m: f64, jitter_m: f64| -> Vec<TipSample> {
-            let phase = |i: usize| -> [f64; 3] {
-                match i % 4 {
-                    0 => [jitter_m, 0.0, 0.0],
-                    1 => [0.0, jitter_m, 0.0],
-                    2 => [-jitter_m, 0.0, 0.0],
-                    _ => [0.0, -jitter_m, 0.0],
-                }
-            };
-            let mut samples: Vec<TipSample> = (0..60)
-                .map(|i| {
-                    let j = phase(i);
-                    sample(10 * i as i64, [1.0 + j[0], 1.0 + j[1], j[2]], 1e-4)
-                })
-                .collect();
-            samples.extend((0..60).map(|i| {
-                let j = phase(i);
-                sample(
-                    600 + 10 * i as i64,
-                    [1.0 + separation_m + j[0], 1.0 + j[1], j[2]],
-                    1e-4,
-                )
-            }));
-            samples
-        };
+        let pair = two_contact_pair;
         // **The origin, computed and not transcribed.** Every offset below is
         // in `f64` steps from `j+` on the 3.5 mm pair, and `j+` is evaluated
         // here from the module's own `radius_m` by the same expression the
         // module docs give. It is *not* the literal `2.0e-3`: the discriminant
-        // `r²/2 − s²` rounds to `2.499999999999993e-7`, so `j+` lands one ULP
-        // **below** `2.0e-3`, and every position below would be one lower if
-        // the literal were used as the zero. An earlier version of this test
-        // did exactly that, and its seven numbers were each off by one — not
-        // because any measurement moved, but because the frame did.
+        // `r²/2 − s²` rounds to `2.499999999999993e-7`, placing `j+` one ULP
+        // below `2.0e-3`. Use the computed value as the zero for each offset.
         let separation_m = 0.0035_f64;
         let nominal = (separation_m
             + (config.radius_m * config.radius_m / 2.0 - separation_m * separation_m).sqrt())
@@ -4109,13 +3904,8 @@ scatter_m = 0.001
             "a too-narrow window under-counts"
         );
 
-        // **Sub-sampling measures a different quantity, and an unstable one.**
-        // Same window, same stride, only the phase moves: starting at the rim
-        // gives 5, starting 25 ULP above it gives 7. The `phase` argument is
-        // in single `f64` steps, not in strides of 150. This is why no
-        // sub-sampled count is quoted anywhere for this region — it is not a
-        // property of the function, and the module docs say so with these two
-        // numbers.
+        // The phase changes the count (5 versus 7), so subsampling does not
+        // measure a property of the full region.
         let sampled_flips = |phase: i64, step: i64| -> usize {
             let mut count = 0usize;
             let mut previous = merged(-widest + phase);
@@ -4151,10 +3941,8 @@ scatter_m = 0.001
         // `(r − s)/2` = 0.5 mm is that edge.
         // **All four edge pairs, and a window chosen from the measured
         // positions rather than assumed.** The single flip sits at a different
-        // offset on each pair — +5, −761, −512 and −832 ULP from `(r − s)/2` —
-        // so a ±600 window centred there contains *no* flip at all on two of
-        // them. An earlier version of this test scanned ±600 on the 4.0 mm
-        // pair alone and described the result as holding for four.
+        // offset on each pair (+5, −761, −512, and −832 ULP from `(r − s)/2`).
+        // A ±600 window contains no flip on two pairs.
         for (separation, flip_at) in [
             (0.004_f64, 5i64),
             (0.0035, -761),
@@ -4191,48 +3979,13 @@ scatter_m = 0.001
         }
     }
 
-    /// **No closed form predicts where the pair first splits**, and four have
-    /// been proposed for this module. Each is refuted here by a measured
-    /// counterexample, so the claim is checkable by running one assertion
-    /// rather than by trusting a score.
-    ///
-    /// Deliberately *not* a hit rate. A score over a swept surface depends on a
-    /// tolerance convention, a grid step and a population definition, none of
-    /// which a reader can recover from the number; no convention reproduces it. A
-    /// counterexample has no such freedom: one separation, one amplitude, one
-    /// outcome.
-    ///
-    /// What this would fail on: any of the four expressions turning out to be
-    /// right after all, which is the only way these assertions can break.
+    /// Four proposed split thresholds are checked against concrete counterexamples.
+    /// Each prediction, measured outcome, and nearby control remains in the assertions.
     #[test]
     fn no_closed_form_predicts_where_the_pair_first_splits() {
         let config = dwell_config();
         let r = config.radius_m;
-        let pair = |separation_m: f64, jitter_m: f64| -> Vec<TipSample> {
-            let phase = |i: usize| -> [f64; 3] {
-                match i % 4 {
-                    0 => [jitter_m, 0.0, 0.0],
-                    1 => [0.0, jitter_m, 0.0],
-                    2 => [-jitter_m, 0.0, 0.0],
-                    _ => [0.0, -jitter_m, 0.0],
-                }
-            };
-            let mut samples: Vec<TipSample> = (0..60)
-                .map(|i| {
-                    let j = phase(i);
-                    sample(10 * i as i64, [1.0 + j[0], 1.0 + j[1], j[2]], 1e-4)
-                })
-                .collect();
-            samples.extend((0..60).map(|i| {
-                let j = phase(i);
-                sample(
-                    600 + 10 * i as i64,
-                    [1.0 + separation_m + j[0], 1.0 + j[1], j[2]],
-                    1e-4,
-                )
-            }));
-            samples
-        };
+        let pair = two_contact_pair;
         let splits = |s: f64, j: f64| detect_dwells(&pair(s, j), &config).len() == 2;
         let j_plus = |s: f64| (s + (r * r / 2.0 - s * s).sqrt()) / 2.0;
         let j_reach = |s: f64| (-s + (2.0 * r * r - s * s).sqrt()) / 2.0;
@@ -4265,9 +4018,7 @@ scatter_m = 0.001
         // prediction" rows, and they move one variable: a slightly *smaller*
         // amplitude does not split. Without them "splits at 0.8 mm" would be
         // compatible with the pair splitting at every amplitude, which would
-        // make it no evidence about where the split begins. An earlier version
-        // of this test restated `splits(…)` here instead, which could not fail
-        // unless the assertion it controlled had already failed.
+        // make it no evidence about where the split begins.
         assert!(
             !splits(0.0035, 0.0007),
             "3.5 mm pair does not split at 0.7 mm"
@@ -4280,6 +4031,9 @@ scatter_m = 0.001
 
     // -- the third axis ----------------------------------------------------
 
+    /// Exercise radius, displacement, and scatter behavior on x, y, and z. A 20³
+    /// millimetre grid also records the one-ULP effect of swapping the `fma` terms;
+    /// local norms keep fixture checks independent of `distance`.
     #[test]
     fn the_radius_gate_the_displacement_gate_and_the_scatter_read_all_three_axes() {
         let config = dwell_config();
@@ -4562,6 +4316,9 @@ scatter_m = 0.001
         );
     }
 
+    /// An asymmetric bed plan checks the capture call site's x/y order and confirms
+    /// that height does not affect stratum assignment. The three contacts and expected
+    /// labels are listed in the test.
     #[test]
     fn the_published_stratum_reads_the_centroid_x_then_y() {
         let wand = 11;
@@ -4695,6 +4452,9 @@ scatter_m = 0.001
 
     // -- unrepresentable spans and ordering --------------------------------
 
+    /// A monotone 1,101-sample window spans more than `i64::MAX`; the detector keeps
+    /// the longest representable subwindow. Controls cover a representable span and
+    /// an unrepresentable gap.
     #[test]
     fn an_unrepresentable_span_is_refused_by_both_time_gates() {
         // `max_gap_s` at the largest value the config accepts, 2^53 ns, so
@@ -4785,21 +4545,9 @@ max_gap_s = 9.0e6",
         assert_eq!(detect_dwells(&leaping, &config), vec![]);
     }
 
-    /// A trajectory whose per-sample stamps are not non-decreasing is
-    /// refused by name, before any dwell scan — one displaced sample, a
-    /// displaced **run**, and two interleaved sources alike.
-    ///
-    /// Each case is built through the real recorder, so the container's own
-    /// `(record stamp, source_id, seq)` order is canonical and the replayer
-    /// accepts it; only the payload stamps are displaced.
-    ///
-    /// What it would fail on: a check placed inside `detect_dwells`' scan
-    /// instead of here — the "index 59 back 1 ms" case below displaces the
-    /// *last* sample of the accepted window, which no gap comparison in that
-    /// loop ever sees, and which reached the output file as a wrong
-    /// `t_end_ns`. It would also fail on a check that only compared
-    /// neighbours within a candidate, since the run-shift case inverts at a
-    /// single index far from any gap.
+    /// Four payload-stamp patterns with valid recorder order must fail by name and
+    /// index. The ordered control, one-nanosecond inversion, and equal-stamp case pin
+    /// the boundary of the non-decreasing rule.
     #[test]
     fn a_non_monotonic_trajectory_is_refused_by_name() {
         let pose = |x: f64| {
@@ -4896,17 +4644,8 @@ max_gap_s = 9.0e6",
 
     // -- regression pins -------------------------------------------------------
 
-    /// These assertions pin three behaviours: scatter contributes to σ_gt,
-    /// the artifact body id reaches the header, and dwell endpoints reach the
-    /// serialized output.
-    ///
-    /// The three regression cases covered:
-    /// - taking the `√n` credit the module docs refuse
-    /// (`scatter_m / √samples` into `compose_sigma`), which on this 60-sample
-    /// dwell would shrink the scatter term by ~7.7× and understate σ_gt;
-    /// - ignoring the artifact's `body` and hard-coding a wand id,
-    /// which this fixture's body 214 would then not match;
-    /// - emitting `t_start_ns` and `t_end_ns` swapped.
+    /// A six-phase three-axis dwell checks raw scatter in σ_gt, the artifact body id,
+    /// and ordered window endpoints in the serialized capture.
     #[test]
     fn scatter_body_and_window_endpoints_are_pinned() {
         let wand = 214;

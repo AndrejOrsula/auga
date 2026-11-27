@@ -91,11 +91,13 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
 
     let session = if options.connect.is_empty() && options.listen.is_empty() {
         let config = env_session_config().map_err(|e| {
-            format!("cannot read ZENOH_CONFIG ({e}); set ZENOH_CONFIG or pass --connect/--listen")
+            format!(
+                "could not read ZENOH_CONFIG ({e}). Set ZENOH_CONFIG or pass --connect/--listen."
+            )
         })?;
         RosSession::open(config, options.domain).map_err(|e| {
             format!(
-                "cannot open ROS domain {} session from ZENOH_CONFIG ({e})",
+                "could not open a ROS session on domain {} from ZENOH_CONFIG ({e})",
                 options.domain
             )
         })?
@@ -109,8 +111,8 @@ pub(super) fn run(options: &Options) -> Result<(), String> {
     match (result, close) {
         (Ok(()), Ok(())) => Ok(()),
         (Err(e), Ok(())) => Err(e),
-        (Ok(()), Err(c)) => Err(format!("session close failed: {c}")),
-        (Err(e), Err(c)) => Err(format!("{e}; session close failed: {c}")),
+        (Ok(()), Err(c)) => Err(format!("could not close the session: {c}")),
+        (Err(e), Err(c)) => Err(format!("{e}; could not close the session: {c}")),
     }
 }
 
@@ -175,7 +177,7 @@ fn run_session(options: &Options, session: &RosSession, live: &mut DemLive) -> R
                 };
                 let count = totals.refused.entry(reason).or_default();
                 if *count == 0 {
-                    eprintln!("frame refused ({reason}, first of its kind): {error}");
+                    eprintln!("first refused {reason} frame: {error}");
                 }
                 *count += 1;
                 depth_activity = true;
@@ -338,7 +340,10 @@ fn receive_change(live: &mut DemLive, totals: &mut Totals, payload: &[u8]) -> bo
         Ok(report) => report,
         Err(error) => {
             totals.changes_refused += 1;
-            eprintln!("change report refused ({}): {error}", error.reason());
+            eprintln!(
+                "could not accept change report ({}): {error}",
+                error.reason()
+            );
             return false;
         }
     };
@@ -388,7 +393,7 @@ fn publish(
                 Ok(()) => totals.published += 1,
                 Err(error) => {
                     totals.publish_dropped += 1;
-                    eprintln!("cloud publish dropped: {error}");
+                    eprintln!("cloud was dropped during publish: {error}");
                 }
             }
             points

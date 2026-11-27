@@ -132,6 +132,35 @@ impl Family {
     }
 }
 
+/// Builds the constant-step trajectory used by the formula, reachability and
+/// monotonicity checks. Samples stay one `H_NS` apart; each call owns a fresh buffer.
+fn constant_step_buffer(
+    sample_count: usize,
+    translation_step: f64,
+    yaw_step: f64,
+    envelope: (f64, f64, f64, f64),
+) -> PoseBuffer {
+    let (v, w, a, b) = envelope;
+    let mut buf = PoseBuffer::new().with_motion_envelope(pf(v), pf(w), pf(a), pf(b));
+    for i in 0..sample_count {
+        let sample_index = i as f64;
+        buf.ingest(auga_core::RigidBodySample {
+            body: body(),
+            stamp: Timestamp::from_nanos((i as i64) * H_NS),
+            pose: Pose::<Body, World>::from_parts(
+                body(),
+                (),
+                [translation_step * sample_index, 0.0, 0.0],
+                rot_z(yaw_step * sample_index),
+            )
+            .expect("finite pose"),
+            mean_marker_error: 0.0,
+        })
+        .expect("valid pose sample");
+    }
+    buf
+}
+
 /// Checks numerically that the family's *declared* envelope really does
 /// contain its truth, over the whole span the queries can reach.
 ///
@@ -680,22 +709,7 @@ fn the_sigma_formula_is_pinned_term_by_term() {
     let chord = 0.3_f64;
     let angle = 0.4_f64;
     let (v, w, a, b) = (30.0_f64, 25.0_f64, 40.0_f64, 12.0_f64);
-    let mut buf = PoseBuffer::new().with_motion_envelope(pf(v), pf(w), pf(a), pf(b));
-    for i in 0..2_i64 {
-        buf.ingest(auga_core::RigidBodySample {
-            body: body(),
-            stamp: Timestamp::from_nanos(i * H_NS),
-            pose: Pose::<Body, World>::from_parts(
-                body(),
-                (),
-                [chord * i as f64, 0.0, 0.0],
-                rot_z(angle * i as f64),
-            )
-            .expect("finite pose"),
-            mean_marker_error: 0.0,
-        })
-        .expect("valid pose sample");
-    }
+    let buf = constant_step_buffer(2, chord, angle, (v, w, a, b));
     let safety = 2.0_f64;
     for alpha in [0.01_f64, 0.25, 0.5, 0.75, 0.99] {
         let ns = (H_NS as f64 * alpha) as i64;
@@ -747,22 +761,7 @@ fn the_sigma_formula_is_pinned_term_by_term() {
 #[test]
 fn the_reachability_arm_governs_when_it_is_the_smaller_bound() {
     let (v, w, a, b) = (0.1_f64, 0.1, 1.0e6, 1.0e6);
-    let mut buf = PoseBuffer::new().with_motion_envelope(pf(v), pf(w), pf(a), pf(b));
-    for i in 0..3_i64 {
-        buf.ingest(auga_core::RigidBodySample {
-            body: body(),
-            stamp: Timestamp::from_nanos(i * H_NS),
-            pose: Pose::<Body, World>::from_parts(
-                body(),
-                (),
-                [0.001 * i as f64, 0.0, 0.0],
-                rot_z(0.001 * i as f64),
-            )
-            .expect("finite pose"),
-            mean_marker_error: 0.0,
-        })
-        .expect("valid pose sample");
-    }
+    let buf = constant_step_buffer(3, 0.001, 0.001, (v, w, a, b));
     let ans = buf
         .at(body(), Timestamp::from_nanos(H_NS / 2))
         .expect("answered");
@@ -792,23 +791,7 @@ fn the_reachability_arm_governs_when_it_is_the_smaller_bound() {
 #[test]
 fn sigma_is_monotone_in_every_declared_limit() {
     let build = |v: f64, w: f64, a: f64, b: f64| {
-        let mut buf = PoseBuffer::new().with_motion_envelope(pf(v), pf(w), pf(a), pf(b));
-        for i in 0..3_i64 {
-            let t = (i * H_NS) as f64 * 1e-9;
-            buf.ingest(auga_core::RigidBodySample {
-                body: body(),
-                stamp: Timestamp::from_nanos(i * H_NS),
-                pose: Pose::<Body, World>::from_parts(
-                    body(),
-                    (),
-                    [0.05 * t, 0.0, 0.0],
-                    rot_z(0.5 * t),
-                )
-                .expect("finite pose"),
-                mean_marker_error: 0.0,
-            })
-            .expect("valid pose sample");
-        }
+        let buf = constant_step_buffer(3, 0.001, 0.01, (v, w, a, b));
         let ans = buf
             .at(body(), Timestamp::from_nanos(H_NS / 2))
             .expect("answered");

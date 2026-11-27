@@ -1,25 +1,24 @@
-//! Scores a captured ground-truth artifact against a DEM at each point's
-//! `(x, y)`.
+//! Scores a captured ground-truth artifact against the DEM column containing
+//! each point's `(x, y)` position.
 //!
-//! This reports statistics over artifact points, distinct from
-//! [`DemAccuracy`](super::harness::DemAccuracy), which scores DEM cells
-//! against analytic truth. Both share percentile and fraction conventions.
+//! These statistics cover artifact points. [`DemAccuracy`](super::harness::DemAccuracy)
+//! instead scores DEM cells against analytic truth. Both use the same
+//! percentile and fraction conventions.
 //!
-//! In `tests/gt_accuracy.rs`, one point at each DEM-column centre, scored
-//! against the same closed-form truth, gives bit-identical RMS and the same
-//! `Observed` count as cell scoring. Moving those same points 0.4 cell off
-//! centre on the same map raises RMS about fivefold, with noise unchanged.
-//! The DEM is piecewise constant per column, so the offset adds sub-cell
-//! bias (approximately `|∇h · offset|`); this is a point-versus-cell effect,
-//! not map error. Interpolating across columns would instead fill gaps,
-//! including `Unobserved` cells. This is a synthetic test result, not
-//! a field measurement.
-//! A point uses the DEM column containing it; unextracted columns are counted
-//! outside the domain, not interpolated across.
+//! The synthetic case in `tests/gt_accuracy.rs` places one point at each DEM
+//! column centre and compares it with the same closed-form truth. Its RMS is
+//! bit-identical to cell scoring and has the same `Observed` count. Moving the
+//! points 0.4 cell off centre raises RMS by about five times without changing
+//! noise. Because each DEM column is piecewise constant, the offset adds
+//! sub-cell bias (approximately `|∇h · offset|`). This is a point-versus-cell
+//! effect, not map error, and it is a synthetic result rather than a field
+//! measurement. Points in unextracted columns count outside the domain.
+//! Interpolating across columns could fill `Unobserved` gaps, so this scorer
+//! does not interpolate.
 //!
-//! The requested TSDF signed-distance comparison is unavailable: the
-//! workspace has no interpolated query at arbitrary `(x, y, z)`. The nearest
-//! voxel value is not a substitute, and interpolation across unobserved
+//! The workspace has no interpolated TSDF query at arbitrary `(x, y, z)`, so
+//! the requested signed-distance comparison is unavailable. Nearest-voxel
+//! values cannot provide that query, and interpolation across unobserved
 //! voxels is forbidden.
 //!
 //! Statistics carry population size and `sigma_gt`; empty populations yield
@@ -137,9 +136,8 @@ impl core::fmt::Display for SigmaGtSummary {
 /// of the population it came from and that population's ground-truth
 /// uncertainty.
 ///
-/// **There is no `Display` for this type, deliberately** — printing goes
-/// through [`GtPointAccuracy`], which cannot omit the observability
-/// fractions or σ_gt:
+/// This type has no `Display`; print through [`GtPointAccuracy`] to include
+/// observability fractions and σ_gt:
 ///
 /// ```compile_fail,E0277
 /// # use auga_bench::accuracy::{GtPointErrorStats, SigmaGtSummary};
@@ -189,8 +187,7 @@ pub struct GtPointErrorStats {
 }
 
 impl GtPointErrorStats {
-    /// The statistics of a population, or `None` when it is empty —
-    /// **never a fabricated number and never a `NaN`**.
+    /// The statistics of a population, or `None` when it is empty.
     fn over(scored: &[Scored]) -> Option<Self> {
         if scored.is_empty() {
             return None;
@@ -220,8 +217,8 @@ impl GtPointErrorStats {
     /// an accuracy claim smaller than its own ground-truth uncertainty is not
     /// a claim.
     ///
-    /// Reported, never acted on: nothing here refuses a figure, and the
-    /// caveat line of [`GtPointAccuracy`]'s `Display` is the report.
+    /// Reports a caveat through [`GtPointAccuracy`]'s `Display`; it does not
+    /// reject or change the score.
     #[must_use]
     pub fn is_below_sigma_gt(&self) -> bool {
         self.rms_m < self.sigma_gt.rms_m
@@ -520,12 +517,7 @@ impl core::fmt::Display for GtPointAccuracy {
 /// `[-9e18, 9e18]` guard before conversion to `i64`.
 fn column_containing(x: f64, y: f64, voxel_size: f64) -> Option<DemColumn> {
     let axis = |c: f64| -> Option<i64> {
-        // The two guards overlap and that is deliberate rather than
-        // accidental: `NaN`/`±∞` divided and floored is still `NaN`/`±∞`,
-        // and a range check is false for both, so the second guard alone
-        // would also refuse them.
-        // A range check alone does not explain handling of NaN or infinity.
-        // Reject both before grid arithmetic.
+        // Reject NaN and infinities before division and integer conversion.
         if !c.is_finite() {
             return None;
         }
@@ -552,15 +544,12 @@ fn column_containing(x: f64, y: f64, voxel_size: f64) -> Option<DemColumn> {
 /// [`AccuracyError::InvalidParams`] when `voxel_size` is not finite and
 /// positive; [`AccuracyError::VoxelSizeMismatch`] when the size is not
 /// bit-equal to the map recorded by `view`, or the view is unpopulated;
-/// [`AccuracyError::UnscorablePoint`] naming the offending point's
-/// index when its position is not finite or lies outside the representable
-/// column range, or when its `sigma_gt_m` is negative or not finite. The
-/// same variant also carries `error_of`'s refusal of a non-finite DEM
-/// height — **no longer reachable through a [`DemView`]** since
-/// `auga_fusion::dem::classify` gained its finiteness check, and kept as
-/// defence rather than as a documented outcome (that function's own doc
-/// has the writer set). Nothing is scored partially: a refused artifact
-/// yields no statistic at all.
+/// [`AccuracyError::UnscorablePoint`] naming the point index when its
+/// position is not finite or outside the representable column range, or its
+/// `sigma_gt_m` is negative or non-finite. The same error covers a non-finite
+/// result from `error_of`; `DemView` currently prevents this by classifying
+/// unrepresentable heights as `Unobserved`. The evaluator never scores a
+/// partial artifact.
 pub fn evaluate_gt_points(
     file: &GroundTruthFile,
     view: &DemView,
@@ -653,8 +642,17 @@ fn check_sigma(index: usize, point: &GtPoint) -> Result<f64, AccuracyError> {
     Ok(sigma)
 }
 
-//DEM classification rejects heights that cannot be represented as finite f32
-//values before they enter accuracy statistics.
+/// Returns the signed height error, rejecting a non-finite result. The caller
+/// checks `truth_z_m`; this function checks the result of subtracting it from
+/// `dem_height_m`.
+///
+/// `DemView` heights come from `classify`, which now marks an unrepresentable
+/// crossing as [`auga_core::UnobservedReason::HeightNotRepresentable`]. For
+/// example, a crossing five voxels up at `voxel_size = 1e38` produced
+/// `4.999_999_840_142_846e38 m`, which overflows `f32`. The guard remains as
+/// protection against regressions. A direct unit test covers it because no
+/// current `DemView` path reaches it. A finite `f32` height and finite truth
+/// value cannot overflow their `f64` subtraction.
 fn error_of(index: usize, dem_height_m: f64, truth_z_m: f64) -> Result<f64, AccuracyError> {
     let error = dem_height_m - truth_z_m;
     if !error.is_finite() {
@@ -891,15 +889,19 @@ mod tests {
         assert!(!equal.is_below_sigma_gt());
     }
 
+    /// With `voxel_size = 1e38`, the crossing height is
+    /// `4.999_999_840_142_846e38 m`, above `f32::MAX` (`3.402_823_5e38`), while
+    /// σ remains finite at `3.114_782_3e32`. `classify` reports
+    /// `Unobserved(HeightNotRepresentable)`, and scoring returns one
+    /// unobserved point with no statistic. At `1e37`, the same construction
+    /// remains `Observed` and scores one point.
     #[test]
     fn a_dem_height_that_cannot_be_represented_is_unobserved_at_the_seam() {
         use auga_core::map::{BlockId, Map, MapParams, SDF_FIXED_ONE, Voxel, VoxelIndex};
         use auga_core::{Duration, Timestamp};
         use auga_fusion::dem::{DemSigmaInputs, DemView, DemViewParams};
 
-        /// One observed column with a sign change between the voxels at
-        /// `lz = 4` and `lz = 5`, extracted at the stamp it was written —
-        /// so the crossing is fresh, hence `Observed`.
+        /// One fresh column with a sign change between `lz = 4` and `lz = 5`.
         fn crossing_view(voxel_size: f32) -> DemView {
             let mut map = Map::new(MapParams {
                 voxel_size,
@@ -935,13 +937,10 @@ mod tests {
             view
         }
 
-        // One point at the origin — column (0, 0) at either voxel size —
-        // with a finite truth z, so nothing but the DEM height can be the
-        // non-finite operand.
+        // One point at the origin with finite truth z.
         let file = GroundTruthFile::parse(ONE_POINT_AT_THE_ORIGIN).expect("valid artifact");
 
-        // 1. The seam refuses at the source, naming what happened: a
-        //    crossing was found and its height cannot be reported.
+        // The seam reports the crossing as unrepresentable.
         let view = crossing_view(1e38);
         let cell = view
             .cell(DemColumn::new(0, 0))
@@ -959,8 +958,7 @@ mod tests {
             "the expected DEM cell has no estimate"
         );
 
-        // 2. So the evaluation succeeds and counts the point honestly —
-        //    one unobserved point, no observed population, no statistic.
+        // Scoring counts the point as unobserved and returns no statistic.
         let scored = evaluate_gt_points(&file, &view, 1e38).expect("nothing left to refuse");
         assert_eq!(
             (scored.observed, scored.stale, scored.unobserved),
@@ -972,9 +970,8 @@ mod tests {
             "no Observed point, so no error statistic — never a zero-filled one"
         );
 
-        // 3. What that is worth: had the height reached the population,
-        //    one such error would be a headline figure of `inf` — a number
-        //    with an honest type and no measurement behind it.
+        // Without the seam guard, this non-finite error would make each
+        // aggregate statistic non-finite.
         let unguarded =
             GtPointErrorStats::over(&population(&[(f64::INFINITY, 0.0)])).expect("non-empty");
         for (name, value) in [
@@ -986,8 +983,7 @@ mod tests {
             assert!(!value.is_finite(), "{name} would be {value}, not a figure");
         }
 
-        // 4. Control: one decade down the same construction is finite, and
-        //    the same artifact is scored rather than refused.
+        // Control: one decade down, the same construction is finite and scores.
         let control = crossing_view(1e37);
         let cell = control
             .cell(DemColumn::new(0, 0))

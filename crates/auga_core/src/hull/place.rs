@@ -313,29 +313,12 @@ impl PlacedHull {
         &self.label
     }
 
-    /// The placed parts, **in declaration order** — the order
-    /// [`Hull::parts`](crate::hull::Hull::parts) has, not one derived from the
-    /// labels.
-    ///
-    /// The example below is deliberately built so that the declared list is
-    /// **neither alphabetical nor reverse-alphabetical**, and so that the
-    /// largest part is declared **neither first nor last**, because a hull
-    /// whose declared list happens to be sorted with its longest-reach part
-    /// first — the shipped provisional document is one — returns the
-    /// documented answer even under a `parts()` that sorts by label or a
-    /// `max_inflation` that answers for `parts()[0]`, so it cannot separate
-    /// either wrong rule from the right one. It also pins
-    /// [`max_inflation`](Self::max_inflation), whose answer is the largest
-    /// part's and **not** `parts()[0]`'s.
-    ///
-    /// Both properties are asserted at run time inside the example, off the
-    /// declared fixture and before anything is placed, so an edit that quietly
-    /// restores either coincidence fails there rather than leaving every
-    /// assertion below passing while separating nothing.
-    ///
-    /// What the example does **not** separate: a sort by label from a sort by
-    /// size. Both die on it — each differs from the declared order — but it is
-    /// not built to say which one happened.
+    /// The placed parts in [`Hull::parts`](crate::hull::Hull::parts)
+    /// declaration order. The example uses an unsorted list with its largest
+    /// part in the middle, then checks the order and that
+    /// [`max_inflation`](Self::max_inflation) returns the largest part's value
+    /// rather than `parts()[0]`. It cannot distinguish sorting by label from
+    /// sorting by size.
     ///
     /// ```
     /// use auga_core::hull::{

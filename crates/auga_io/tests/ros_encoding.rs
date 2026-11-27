@@ -111,6 +111,19 @@ fn fixture_map() -> Map {
     map
 }
 
+fn observed_cell(height: f32) -> DemCell {
+    use auga_core::{NonEmptySourceMask, PositiveFinite, SurfaceEstimate};
+
+    DemCell::Observed {
+        estimate: SurfaceEstimate {
+            height,
+            sigma: PositiveFinite::new(0.01).expect("positive"),
+            sources: NonEmptySourceMask::new(0b1).expect("non-empty"),
+        },
+        age: Duration::ZERO,
+    }
+}
+
 fn fixture_patch(map: &Map) -> DemPatch {
     let mut view = DemView::new(
         DemViewParams {
@@ -451,19 +464,8 @@ fn the_encoder_refuses_a_measurement_it_cannot_represent_honestly() {
     // Not reachable from `auga_fusion`'s extraction (σ is PositiveFinite and
     // the height is a finite interpolation) — so it is constructed here, per
     // the "write the fixture that reaches for it" rule.
-    use auga_core::{NonEmptySourceMask, PositiveFinite, SurfaceEstimate};
     let window = DemWindow::new(DemColumn::new(0, 0), 1, 1, 0.05).expect("valid");
-    let cells = [(
-        DemColumn::new(0, 0),
-        DemCell::Observed {
-            estimate: SurfaceEstimate {
-                height: f32::NAN,
-                sigma: PositiveFinite::new(0.01).expect("positive"),
-                sources: NonEmptySourceMask::new(0b1).expect("non-empty"),
-            },
-            age: Duration::ZERO,
-        },
-    )];
+    let cells = [(DemColumn::new(0, 0), observed_cell(f32::NAN))];
     let h = || header(Timestamp::ORIGIN, "map").expect("valid header");
     assert!(
         grid_map(&window, &cells, h()).is_err(),
@@ -475,17 +477,7 @@ fn the_encoder_refuses_a_measurement_it_cannot_represent_honestly() {
     );
     // The same call with a finite height succeeds — so the refusal is about
     // the value, not about the shape of the call.
-    let ok = [(
-        DemColumn::new(0, 0),
-        DemCell::Observed {
-            estimate: SurfaceEstimate {
-                height: 1.0,
-                sigma: PositiveFinite::new(0.01).expect("positive"),
-                sources: NonEmptySourceMask::new(0b1).expect("non-empty"),
-            },
-            age: Duration::ZERO,
-        },
-    )];
+    let ok = [(DemColumn::new(0, 0), observed_cell(1.0))];
     assert!(grid_map(&window, &ok, h()).is_ok());
     assert_eq!(point_cloud2(&window, &ok, h()).expect("encodes").width, 1);
 }
@@ -501,18 +493,7 @@ fn finite_ros_inputs_that_overflow_derived_geometry_are_refused() {
         .expect("finite resolution and dimensions");
     assert!(grid_map(&overflow_pose, &[], h()).is_err());
 
-    use auga_core::{NonEmptySourceMask, PositiveFinite, SurfaceEstimate};
-    let cells = [(
-        DemColumn::new(1, 0),
-        DemCell::Observed {
-            estimate: SurfaceEstimate {
-                height: 1.0,
-                sigma: PositiveFinite::new(0.01).expect("positive"),
-                sources: NonEmptySourceMask::new(0b1).expect("non-empty"),
-            },
-            age: Duration::ZERO,
-        },
-    )];
+    let cells = [(DemColumn::new(1, 0), observed_cell(1.0))];
     assert!(point_cloud2(&overflow_pose, &cells, h()).is_err());
 
     let ordinary = DemWindow::new(DemColumn::new(1, 0), 1, 1, 0.05).expect("valid");

@@ -1,18 +1,17 @@
-//! FNV-1a 64-bit, the workspace's dependency-free determinism pin hasher.
+//! Dependency-free FNV-1a 64-bit hasher for determinism digests.
 //!
-//! Shared by [`clock::ClockRegistry::digest`](crate::clock::ClockRegistry::digest) and
-//! [`mocap::health::MocapHealthRegistry::digest`](crate::mocap::health::MocapHealthRegistry::digest). It matches the pin hasher `auga_bench`'s harness already uses, so a
-//! pinned digest in one module means the same thing as a pinned digest in
-//! another.
+//! [`clock::ClockRegistry::digest`](crate::clock::ClockRegistry::digest)
+//! and [`mocap::health::MocapHealthRegistry::digest`](crate::mocap::health::MocapHealthRegistry::digest) use it. Its output matches the pin hasher in the `auga_bench` test
+//! harness.
 //!
-//! It is **not** a checksum and never appears in a byte image: the session
-//! container hashes with BLAKE3 (see [`session`](crate::session)). This one
-//! exists only to collapse a report table into a single number a test can pin.
+//! This is not a checksum and is not stored in byte images. Session containers
+//! use BLAKE3 ([`session`](crate::session)); FNV-1a reduces report tables to a
+//! deterministic test value.
 
 /// FNV-1a 64-bit state.
 ///
-/// Every `write_*` method is a pure function of the bytes fed so far — no
-/// clock, no RNG, no iteration order of its own.
+/// Each `write_*` method depends only on the bytes written so far. The hasher
+/// uses no clock, RNG, or iteration order.
 pub(crate) struct Fnv(u64);
 
 impl Fnv {
@@ -50,8 +49,7 @@ impl Fnv {
         self.write_bytes(&v.to_le_bytes());
     }
 
-    /// Feeds a `usize` as a `u64`. `usize` is never fed directly: a 32-bit and
-    /// a 64-bit host must produce the same digest.
+    /// Feeds a `usize` as `u64` so 32-bit and 64-bit hosts produce the same digest.
     pub(crate) fn write_usize(&mut self, v: usize) {
         self.write_u64(v as u64);
     }

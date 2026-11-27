@@ -14,56 +14,42 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-# Reuse the machinery verbatim (single source of truth for the bed
-# model, the deterministic render configuration, the compositor wiring, the EXR
-# decode and the camera-model conventions). None of those files is modified.
+# Reuse the shared bed model and rendering and camera helpers.
 import heightfield as hf  # noqa: E402
 import render_synthetic_session as rss  # noqa: E402
 
 # Camera stations (world-frame metres).
-# `bed`: nadir over a BED-ONLY patch. `arena.blend` also carries a METALLIC
-# (specular) rover near (-1.5, +0.8) -- `Rover_Proxy` plus four `Rover_Wheel_*`,
-# all `Rover_Mat`; a specular highlight does not transform affinely under an
-# illumination change and it clips the 8-bit encode, so keeping it in frame
-# confounds the terrain-only illumination comparison. Offset the station to
-# (+0.6, -0.6): the imaged footprint is x in [-0.9, +2.1], y in [-1.725, +0.525]
-# at z = 0, entirely bed. The rover parts nearest that footprint are the wheels
-# (world x up to -0.896, y from +0.505, spanning z in [0, 0.32]), and the
-# footprint SHRINKS with height -- half-extents (2.5 - z)/2.5 * (1.5, 1.125) --
-# so at z = 0.32 it is only x >= -0.708, y <= +0.381 and no part of the rover is
-# in frame at any height it occupies. The `bed` reference has 0 clipped pixels,
-# which is the measured corroboration.
-#
-# `rover`: the SAME optics at (0.00, 0.00), which brings `Rover_Pose` into the
-# top-left of frame (footprint x in [-1.5, +1.5], y in [-1.125, +1.125]). This
-# is not a "better" framing -- it is the counterfactual that MEASURES how far
-# the bed-only gain result is scene-conditional.
+# `bed` uses nadir optics at (+0.6, -0.6). The arena also contains a metallic
+# rover near (-1.5, +0.8): `Rover_Proxy` and four `Rover_Wheel_*` meshes use
+# `Rover_Mat`. Specular highlights do not vary affinely with illumination and
+# clip the 8-bit image, so the bed view excludes the rover. At z = 0 its
+# footprint is x [-0.9, +2.1], y [-1.725, +0.525]. The nearest wheels reach
+# x = -0.896, y = +0.505, z = 0..0.32. Camera footprint half-extents shrink as
+# `(2.5 - z)/2.5 * (1.5, 1.125)`; at z = 0.32 the footprint is x >= -0.708,
+# y <= +0.381. The rover stays outside the image at all occupied heights; the
+# `bed` reference confirms 0 clipped pixels.
+# `rover` uses the same optics at (0, 0), placing `Rover_Pose` in frame. Its
+# footprint is x [-1.5, +1.5], y [-1.125, +1.125]. This measures whether the
+# bed-only gain result depends on scene content.
 CAM_STATION = {
     "bed": (0.60, -0.60),
     "rover": (0.00, 0.00),
 }
 
-# The specular body is defined by its MATERIAL, not by its elevation. Every
-# mesh carrying `Rover_Mat` (metallic 0.7) is the scene content whose shading
-# does not follow a global affine intensity law: `Rover_Proxy` AND the four
-# `Rover_Wheel_*` meshes. The material is tagged with `pass_index` and read back
-# through the Cycles **Material Index** pass of the reference frame, so the mask
-# is renderer-derived (the detector never sees IndexMA -> not circular) and it
-# covers the metal exactly rather than the part of it above some height.
+# Derive the metal mask from `Rover_Mat` (metallic 0.7) on the proxy body and
+# four wheels. Read it from the reference frame's Cycles Material Index pass;
+# the detector sees only the mono plane, so the mask is independent of its input.
 SPECULAR_MATERIAL_NAME = "Rover_Mat"
 SPECULAR_MASK_PASS_INDEX = 1
-# IndexMA is averaged over the pixel's samples like any other pass, so a
-# silhouette pixel can land between 0 and 1. "Predominantly the metal" is the
-# decision, stated as a constant rather than buried in the expression.
+# Material Index is averaged across samples, so silhouette values can be
+# fractional. This threshold selects pixels predominantly showing the metal.
 SPECULAR_MASK_COVERAGE = 0.5
-# The EMPTY that PLACES the rover. It carries no material and no geometry of its
-# own -- `specular_pose_*` in the manifest is its transform, nothing more.
+# Empty transform for `specular_pose_*` in the manifest; it has no geometry.
 ROVER_POSE_NAME = "Rover_Pose"
 
 # Deformation ground truth (world-frame metres).
-# Deliberately OFF-CENTRE (+0.70, -0.60 from the optical axis, i.e. 47 % / 53 %
-# of the half-footprint) so a detector that always returns "the middle of the
-# image" scores badly on the localisation measure.
+# Offset +0.70, -0.60 from the optical axis (47% / 53% of the half-footprint)
+# so a detector returning the image centre scores poorly on localization.
 CRATER_CX = 1.30
 CRATER_CY = -1.20
 CRATER_R = 0.25
@@ -74,8 +60,8 @@ LIGHT_BASE_ENERGY = 600.0
 
 # Frame matrix.
 # (name, crater amplitude [m], light energy scale, light dx [m], camera dx/dy)
-# Frames 0..4 are the main states and camera-moved case; 5..17 sweep
-# deformation, illumination, and camera offset.
+# Frames 0..4 are the four main states and camera-moved case; 5..17
+# sweep deformation, illumination, and camera offset.
 FRAMES = [
     # Main states.
     ("reference",       0.000, 1.00, 0.00, (0.00, 0.00)),
@@ -106,11 +92,9 @@ FRAMES = [
 ]
 
 # Rover-in-frame group.
-# Sweep B and nothing else, at the centred station. Geometry is IDENTICAL in
-# every frame (amplitude 0, light dx 0, camera dx/dy 0): the only thing that
-# changes is the spot's energy, so every region the detector reports here is a
-# false positive by construction and no ground-truth deformation is involved.
-# Frame names match the `bed` group; `illum_dim` is the 0.50 gain case.
+# Repeat sweep B at the centred station with fixed geometry (zero amplitude,
+# light offset, and camera offset). Every reported region is a false positive.
+# Names match the `bed` group; `illum_dim` applies 50% illumination.
 ROVER_FRAMES = [
     ("reference",       0.000, 1.00, 0.00, (0.00, 0.00)),
     ("gain_090",        0.000, 0.90, 0.00, (0.00, 0.00)),
@@ -182,7 +166,7 @@ def crater_heightmap(amplitude_m: float):
 
 
 def apply_heightmap(hm):
-    """Overwrite packed heightmap pixels and reevaluate the displacement modifier."""
+    """Update packed heightmap pixels and reevaluate the modifier."""
     img = bpy.data.images.get(hf.HEIGHTMAP_IMAGE_NAME)
     if img is None:
         raise RuntimeError("arena_heightfield image not found in .blend")
@@ -220,18 +204,12 @@ def make_nadir_camera(scene, lens_mm):
 
 
 def configure_noise_free_render(scene, samples, threads):
-    """Raise `configure_exact_render`'s 1 spp to a variance-free direct render.
+    """Configure deterministic Combined-pass rendering with more samples.
 
- The data passes (Depth/Position) are exact at 1 spp, but the change-detection
- fixture needs the **Combined** pass, which at 1 spp carries Monte-Carlo noise that a
- temporal differencer would read as change. Three changes make the shading
- deterministic *and* essentially noise-free without touching the committed scene file:
- * `shadow_soft_size = 0` -- the spot becomes a delta light (hard shadows),
- which is also the better sun-sim analogue;
- * adaptive sampling OFF and a fixed thread count -- the per-pixel sample
- count and accumulation order do not depend on the machine's load;
- * `samples` raised so residual indirect-bounce variance sits far below one
- 8-bit level (verified).
+ Depth and Position are exact at 1 spp, but Combined has Monte Carlo noise.
+ Hard spot shadows, disabled adaptive sampling and a fixed thread count make
+ the render deterministic. The selected sample count keeps residual bounce
+ variance below one 8-bit level (verified).
  """
     scene.cycles.samples = samples
     scene.cycles.use_adaptive_sampling = False
@@ -247,13 +225,10 @@ def configure_noise_free_render(scene, samples, threads):
 
 
 def tag_specular_material(scene):
-    """Tag `Rover_Mat` for the Material Index pass and return what it is.
+    """Tag `Rover_Mat` for Material Index and return its properties and meshes.
 
- Returns `(material, metallic, roughness, [object names carrying it])`. The
- metallic/roughness values are READ FROM THE MATERIAL's Principled BSDF --
- the manifest must not restate hand-copied literals, and the objects the
- material actually lives on are enumerated rather than attributed to the
- `Rover_Pose` EMPTY, which has no material at all.
+ Read metallic and roughness from the material's Principled BSDF. Return the
+ names of meshes carrying it; `Rover_Pose` is an empty with no material.
  """
     mat = bpy.data.materials.get(SPECULAR_MATERIAL_NAME)
     if mat is None or mat.node_tree is None:
@@ -276,11 +251,7 @@ def tag_specular_material(scene):
 
 
 def add_material_index_output(scene, fo):
-    """Route the RenderLayers `IndexMA` socket into the existing File Output.
-
- `rss.setup_compositor` owns the node group; this adds one typed item and link for the
- `rover` group only; the `bed` render is unchanged.
- """
+    """Add the RenderLayers Material Index output for the rover group."""
     ng = scene.compositing_node_group
     rl = next(n for n in ng.nodes if n.bl_idname == "CompositorNodeRLayers")
     fo.file_output_items.new("FLOAT", "material_index")
@@ -288,12 +259,7 @@ def add_material_index_output(scene, fo):
 
 
 def mono8(linear_rgb, gain):
-    """Linear scene-referred RGB -> fixed-gain 8-bit sRGB luminance (Mono8).
-
- Rec.709 luminance, one constant gain for every frame, no auto-exposure --
- a dimmed scene really does come back darker, so the illumination test is
- not vacuous.
- """
+    """Convert linear RGB to fixed-gain 8-bit sRGB Rec.709 luminance."""
     y = (0.2126 * linear_rgb[:, :, 0]
          + 0.7152 * linear_rgb[:, :, 1]
          + 0.0722 * linear_rgb[:, :, 2])
@@ -372,16 +338,11 @@ def main():
     rss.configure_exact_render(scene, res_x, res_y)
     exr_dir = os.path.join(opts["artifacts"], "exr")
     os.makedirs(exr_dir, exist_ok=True)
-    # `bpy.ops.render.render(write_still=True)` also writes the *render result*
-    # to `scene.render.filepath`, which defaults to `/tmp/` -- i.e. every frame
-    # silently clobbered `/tmp/Untitled.png`. Point it at the artifacts tree so
-    # the script has no side effect outside its own output directories. The
-    # committed fixture comes from the compositor's EXRs, never from this file.
+    # Keep Blender's render-result PNG under the artifacts directory.
     scene.render.filepath = os.path.join(opts["artifacts"], "render_still", "still_")
     specular = None
     if group == "rover":
-        # Enable the pass BEFORE the compositor is built: the RenderLayers node
-        # only exposes `IndexMA` once the view layer asks for it.
+        # Enable the pass before building the compositor node.
         specular = tag_specular_material(scene)
     fo = rss.setup_compositor(scene, exr_dir)
     if group == "rover":
@@ -398,15 +359,10 @@ def main():
               f"std={m.std():.2f} min={m.min()} max={m.max()} "
               f"clip_err={r['clip_err']:.2e} m")
 
-    # Both groups derive their mask from a Cycles data pass of the REFERENCE
-    # frame, so neither is circular (the detector sees only the mono plane).
-    # `bed`: truth = the crater disc, from the Position pass (the primary
-    # ray's world hit point) — the deformation to be localised.
-    # `rover`: specular = every pixel showing `Rover_Mat`, from the Material
-    # Index pass — the scene content whose shading does not follow
-    # the global affine intensity law. There IS no deformation in
-    # that group; every reported region is a false positive and this
-    # mask is what the "off the metal" fraction is measured against.
+    # Masks come from Cycles passes on the reference frame; the detector sees
+    # only mono. `bed` truth is the crater disc from Position. The `rover`
+    # mask covers pixels with `Rover_Mat` from Material Index; that group has no
+    # deformation, so reported regions are false positives.
     ref = next((r for r in rendered if r["name"] == "reference"), None)
     mask_px = -1
     if ref is not None:
@@ -491,10 +447,7 @@ def main():
         lines += [
             "group rover",
             "station_note centred_so_the_rover_is_in_frame",
-            # `Rover_Pose` is an EMPTY: it places the rover and carries no
-            # material. The material lives on the meshes below, and its
-            # metallic/roughness are READ from its Principled BSDF, not typed
-            # in here.
+            # Rover material properties come from the material's Principled BSDF.
             f"specular_placement_empty {ROVER_POSE_NAME}",
             f"specular_pose_x {loc[0]:.17g} specular_pose_y {loc[1]:.17g} "
             f"specular_pose_z {loc[2]:.17g}",

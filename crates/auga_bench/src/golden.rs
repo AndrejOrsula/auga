@@ -1,16 +1,14 @@
-//! When the hashes disagree,
-//! [`compare_maps`] localises the disagreement to named [`BlockId`]s and
-//! the first differing voxel/field — a golden failure that only says
-//! "hash mismatch" is undebuggable.
+//! Compare an actual map or its canonical [`MapStateHash`] with an expected
+//! golden and return a structured report. [`compare_maps`] identifies the
+//! differing [`BlockId`]s and the first voxel and field that differ.
 //!
-//! Deliberate limits of this module:
-//! - pinned golden data lives in `tests/golden.rs`, not here;
-//! - **no measurements** are claimed — this is pure comparison logic,
-//!   exercised by unit tests on synthetic in-memory maps;
-//! - comparison covers exactly the **hashed** state (sdf/weight/m2/sources
-//!   and block occupancy): fields the map-state hash excludes (`rgb`, all
-//!   of `BlockMeta`) are excluded here too, so "maps compare equal" and
-//!   "hashes agree" can never contradict each other.
+//! This module has three limits:
+//! - Pinned golden data lives in `tests/golden.rs`.
+//! - It makes no measurement claims. Unit tests exercise comparison logic on
+//!   synthetic in-memory maps.
+//! - It compares the hashed state: SDF, weight, M2, sources, and block
+//!   occupancy. It also excludes fields omitted from the map-state hash, such
+//!   as `rgb` and all of `BlockMeta`.
 
 use core::fmt;
 

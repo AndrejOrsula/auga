@@ -1,10 +1,11 @@
-//! It is an **example and not a test** on purpose. It opens a network session
-//! and needs a running `rmw_zenohd`; as a `#[test]` it would make the workspace
-//! test gates depend on a router being up, and a gate that silently passes when
-//! the router is absent is a vacuous oracle. As an example it is *compiled* by
-//! `cargo test --workspace --all-targets --all-features` and by
-//! `cargo test -p auga_io --all-targets --features ros`, so it cannot rot, and
-//! it *runs* only when invoked.
+//! `ros2 topic echo` and `rclpy`/`rclcpp` nodes need only the upstream message
+//! packages; they do not need an `auga` message definition.
+//!
+//! This is an example because it opens a network session and requires a
+//! running `rmw_zenohd`. The workspace and crate ROS test commands compile it,
+//! but it runs only when explicitly invoked:
+//! `cargo test --workspace --all-targets --all-features` and
+//! `cargo test -p auga_io --all-targets --features ros`.
 //!
 //! # Running it
 //!
@@ -22,40 +23,44 @@
 //! cargo run --example ros_publish --features ros -- --kind gridmap
 //! ```
 //!
-//! # Transport modes
+//! # Modes and measured consumer results
 //!
-//! Each mode changes one transport condition and exercises a
-//! distinct consumer response.
+//! The four controls each change one thing from `publish`. Results below were
+//! measured with `rmw_zenoh_cpp` 0.2.0 and
+//! `libzenohc` 1.2.1 for all three topics. That publisher used the historical
+//! 77-byte attachment. This example targets Jazzy `rmw_zenoh_cpp` 0.2.11 and
+//! uses the 33-byte format introduced in 0.2.4.
 //!
-//! # What the positive goes through
+//! | `--mode` | change from `publish` | consumer result |
+//! |---|---|---|
+//! | `publish` | — | decoded every field; `echo` stayed alive |
+//! | `nopub` | publishes nothing | 0 records; `echo` stayed alive |
+//! | `malformed` | changes the 4-byte `frame_id` length to `0x7fffffff` | 0 records; `echo` exited 1 through Fast-CDR and `rcl`, no core |
+//! | `badattach` | replaces the attachment with 3 garbage bytes | 0 records; `echo` exited 134 with SIGABRT and a core dump |
+//! | `noattach` | omits the attachment | 0 records; `Unable to obtain attachment`; `echo` stayed alive |
 //!
-//! `--kind gridmap --mode publish` drives the **frozen `auga_core::Sink`
-//! seam**: it builds a [`Product::Dem`](auga_core::Product) and calls
-//! [`Sink::emit`](auga_core::Sink::emit) on a
-//! [`DemRosSink`](auga_io::ros::sink::DemRosSink) wrapping the zenoh
-//! publisher, so the rate gate and the drop accounting are on the path.
+//! # Publication paths
 //!
-//! `--kind health --mode publish` goes through
+//! `--kind gridmap --mode publish` builds a [`Product::Dem`](auga_core::Product)
+//! and sends it through [`Sink::emit`](auga_core::Sink::emit), a
+//! [`DemRosSink`](auga_io::ros::sink::DemRosSink), and the Zenoh publisher.
+//! The sink's rate gate and drop accounting run on this path.
+//!
+//! `--kind health --mode publish` calls
 //! [`RosSink::emit_message`](auga_io::ros::sink::RosSink::emit_message) on the
-//! same publisher — the same rate gate and the same accounting, for a message
-//! kind `Product` has no variant for — **and the health message it publishes
-//! carries that sink's own [`stats`](auga_io::ros::sink::RosSink::stats)**.
-//! That is deliberate and it is the point: a health record whose counters were
-//! a hard-coded default would read `offered: 0, emitted: 0,
-//! accounting_closed: true` from a process publishing at 5 Hz, and a sink
-//! that offered every sample of a run and one that offered none would print
-//! the same row. Here they do not: `offered` and `emitted` rise across the run, each
-//! record carrying the counters as of the offer before it, so the first record
-//! is `offered: 0` and the last is `offered: n − 1`.
+//! same publisher. It uses that sink's [`stats`](auga_io::ros::sink::RosSink::stats)
+//! because `Product` has no health-message variant. Counters rise during the
+//! run; each message reports counts from before its own offer, so the first
+//! has `offered: 0` and the last has `offered: n − 1`.
 //!
-//! `--kind cloud` and every control mode call [`RosPublisher::try_publish`] or
-//! `publish_encoded` directly, because `Product` has only a `Dem` variant today
-//! and no cloud product can be handed to `emit` at all; on those legs the
-//! counters in a health message are the publish loop's own running totals.
+//! `--kind cloud` and all control modes call [`RosPublisher::try_publish`] or
+//! `publish_encoded` directly. `Product` currently has only a `Dem` variant,
+//! so no cloud product can pass through `emit`. Health counters on these paths
+//! come from the publish loop.
 //!
-//! The `rate_hz` on the wire is the **sink's configured rate** — ten times the
-//! offer rate, so the gate is not what decides the run — and the published
-//! `skipped_by_rate` is the check on that.
+//! The wire `rate_hz` is the sink's configured rate, set to ten times the
+//! offer rate so the rate gate does not determine the run. Check
+//! `skipped_by_rate` on the wire.
 
 #![forbid(unsafe_code)]
 
@@ -150,39 +155,28 @@ fn window() -> DemWindow {
     DemWindow::new(DemColumn::new(0, 0), 2, 2, 0.5).expect("a 2x2 window at 0.5 m is valid")
 }
 
-/// The health message, including the caveat this transport can carry and the
-/// generic `sink_status` cannot.
+/// Builds the health message with sink counters and the transport's drop
+/// reporting capability.
 ///
-/// `sink_status` is generic over publishers and reports what *this sink*
-/// counted; `dropped: 0` and `accounting_closed: true` therefore mean *"no
-/// refusal was reported to me"*, which on `ZenohRosPublisher` is not *"nothing
-/// was lost"* — that publisher cannot report zenoh's internal congestion drops.
-/// Hand-off queue refusals are counted. A caller that
-/// knows its publisher's type can read
-/// `ZenohRosPublisher::reports_congestion_drops` and say so **on the wire**,
-/// and this function does. Making `sink_status` itself say it would need the
-/// capability on the `RosPublisher` seam.
+/// `sink_status` reports refusals counted by the sink. A zero drop count means
+/// no refusal reached it; it does not prove that Zenoh lost nothing, because
+/// `ZenohRosPublisher` cannot report congestion drops. This function adds the
+/// publisher's `reports_congestion_drops` capability to the message. Adding
+/// this to generic `sink_status` would require changing the `RosPublisher`
+/// seam.
 ///
-/// **Where `stats` comes from, because a counter nobody incremented is a
-/// vacuous oracle.** Under `--kind health --mode publish` the caller passes
-/// the live [`RosSink`]'s own [`stats`](RosSink::stats) — the sink these
-/// messages are actually offered to — so `offered` and `emitted` rise with
-/// the run and a leg that published nothing prints zeros for the whole run
-/// rather than for one record. Each record carries the counters **as of the
-/// offer before it**, so the first record of a run is `offered: 0` and the
-/// n-th is `offered: n − 1`; that is the ordering, not a synthetic value.
-/// The two places a zero is the measurement are the pre-loop probe (nothing
-/// has been offered) and `--mode nopub` (nothing ever is), and those are the
-/// only two message builds handed [`SinkStats::default`]. The token occurs
-/// once more in this file, as the struct-update base in `Route::stats`, where
-/// every field it supplies is one no direct-route counter can move. On the four control
-/// modes the sink is bypassed on purpose — the bytes are corrupted or the
-/// attachment is wrong — and the counters passed are the publish loop's own
-/// running totals, which are still counts of something that happened.
+/// In `--kind health --mode publish`, the caller passes the live sink's own
+/// stats. Counters therefore rise with offers, and each record reports the
+/// totals from before its offer: the first has `offered: 0`, and the n-th has
+/// `offered: n − 1`. Only the pre-loop probe and `--mode nopub` use
+/// [`SinkStats::default`]. The control modes bypass the sink because they
+/// alter the payload or attachment; their counters come from the publish loop.
+/// The default value in `Route::stats` also supplies fields that direct-route
+/// counters cannot change.
 ///
-/// `rate_hz` is the **sink's own configured rate**, not the offer rate: the
-/// example sets it to ten times the offer rate so the rate gate is not what
-/// decides the run, and `skipped_by_rate` on the wire is the check on that.
+/// `rate_hz` reports the sink's configured rate, which this example sets to
+/// ten times the offer rate. The wire's `skipped_by_rate` field checks that the
+/// gate did not determine the run.
 fn health(t: Timestamp, rate_hz: f64, stats: SinkStats, reports_drops: Option<bool>) -> RosMessage {
     let head = header(t, "map").expect("frame_id is not empty");
     let w = window();

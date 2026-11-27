@@ -1,7 +1,6 @@
-//! Every type here is a *report*. None of them can add anything to the
-//! static map: the only arithmetic they offer is
-//! [`HullMask::weight_factor_q16`], which returns a Q0.16 factor `≤`
-//! [`RESP_ONE`] and therefore never amplifies a weight.
+//! These types report or attenuate static evidence; they do not add geometry
+//! to the map. [`HullMask::weight_factor_q16`] returns a Q0.16 factor no
+//! greater than [`RESP_ONE`], so it cannot amplify an observation weight.
 
 use auga_core::hull::PlacedHull;
 use auga_core::{
@@ -10,15 +9,15 @@ use auga_core::{
 
 use crate::response::{RESP_ONE, apply_factor_q16};
 
-/// One sub-step's exclusion: the frozen [`ExclusionVolume`] currency plus
-/// the provenance a consumer needs to read it honestly.
+/// An exclusion volume for one sub-step, with the information needed to
+/// interpret its bounds.
 ///
-/// Both boundary placements succeed and the pose buffer answers
-/// `IntervalAssessment::Assessed` for this sub-step. The volume is
-/// their union dilated by the declared-envelope sweep. `Assessed` means
-/// sampled consistency, not proof of continuous motion: the bound remains
-/// conditional on that envelope holding between samples. Every refused
-/// sub-step produces an [`UncoveredWindow`] instead of a volume.
+/// The volume joins two successful boundary placements and includes the
+/// declared-envelope sweep dilation. It is emitted only when the pose buffer
+/// returns `IntervalAssessment::Assessed`. That result confirms sampled
+/// consistency, not continuous motion, so the bound depends on the declared
+/// envelope holding between samples. A refused sub-step produces an
+/// [`UncoveredWindow`] instead.
 #[derive(Debug, Clone, Copy, PartialEq)]
 #[non_exhaustive]
 pub struct HullExclusion {
@@ -36,11 +35,8 @@ pub struct HullExclusion {
     pub max_inflation_m: f64,
 }
 
-/// Why a body has no exclusion volume over some window.
-///
-/// Every variant is a refusal that was **reported**, never a substituted
-/// default: an uncovered window means "this policy does not know where the
-/// entity was", which is not the same claim as "the entity was not here".
+/// Reason the policy could not produce an exclusion volume for a body over a
+/// window. The refusal is reported; it does not mean the body was absent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UncoveredReason {
@@ -109,11 +105,12 @@ pub struct UncoveredWindow {
     pub reason: UncoveredReason,
 }
 
-/// The
-/// σ the hull was placed with is already inside
-/// [`PlacedHull`] (`sigma_t`, `sigma_r`, and each part's
-/// `inflation`); what this type adds is the dilation the sub-step *sweep*
-/// bound contributes on top, which a placement alone cannot know.
+/// A placed hull and its uncertainty for rendering an image-space mask.
+///
+/// [`PlacedHull`] already includes pose uncertainty (`sigma_t`, `sigma_r`,
+/// and each part's `inflation`). This type adds the sub-step sweep dilation.
+/// It has no gap term because the policy emits no render when pose lookup
+/// refuses a boundary.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct HullRender {
@@ -253,7 +250,7 @@ impl HullMask {
         &self.exclusions
     }
 
-    /// The windows no exclusion could honestly be built for — the
+    /// Windows for which dynamics could not build an exclusion, the
     /// **reported** coverage loss, in `(hull declaration order, sub-step
     /// order)` — except a plan over its volume budget, which reports one
     /// [`PlanBudgetExceeded`](UncoveredReason::PlanBudgetExceeded) window

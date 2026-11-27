@@ -197,19 +197,14 @@ fn run_handoff(
 
 /// The type-support identity `rmw_zenoh_cpp` puts in a key expression.
 ///
-/// All **three** fields are **measured**, not derived: see the
-/// [module docs](self).
+/// The three fields are measured constants; see the [module docs](self).
 ///
-/// **Unvalidated, and this is the widest hole in the key.** This is a plain
-/// `pub struct` with three `pub` fields and no constructor, so a caller may
-/// build one containing anything. [`RosTopic::new`] guards the **topic**
-/// segment only; `mangled_name` and `type_hash` reach
-/// [`RosTopic::key_expr`]'s output unchecked, so
-/// `RosTypeSupport { mangled_name: "**", .. }` yields a key expression whose
-/// third segment is a zenoh **wildcard**. What zenoh does with such a
-/// declaration is **not measured here**. The three constants in this module
-/// ([`GRID_MAP`], [`POINT_CLOUD2`], [`DIAGNOSTIC_ARRAY`]) are the supported
-/// path; a value built by hand has no verdict from anything in this crate.
+/// This public struct has no constructor or validation. [`RosTopic::new`]
+/// validates only the topic segment, while `mangled_name` and `type_hash` are
+/// inserted into [`RosTopic::key_expr`] unchanged. For example,
+/// `mangled_name: "**"` creates a key with a Zenoh wildcard segment. The
+/// behavior of such a declaration has not been measured. Use the supported
+/// constants [`GRID_MAP`], [`POINT_CLOUD2`], and [`DIAGNOSTIC_ARRAY`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RosTypeSupport {
     /// The ROS 2 type name, e.g. `grid_map_msgs/msg/GridMap`.

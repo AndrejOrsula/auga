@@ -1,17 +1,8 @@
-//! CPU fusion accuracy harness for analytic scenes.
+//! CPU fusion accuracy against analytic truth.
 //!
-//! Analytic evidence passes through `CpuIntegrator` and `DemView`, then is
-//! scored against closed-form DEM truth. No perception or renderer runs in
-//! this path. [`harness`] scores DEM cells; [`gt_points`] separately scores
-//! captured ground-truth points. The populations and result types differ.
-//! [`experiment`] defines the analytic accuracy matrix, [`memory`] measures map bytes,
-//! [`sigma_calibration`] evaluates uncertainty, and [`timing`] reports
-//! bench-only wall-clock measurements with environment labels.
-//!
-//! Accuracy results depend on stated parameters and seeds. Camera poses use
-//! exact rational quaternions, and reductions use sorted order; clocks affect
-//! timing only.
-
+//! Analytic scenes pass through `CpuIntegrator` and `DemView`; observed DEM
+//! heights are compared with closed-form truth. This skips perception and
+//! rendering. Synthetic results do not establish physical accuracy.
 pub mod experiment;
 pub mod gt_points;
 pub mod harness;
@@ -43,7 +34,7 @@ use auga_fusion::dem::DemError;
 
 /// A failure constructing or running the accuracy harness.
 ///
-/// Small and explicit; nothing here panics.
+/// Explicit failures returned by the harness. Library paths do not panic.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum AccuracyError {

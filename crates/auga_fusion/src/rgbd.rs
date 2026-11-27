@@ -1,11 +1,11 @@
 //! Model-neutral provider for calibrated metric-depth frames.
 //!
-//! This provider accepts axial camera-z measurements. Invalid depth samples
-//! are represented as `NaN`, which CPU fusion rejects using its shared
-//! `valid_depth` rule (`cpu.rs`, `valid_depth`), and are also marked false in
-//! [`GeometryObs::validity`](auga_core::GeometryObs::validity). Their range
-//! standard deviation is `f32::MAX`, a finite positive sentinel meaning no
-//! confidence; valid pixels use the stereo model `z²·δ/(f·b)`.
+//! The provider accepts axial camera-z measurements. It represents invalid
+//! depths as `NaN` and marks them false in
+//! [`GeometryObs::validity`](auga_core::GeometryObs::validity). CPU fusion
+//! rejects them through its shared `valid_depth` rule (`cpu.rs`). Their range
+//! standard deviation is `f32::MAX`, a finite positive sentinel for no
+//! confidence. Valid pixels use the stereo model `z²·δ/(f·b)`.
 
 use auga_core::{
     Buf, Demand, DepthBuf, DepthUncertainty, EvidenceKind, FrameInstance, GeometryEvidence,
@@ -71,11 +71,11 @@ impl RgbdCalibration {
     }
 }
 
-/// Converts one configured source's calibrated axial metric-depth frames.
+/// Converts calibrated axial metric-depth frames from one configured source.
 ///
-/// Declares uncertainty model `auga_fusion.rgbd.stereo_depth`, version `1`:
-/// valid pixels use calibrated stereo σ `z²·δ/(f·b)`, invalid pixels carry
-/// the `f32::MAX` sentinel, and resolved frame uncertainty passes through.
+/// Uses uncertainty model `auga_fusion.rgbd.stereo_depth`, version `1`.
+/// Valid pixels use calibrated stereo σ `z²·δ/(f·b)`. Invalid pixels carry
+/// the `f32::MAX` sentinel. Resolved frame uncertainty passes through.
 #[derive(Debug, Clone)]
 pub struct RgbdProvider {
     id: ProviderId,

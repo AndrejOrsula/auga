@@ -1,8 +1,7 @@
 //! The shared error type of the workspace.
 //!
 //! Downstream crates define their own `thiserror` enums and convert with
-//! `#[from]`; nothing widens this enum from outside and nothing returns
-//! `Box<dyn Error>` on a library path.
+//! `#[from]`. Library paths return concrete errors, not `Box<dyn Error>`.
 
 use crate::frame::FrameInstance;
 
@@ -19,9 +18,8 @@ use crate::frame::FrameInstance;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum Error {
-    /// The requested capability exists in the design but has no
-    /// implementation yet. Honest stubs return this instead of fabricating
-    /// output.
+    /// The requested capability exists in the design but has no implementation
+    /// yet. Stubs return this error instead of fabricating output.
     #[error("not implemented: {0}")]
     NotImplemented(&'static str),
 
@@ -41,8 +39,7 @@ pub enum Error {
     InvalidRotation(&'static str),
 
     /// Composing two finite poses overflowed: a component of the composed
-    /// translation is not finite. Refused rather than returned, since a
-    /// pose with an infinite translation places geometry nowhere.
+    /// translation is not finite. Such a pose cannot place geometry.
     #[error("pose composition produced a non-finite translation")]
     NonFiniteComposition,
 }

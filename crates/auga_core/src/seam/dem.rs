@@ -1,24 +1,20 @@
 //! The DEM product currency: [`DemCell`], [`SurfaceEstimate`] and the
 //! [`DemProduct`] that carries them across the output seam.
 //!
-//! These are the *currency types* of the DEM derived view — placed beside
-//! the [`sink`](super::sink) seam (rather than in `auga_fusion`, which owns
-//! the extraction logic) so that [`Product`](super::sink::Product) can carry
-//! a DEM without the output seam depending on a backend crate.
+//! These types define the DEM derived view at the output seam. They live
+//! beside [`sink`](super::sink), while `auga_fusion` owns extraction, so
+//! [`Product`](super::sink::Product) can carry a DEM without depending on a
+//! backend crate. [`Product::Dem`](super::sink::Product::Dem)
+//! carries a [`DemProduct`] to a [`Sink`](super::sink::Sink).
 //!
-//! `DemCell` is a sum type. [`DemCell::Observed`] and [`DemCell::Stale`]
-//! carry a [`SurfaceEstimate`] — height, a strictly positive finite σ and
-//! non-empty source provenance — plus the estimate's age.
-//! [`DemCell::Unobserved`] carries a [`UnobservedReason`] and **no height,
-//! no σ and no source field at all**: the unknown cannot be encoded as a
-//! plausible zero/NaN/default, and code cannot read an estimate out of an
-//! unobserved cell without first matching on the variant. That structural
-//! rule holds for every reason, but *unobserved* and *unknown* are not
-//! coextensive: a `…NotRepresentable` reason reports evidence that **was**
-//! measured and that the `f32` report cannot carry, so there is nothing
-//! missing to encode rather than nothing known — read each variant's own
-//! doc for which it is. Inpainting is represented by a separate labelled view,
-//! never a substitute.
+//! # No fabricated heights
+//!
+//! [`DemCell::Observed`] and [`DemCell::Stale`] carry a [`SurfaceEstimate`]
+//! with height, positive finite σ, source provenance and age.
+//! [`DemCell::Unobserved`] carries a [`UnobservedReason`] and has no height,
+//! σ or source field; callers match the variant before reading an estimate.
+//! A `NotRepresentable` reason means a measured crossing cannot fit the `f32`
+//! report. Inpainting belongs in a separate labelled view.
 
 use std::sync::Arc;
 
@@ -94,12 +90,11 @@ impl NonEmptySourceMask {
 
 /// A measured surface estimate for one DEM column.
 ///
-/// Exists **only** inside [`DemCell::Observed`] / [`DemCell::Stale`] — an
-/// unobserved column has no value of this type to offer. Two of the three
-/// fields carry their honesty in their own types: σ is strictly positive
-/// and finite ([`PositiveFinite`]), provenance is non-empty
-/// ([`NonEmptySourceMask`]). The height does **not** — see its field doc
-/// for where that invariant is kept instead.
+/// This type appears only in [`DemCell::Observed`] and [`DemCell::Stale`].
+/// An unobserved column has no estimate. [`PositiveFinite`] guarantees
+/// that σ is positive and finite, and [`NonEmptySourceMask`] guarantees
+/// that provenance is non-empty. The height is a plain `f32`; its finite
+/// value is enforced by the producer and checked by `DemProduct::new`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SurfaceEstimate {
     /// Surface height, metres, world frame.
@@ -204,7 +199,7 @@ pub enum DemCell {
         /// blocks' `last_update` (caller-supplied session time — no clock).
         age: Duration,
     },
-    /// The last honest estimate, older than the caller's threshold. σ
+    /// The last estimate, older than the caller's threshold. σ
     /// includes the age term; a consumer chooses its own freshness policy
     /// instead of inheriting `auga`'s. Never reported as
     /// [`DemCell::Observed`].
@@ -360,15 +355,15 @@ pub struct DemProduct {
 }
 
 impl DemProduct {
-    /// A DEM product from cells in strictly ascending [`DemColumn`] order.
+    /// Builds a DEM product from cells in strictly ascending [`DemColumn`]
+    /// order.
     ///
     /// # Errors
     ///
-    /// [`DemProductError::OutOfOrder`] when a column does not follow its
-    /// predecessor; [`DemProductError::DuplicateColumn`] when a column
-    /// repeats. The input is neither sorted nor de-duplicated on the
-    /// caller's behalf — a producer that emitted them out of order has a
-    /// determinism defect, and quietly sorting would hide it.
+    /// Returns [`DemProductError::OutOfOrder`] when a column precedes its
+    /// predecessor, or [`DemProductError::DuplicateColumn`] when a column
+    /// repeats. The constructor rejects both cases. Producers must supply the
+    /// deterministic order themselves.
     pub fn new(cells: Vec<(DemColumn, DemCell)>) -> Result<Self, DemProductError> {
         let mut previous: Option<DemColumn> = None;
         for (column, _) in &cells {

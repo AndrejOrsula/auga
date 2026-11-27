@@ -1,7 +1,13 @@
-//! The format itself is [`auga_core::ground_truth`]; this module is only the
-//! filesystem half the core deliberately does not carry. [`load`] reads the bytes and hands them to
-//! [`GroundTruthFile::parse`], which owns every judgement about what the
-//! file means.
+//! [`auga_core::ground_truth`] defines the format. This module handles file
+//! I/O, which `auga_core` does not perform. [`load`] reads the
+//! bytes and passes them to [`GroundTruthFile::parse`] for validation.
+//!
+//! # Scope
+//!
+//! This module only loads and parses artifacts. It does not calculate RMS,
+//! MAE, p95, bias, cell-state breakdowns, or observability fractions. Those
+//! metrics belong to the accuracy evaluator, which reports observability and
+//! σ_gt with headline scores.
 
 use std::fmt;
 use std::io::Read;

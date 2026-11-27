@@ -11,70 +11,61 @@
 //!
 //! # Dynamic exclusion — where a tracked entity is stopped
 //!
-//! *Dynamic entities never enter the static
-//! map*, so the exclusion cannot be a filter over a fused result: by then
-//! the entity is already in the map, its weight is already averaged in, and
-//! the fixed-point law has no inverse. This module therefore applies a
-//! [`HullMask`] at the **only two places
-//! evidence can enter**, both strictly upstream of
-//! [`fuse_voxel_response`]:
+//! Dynamic entities must be excluded before they enter the static map.
+//! Fused values cannot be removed later because the fixed-point update has no
+//! inverse. [`CpuIntegrator::integrate_masked`] applies [`HullMask`] before
+//! [`fuse_voxel_response`] in three places:
 //!
-//! 1. **Element acceptance, in the mark phase.** Every evidence element
-//!    carries one *measured location* — the surface point of an
-//!    `OrientedSurfacePoints` sample, the back-projected pixel hit of a
-//!    `DepthMap` pixel, the far end of a `FreeSpaceRays` segment. An
-//!    element whose measured location the mask fully suppresses at
-//!    `obs.stamp` (weight factor `0`) is refused **before it marks a
-//!    block**: it allocates nothing, contributes no `d` to any voxel, and
-//!    is counted in [`IntegrateStats::excluded_elements`]. The consequence
-//!    a test can check is stronger than "the voxel was not written": for an
-//!    observation whose every element is refused, no block is allocated and
-//!    the map-state hash is byte-identical before and after the call.
-//! 2. **Voxel weight, before the per-voxel rule.** A candidate voxel whose
-//!    **centre** lies inside an exclusion active at `obs.stamp` has its
-//!    block-gated weight multiplied by
-//!    [`HullMask::weight_factor_q16`](crate::dynamics::HullMask::weight_factor_q16)
-//!    through the same [`apply_factor_q16`]
-//!    primitive `r(age)` and contradiction decay use. A factor reducing the
-//!    weight to `0` skips the voxel entirely (counted in
-//!    [`IntegrateStats::suppressed_voxels`]) — the update is not run with
-//!    `w = 0`, it is not run at all.
+//! 1. It checks each evidence element's measured location: the surface point
+//!    for `OrientedSurfacePoints`, the back-projected hit for `DepthMap`, or
+//!    the far endpoint for `FreeSpaceRays`. A zero mask factor rejects the
+//!    element before block marking. It allocates no block, contributes no
+//!    distance, and increments [`IntegrateStats::excluded_elements`]. When
+//!    every element is rejected, no block is allocated and the map-state
+//!    hash remains byte-identical.
+//! 2. It multiplies each candidate voxel's block-gated weight by the mask
+//!    factor at the voxel centre and `obs.stamp`, using the same
+//!    [`apply_factor_q16`] operation as recency and contradiction decay. A
+//!    resulting weight of `0` skips the voxel and increments
+//!    [`IntegrateStats::suppressed_voxels`]. No update runs with `w = 0`.
 //!
-//! Both rules read only `(element or voxel centre, obs.stamp, mask)` — no
-//! clock, no `HashMap`, no RNG. Element acceptance is one shared
-//! function (`element_admitted`) used by *both* the mark and the update
-//! pass, exactly as `valid_depth` is, so the two passes' acceptance can
-//! never diverge.
+//! The element and voxel rules depend only on the measured location,
+//! `obs.stamp`, and the mask. They use no clock, `HashMap`, or RNG.
+//! The shared `element_admitted` function handles marking and updating, so
+//! their acceptance rules stay aligned.
 //!
-//! 3. **Reported uncovered windows.** After pure evidence validation and
-//!    before any map mutation, `integrate_masked` suppresses an observation whose
-//!    stamp lies inclusively in any `mask.uncovered()` window. It allocates
-//!    no blocks, records no observation and applies no evidence, including
-//!    free-space carving. This deliberately over-excludes every body and
-//!    every evidence element for that instant because an uncovered window
-//!    carries no spatial region. The GPU integrator's suppression preflight
-//!    implements the same rule; the frozen `DynamicsMask` does not.
+//! 3. After evidence validation and before mutating the map,
+//!    `integrate_masked` checks whether `obs.stamp` falls inside a reported
+//!    `mask.uncovered()` window. If so,
+//!    it skips the whole observation: no blocks, metadata, or evidence are
+//!    written, including free-space carving. The window has no spatial
+//!    region, so this excludes every body and evidence element at that
+//!    instant. The GPU integrator applies the same rule in its suppression
+//!    preflight. The frozen `DynamicsMask` does not.
 //!
-//! **What the mask does to the map, exactly.** Both rules only ever
-//! *remove* input. The factor is `≤ RESP_ONE` by
-//! [`HullPolicyParams::new`](crate::dynamics::HullPolicyParams::new)'s own
-//! validation and `apply_factor_q16` is monotone in it, so the masked
-//! weight at every voxel is `≤` the unmasked one and an element the mask
-//! refuses contributes nothing at all. Neither rule writes a signed
-//! distance, a source bit or a block record; exclusion is not free-space
-//! evidence and is not fused as anything. An excluded region receives
-//! **no** update, which is not the same as receiving a positive one.
+//! An empty volume list does not mean suppression is unconfigured. A mask can
+//! carry [`SUPPRESS`](crate::dynamics::HullPolicyParams::SUPPRESS) with no
+//! volumes, as `GapPolicy::DropCoverage` does for a refused window. Its
+//! spatial gate admits every element. `integrate_masked` still applies the
+//! reported-window rule above.
 //!
-//! That is the configured deployment claim, stated here rather
-//! than silently overridden; [`HullPolicyParams::SUPPRESS`](crate::dynamics::HullPolicyParams::SUPPRESS)
-//! is the stance under which "entities never enter the static map" holds.
+//! The mask only removes input. Its factor is `≤ RESP_ONE`, as enforced by
+//! [`HullPolicyParams::new`](crate::dynamics::HullPolicyParams::new), and
+//! `apply_factor_q16` is monotone in that factor. Masked voxel weights are
+//! therefore no greater than unmasked weights, and rejected elements
+//! contribute nothing. Exclusion writes no signed distance, source bit, or
+//! block record. It is not free-space evidence. An excluded region receives
+//! no map update.
 //!
-//! **What this does not fix.** The mask is only as good as the policy that
-//! produced it. Reported `Gap` and falsified interval windows now suppress
-//! whole observations. A falsified bracket wholly inside a sub-step that the
-//! policy neither covers nor reports remains unmasked and can still admit
-//! entity returns as terrain; see [`crate::dynamics`] and
-//! `tests/exclusion.rs`.
+//! Suppression strength comes from the policy configuration. [`HullPolicyParams::SUPPRESS`](crate::dynamics::HullPolicyParams::SUPPRESS)
+//! is the configured stance for excluding entity returns from the static
+//! map when the policy has valid coverage.
+//!
+//! The mask also depends on the policy that produced it. Reported `Gap` and
+//! falsified interval windows suppress whole observations. A falsified
+//! bracket inside a sub-step that the policy neither covers nor reports
+//! remains unmasked, so entity returns can still enter as terrain. See
+//! [`crate::dynamics`] and `tests/exclusion.rs`.
 //!
 //! # The fusion update, exactly (fixed-point spec)
 //!
@@ -129,14 +120,14 @@
 //!   update contributes at most `4·w`, and `m2 ≤ W·4` when weights are
 //!   consistent — so for `W_max ≤ 64` the reachable set `W·var ≤ 256` is
 //!   covered to the last bit.
-//! - **Saturation horizon (stated honestly)**: the accumulator saturates
+//! - **Saturation horizon**: the accumulator saturates
 //!   once `Σ w·residual²` exceeds 256 band². With `w = 1` that is **64
 //!   maximally contradictory updates** (residual = full band, product 4)
 //!   or ≈ 25 600 updates at residual 0.1 band; past it, per-voxel
 //!   variance is *understated* and stuck at 255.996/W band². For
 //!   `W_max > 64` the ceiling is reachable by ordinary contradiction, so
 //!   a deployment raising `W_max` must revisit this scale.
-//! - **Resolution floor (stated honestly)**: one lsb is 1/256 band² and
+//! - **Resolution floor**: one lsb is 1/256 band² and
 //!   rounding is to nearest, so a single `w = 1` update with residual
 //!   product below 1/512 band² (|residual| ≲ 0.0442 band ≈ 4.4 % of the
 //!   truncation distance) contributes **zero** — small-noise variance is
@@ -536,17 +527,16 @@ pub struct IntegrateStats {
     pub skipped_degenerate: usize,
     /// Blocks skipped because their timestamps fail the recency limit.
     pub rejected_stale_blocks: usize,
-    /// Block updates whose recency-attenuated weight rounded to zero
-    /// (inside the horizon but fully faded) — skipped and counted, never
-    /// silent.
+    /// Block updates inside the horizon whose recency-attenuated weight
+    /// rounded to zero. These blocks are skipped and counted.
     pub faded_out_blocks: usize,
     /// Voxels skipped because their update weight rounded to zero.
     pub faded_out_voxels: u64,
     /// Counted once per element in the mark pass — a refused element marks
     /// no block and reaches no voxel.
     ///
-    /// Zero whenever the mask is empty, so a non-zero value is positive
-    /// evidence that the gate fired rather than that it was present.
+    /// Zero when the mask is empty. A non-zero value means the mask refused
+    /// one or more elements.
     pub excluded_elements: usize,
     /// Counted over candidate voxels of allocated marked blocks — *not*
     /// over updates that would otherwise have happened: a voxel inside an
@@ -584,6 +574,8 @@ pub enum IntegrateError {
         /// What was wrong.
         what: &'static str,
     },
+    /// See the
+    /// [module docs](self) for the reason in each case.
     #[error("unsupported evidence: {what}")]
     UnsupportedEvidence {
         /// Why the evidence is rejected.
@@ -614,8 +606,8 @@ pub enum IntegrateError {
     /// The per-observation block mark buffer could not grow.
     #[error("block mark allocation error: {0}")]
     Allocation(#[from] AllocError),
-    /// A map-model error (pool exhaustion is the only one reachable —
-    /// bounds rejections are counted, not errors).
+    /// A map-model error. Pool exhaustion is the only reachable map error.
+    /// bounds rejections are counted instead.
     #[error("map error: {0}")]
     Map(#[from] MapError),
     /// Response parameter validation failed during integration.
@@ -667,16 +659,19 @@ enum BlockWeight {
 }
 
 impl CpuIntegrator {
+    /// Creates an integrator from validated parameters with the neutral
+    /// response triad ([`ResponseParams::NEUTRAL`]).
+    ///
     /// # Errors
     ///
     /// [`IntegrateError::InvalidParams`] when `w_max` or `w_provider` is
-    /// zero (`w = 0` would make every update a silent no-op).
+    /// zero. Zero weight would make every update a no-op.
     pub fn new(params: IntegratorParams) -> Result<Self, IntegrateError> {
         Self::with_response(params, ResponseParams::NEUTRAL)
     }
 
-    /// An integrator from validated parameters plus an explicit response
-    /// triad.
+    /// Creates an integrator from validated parameters and an explicit
+    /// response triad.
     ///
     /// # Errors
     ///
@@ -707,16 +702,16 @@ impl CpuIntegrator {
         })
     }
 
-    /// An integrator from a schema'd [`FusionResponseConfig`]: `W_max` is
-    /// **derived** from `target_forget_seconds` and `obs_rate_hz`, and the
-    /// triad comes from [`ResponseParams::from_config`]. `w_provider`
-    /// stays a separate argument: it is per-provider, not part of the
-    /// map-wide response config.
+    /// Creates an integrator from a schema'd [`FusionResponseConfig`].
+    /// [`derive_w_max`] derives `W_max` from `target_forget_seconds` and
+    /// `obs_rate_hz`. [`ResponseParams::from_config`] supplies
+    /// the response triad. `w_provider` remains a separate, per-provider
+    /// argument outside the map-wide response config.
     ///
     /// # Errors
     ///
     /// [`IntegrateError::Response`] when the config violates its schema
-    /// bounds or the derivation inputs are dishonest;
+    /// bounds or [`derive_w_max`] rejects an input.
     /// [`IntegrateError::InvalidParams`] when `w_provider` is zero.
     pub fn from_config(
         config: &FusionResponseConfig,
@@ -747,8 +742,8 @@ impl CpuIntegrator {
         self
     }
 
-    /// The two-phase allocator, exposing the cumulative bounds/unmappable
-    /// rejection counters.
+    /// Returns the two-phase allocator and its cumulative bounds and
+    /// unmappable-rejection counters.
     #[must_use]
     pub const fn allocator(&self) -> &BlockAllocator {
         &self.alloc
@@ -757,6 +752,12 @@ impl CpuIntegrator {
     /// Integrates one observation into `map` per the documented spec.
     /// Observations are sequential: the caller supplies them in replay
     /// order (`(stamp, source_id, seq)`).
+    ///
+    /// This call uses an empty
+    /// [`HullMask`], so the deployment explicitly
+    /// excludes nothing. Its weight factor is
+    /// [`RESP_ONE`](crate::response::RESP_ONE) everywhere and
+    /// `apply_factor_q16(w, RESP_ONE) == w` exactly.
     ///
     /// # Errors
     ///
@@ -770,9 +771,9 @@ impl CpuIntegrator {
     /// non-finite or non-unit normal;
     /// [`IntegrateError::Allocation`] when the observation's mark buffer
     /// cannot be reserved;
-    /// [`IntegrateError::Map`] when block allocation exhausts the pool
-    /// (checked before any mutation — the map is untouched). Bounds
-    /// rejections are **counted**, never errors.
+    /// [`IntegrateError::Map`] when block allocation exhausts the pool. The
+    /// capacity check happens before mutation, so the map remains untouched.
+    /// Bounds rejections are counted, not returned as errors.
     pub fn integrate(
         &mut self,
         map: &mut Map,
@@ -782,31 +783,28 @@ impl CpuIntegrator {
     }
 
     /// `mask` is the dynamics policy's report for a window containing
-    /// `obs.stamp` — for [`MocapHull`](crate::dynamics::MocapHull), the
-    /// value of [`plan`](crate::dynamics::MocapHull::plan) over that window.
-    /// Its exclusions are time-indexed, so a mask whose intervals do not
-    /// cover `obs.stamp` excludes nothing however close in space its volumes
-    /// are; that is the mask's contract
-    /// ([`HullMask::weight_factor_q16`](crate::dynamics::HullMask::weight_factor_q16)),
-    /// not a special case here.
+    /// `obs.stamp`. For [`MocapHull`](crate::dynamics::MocapHull), it is the
+    /// result of [`plan`](crate::dynamics::MocapHull::plan) over that window.
+    /// Exclusions are time-indexed: if an interval does not cover
+    /// `obs.stamp`, its volume excludes nothing, regardless of its distance
+    /// from the evidence. This follows
+    /// [`HullMask::weight_factor_q16`](crate::dynamics::HullMask::weight_factor_q16).
     ///
-    /// [`HullMask::empty`](crate::dynamics::HullMask::empty) is the explicit
-    /// "this deployment runs no dynamics policy" argument (the `None`
-    /// policy) and makes this call bit-identical to
+    /// This makes
+    /// the call bit-identical to
     /// [`integrate`](Self::integrate) — which is defined as exactly that
     /// call.
     ///
-    /// An uncovered window suppresses the whole observation when its stamp
-    /// is inclusively inside the window. This conservatively over-excludes
-    /// all bodies and evidence at that instant because the report has no
-    /// spatial region. The frozen [`DynamicsMask`](auga_core::DynamicsMask)
-    /// carries no uncovered windows; the GPU integrator's `integrate_masked`
-    /// applies this rule.
+    /// If `obs.stamp` falls inside an uncovered window, the integrator skips
+    /// the whole observation. The report has no spatial region, so this
+    /// over-excludes every body and all evidence at that instant. The frozen
+    /// [`DynamicsMask`](auga_core::DynamicsMask) carries no uncovered
+    /// windows. The GPU integrator's `integrate_masked` applies this rule.
     ///
     /// # Errors
     ///
-    /// Exactly [`integrate`](Self::integrate)'s. Masking adds no failure
-    /// mode: a refused element is counted, never an error.
+    /// The same errors as [`integrate`](Self::integrate). A mask-refused
+    /// element is counted and does not produce an error.
     pub fn integrate_masked(
         &mut self,
         map: &mut Map,
@@ -1380,7 +1378,6 @@ impl CpuIntegrator {
                         let factor = product_q16(&[pose_factor, geometry_factor, normal_factor]);
                         apply_factor_q16(w, factor)
                     };
-                    // The mark pass's element test, shared (counted there).
                     if gating && !element_admitted(mask, points[i], obs.stamp) {
                         continue;
                     }
@@ -1533,7 +1530,6 @@ impl CpuIntegrator {
                     let Some((o, dir, len)) = ray_geometry(segment) else {
                         continue;
                     };
-                    // The mark pass's element test, shared (counted there).
                     if gating && !element_admitted(mask, segment.end(), obs.stamp) {
                         continue;
                     }
@@ -1960,9 +1956,6 @@ fn fuse_at(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    // Most integration behaviour is covered in `tests/cpu.rs` and
-    // `tests/weights.rs`; suppression also needs crate-private mask fixtures.
 
     #[test]
     fn suppression_preflight_checks_only_active_uncertainty_buffers() {

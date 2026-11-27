@@ -150,75 +150,33 @@ fn preserves_invalid_pixels_and_computes_axial_stereo_sigma() {
 }
 
 #[test]
-fn rejects_negative_depth_with_input_mask_true() {
-    // Include a second valid pixel because frames with no usable sample are rejected.
+fn rejects_invalid_depth_with_input_mask_true() {
+    // The second pixel keeps each frame accepted while testing one invalid depth.
     let source = SourceId::new(5);
     let stamp = Timestamp::from_nanos(123);
-    let mut provider = provider(source);
-    let result = provider
-        .produce(ProviderBatch::new(
-            vec![observation(
-                source,
-                stamp,
-                Payload::Depth(depth(2, 1, vec![-1.0, 2.0], &[true, true])),
-            )],
-            vec![view(source, stamp, Some(intrinsics(2, 1)))],
-        ))
-        .expect("valid second pixel keeps frame accepted");
-    let geometry = result.first().expect("one output geometry");
-    assert_eq!(geometry.validity.get(0), Some(false));
-    let GeometryEvidence::DepthMap { depth, .. } = &geometry.evidence else {
-        panic!("DepthMap expected")
-    };
-    assert!(depth.as_slice()[0].is_nan());
-}
-
-#[test]
-fn rejects_zero_depth_with_input_mask_true() {
-    // Include a second valid pixel because frames with no usable sample are rejected.
-    let source = SourceId::new(5);
-    let stamp = Timestamp::from_nanos(123);
-    let mut provider = provider(source);
-    let result = provider
-        .produce(ProviderBatch::new(
-            vec![observation(
-                source,
-                stamp,
-                Payload::Depth(depth(2, 1, vec![0.0, 2.0], &[true, true])),
-            )],
-            vec![view(source, stamp, Some(intrinsics(2, 1)))],
-        ))
-        .expect("valid second pixel keeps frame accepted");
-    let geometry = result.first().expect("one output geometry");
-    assert_eq!(geometry.validity.get(0), Some(false));
-    let GeometryEvidence::DepthMap { depth, .. } = &geometry.evidence else {
-        panic!("DepthMap expected")
-    };
-    assert!(depth.as_slice()[0].is_nan());
-}
-
-#[test]
-fn rejects_non_finite_depth_with_input_mask_true() {
-    // Include a second valid pixel because frames with no usable sample are rejected.
-    let source = SourceId::new(5);
-    let stamp = Timestamp::from_nanos(123);
-    let mut provider = provider(source);
-    let result = provider
-        .produce(ProviderBatch::new(
-            vec![observation(
-                source,
-                stamp,
-                Payload::Depth(depth(2, 1, vec![f32::INFINITY, 2.0], &[true, true])),
-            )],
-            vec![view(source, stamp, Some(intrinsics(2, 1)))],
-        ))
-        .expect("valid second pixel keeps frame accepted");
-    let geometry = result.first().expect("one output geometry");
-    assert_eq!(geometry.validity.get(0), Some(false));
-    let GeometryEvidence::DepthMap { depth, .. } = &geometry.evidence else {
-        panic!("DepthMap expected")
-    };
-    assert!(depth.as_slice()[0].is_nan());
+    for (case, invalid_depth) in [
+        ("negative", -1.0),
+        ("zero", 0.0),
+        ("infinite", f32::INFINITY),
+    ] {
+        let mut provider = provider(source);
+        let result = provider
+            .produce(ProviderBatch::new(
+                vec![observation(
+                    source,
+                    stamp,
+                    Payload::Depth(depth(2, 1, vec![invalid_depth, 2.0], &[true, true])),
+                )],
+                vec![view(source, stamp, Some(intrinsics(2, 1)))],
+            ))
+            .expect("valid second pixel keeps frame accepted");
+        let geometry = result.first().expect("one output geometry");
+        assert_eq!(geometry.validity.get(0), Some(false), "case: {case}");
+        let GeometryEvidence::DepthMap { depth, .. } = &geometry.evidence else {
+            panic!("DepthMap expected for {case}")
+        };
+        assert!(depth.as_slice()[0].is_nan(), "case: {case}");
+    }
 }
 
 #[test]

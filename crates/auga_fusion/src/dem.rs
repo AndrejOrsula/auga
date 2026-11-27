@@ -15,7 +15,7 @@
 //!
 //! 1. **vertically adjacent on the global lattice** (`gz_upper ==
 //!    gz_lower + 1` — a pair bridging an unobserved or unallocated gap is
-//!    *never* interpolated across; that column reports honestly instead),
+//!    *never* interpolated across; the column has no crossing),
 //! 2. **both observed** (`weight > 0` on both), and
 //! 3. sign-changing in stored fixed-point sdf: **`sdf_upper > 0` and
 //!    `sdf_lower <= 0`**. A voxel storing exactly
@@ -46,41 +46,28 @@
 //!
 //! # A crossing still has to survive the report's precision
 //!
-//! The scan solves the height in `f64`;
-//! [`SurfaceEstimate::height`](auga_core::SurfaceEstimate::height) is
-//! `f32`. On a large enough voxel lattice a perfectly good `f64` height
-//! narrows to `±inf` — `(gz + ½)·voxel_size` passes `f32::MAX` well
-//! inside the `voxel_size` range
-//! [`MapParams`](auga_core::map::MapParams) admits ("finite and
-//! positive"). `±∞ m` is not a measurement, so that column is
+//! The scan solves height in `f64`, but
+//! [`SurfaceEstimate::height`](auga_core::SurfaceEstimate::height) is `f32`.
+//! The height `(gz + 0.5)·voxel_size` can exceed `f32::MAX` on a large voxel
+//! lattice, even when `voxel_size` satisfies
+//! [`MapParams`](auga_core::map::MapParams)'s finite, positive constraint.
+//! The resulting `±∞ m` is not a measurement, so the cell becomes
 //! [`Unobserved`](auga_core::DemCell::Unobserved) with reason
-//! [`HeightNotRepresentable`](auga_core::UnobservedReason::HeightNotRepresentable)
-//! — *not* `NoCrossing`, because the evidence is not what is missing.
+//! [`HeightNotRepresentable`](auga_core::UnobservedReason::HeightNotRepresentable).
+//! This is distinct from `NoCrossing`: the crossing exists, but its height
+//! cannot be represented.
 //!
-//! The two report-precision checks are deliberately symmetric: σ through
-//! [`PositiveFinite::new`](auga_core::PositiveFinite::new), the height
-//! through `f32::is_finite`. Both degrade the whole cell rather than
-//! reporting half an estimate, both name the quantity the report cannot
-//! carry —
+//! The view validates σ with [`PositiveFinite::new`](auga_core::PositiveFinite::new)
+//! and height with `f32::is_finite`. If either value is not representable,
+//! the whole cell becomes `Unobserved` with reason
 //! [`SigmaNotRepresentable`](auga_core::UnobservedReason::SigmaNotRepresentable)
-//! and `HeightNotRepresentable`, never `NoCrossing` — and neither panics.
-//! Together they are what makes the height in a `DemView`-produced
-//! [`SurfaceEstimate`] finite by construction — the type does not enforce
-//! it, [`DemView`]'s classification step does.
+//! or `HeightNotRepresentable`. No partial estimate is returned, and the
+//! classification does not panic. This check makes heights in `DemView`
+//! output finite. [`SurfaceEstimate`] itself does not enforce that property.
 //!
-//! The honesty above is not only a property of this extraction. The three
-//! cell shapes are enforced by [`DemCell`]'s own
-//! definition, and the snippets below are the check a reader can run. On
-//! the channel this workspace builds on (`rust-toolchain.toml` says
-//! `channel = "1.98.1"`), `rustdoc` verifies only that a `compile_fail`
-//! snippet *fails*, never that it failed for the annotated reason; the code
-//! check exists but is nightly-gated, so it runs only under nightly or
-//! `RUSTC_BOOTSTRAP=1` — and even there it asks only whether the annotated
-//! code is *among* the errors emitted. So the
-//! compiling snippet comes first and pins the other two under either
-//! behaviour: it is the same program **minus** the line that reads data out
-//! of an arm which has none, and it names every type the failing snippets
-//! use.
+//! [`DemCell`] encodes these states in its type: an `Unobserved` cell has no
+//! estimate, and a measured estimate requires validated σ. The examples show
+//! valid matching and the two rejected constructions.
 //!
 //! ```
 //! use auga_core::{DemCell, NonEmptySourceMask, PositiveFinite, SurfaceEstimate,
@@ -108,7 +95,7 @@
 //! };
 //! ```
 //!
-//! An `Unobserved` cell has no height to read — the field does not exist:
+//! An `Unobserved` cell has no height field:
 //!
 //! ```compile_fail,E0026
 //! use auga_core::DemCell;
@@ -121,7 +108,7 @@
 //! }
 //! ```
 //!
-//! …and a measured estimate cannot be built with a bare, unvalidated σ:
+//! A measured estimate also requires validated σ:
 //!
 //! ```compile_fail,E0308
 //! use auga_core::{NonEmptySourceMask, SurfaceEstimate};
@@ -141,11 +128,11 @@
 //! σ_cell² = σ_voxel² + σ_interp² + σ_pose² + σ_calib² + σ_age²
 //! ```
 //!
-//! Composition is **root-sum-square**: each term is modelled as an
-//! independent zero-mean error on the reported height, so their variances
-//! add; no term is silently dropped. Term by term:
+//! The terms use root-sum-square composition. Each models an independent,
+//! zero-mean error in reported height, so the variances add. The extraction
+//! includes all five terms:
 //!
-//! - **σ_voxel** — the fused evidence's own disagreement, from `m2` +
+//! - σ_voxel: fused-evidence disagreement from `m2` +
 //!   weight. Per bracketing voxel the variance of the
 //!   *stored mean* sdf is `(m2/M2_FIXED_ONE)/W² · trunc²` m² (Welford
 //!   `m2/W` is the sample variance, one more `/W` for the mean; `W` in
@@ -154,9 +141,9 @@
 //!   not hidden). Both voxels' variances propagate through the lerp
 //!   Jacobian below. The `voxel_size/√12` alternative is **rejected**
 //!   here: it models the surface as uniformly placed within one voxel,
-//!   which is exactly what sub-voxel interpolation removes; the honest
+//!   sub-voxel interpolation removes the uniform-position assumption. The
 //!   discretisation residual is σ_interp.
-//! - **σ_interp** — the fixed-point quantisation of the two sdf
+//! - σ_interp: fixed-point quantisation of the two sdf
 //!   endpoints propagated through the lerp. Each stored sdf carries a
 //!   uniform quantisation error of variance `lsb²/12`,
 //!   `lsb = trunc/32767` metres ([`SDF_FIXED_ONE`]). With
@@ -167,13 +154,14 @@
 //!   re-emerges as the *ceiling* of this term, not its value. It is also
 //!   strictly positive, which is what guarantees the composed σ satisfies
 //!   [`PositiveFinite`].
-//! - **σ_pose**, **σ_calib** — **plumbed inputs** ([`DemSigmaInputs`]),
-//!   never omitted: the 1-σ *vertical* (z-translation) components of the
-//!   pose-resolution and calibration-residual uncertainties, takeable
-//!   directly from a [`FrameTransformUncertainty`]'s covariance diagonals
-//!   ([`DemSigmaInputs::from_frame_uncertainty`]). On analytic data both
-//!   are exactly zero — a stated zero input, not a dropped term. - **σ_age** — `age_std_m_per_s · age` metres, with
-//!   `age = now − last_update` (see below).
+//! - σ_pose and σ_calib: required inputs ([`DemSigmaInputs`]), the 1-σ
+//!   vertical (z-translation) components of the
+//!   pose-resolution and calibration-residual uncertainties, taken directly
+//!   from a [`FrameTransformUncertainty`]'s covariance diagonals
+//!   ([`DemSigmaInputs::from_frame_uncertainty`]). On analytic data, both
+//!   inputs are exactly zero. - σ_age: `age_std_m_per_s · age` metres, with
+//!   `age = now − last_update` (see below). The term is still computed,
+//!   and a caller-supplied rate contributes to σ.
 //!
 //! # Stale classification (a reporting boundary, not decay)
 //!
@@ -196,12 +184,11 @@
 //!
 //! # Incrementality and determinism
 //!
-//! [`DemView::update`] recomputes exactly the columns over the dirty
-//! blocks' (x, y) footprints — a dirty block anywhere in a column's stack
-//! invalidates the whole column (the surface may have moved into or out
-//! of it), so the unit of invalidation is the footprint, and clean
-//! footprints are **never rescanned** ([`DemView::columns_scanned`] is
-//! the proof handle the tests use). Iteration is sorted everywhere:
+//! [`DemView::update`] recomputes exactly the columns covered by dirty
+//! blocks' (x, y) footprints. A dirty block anywhere in a column's stack
+//! invalidates that whole column because its surface may have moved into or
+//! out of it. Clean footprints are not rescanned. [`DemView::columns_scanned`]
+//! counts recomputations. Iteration is sorted everywhere:
 //! footprints ascending, patch cells in ascending [`DemColumn`] order,
 //! stored state in a `BTreeMap` — no `HashMap` on any result path, no
 //! clock reads, no panics.
@@ -241,10 +228,10 @@ pub enum DemError {
 /// The plumbed σ inputs of the five-term composition (module docs): the
 /// pose, calibration and age terms the extraction itself cannot measure.
 ///
-/// Every field is a validated **finite, non-negative** metres-level 1-σ
-/// input. Zero is legal *as a stated value* — analytic truth genuinely
-/// has zero pose and calibration error — but there is no `Default`: the
-/// caller states every term, term by term.
+/// Each field is a finite, non-negative 1-σ input in metres or metres per
+/// second. Zero is valid when the caller states an exact value, as with
+/// analytic pose and calibration data. There is no `Default`. Callers must
+/// provide all three terms.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct DemSigmaInputs {
     pose_std_m: f64,
@@ -465,8 +452,8 @@ pub struct DemView {
     /// Voxel size of the map that populated `records`; absent before the
     /// first non-empty update.
     voxel_size: Option<f32>,
-    /// Cumulative column *scans* (recomputations) — the incremental
-    /// contract's proof handle: classification never increments this.
+    /// Cumulative column scans (recomputations). Classification does not
+    /// increment this count.
     columns_scanned: u64,
 }
 
@@ -519,18 +506,17 @@ impl DemView {
         self.now = now;
     }
 
-    /// Cumulative number of column scans (recomputations) this view has
-    /// performed. Classification does not count — this is the handle the
-    /// incremental tests use to prove clean columns are not recomputed.
+    /// Cumulative number of column scans (recomputations). Reclassification
+    /// does not increment this count.
     #[must_use]
     pub const fn columns_scanned(&self) -> u64 {
         self.columns_scanned
     }
 
-    /// Full rebuild (test/bring-up entry): forgets all stored columns and
-    /// re-extracts every allocated block's footprint, returning the
-    /// complete DEM. Equivalent to [`DemView::update`] with every
-    /// allocated block dirty on an empty view.
+    /// Rebuilds the view from every allocated block's footprint, discarding
+    /// stored columns and returning the complete DEM. Equivalent to
+    /// [`DemView::update`] with every allocated block marked dirty on an
+    /// empty view.
     pub fn rebuild(&mut self, map: &Map) -> DemPatch {
         self.records.clear();
         self.voxel_size = None;
@@ -559,17 +545,16 @@ impl DemView {
         self.records.get(&column).map(|r| self.classify(r))
     }
 
-    /// Turns a classification-free record into a [`DemCell`] using the
-    /// current `now` and the plumbed σ inputs (module docs: the five-term
-    /// composition and the Stale rule).
+    /// Classifies a raw record as a [`DemCell`] using the current `now` and
+    /// the supplied σ inputs (see the module docs for the five-term
+    /// composition and stale rule).
     ///
-    /// **The only writer of
-    /// [`SurfaceEstimate::height`](auga_core::SurfaceEstimate::height) on
-    /// any path a [`DemView`] can reach**, and the reason a consumer may
-    /// treat that height as finite: both narrowings to the reported `f32`
-    /// are checked here, and either failure degrades the cell to
-    /// [`DemCell::Unobserved`] rather than reporting a value nothing
-    /// measured (module docs).
+    /// This is the only writer of
+    /// [`SurfaceEstimate::height`](auga_core::SurfaceEstimate::height)
+    /// reachable through [`DemView`]. It checks both conversions to reported
+    /// `f32`. If
+    /// either value is not representable, it returns
+    /// [`DemCell::Unobserved`] instead of an unmeasured estimate.
     fn classify(&self, record: &ColumnRecord) -> DemCell {
         let Some(raw) = &record.surface else {
             return DemCell::Unobserved {
@@ -601,27 +586,14 @@ impl DemView {
             + sigma_age * sigma_age;
         #[allow(clippy::cast_possible_truncation)] // reported precision is f32 by contract
         let sigma_f32 = var_total.sqrt() as f32;
-        // The fallback refuses to report an estimate whose σ is invalid
-        // rather than fabricate one — and never panics. It is
-        // reachable: `pose_std_m = 1e200` passes `DemSigmaInputs::new`
-        // and squares to `inf`; `voxel_size = 1e-45` passes `MapParams`
-        // and rounds `sigma_f32` to 0.0. The `Err` arm below names what
-        // happened rather than blaming the sensor: reaching this call at
-        // all needs `record.surface` to be `Some` — the `let … else`
-        // above — so a crossing *was* found and only its σ is
-        // unreportable.
-
+        // These refusals are reachable through the public API: `pose_std_m`
+        // of `1e200` passes validation and squares to `inf`; `voxel_size` of
+        // `1e-45` passes `MapParams` and rounds `sigma_f32` to `0.0`. A
+        // surface exists at this point, but its σ cannot be represented.
         match PositiveFinite::new(sigma_f32) {
             Ok(sigma_pf) => {
                 #[allow(clippy::cast_possible_truncation)] // f32 report precision by contract
                 let height = raw.height as f32;
-                // Symmetric with the σ check above, and for the same
-                // reason: the scan solves in f64 and reports in f32, so a
-                // large-enough lattice narrows a real height to ±inf (and
-                // any non-finite raw height would carry through). ±∞ m is
-                // not a measurement — degrade the whole cell rather than
-                // report one. The reason is *not* `NoCrossing`: the
-                // crossing was found, only the report cannot carry it.
                 if !height.is_finite() {
                     return DemCell::Unobserved {
                         reason: UnobservedReason::HeightNotRepresentable,
@@ -650,10 +622,7 @@ impl DemView {
     /// sorted iterator; voxel scans remain limited to these footprints.
     fn recompute_footprints(&mut self, map: &Map, footprints: &BTreeSet<(i32, i32)>) -> DemPatch {
         self.voxel_size = Some(map.voxel_size());
-        // `Map` exposes only a full sorted iterator, so candidate discovery
-        // visits every allocated block. Keep only blocks whose (x, y)
-        // footprint is dirty. `Map::iter_sorted` is lexicographic over
-        // (x, y, z), so each footprint's blocks form one contiguous,
+        // Sorted iteration groups each (x, y) footprint into a contiguous
         // z-ascending run.
         let matching: Vec<(BlockId, Timestamp, &VoxelBlock)> = map
             .iter_sorted()
@@ -683,8 +652,8 @@ impl DemView {
             let run = &matching[run_start..run_end];
             run_start = run_end;
 
-            // A dirty footprint with no allocated blocks (e.g. a removed
-            // block) reports its columns honestly as never observed.
+            // A footprint with no allocated blocks reports each column as
+            // never observed.
             for lx in 0..VOXELS_PER_SIDE as u8 {
                 for ly in 0..VOXELS_PER_SIDE as u8 {
                     let column = DemColumn::new(
@@ -858,9 +827,6 @@ fn voxel_mean_variance(m2: u16, weight: u16, trunc: f32) -> f64 {
 mod tests {
     use super::*;
 
-    // Behavioural coverage lives in `tests/dem.rs`; unit tests here pin
-    // the small pure helpers.
-
     #[test]
     fn sigma_inputs_reject_negative_and_non_finite() {
         assert!(DemSigmaInputs::new(0.0, 0.0, 0.0).is_ok());
@@ -933,16 +899,9 @@ mod tests {
         );
     }
 
-    /// The report-precision half of the honesty contract, at the one
-    /// function that writes a reported height.
-    ///
-    /// `classify` is exercised directly on a hand-built [`ColumnRecord`]
-    /// so that each arm is chosen by exactly one varied quantity — the
-    /// solved `f64` height — with σ, provenance and age held fixed. The
-    /// *public-API* route to the same refusal (a `voxel_size` of `1e38`
-    /// through `Map` → `DemView::rebuild`) is pinned end-to-end by
-    /// `auga_bench::accuracy::gt_points`'s
-    /// `a_dem_height_that_cannot_be_represented_is_unobserved_at_the_seam`.
+    /// Checks the height conversion and the resulting `Unobserved` reason.
+    /// The public-API route through `Map` and `DemView::rebuild` is covered
+    /// by `a_dem_height_that_cannot_be_represented_is_unobserved_at_the_seam`.
     #[test]
     fn a_height_that_does_not_narrow_to_a_finite_f32_is_refused() {
         let view = DemView::new(
@@ -987,9 +946,7 @@ mod tests {
             );
         }
 
-        // Control, because a refusal that cannot succeed proves nothing:
-        // the identical record one decade down is `Observed`, its height
-        // finite, its σ untouched by any of this.
+        // Representable controls remain `Observed` with finite heights and σ.
         for height in [1.0e38_f64, -1.0e38, 0.0, 3.402_823_4e38] {
             let cell = view.classify(&crossing_at(height));
             let DemCell::Observed { estimate, age } = cell else {
@@ -1000,8 +957,7 @@ mod tests {
             assert_eq!(age, Duration::ZERO);
         }
 
-        // The new reason does not absorb the old ones: a record with no
-        // surface at all still says which kind of nothing it found.
+        // Missing surfaces retain their existing reasons.
         for (saw_observed, expected) in [
             (true, UnobservedReason::NoCrossing),
             (false, UnobservedReason::NeverObserved),
@@ -1016,15 +972,7 @@ mod tests {
         }
     }
 
-    /// The σ half of the same report-precision contract, at the same
-    /// function — the sibling of the height test above.
-    ///
-    /// `classify` is driven directly on a hand-built [`ColumnRecord`] so
-    /// that the arm is chosen by exactly one varied quantity — the
-    /// composed variance — with the height, provenance and age held fixed
-    /// and ordinary. The *public-API* routes to the same refusal are run
-    /// end-to-end by `the_sigma_refusal_is_reachable_through_the_public_api`
-    /// below.
+    /// Checks that an unrepresentable σ returns its own `Unobserved` reason.
     #[test]
     fn a_sigma_that_does_not_narrow_to_a_positive_finite_f32_is_refused() {
         let view = DemView::new(
@@ -1062,10 +1010,7 @@ mod tests {
             );
         }
 
-        // Control, because a refusal that cannot succeed proves nothing:
-        // the identical record with a representable variance is
-        // `Observed`, its σ finite and strictly positive, its height
-        // untouched by any of this.
+        // Representable variances remain `Observed`; height is unchanged.
         for var_total in [1e-12, 1e-6, 1.0, 1e30] {
             let cell = view.classify(&crossing_with(var_total));
             let DemCell::Observed { estimate, age } = cell else {
@@ -1076,8 +1021,7 @@ mod tests {
             assert_eq!(age, Duration::ZERO);
         }
 
-        // The new reason absorbs neither neighbour. A record with no
-        // surface at all still says which kind of nothing it found …
+        // Missing surfaces retain their existing reasons.
         for (saw_observed, expected) in [
             (true, UnobservedReason::NoCrossing),
             (false, UnobservedReason::NeverObserved),
@@ -1090,8 +1034,7 @@ mod tests {
                 DemCell::Unobserved { reason: expected }
             );
         }
-        // … and an unreportable *height* beside a reportable σ still
-        // reports the height's own reason.
+        // An unreportable height with reportable σ keeps its height reason.
         assert_eq!(
             view.classify(&ColumnRecord {
                 surface: Some(RawSurface {
@@ -1107,10 +1050,7 @@ mod tests {
                 reason: UnobservedReason::HeightNotRepresentable
             }
         );
-        // When *both* are unreportable the σ check runs first, so σ names
-        // the cell. The precedence is incidental rather than contractual;
-        // it is pinned here so that reordering the two checks is visible
-        // rather than silent.
+        // When both are unreportable, σ is checked first.
         assert_eq!(
             view.classify(&crossing_with(f64::INFINITY)),
             DemCell::Unobserved {
@@ -1134,14 +1074,8 @@ mod tests {
         );
     }
 
-    /// The σ refusal is reachable through the public API, run rather than
-    /// asserted: the two configurations the classification step's own
-    /// comment names, each differing from one shared control in exactly
-    /// one input.
-    ///
-    /// **Existential.** These two configurations reach the arm. Nothing
-    /// here claims they are the only ones, and nothing here claims any
-    /// configuration cannot.
+    /// Checks two public-API inputs that produce
+    /// `SigmaNotRepresentable` while a nearby control remains observed.
     #[test]
     fn the_sigma_refusal_is_reachable_through_the_public_api() {
         use auga_core::map::MapParams;

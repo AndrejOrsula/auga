@@ -1,18 +1,17 @@
 //! The canonical map-state hash — the determinism contract's golden
 //! artifact.
 //!
-//! [`Map::state_hash`] hashes the *logical map state*, never container or
-//! in-memory bytes: a defined, portable byte serialisation is fed to BLAKE3,
-//! so the same map hashes identically across runs, processes and machines
-//! regardless of allocation order, hash-table state or session-store format
-//! churn. The serialized state uses integers and fixed-point values, with no
-//! floating-point formatting or platform-dependent layout.
+//! [`Map::state_hash`] hashes a defined, portable serialisation of the
+//! *logical map state* with BLAKE3. The result is stable across runs,
+//! processes and machines, regardless of allocation order, hash-table state
+//! or session-store format. The serialisation uses only integer and fixed-point values, with no float
+//! formatting or platform-dependent layout.
 //!
 //! # Canonical byte layout (stability commitment)
 //!
-//! Blocks are visited in ascending [`BlockId`] order — lexicographic
-//! `(x, y, z)`, the only traversal [`Map`] offers — and each occupied
-//! (allocated) block contributes exactly one fixed-size 3596-byte record:
+//! Blocks are visited in ascending [`BlockId`] order, lexicographic
+//! `(x, y, z)`. Each occupied (allocated) block contributes one fixed-size
+//! 3596-byte record:
 //!
 //! | Offset | Bytes | Content |
 //! |---|---|---|
@@ -24,13 +23,11 @@
 //! | 2060 | 1024 | 512 × `m2` as `u16`, little-endian, x-fastest linear order |
 //! | 3084 | 512 | 512 × `sources` as `u8`, x-fastest linear order |
 //!
-//! The hash is BLAKE3 over the concatenation of these records. Every record
-//! has the same fixed size, so the concatenation is injective: two different
-//! block sets or voxel states can never serialise to the same byte string.
-//! An **empty map** (zero allocated blocks) therefore hashes to BLAKE3 of
-//! the empty byte string
-//! (`af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262`),
-//! pinned in a test.
+//! BLAKE3 hashes the concatenated records. Their fixed size makes the
+//! encoding injective, so different block sets or voxel states produce
+//! different byte strings. An **empty map** (zero allocated blocks) hashes
+//! to BLAKE3 of the empty byte string
+//! (`af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262`).
 //!
 //! In-block voxel order is the canonical x-fastest linear order
 //! (`linear = x + 8·y + 64·z`, [`VoxelIndex::linear`](super::VoxelIndex::linear)) — the same order the

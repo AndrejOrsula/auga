@@ -44,8 +44,8 @@ const PINNED_MAP_HASH: &str = "4241917885cc3ebbbb3d08f0c256a904b7ceec74c5fd8f8d4
 /// GOLDEN VALUES — the session's pinned accuracy numbers (metres).
 /// Exact f64 equality: every operation on the path is IEEE-exact
 /// (verified identical between dev and release profiles at pin time).
-/// The 22 `Unobserved` cells are the depth view's own coverage edge —
-/// honestly counted, part of the pinned state.
+/// The 22 `Unobserved` cells are the depth view's coverage edge and part of
+/// the pinned state.
 const PINNED_OBSERVED: usize = 1134;
 const PINNED_UNOBSERVED: usize = 22;
 const PINNED_RMS_M: f64 = 8.949733403480767e-5;

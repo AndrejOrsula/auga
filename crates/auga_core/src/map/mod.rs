@@ -3,8 +3,8 @@
 //! pre-sized slab pool and mapping bounds. It has no device, I/O or clock;
 //! `auga_fusion` mirrors the bytes on-device and owns residency and kernels.
 //!
-//! The struct is [`map::Map`](Map), not `auga_core::Map`, which names the
-//! coordinate frame. The lattice is anchored at that frame's
+//! [`Map`] is the sparse map type; [`crate::Map`] names the coordinate
+//! frame. The map lattice is anchored at the frame's
 //! origin. [`Map::locate`] therefore uses World points directly: block
 //! `(0, 0, 0)` starts at the World origin, with lattice axes aligned to
 //! World. A non-identity offset requires an end-to-end change to configuration hashes,
@@ -12,6 +12,13 @@
 //!
 //! Traversal APIs sort by [`BlockId`]; hash iteration is never exposed. The caller supplies session time to [`BlockMeta::last_update`];
 //! no clock is read.
+//!
+//! With the default-on `persist` feature, [`persist`] provides
+//! [`Map::save`] and [`Map::load`] over `std::io` traits. It uses no paths,
+//! async operations or clock. [`MapProvenance`] includes explicit weight attenuation
+//! ([`AttenuationFactor`]); a loaded map is a prior, not an assertion.
+//! Format 2 requires [`MapSourceProvenance`]—sessions,
+//! calibrations and session-time spans—which load checks.
 
 mod block;
 mod bounds;
@@ -40,6 +47,9 @@ pub use state_hash::MapStateHash;
 use crate::time::Timestamp;
 
 /// Errors from map-model operations.
+///
+/// Map-model errors are separate from [`crate::Error`]. Higher-level
+/// callers convert them at their own API seams.
 #[derive(Debug, Clone, Copy, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum MapError {
@@ -92,6 +102,9 @@ pub enum MapError {
 
 /// Validated construction parameters for a [`Map`].
 ///
+/// Values come from configuration, not sensor input. [`Map::new`] validates
+/// them once, and the hot path relies on that validation.
+///
 /// Transform-free by design: no field places the lattice relative
 /// to [`World`](crate::World). Map and World share origin and orientation
 /// by construction, and no offset is configurable.
@@ -126,8 +139,8 @@ struct BlockEntry {
 /// no per-observation heap allocation, and a bounded map holds **zero**
 /// blocks until the first write.
 ///
-/// The integrator is the single owner of a `Map`; this type is
-/// deliberately not internally synchronised.
+/// A single integrator owns each `Map`. The type is not internally
+/// synchronised.
 ///
 /// ```
 /// use auga_core::Timestamp;
@@ -279,6 +292,11 @@ impl Map {
     }
 
     /// The pool slot held by the block under `id`, if allocated.
+    ///
+    /// Returns the slot used by the `auga_fusion` device mirror
+    /// ([`BlockHandle::index`]). Reading it also exposes deterministic slot
+    /// assignment: the two-phase allocator must assign the same slots for a
+    /// given mark set regardless of mark order.
     #[must_use]
     pub fn handle(&self, id: BlockId) -> Option<BlockHandle> {
         self.blocks.get(id).map(|e| e.handle)
@@ -365,8 +383,10 @@ impl Map {
     /// [`Map::allocate`] applies — a block straddling the boundary is
     /// allocatable, a fully-outside block is not.
     ///
-    /// [`Aabb::worst_case_block_count`] is
-    /// defined against this same rule.
+    /// The two-phase allocator in `auga_fusion` uses this check before it
+    /// mutates the map, so it can reject and count out-of-bounds marks and
+    /// prove pool capacity without duplicating boundary arithmetic.
+    /// [`Aabb::worst_case_block_count`] uses the same acceptance rule.
     #[must_use]
     pub fn block_in_bounds(&self, id: BlockId) -> bool {
         match &self.bounds {

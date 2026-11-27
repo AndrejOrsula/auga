@@ -21,10 +21,11 @@ use auga_core::{
 
 use crate::fnv::Fnv;
 
-/// Default bound on how many distinct bodies one source's health table holds.
+/// Default maximum number of distinct bodies tracked for one source.
 ///
-/// The table is bounded independently of input size. Exceeding the limit is
-/// refused with [`HealthError::TooManyBodies`], never silently dropped.
+/// The monitor uses this fixed bound unless configured with
+/// [`MocapHealthMonitor::with_body_limit`]. A new body beyond the limit causes
+/// [`HealthError::TooManyBodies`]; the observation is refused.
 pub const DEFAULT_BODY_LIMIT: usize = 256;
 
 // Errors and policy
@@ -33,9 +34,7 @@ pub const DEFAULT_BODY_LIMIT: usize = 256;
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum HealthError {
-    /// The descriptor does not route to the mocap tracking path, so this
-    /// monitor is the wrong instrument for it; the check reads capabilities,
-    /// never a model name.
+    /// The descriptor's capabilities do not route to the mocap tracking path.
     #[error("source {source_id} is not a mocap tracking source: {reason}")]
     NotTracking {
         /// The offending source.
@@ -52,9 +51,9 @@ pub enum HealthError {
         /// The source the observation came from.
         found: u32,
     },
-    /// No monitor is registered for the observation's source. A monitor is
-    /// never created implicitly: it needs a declared policy and a checked
-    /// descriptor, and inventing either would be a fabricated declaration.
+    /// No monitor is registered for the observation's source. Register a
+    /// monitor with an explicit policy and a valid descriptor before observing
+    /// that source.
     #[error("no health monitor registered for source {source_id}")]
     UnknownSource {
         /// The unregistered source.
@@ -72,13 +71,8 @@ pub enum HealthError {
     /// A declared policy value is not usable.
     #[error("invalid health policy: {0}")]
     InvalidPolicy(&'static str),
-    /// Scratch storage sized by the observation could not be reserved.
-    ///
-    /// An infallible input-sized allocation counts as a
-    /// panic, so the per-observation scratch the monitor needs (the frame's
-    /// marker labels, or the body IDs of a stale pose repeat) is reserved
-    /// fallibly before anything is folded. The observation is refused whole
-    /// and the monitor is left unchanged.
+    /// The monitor could not reserve scratch storage for this observation.
+    /// The observation is refused before the monitor changes.
     #[error("cannot reserve scratch storage for {what} on source {source_id}")]
     AllocationFailed {
         /// The source.
@@ -119,10 +113,11 @@ fn count_distinct_sorted<T: PartialEq>(sorted: &[T]) -> usize {
     }
 }
 
-/// The thresholds a caller **declares** before health can be judged.
+/// Measured thresholds used to judge a source's tracking health.
 ///
-/// Deliberately has no `Default`: thresholds depend on marker geometry and
-/// calibration, so callers must declare them explicitly.
+/// Construct a policy with values measured or selected for the deployment.
+/// This type has no `Default`, so the residual threshold, gap length, stale
+/// interval, and late-frame interval are explicit.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HealthPolicy {
     residual_spike_m: f64,
@@ -132,17 +127,18 @@ pub struct HealthPolicy {
 }
 
 impl HealthPolicy {
-    /// Declares the health thresholds.
+    /// Creates a policy from deployment thresholds.
     ///
-    /// - `residual_spike_m` — a reported `mean_marker_error` **strictly
-    ///   greater** than this is a spike, metres.
-    /// - `degraded_gap_frames` — a body whose current tracking gap reaches
-    ///   this many pose frames degrades the source.
-    /// - `down_after` — every evidence kind the source *claims* being this
-    ///   stale, measured on the session timeline, puts the source
-    ///   [`HealthState::Down`].
-    /// - `max_frame_interval` — an inter-frame interval strictly greater than
-    ///   this counts as a late frame.
+    /// Supply `residual_spike_m` from the deployment's residual limit in
+    /// metres, `degraded_gap_frames` as the number of consecutive missing pose
+    /// frames that degrades a source, `down_after` as the staleness duration
+    /// for each claimed evidence kind, and `max_frame_interval` as the largest
+    /// acceptable interval between frames. A residual is a spike only when it
+    /// is strictly greater than `residual_spike_m`; an interval is late only
+    /// when it is strictly greater than `max_frame_interval`. Durations use
+    /// the session timeline. A source is `Down` once all claimed evidence kinds
+    /// have been stale for `down_after`; one stale kind may make it `Degraded`
+    /// while another claimed kind remains fresh.
     ///
     /// # Errors
     ///
@@ -209,12 +205,8 @@ impl HealthPolicy {
 
 // Tracking validity
 
-/// Whether a body is currently delivering valid poses.
-///
-/// There is no third "unknown" arm: a body only enters the health table when
-/// it first delivers a valid pose, so a body with no evidence has no row
-/// rather than an `Unknown` row. That is the absent-vs-bad distinction
-/// expressed in the type.
+/// Whether a previously observed body supplied a pose in the latest pose
+/// frame. A body with no valid pose has no row in the health report.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrackingValidity {
     /// The body delivered a valid pose in the latest pose frame.
@@ -224,8 +216,9 @@ pub enum TrackingValidity {
         /// Its per-source sequence number.
         seq: u64,
     },
-    /// The body has been valid before but delivered no pose in the latest
-    /// `frames` pose frames — occlusion or a dropped asset, honestly a gap. Never a stale repeat.
+    /// The body was valid before but supplied no pose in the latest `frames`
+    /// pose frames. Occlusion or a dropped asset creates a gap. A stale repeat
+    /// does not.
     Gap {
         /// Consecutive pose frames without a pose from this body.
         frames: u64,
@@ -253,12 +246,9 @@ impl TrackingValidity {
 
 // Residual
 
-/// A tracker-reported pose residual: Motive's own
-/// `mean_marker_error`, in metres.
-///
-/// This is the tracker's estimate of how well the observed markers fit the
-/// rigid-body model. It is *not* recomputed here. Rotational residuals are
-/// not derived from pose differences.
+/// Motive's reported `mean_marker_error` for a pose, in metres. The monitor
+/// preserves the tracker value and does not derive a residual from pose
+/// differences.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Residual {
     /// The tracker reported this value, metres. `Reported(0.0)` is a real
@@ -293,22 +283,19 @@ impl Residual {
         }
     }
 
-    /// Whether this reading exceeds `threshold` metres. A malformed or absent
-    /// reading is **not** a spike — it is a different fault, counted
-    /// separately.
+    /// Whether a reported reading is strictly greater than `threshold` metres.
+    /// Malformed readings are counted separately; absent or malformed values
+    /// return `false`.
     #[must_use]
     pub fn exceeds(&self, threshold: f64) -> bool {
         matches!(self.metres(), Some(v) if v > threshold)
     }
 
-    /// The worse of two readings, for the "worst *reported* value" fold: the
-    /// larger reported value wins, and a reported value beats absence.
-    ///
-    /// Malformed readings never become the maximum — a number that is not a
-    /// residual cannot be the largest residual. They are counted separately
-    /// ([`BodyHealth::malformed_residuals`]) so the fault stays visible, and
-    /// a body whose every reading was malformed reports
-    /// [`Absent`](Self::Absent) rather than a rank based on garbage.
+    /// Combines two readings for the worst-reported-value fold. The larger
+    /// reported value wins; a reported value wins over absence. Malformed
+    /// values are counted in [`BodyHealth::malformed_residuals`] and do not
+    /// contribute to the maximum. If neither reading is reported, returns
+    /// [`Absent`](Self::Absent).
     fn worse(self, other: Self) -> Self {
         match (self.metres(), other.metres()) {
             (Some(a), Some(b)) => Self::Reported(if a >= b { a } else { b }),
@@ -321,10 +308,12 @@ impl Residual {
 
 // Frame / drop / gap continuity
 
-/// Frame continuity for one source.
+/// Frame and payload continuity for one source.
 ///
-/// Built from [`Observation::seq`] — the NatNet frame number, a per-source
-/// counter — and [`Observation::stamp`].
+/// Counts derive from [`Observation::seq`] and [`Observation::stamp`]. Multiple
+/// payloads can share a frame number, such as pose and marker observations
+/// decoded from one NatNet datagram. They count as one frame; additional
+/// observations of the highest frame number increment [`repeated`](Self::repeated).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct FrameContinuity {
     /// Tracking observations folded in (payloads, not frames).
@@ -365,9 +354,9 @@ pub struct FrameContinuity {
     ///
     /// One frame is one observation of a body, so the repeat does not count
     /// as a second pose frame — see [`BodyHealth::pose_frames`]. It is
-    /// counted here rather than discarded silently, because it is evidence
-    /// about the stream: repeated samples naming the same valid body in one
-    /// frame collapse to one per-body frame tally and land here.
+    /// This records repeated samples in the stream. Samples naming the same
+    /// valid body in one frame contribute one per-body frame tally and are
+    /// counted here.
     ///
     /// The earlier sample may be in the same poses payload or in an earlier
     /// poses payload of the same open frame: a body named once by each of
@@ -426,9 +415,8 @@ impl FrameContinuity {
 /// geometry; see [`contact`](crate::mocap::contact).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MarkerCount {
-    /// No marker payload of this kind has ever arrived. Distinct from a
-    /// reported count of zero — the source said nothing, rather than said
-    /// "none".
+    /// No marker payload of this kind has arrived. This differs from a
+    /// reported count of zero, which records an observed empty frame.
     NeverReported,
     /// Counts observed over the session.
     Reported {
@@ -488,7 +476,7 @@ impl MarkerCount {
     }
 }
 
-/// The marker-count product, split by label.
+/// Marker centroid counts, split by whether the adapter assigned a label.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MarkerHealth {
     /// Every marker centroid in a frame, labelled or not.
@@ -505,8 +493,9 @@ pub struct MarkerHealth {
 }
 
 impl MarkerHealth {
-    /// The value before any marker payload has arrived: every count
-    /// [`MarkerCount::NeverReported`], not zero.
+    /// Marker health before any marker payload arrives. All counts are
+    /// [`MarkerCount::NeverReported`], and stamps and distinct-label counts
+    /// are absent.
     pub const NONE: Self = Self {
         total: MarkerCount::NeverReported,
         labelled: MarkerCount::NeverReported,
@@ -521,7 +510,11 @@ impl MarkerHealth {
         self.latest_stamp.is_some()
     }
 
-    /// The **per-body** marker count, which this adapter cannot supply.
+    /// Returns the per-body marker count when available.
+    ///
+    /// This adapter always returns `None`: `FrameOfData` does not include the
+    /// model definition needed to map marker-set names or labelled-marker IDs
+    /// to a [`BodyId`]. `None` means unavailable, not zero.
     #[must_use]
     pub const fn per_body(_body: BodyId) -> Option<usize> {
         None
@@ -541,7 +534,8 @@ impl Default for MarkerHealth {
 pub struct BodyHealth {
     /// The body this row is about.
     pub body: BodyId,
-    /// Tracking validity, now.
+    /// Whether this body supplied a pose in the latest pose frame, or its
+    /// current gap.
     pub validity: TrackingValidity,
     /// Pose frames observed since this body was first seen. Frames before
     /// that are not counted against it — the body was not absent, it was
@@ -553,9 +547,9 @@ pub struct BodyHealth {
     pub gap_frames: u64,
     /// The longest run of consecutive missing pose frames.
     pub longest_gap_frames: u64,
-    /// Residual, latest reading.
+    /// Latest reported or malformed residual, or `Absent` if none was reported.
     pub residual: Residual,
-    /// Residual, worst reported reading of the session.
+    /// Largest valid residual reported during this session, or `Absent`.
     pub max_residual: Residual,
     /// Readings exceeding the declared spike threshold.
     pub residual_spikes: u64,
@@ -568,9 +562,8 @@ pub struct BodyHealth {
 }
 
 impl BodyHealth {
-    /// Fraction of the pose frames since first sight in which this body was
-    /// valid; `None` when no pose frame has been folded in (no evidence, not
-    /// 0 %).
+    /// Fraction of this body's pose frames with a valid pose. Returns `None`
+    /// before any pose frame is folded; no evidence is not a zero fraction.
     #[must_use]
     pub fn valid_fraction(&self) -> Option<f64> {
         if self.pose_frames == 0 {
@@ -583,32 +576,14 @@ impl BodyHealth {
 
 // The report
 
-/// Why a source is not `Ok`, using frame-scoped facts and query-time staleness.
+/// Reasons that explain the source state.
 ///
-/// Frame flags describe the latest frame, while `pose_evidence_stale` and
-/// `marker_evidence_stale` are evaluated at the report's evaluation instant:
-/// the instant the latest observation was judged at for
-/// [`MocapHealthMonitor::report`], the clamped query instant for
-/// [`MocapHealthMonitor::report_at`]. Neither
-/// describes session history: the counters in [`FrameContinuity`] and
-/// [`BodyHealth`] are cumulative. A source that dropped frames an hour ago and
-/// has been clean since is `Ok` with a non-zero [`FrameContinuity::dropped`],
-/// which is the honest reading of both facts.
-///
-/// Frame flags describe the latest **frame**, not the latest payload, and the
-/// distinction is load-bearing rather than cosmetic. A flag raised by any payload of a frame
-/// therefore stays raised for the rest of that frame and is cleared only when
-/// the frame number advances — including
-/// [`foreign_payload`](Self::foreign_payload): a payload that is not tracking
-/// evidence names a frame like any other payload, and its flag belongs to
-/// *that* frame whether it arrives before or after the frame's tracking
-/// payloads. What it does not do is make the frame count as observed —
-/// [`FrameContinuity::frames`] counts frames tracking evidence arrived for.
-///
-/// That is what makes the flags a property of the frame's whole content rather
-/// than of whichever payload happened to arrive last, **under the precondition
-/// the [module documentation](self) states**: at most one payload of each
-/// tracking kind per frame, all carrying the frame's stamp.
+/// Frame flags describe the latest frame and remain set as later payloads for
+/// that frame arrive. They clear when the frame number advances. A foreign
+/// payload names its frame and can set [`foreign_payload`](Self::foreign_payload),
+/// but does not count as tracking evidence or increment
+/// [`FrameContinuity::frames`]. Staleness flags are evaluated at the report
+/// instant. Continuity and body counters retain cumulative history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct HealthReasons {
     /// No tracking frame has been seen at all.
@@ -632,11 +607,10 @@ pub struct HealthReasons {
     /// The source claims a marker role and has delivered no marker frame for
     /// longer than the declared staleness.
     pub marker_evidence_stale: bool,
-    /// A payload carrying no tracking evidence arrived in the latest frame.
-    /// It names that frame by its own [`seq`](Observation::seq) — arriving
-    /// before the frame's tracking payloads sets the flag for the frame it
-    /// names, not for the one it interrupted — but it never counts as a frame,
-    /// so the flag clears when the next frame number arrives.
+    /// A payload without tracking evidence arrived in the latest frame. Its
+    /// [`seq`](Observation::seq) identifies the frame even if it arrives before
+    /// that frame's tracking payloads. It does not count as a tracking frame;
+    /// the flag clears when a later frame number arrives.
     pub foreign_payload: bool,
 }
 
@@ -674,52 +648,38 @@ impl HealthReasons {
     }
 }
 
-/// One source's complete mocap health: all four products.
+/// One source's tracking-health report, including continuity, markers, body
+/// rows, state, and reasons.
 #[derive(Debug, Clone, PartialEq)]
 pub struct SourceMocapHealth {
     /// The source this report is about.
     pub source: SourceId,
-    /// The roles the source claims — what its silence is judged against.
-    /// No device identity appears here.
+    /// Roles declared by the source. Staleness is evaluated only for claimed
+    /// pose and marker roles.
     pub capabilities: CapabilitySet,
-    /// Frame continuity.
+    /// Frame sequence and timing continuity.
     pub continuity: FrameContinuity,
-    /// Marker count.
+    /// Marker centroid counts and label statistics.
     pub markers: MarkerHealth,
     /// Tracking validity and residual, one row per body, in ascending [`BodyId`] order.
     /// A body never seen has **no row**.
     pub bodies: Vec<BodyHealth>,
-    /// The frozen core health currency, with the instant the state was
-    /// entered. In the observation-driven [`MocapHealthMonitor::report`],
-    /// this is `None` before the first observation: there is no session
-    /// instant to name, and inventing one would be a wall-clock read.
-    /// [`MocapHealthMonitor::report_at`] always evaluates a state, at its
-    /// caller-supplied instant raised to no earlier than the latest
-    /// observation stamp. A state it finds unchanged keeps the
-    /// observation-driven `since`; a state that silence changed is stamped
-    /// with the instant the staleness threshold was crossed, derived from the
-    /// last observations and not from the query instant, so every query
-    /// within one continuous silence names the same `since`. A monitor with
-    /// no observations reports `Down` there because it has no evidence, and
-    /// its `since` is the query instant: with nothing observed there is no
-    /// earlier instant to name.
+    /// Core health state and the instant it was entered. `report` returns
+    /// `None` before the first observation. `report_at` evaluates at the
+    /// caller's time, clamped to the latest observation stamp. If silence
+    /// changes the state, `since` is the staleness threshold crossing derived
+    /// from the last observation. With no observations, `report_at` returns
+    /// `Down` with `since` equal to the query time.
     ///
-    /// **A roll-up, not a substitute for the products above.** It answers one
-    /// question — does any latest-frame reason or query-time staleness meet a
-    /// declared [`HealthPolicy`] threshold — so a fault the policy declares no
-    /// threshold for leaves it `Ok`. A source that claims
-    /// [`Capability::Markers`](auga_core::Capability::Markers) and reports an
-    /// *empty* marker frame forever is the standing example: the emptiness is
-    /// fully visible in [`markers`](Self::markers) as
-    /// `Reported { latest: 0, empty_frames: n }`, which is distinct from
-    /// `NeverReported`, but no policy threshold turns "reconstructing nothing"
-    /// into `Degraded`, so the state stays `Ok`. Inventing one here would mean
-    /// inventing a deployment value nobody declared; a reader that cares must
-    /// read the marker count, and `HealthPolicy` is where such a threshold would be
-    /// declared if a deployment wanted it.
+    /// The state summarizes latest-frame reasons and query-time staleness
+    /// against [`HealthPolicy`]. It does not apply thresholds to every product.
+    /// For example, a claimed marker source that reports empty frames remains
+    /// `Ok` unless a policy threshold applies; [`markers`](Self::markers)
+    /// retains `Reported { latest: 0, empty_frames: n }` separately from
+    /// `NeverReported`.
     pub state: Option<SourceHealth>,
-    /// Why the state is what it is at the report's evaluation instant — see
-    /// [`HealthReasons`] for the frame-scoped and query-time fields it combines.
+    /// Reasons for the state at the report's evaluation instant. See
+    /// [`HealthReasons`] for frame-scoped and query-time fields.
     pub reasons: HealthReasons,
 }
 
@@ -909,8 +869,7 @@ struct BodyAccum {
     named_seq: Option<u64>,
 }
 
-/// One mocap source's health monitor: a bounded, deterministic fold over its
-/// raw observation stream.
+/// Bounded, deterministic health monitor for one mocap source.
 ///
 /// ```
 /// use auga_core::{
@@ -1009,19 +968,14 @@ pub struct MocapHealthMonitor {
 }
 
 impl MocapHealthMonitor {
-    /// A monitor for the source `descriptor` describes, judged against
-    /// `policy`.
-    ///
-    /// The descriptor is read for two things and nothing else: the
-    /// [`SourceId`] and the [`CapabilitySet`]. Its [`DeviceProvenance`] is not
-    /// stored, so no camera model can reach a health value.
+    /// Creates a monitor for `descriptor` using the caller-supplied `policy`.
+    /// The descriptor's source ID and capabilities identify the stream and its
+    /// claimed roles. Device provenance is not retained.
     ///
     /// # Errors
     ///
-    /// [`HealthError::NotTracking`] when the descriptor's capability set does
-    /// not route to [`IngestPath::MocapTracking`] — an empty set, a
-    /// diagnostic-only set, a scene-geometry set, or the ambiguous
-    /// tracking-plus-geometry set, which must be split into two sources.
+    /// [`HealthError::NotTracking`] when the descriptor's capabilities do not
+    /// route to [`IngestPath::MocapTracking`] or the route cannot be determined.
     pub fn new(descriptor: &SourceDescriptor, policy: HealthPolicy) -> Result<Self, HealthError> {
         let source = descriptor.source;
         match descriptor.ingest_path() {
@@ -1094,26 +1048,19 @@ impl MocapHealthMonitor {
         self.policy
     }
 
-    /// Folds one raw observation into the health state.
+    /// Folds one observation into this source's health report.
+    ///
+    /// The monitor uses the observation's source, sequence, stamp, and payload.
+    /// Bodies first appear after a valid pose. A refused observation does not
+    /// change monitor state; body limits are checked against all distinct new
+    /// bodies before folding.
     ///
     /// # Errors
     ///
-    /// [`HealthError::WrongSource`] when the observation is from another
-    /// source; [`HealthError::TooManyBodies`] when the observation's new
-    /// bodies would exceed the declared table bound;
-    /// [`HealthError::AllocationFailed`] when the scratch storage the
-    /// observation needs (one entry per marker label or per repeated body)
-    /// cannot be reserved. None is swallowed: mis-attributed health and
-    /// silently dropped bodies are both worse than a refusal.
-    ///
-    /// **Every refusal is all-or-nothing.** Every check that can fail runs
-    /// before anything is mutated, so a refused observation leaves the monitor
-    /// byte-identical to what it was: no half-folded frame, no counter
-    /// advanced past evidence that was then rejected, no poisoned monitor for
-    /// a caller that logs the error and carries on. The body bound is checked
-    /// against *all* of the observation's distinct new bodies at once, so a
-    /// frame that overflows the table is refused whole rather than folded up
-    /// to the limit and then abandoned mid-way.
+    /// Returns [`HealthError::WrongSource`] for another source,
+    /// [`HealthError::TooManyBodies`] when new bodies exceed the configured
+    /// limit, or [`HealthError::AllocationFailed`] when required scratch
+    /// storage cannot be reserved.
     pub fn observe(&mut self, obs: &Observation) -> Result<(), HealthError> {
         if obs.source != self.source {
             return Err(HealthError::WrongSource {
@@ -1121,18 +1068,13 @@ impl MocapHealthMonitor {
                 found: obs.source.get(),
             });
         }
-        // A tracking payload can report a frame older than the latest frame
-        // that carried tracking evidence. Keep its continuity evidence, but
-        // never let its old body readings rewrite the current per-body state.
-        // A foreign payload may have opened a later frame without establishing
-        // that an intervening tracking frame is closed.
+        // Older tracking frames still affect continuity, but cannot rewrite
+        // body state. A foreign payload may open a later frame without closing
+        // an intervening tracking frame.
         let closed_frame = matches!(self.continuity.last_seq, Some(last) if obs.seq < last);
-        // A poses payload naming the pose frame the body table already holds
-        // (or an earlier one) repeats it. While that frame is still the open
-        // one, the repeat is a second payload of one kind in one frame —
-        // escape 1 in the module docs, decided by the last arriving payload.
-        // Once any later frame has opened, a foreign payload's included, the
-        // held frame is over and its repeat carries only stale readings.
+        // A repeated poses payload uses last-arrival semantics while its frame
+        // is open. Once a later frame opens, repeats of the held frame are
+        // stale, including after a foreign payload.
         let stale_poses = closed_frame
             || matches!(
                 (self.pose_seq, self.frame_seq),
@@ -1170,10 +1112,8 @@ impl MocapHealthMonitor {
             self.latest_stamp = Some(judged_at);
         }
 
-        // The frame a payload belongs to is the frame its own `seq` names,
-        // whatever kind of payload it is. Crossing that boundary is the one
-        // thing every payload does alike, so it happens here, before the kind
-        // is looked at, and exactly once per frame.
+        // Every payload advances the boundary for its own `seq` before its
+        // kind is handled.
         self.enter_frame(obs);
 
         match &obs.payload {
@@ -1196,22 +1136,14 @@ impl MocapHealthMonitor {
                 };
                 self.fold_markers(obs, markers, distinct_labels, !closed_frame);
             }
-            // `Payload` is `#[non_exhaustive]`. Anything that is not tracking
-            // evidence is counted and flagged, never folded into a tracking
-            // product — an image on a mocap source is a configuration fault,
-            // not a frame. It named a frame, though, and `enter_frame` has
-            // already opened that frame if it was new, so the fact lands in
-            // the frame the payload itself names rather than in whichever one
-            // happened to be open.
+            // Count and flag non-tracking payloads, such as an image on a
+            // mocap source, without folding them into tracking health. The
+            // frame fact belongs to the payload's own `seq`.
             _ => {
                 self.continuity.foreign_payloads =
                     self.continuity.foreign_payloads.saturating_add(1);
-                // `enter_frame` has opened the frame this payload names unless
-                // the payload named one that has already closed, which only a
-                // stream whose frame numbers go backwards can do. A fact never
-                // lands in a frame it does not name: the payload stays in the
-                // cumulative count and raises no flag on a frame it is not
-                // about.
+                // Closed-frame payloads remain in the cumulative count but
+                // cannot flag the currently open frame.
                 if self.frame_seq == Some(obs.seq) {
                     self.frame_facts.foreign = true;
                 }
@@ -1219,24 +1151,18 @@ impl MocapHealthMonitor {
         }
 
         if !stale_pose_replay {
-            // A transition is stamped with the frame's own instant. The
-            // fallback to `judged_at` is unreachable: `enter_frame` ran above
-            // for this payload, whatever its kind, and every arm of it leaves
-            // `frame_stamp` set. It stays a total fallback rather than an
-            // `expect`, because a panic on a library path is a defect whatever
-            // its reachability argument; a mutation
-            // replacing it with `expect` therefore survives by design.
+            // Use the frame instant for transitions. Keep the fallback total
+            // rather than panicking if `frame_stamp` is unexpectedly absent.
             let transition_stamp = self.frame_stamp.unwrap_or(judged_at);
             self.reevaluate(judged_at, transition_stamp);
         }
         Ok(())
     }
 
-    /// Folds a replayed [`SessionEvent`], ignoring clock updates.
+    /// Folds an observation event and ignores clock-model events.
     ///
-    /// This is the record → replay entry point: the same fold consumes a live
-    /// observation and a replayed one, so a health report recomputed from a
-    /// replayed session is comparable to the live one by construction.
+    /// Replay uses the same observation fold as live input. Event ordering and
+    /// observation stamps therefore determine the resulting report.
     ///
     /// # Errors
     ///
@@ -1251,7 +1177,7 @@ impl MocapHealthMonitor {
         }
     }
 
-    /// The current report — all four products.
+    /// Returns the current observation-driven report.
     #[must_use]
     pub fn report(&self) -> SourceMocapHealth {
         self.report_with_health(self.state, self.reasons)
@@ -1290,27 +1216,22 @@ impl MocapHealthMonitor {
         }
     }
 
-    /// The report re-evaluated at caller-supplied session time.
-    ///
-    /// This observes silence without adding a pose or changing the monitor:
-    /// stale evidence may change the returned health state, and nothing else
-    /// does. The observation-driven [`report`](Self::report) and
-    /// [`digest`](Self::digest) remain unchanged.
+    /// Returns a report evaluated at `now` without changing monitor state.
+    /// Staleness may change the returned state and reasons. The observation-
+    /// driven [`report`](Self::report) and [`digest`](Self::digest) are
+    /// unchanged.
     ///
     /// - **Evaluation instant.** `now` is raised to the latest observation
     ///   stamp when it is earlier, so a query can never un-stale evidence the
     ///   monitor has already judged stale.
-    /// - **`since`.** A state equal to the observation-driven one keeps that
-    ///   state's `since`. A state silence changed is stamped with the instant
-    ///   the threshold was crossed, computed from the last observations and
-    ///   independent of `now`: each claimed evidence kind that is stale at the
-    ///   evaluation instant and has a last stamp `L` (the last valid pose, the
-    ///   last marker frame) crossed at `L + down_after`. `Down` is entered at
-    ///   the latest such crossing (when the last claimed kind went stale),
-    ///   `Degraded` at the earliest; neither is ever earlier than the latest
-    ///   observation stamp, which is also the stamp of a change no such
-    ///   crossing explains. Every query within one continuous silence
-    ///   therefore names the same `since`.
+    /// - **`since`.** An unchanged state keeps its observation-driven `since`.
+    ///   For a silence-driven transition, each stale claimed evidence kind
+    ///   with last stamp `L` crossed at `L + down_after`. `Degraded` uses the
+    ///   earliest crossing; `Down` uses the latest, when every claimed kind is
+    ///   stale. The transition stamp is clamped to the latest observation
+    ///   stamp. A transition not explained by a staleness crossing uses that
+    ///   latest observation stamp. Queries during the same silence return the
+    ///   same `since`.
     /// - **No observations.** The returned state is `Down`, because the
     ///   monitor has no evidence, and its `since` is `now`: with nothing
     ///   observed there is no earlier instant to name.
@@ -1343,11 +1264,8 @@ impl MocapHealthMonitor {
             if !self.stale_at(Some(evidence), now) {
                 continue;
             }
-            // Exact for every stale kind: staleness means `now - L` reached
-            // `down_after`, so `L + down_after <= now` whenever `now - L` did
-            // not saturate, and a saturated `now - L` needs a negative `L`,
-            // to which a positive `down_after` adds without overflow.
-            // Saturating anyway keeps the arithmetic total.
+            // Staleness implies the crossing is at or before `now`. Saturating
+            // addition keeps this arithmetic total at integer bounds.
             let crossing = Timestamp::from_nanos(
                 evidence
                     .as_nanos()
@@ -1364,8 +1282,8 @@ impl MocapHealthMonitor {
         crossing.map_or(latest, |t| t.max(latest))
     }
 
-    /// A 64-bit FNV-1a digest over the whole report — the determinism pin. Every product, every body row, the state and every reason
-    /// flag contribute; any change to any of them moves the digest.
+    /// Returns a 64-bit FNV-1a digest over the report's products, body rows,
+    /// state, and reason flags.
     #[must_use]
     pub fn digest(&self) -> u64 {
         let mut h = Fnv::new();
@@ -1427,11 +1345,8 @@ impl MocapHealthMonitor {
         match self.frame_seq {
             Some(open) if obs.seq <= open => {
                 if obs.seq == open {
-                    // Another payload of the open frame. The frame's instant
-                    // is the *earliest* of its payloads', so it is a function
-                    // of the frame's content rather than of arrival order. In
-                    // this pipeline every payload of a frame carries the
-                    // datagram's own stamp, so this is that stamp.
+                    // Keep the earliest payload stamp as the frame instant.
+                    // NatNet payloads from one datagram carry the same stamp.
                     self.frame_stamp = Some(match self.frame_stamp {
                         Some(t) if t.as_nanos() <= obs.stamp.as_nanos() => t,
                         _ => obs.stamp,
@@ -1495,14 +1410,10 @@ impl MocapHealthMonitor {
                 self.last_frame_stamp = Some(obs.stamp);
             }
             Some(last) if obs.seq == last => {
-                // Same frame as the last observation, and
-                // the frame's facts keep accumulating rather than resetting —
-                // which is half of what makes the reported state independent
-                // of the order the payloads of one frame arrive in; the other
-                // half is that no transition is latched from a half-seen
-                // frame (`reevaluate`). The frame's own instant is settled in
-                // `enter_frame`, which every payload passes through.
-
+                // NatNet decodes one datagram into poses and markers payloads
+                // with the same sequence. Accumulate their facts; `reevaluate`
+                // compares against the prior frame's committed state, and
+                // `enter_frame` sets the shared frame instant.
                 self.continuity.repeated = self.continuity.repeated.saturating_add(1);
             }
             Some(_) => {
@@ -1573,14 +1484,11 @@ impl MocapHealthMonitor {
                 last_valid: s.stamp,
                 named_seq: None,
             });
-            // One frame is one observation of a body, so a single frame can
-            // name the same body twice — in one poses payload, or in two
-            // poses payloads that share the open frame's number — and
-            // counting that as two pose frames would inflate `pose_frames`,
-            // the denominator of `valid_fraction`, overstating tracking quality.
-            // The repeat is counted in `continuity.duplicate_bodies`
-            // and contributes its residual evidence like any other reading;
-            // only the per-frame tally is taken once.
+            // Count each body once per frame, even if it appears in multiple
+            // poses payloads sharing the open frame's sequence. Repeats
+            // still contribute residual evidence and increment
+            // `continuity.duplicate_bodies`, but do not inflate the
+            // `valid_fraction` denominator.
             let repeat = accum.named_seq == Some(obs.seq);
             accum.named_seq = Some(obs.seq);
             if repeat {
@@ -1714,9 +1622,8 @@ impl MocapHealthMonitor {
     /// value after the frame's last payload is `f(committed, verdict, frame
     /// stamp)` — and all three of those are functions of the frame's *content*
     /// rather than of the order it arrived in. The intermediate value after a
-    /// *partial* frame still reflects only the payloads seen so far, which is
-    /// the honest reading of a partial frame; the guarantee claimed and tested
-    /// here is at frame boundaries.
+    /// *partial* frame reflects only the payloads seen so far. The guarantee
+    /// claimed and tested here applies at frame boundaries.
     ///
     /// The baseline is only constant within a frame because **every** payload
     /// crosses the frame boundary through `enter_frame`, including one that is
@@ -1869,11 +1776,10 @@ struct FrameFacts {
 
 // The registry
 
-/// Every mocap source's health monitor, reported together.
+/// Health monitors for multiple mocap sources.
 ///
-/// Keyed by the raw [`SourceId`] in a [`BTreeMap`], so iteration — and
-/// therefore every reported table and digest — is in ascending source order
-/// regardless of insertion order.
+/// Reports and digests use ascending source ID order, regardless of insertion
+/// order.
 #[derive(Debug, Clone, Default)]
 pub struct MocapHealthRegistry {
     monitors: BTreeMap<u32, MocapHealthMonitor>,
@@ -1916,13 +1822,12 @@ impl MocapHealthRegistry {
         self.monitors.is_empty()
     }
 
-    /// Routes one observation to its source's monitor.
+    /// Routes an observation to its registered source monitor.
     ///
     /// # Errors
     ///
-    /// [`HealthError::UnknownSource`] when no monitor is registered — a
-    /// monitor is never conjured with an invented policy. Otherwise as
-    /// [`MocapHealthMonitor::observe`].
+    /// Returns [`HealthError::UnknownSource`] when the source has no registered
+    /// monitor. Otherwise returns the errors from [`MocapHealthMonitor::observe`].
     pub fn observe(&mut self, obs: &Observation) -> Result<(), HealthError> {
         let monitor =
             self.monitors
@@ -1956,8 +1861,8 @@ impl MocapHealthRegistry {
             .collect()
     }
 
-    /// A 64-bit FNV-1a digest over the whole report table — the determinism
-    /// pin.
+    /// Returns a 64-bit FNV-1a digest over all source reports in source-ID
+    /// order.
     #[must_use]
     pub fn digest(&self) -> u64 {
         let mut h = Fnv::new();

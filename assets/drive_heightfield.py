@@ -1,9 +1,8 @@
-"""Drive the arena bed from a generated or external heightmap.
+"""Drive the bed with a generated or external heightmap.
 
-The script updates the packed `arena_heightfield` in memory, then can render
-the bed and export its exact metric DEM. It does not overwrite the committed
-`.blend` asset. External arrays are nearest-resampled to bed resolution and
-clipped to [0, 1].
+Updates the packed `arena_heightfield` in memory, with optional rendering and
+exact metric DEM export. The committed `.blend` is unchanged. External arrays
+are nearest-resampled to bed resolution and clipped to [0, 1].
 
 Usage (headless)::
 
@@ -57,7 +56,7 @@ def load_heightmap(opts) -> np.ndarray:
 
 
 def apply_heightmap(hm: np.ndarray):
-    """Overwrite the packed heightmap image pixels -> re-drives the modifier."""
+    """Update packed heightmap pixels and reevaluate the modifier."""
     img = bpy.data.images.get(hf.HEIGHTMAP_IMAGE_NAME)
     if img is None:
         raise RuntimeError("arena_heightfield image not found in .blend")
@@ -76,7 +75,7 @@ def apply_heightmap(hm: np.ndarray):
 
 
 def evaluated_bed_z_stats():
-    """Read the actual deformed geometry (modifier applied) for proof + DEM."""
+    """Read the evaluated bed geometry for verification and DEM export."""
     deps = bpy.context.evaluated_depsgraph_get()
     bed = bpy.data.objects[hf.BED_OBJECT_NAME]
     ev = bed.evaluated_get(deps)

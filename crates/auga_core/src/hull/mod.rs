@@ -27,9 +27,8 @@ pub use primitive::{BoxShape, CapsuleShape, CylinderShape, Primitive, SphereShap
 
 /// Why a hull could not be built or placed.
 ///
-/// Every variant is a refusal, never a substituted default: a hull with a
-/// nonsensical dimension, an empty hull, or a hull whose body has no pose at
-/// the queried instant produces an error, not a smaller (or invented) volume.
+/// Reports invalid dimensions, empty hulls, and missing poses. Methods return
+/// these errors instead of substituting dimensions or geometry.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum HullError {
@@ -64,17 +63,15 @@ pub enum HullError {
         what: &'static str,
     },
 
-    /// A hull was declared with no parts. An empty hull is not a small hull:
-    /// it would silently exclude nothing at all.
+    /// A hull was declared with no parts and therefore cannot exclude geometry.
     #[error("hull `{label}` has no parts")]
     Empty {
         /// The offending hull's label.
         label: String,
     },
 
-    /// A provenance token outside the documented vocabulary
-    /// ([`GeometryProvenance::parse`]). Guessing which one was meant would
-    /// erase the reported-versus-measured distinction the label exists for.
+    /// The provenance token is outside [`GeometryProvenance::parse`]'s
+    /// vocabulary; guessing could confuse reported and measured dimensions.
     #[error(
         "unknown geometry provenance `{value}` (expected one of: published-spec, assumed, measured, cad)"
     )]
@@ -89,10 +86,8 @@ pub enum HullError {
     #[error("invalid hull config: {0}")]
     Config(String),
 
-    /// The pose seam had no answer for the hull's body at the queried
-    /// instant. A hull is **never** placed on a stale or extrapolated-beyond-
-    /// contract pose; the conservative gap-handling branch belongs
-    /// to the dynamics policy, not here.
+    /// The pose seam returned no valid pose for the hull's body at the queried
+    /// instant. Gap handling belongs to the dynamics policy.
     #[error(transparent)]
     Pose(#[from] PoseError),
 
@@ -108,20 +103,14 @@ pub enum HullError {
     Core(#[from] Error),
 }
 
-/// Where a hull part's numbers came from — carried at runtime so a consumer
-/// can tell a vendor-published figure from a measurement of the actual robot.
-///
-/// This distinction is load-bearing, not decorative: the provisional SyntheticBody
-/// hull ([`crate::config::hull::SYNTHETIC_EXAMPLE_TOML`]) is built entirely
-/// from [`PublishedSpec`](Self::PublishedSpec) and
-/// [`Assumed`](Self::Assumed) parts, and nothing in `auga` may present such a
-/// hull as a measurement of the physical rover.
+/// Describes where hull dimensions come from. Specification-derived and
+/// assumed values are provisional; neither establishes dimensions for a
+/// particular physical object.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum GeometryProvenance {
-    /// Taken from a published vendor specification. **Reported, not
-    /// measured** — the specification describes the product, not this unit
-    /// (the same reasoning applies to camera specifications).
+    /// Reported by a vendor specification; it describes the product, not
+    /// a specific physical unit.
     PublishedSpec,
     /// Present in no specification and not measured: a deliberately
     /// over-sized placeholder chosen so the hull over-approximates.
@@ -145,11 +134,8 @@ impl GeometryProvenance {
         }
     }
 
-    /// Whether the figure was measured on the physical object.
-    ///
-    /// [`Cad`](Self::Cad) is deliberately **not** included: a CAD model is
-    /// design intent, not a measurement of the built object. It is its own
-    /// category, and neither predicate here silently promotes it.
+    /// Whether the figure was measured on the physical object. CAD is excluded
+    /// because a model records design intent, not the built object's dimensions.
     #[must_use]
     pub const fn is_measured(self) -> bool {
         matches!(self, Self::Measured)
@@ -166,9 +152,8 @@ impl GeometryProvenance {
     ///
     /// # Errors
     ///
-    /// [`HullError::UnknownProvenance`] for any token outside the
-    /// vocabulary — there is no default, because the safe-looking default
-    /// (`measured`) is exactly the dishonest one.
+    /// Returns [`HullError::UnknownProvenance`] for tokens outside the
+    /// vocabulary. Unknown values are never treated as measured.
     pub fn parse(token: &str) -> Result<Self, HullError> {
         match token {
             "published-spec" => Ok(Self::PublishedSpec),
@@ -274,19 +259,15 @@ impl InflationPolicy {
     /// Substituting `k·σ_t` for `|t − t̂|` and `k·σ_r` for `δθ` gives the
     /// formula above.
     ///
-    /// **What this is and is not.** `σ_t`/`σ_r` are what
-    /// [`PoseSample`] reports at that instant. Their interpolation component
-    /// is an upper bound under the buffer's declared motion envelope, but
-    /// when the tracker reports a non-zero `mean_marker_error`,
-    /// `PoseBuffer::finish` combines measurement σ and that bound **in
-    /// quadrature** — so `σ_t` is a 1-σ *estimate* of the total, not a hard
-    /// bound. `k_sigma` is therefore a coverage factor over an estimate:
-    /// three σ is not a guarantee, and this function never claims one. It is
-    /// conservative in three respects that are claimed: the translational and
-    /// rotational terms are summed rather than combined in quadrature (unlike
-    /// [`sensor_pose_at`](crate::sensor_pose_at), whose lever arm feeds a
-    /// covariance), `2·sin(δθ/2)` is relaxed to `δθ`, and `reach` bounds
-    /// every point of the part rather than the one being tested.
+    /// `σ_t` and `σ_r` are the pose uncertainty reported by [`PoseSample`]
+    /// at the queried instant. The interpolation component is bounded by the
+    /// declared motion envelope. When `mean_marker_error` is non-zero,
+    /// `PoseBuffer::finish` combines measurement σ and that bound in
+    /// quadrature, so the result is a 1-σ estimate, not a hard bound. Thus
+    /// `k_sigma` is a coverage factor, not a guarantee. The geometric dilation
+    /// uses a worst-case sum of translation and rotation terms, relaxes
+    /// `2·sin(δθ/2)` to `δθ`, and applies `reach` to every point of the part.
+    /// [`sensor_pose_at`](crate::sensor_pose_at) instead propagates covariance.
     #[must_use]
     pub fn inflation_for(&self, reach: f64, sigma_t: f64, sigma_r: f64) -> f64 {
         self.margin_m + self.hull_error_m + self.k_sigma * (sigma_t + sigma_r * reach)
@@ -306,10 +287,8 @@ fn check_non_negative_inflation(what: &'static str, value: f64) -> Result<(), Hu
 /// One primitive rigidly attached to the hull's body: the shape, its rigid
 /// offset in the **body** frame, and where its numbers came from.
 ///
-/// "Rigidly attached" is exactly what the offset means — the pair
-/// (`offset_translation`, `offset_rotation`) is the part→body transform, and
-/// it never changes with time. All the time dependence lives in the body pose
-/// the hull is placed with.
+/// The fixed pair (`offset_translation`, `offset_rotation`) is the part→body
+/// transform. Only the body pose changes over time.
 #[derive(Debug, Clone, PartialEq)]
 pub struct HullPart {
     label: Arc<str>,
@@ -484,12 +463,7 @@ impl Hull {
         self.inflation
     }
 
-    /// Whether any part's geometry is provisional — reported by a
-    /// specification or assumed rather than established for this object.
-    ///
-    /// The honest summary a consumer needs before treating hull dimensions
-    /// as facts about the physical entity. `true` for the whole provisional
-    /// SyntheticBody/shovel document.
+    /// Whether any hull part has assumed or specification-derived dimensions.
     #[must_use]
     pub fn has_provisional_geometry(&self) -> bool {
         self.parts.iter().any(|p| p.provenance.is_provisional())
@@ -498,15 +472,13 @@ impl Hull {
     /// Places the hull in the world at instant `t`, folding the pose error
     /// the buffer reports at that instant into the inflation.
     ///
-    /// The pose is queried, never cached: this is the only
-    /// intended way to place a hull, and it is one [`PoseBuffer::at`] call.
+    /// Queries the pose at `t`; no pose is cached.
     ///
     /// # Errors
     ///
-    /// [`HullError::Pose`] when the buffer has no honest answer at `t`
-    /// ([`PoseError::Gap`], [`PoseError::Extrapolation`],
-    /// [`PoseError::UnknownBody`]) — the hull is not placed on a guess. See
-    /// [`place_with`](Self::place_with) for the rest.
+    /// [`HullError::Pose`] if lookup returns [`PoseError::Gap`],
+    /// [`PoseError::Extrapolation`] or [`PoseError::UnknownBody`]. See
+    /// [`place_with`](Self::place_with) for other placement errors.
     pub fn place_at(&self, poses: &PoseBuffer, t: Timestamp) -> Result<PlacedHull, HullError> {
         let sample = poses.at(self.body, t)?;
         self.place_with(&sample)
@@ -514,13 +486,9 @@ impl Hull {
 
     /// Places the hull from an already-answered [`PoseSample`].
     ///
-    /// Same arithmetic as [`place_at`](Self::place_at), for callers that
-    /// already hold the sample (and for tests that construct a representative
-    /// σ directly). The sample must be the pose of *this* hull's body.
-    ///
-    /// **Cost.** Exactly one allocation per placement — the `Vec` of placed
-    /// parts. Labels are reference-counted (`Arc<str>`), so no string is
-    /// copied however often a hull is placed.
+    /// Uses the same arithmetic as [`place_at`](Self::place_at) with a pose
+    /// sample already in hand. The sample must belong to this hull's body.
+    /// Each placement allocates one `Vec`; labels share `Arc<str>` storage.
     ///
     /// # Errors
     ///

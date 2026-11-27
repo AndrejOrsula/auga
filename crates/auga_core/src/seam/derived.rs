@@ -79,11 +79,8 @@ impl DirtySet {
 ///   the integrator is the map's single owner.
 /// - Iteration over dirty blocks follows the sorted order [`DirtySet`]
 ///   guarantees, keeping extraction deterministic.
-/// - Views must be honest about the unknown: the DEM contract has no numeric
-///   height for an unobserved
-///   cell. The DEM's output types arrived with the DEM view and live in
-///   [`dem`](super::dem); cloud, mesh, occupancy and health have no
-///   output type yet; each gets one when its view is implemented.
+/// - DEM output has no numeric height for an unobserved cell; see
+///   [`dem`](super::dem).
 pub trait DerivedView {
     /// The extracted product type.
     type Output;

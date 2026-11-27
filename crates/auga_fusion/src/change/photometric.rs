@@ -16,7 +16,7 @@ pub(super) const LEVELS: usize = 256;
 
 /// The lowest and highest 8-bit codes are treated as **saturated**: at a
 /// clipped pixel the scene radiance is unknown, so no photometric relation
-/// holds and the pixel carries no evidence either way.
+/// holds. A clipped pixel cannot establish either change or no change.
 pub(super) const SAT_LOW: u8 = 0;
 /// See [`SAT_LOW`].
 pub(super) const SAT_HIGH: u8 = 255;
@@ -173,7 +173,7 @@ impl JointHistogram {
 }
 
 /// Scale factor turning a median-absolute-deviation into a Gaussian-σ
-/// estimate. Textbook constant, quoted here so no reviewer has to guess.
+/// estimate.
 const MAD_TO_SIGMA: f64 = 1.482_602_218_505_602;
 
 /// Half-width of the trimming band, in σ. Three σ keeps ~99.7 % of an
@@ -294,8 +294,7 @@ mod tests {
         assert!((fit.gain - 0.8).abs() < 0.05, "gain {}", fit.gain);
     }
 
-    /// A constant reference determines no slope — the honest answer is "no
-    /// fit", not an invented gain of 1.
+    /// A constant reference has no slope, so the fitter returns no fit.
     #[test]
     fn featureless_reference_has_no_fit() {
         let r = vec![100_u8; 500];

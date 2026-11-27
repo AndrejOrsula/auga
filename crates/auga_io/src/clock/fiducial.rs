@@ -45,20 +45,13 @@ pub const DEFAULT_MIN_OBSERVATIONS: usize = 8;
 /// seconds. Estimates above the 5 ms uncertainty limit are refused.
 pub const DEFAULT_MAX_SIGMA_SECS: f64 = 5e-3;
 
-/// Default largest reduced χ² an alignment may have at its minimum and still
-/// count as converged.
+/// Maximum reduced χ² accepted at the fitted minimum.
 ///
-/// **This gate is what stops a sharp but wrong minimum from being reported.**
-/// A search over a bounded bracket always *has* an argmin; that the argmin is
-/// sharp says only that the residual varies quickly there, not that the two
-/// streams agree. The goodness of fit is the separate question, and it is the
-/// one that matters: with every residual divided by the quadrature sum of the
-/// reference's σ and the observing source's own declared σ, a reduced χ² above
-/// 1 means the poses disagree by more than *both parties said they could be
-/// wrong by* — at the best offset available. That is a refusal, not a
-/// tolerance to widen. (Observed: a true 300 ms latency searched over a
-/// ±100 ms bracket produces a crisp minimum at 95.9 ms with a reduced χ² of
-/// 2.6·10⁶.)
+/// A sharp minimum can still have a poor fit. Residuals are scaled by the
+/// quadrature sum of reference and source uncertainties; reduced χ² above 1
+/// means the poses disagree beyond those declared uncertainties, so the
+/// estimate is refused. For example, a 300 ms latency searched within ±100 ms
+/// produced a minimum at 95.9 ms with reduced χ² of 2.6·10⁶.
 pub const DEFAULT_MAX_REDUCED_CHI_SQUARED: f64 = 1.0;
 
 /// Largest supported number of coarse-grid intervals. This bounds the
@@ -87,7 +80,7 @@ pub struct FiducialObservation {
     pub sigma_r: PositiveFinite<f64>,
 }
 
-/// A converged continuous-fiducial-alignment estimate.
+/// A converged continuous fiducial alignment estimate.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct FiducialEstimate {
     /// The recovered offset, seconds: the source's stamps run this much

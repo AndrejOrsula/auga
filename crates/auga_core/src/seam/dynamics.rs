@@ -5,8 +5,8 @@ use crate::time::Timestamp;
 
 /// The context a dynamics policy evaluates at one observation instant.
 ///
-/// **Stub:** this carries only the instant, and it still does after the
-/// first policy.
+/// **Stub:** the context carries only the observation instant, including
+/// after the first policy implementation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DynCtx {
@@ -46,20 +46,17 @@ const OCCUPIED_WEIGHT_ONE_Q16: u32 = 1 << 16;
 
 /// What a dynamics policy excludes from static fusion at one instant.
 ///
-/// A mask only ever *removes* input from the static map — it can never
-/// add geometry, mark space free, or fuse an entity. There is no
-/// `Default`: excluding nothing is the explicit answer of the `None`
-/// policy, stated via [`DynamicsMask::empty`], never an implicit
-/// fallback.
+/// A mask removes input from the static map. It cannot add geometry, mark
+/// space free or fuse an entity. There is no `Default` implementation;
+/// [`DynamicsMask::empty`] explicitly represents the `None` policy's answer
+/// of excluding nothing.
 ///
-/// The mask carries one factor, not one per
-/// volume, because a policy computes one factor per evaluation; a
-/// per-volume factor would invent a distinction no producer makes. The
-/// factor never exceeds the identity, 65,536, so a mask can lower a weight
-/// and never raise it. [`new`](Self::new) and [`empty`](Self::empty) carry
-/// the identity, so a mask built without stating a factor attenuates
-/// nothing; [`with_occupied_weight_q16`](Self::with_occupied_weight_q16)
-/// states one.
+/// The factor
+/// applies to the whole mask because a policy computes one value per
+/// evaluation. It is at most the identity, 65,536, so it can lower a weight
+/// but never raise it. [`new`](Self::new) and [`empty`](Self::empty) use the
+/// identity; set another value with
+/// [`with_occupied_weight_q16`](Self::with_occupied_weight_q16).
 ///
 /// ```
 /// use auga_core::DynamicsMask;
@@ -91,9 +88,7 @@ impl DynamicsMask {
         }
     }
 
-    /// The explicit "everything is static" answer of the `None` policy — a stated
-    /// claim, not a default. Its factor is the neutral
-    /// 65,536.
+    /// The `None` policy's explicit answer that everything is static. Its attenuation factor is the neutral 65,536.
     #[must_use]
     pub fn empty() -> Self {
         Self {
@@ -148,23 +143,20 @@ pub enum DynamicsMaskError {
 
 /// The dynamics seam.
 ///
-/// DynamicsPolicy keeps application semantics outside the core.
-/// What counts as a dynamic entity — mocap hulls, vision motion, nothing —
-/// is deployment policy; the fusion core only ever consumes the mask.
+/// The deployment decides what counts as dynamic, such as mocap hulls,
+/// vision motion or no exclusions. The fusion core consumes the resulting
+/// mask.
 ///
-/// Contract:
-///
-/// - Dynamic tracked bodies are **not** geometry: the policy emits
-///   time-indexed exclusion volumes used to mask inputs and attenuate
-///   contradictory static evidence — entities are never fused into the
-///   static map, and hull sweeps never infer deposition.
-/// - Entity poses are resolved at each observation's instant through the
-///   pose seam. **Masking safety is conditional**: a mask covers an
-///   entity only where pose coverage is valid and the entity's declared
-///   motion bound holds, so a tracking gap — a dropout, or motion that
-///   falsifies the declared envelope — can leave an entity unmasked.
-///   Nothing about a gap ever authorises terrain fusion.
-/// - A consumer wanting the 4-D scene composes the static map with entity
+/// - A tracked body is not geometry. The policy returns time-indexed
+///   exclusion volumes to mask inputs or attenuate contradictory static
+///   evidence. It never fuses entities into the static map or infers
+///   deposition from a hull sweep.
+/// - The policy resolves each entity pose at the observation instant
+///   through the pose seam. Masking safety is conditional: the pose
+///   must be covered and the declared motion bound must hold. A tracking
+///   dropout or motion beyond that bound can leave an entity unmasked, but
+///   a gap never permits terrain fusion.
+/// - A consumer that needs the 4-D scene combines the static map and entity
 ///   poses itself.
 pub trait DynamicsPolicy: Send {
     /// Pixels/points and time-indexed volumes to exclude from static

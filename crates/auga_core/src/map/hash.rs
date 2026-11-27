@@ -1,10 +1,9 @@
 //! The Nießner-style sparse block table.
 //!
-//! A hash table keyed by integer block coordinates stores only occupied
-//! blocks — sparsity is the data structure, not an optimisation. Lookup is
-//! O(1) through a `HashMap`; **traversal is only ever exposed in sorted
-//! [`BlockId`] order**, because hash-order iteration reaching a numeric
-//! result is forbidden by the determinism contract.
+//! A `HashMap` keyed by integer block coordinates stores occupied blocks,
+//! with O(1) lookup. Traversal is exposed in sorted [`BlockId`] order, as
+//! required by the determinism contract. The map-state hash
+//! uses this same traversal.
 
 use std::collections::HashMap;
 
@@ -12,10 +11,9 @@ use super::index::BlockId;
 
 /// A sparse map from [`BlockId`] to `V` with deterministic traversal.
 ///
-/// Internally a `HashMap` (Nießner-style block hashing: O(1) point
-/// queries); deliberately **no** unsorted iteration API exists. All
-/// traversal goes through [`BlockHash::iter_sorted`] /
-/// [`BlockHash::sorted_ids`], which visit entries in ascending `BlockId`
+/// A `HashMap` provides O(1) point queries. The public traversal methods
+/// [`BlockHash::iter_sorted`] and
+/// [`BlockHash::sorted_ids`] visit entries in ascending `BlockId`
 /// (lexicographic `(x, y, z)`) order regardless of insertion order or hash
 /// state.
 ///

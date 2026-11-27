@@ -1,11 +1,12 @@
-//! [`RefDiffChangeDetector`] keeps a reference image per camera, normalizes
-//! each frame, and reports changed world-space boxes as a [`ChangeMask`](auga_core::ChangeMask).
+//! [`RefDiffChangeDetector`] stores one reference image per camera, normalizes
+//! each frame, and reports changed world-space boxes as a
+//! [`ChangeMask`](auga_core::ChangeMask). This synthetic-scene prototype is not a
+//! production detector.
 //!
-//! This module emits only remeasurement hints and diagnostics. It does not
-//! write geometry, access the map, or participate in fusion. The affine fit
-//! handles global gain and offset in unclipped 8-bit images; spatially varying
-//! light, specular content, and clipped pixels remain limitations described
-//! below.
+//! The module emits remeasurement hints and diagnostics. It does not write
+//! geometry, access the map, or participate in fusion. Its affine fit handles
+//! global gain and offset in unclipped 8-bit images. Spatially varying light,
+//! specular content, and clipped pixels remain limitations described below.
 //!
 //! # The algorithm, and why it is illumination-robust *by construction*
 //!
@@ -39,12 +40,11 @@
 //! offset — the sun-sim dimming, an exposure or black-level change, a uniform
 //! irradiance change — is subtracted before anything is thresholded.
 //!
-//! The residual it leaves is **not** mathematically zero, and saying so would
-//! overclaim. Both frames are quantised to 8 bits before the fit ever sees
-//! them, so what survives step 1 is round-off, bounded by `q = ½·(1 + 1/a)`
-//! — which is exactly why step 3 thresholds against `max(threshold, q)` rather
-//! than against `threshold`. The result is *better* than the idealisation
-//! suggests: measured on the committed `bed` group with the floor forced to
+//! Quantisation means the residual is not zero. Both frames are quantised to
+//! 8 bits before the fit, so the remaining round-off is bounded by
+//! `q = ½·(1 + 1/a)`
+//! and step 3 thresholds against `max(threshold, q)`. Observed in the synthetic
+//! committed `bed` group with the floor forced to
 //! zero, gains ×0.90 / ×0.75 / ×0.50 / ×0.25 still report **no regions at
 //! all**, and only the ×0.10 extreme needs the floor. The affine fit carries
 //! the sweep on its own down to 25 % light.
@@ -60,8 +60,8 @@
 //!   committed `rover` group (the same pure-gain sweep, same optics, with the
 //!   metallic rover in frame): **0.000 / 0.825 / 1.497 / 5.046 / 8.749 %** of
 //!   the frame falsely flagged at ×0.90 / ×0.75 / ×0.50 / ×0.25 / ×0.10.
-//!   **Where those false positives sit is two-regime**, and the two regimes
-//!   have opposite consequences for a would-be known-rover mask: down to
+//!   False positives fall into two regimes with different results for a
+//!   known-rover mask. Down to
 //!   ×0.50 — the ×0.50 case included — **every** flagged pixel is on the
 //!   metal (228 of 228, 414 of 414), so masking the rover would suppress all
 //!   of them; at ×0.25 and ×0.10 only 957 of 1395 and 995 of 2419 are, i.e.
@@ -69,9 +69,9 @@
 //!   leave it. The comparison is against every pixel showing `Rover_Mat`, from
 //!   the renderer's Material Index pass, not against an elevation threshold.
 //!
-//! So the honest statement of the invariance is: **exact for a global affine
-//! intensity transform in the encoded domain, on an unclipped, non-specular
-//! frame.** It is not a property of the imager's response alone. The numbers
+//! The invariance is exact for a global affine intensity transform in the
+//! encoded domain on an unclipped, non-specular frame. The imager's response
+//! alone does not determine it. The numbers
 //! are reported in `tests/change.rs`.
 //!
 //! # Disclosed residual: `IlluminationSample` carries no state

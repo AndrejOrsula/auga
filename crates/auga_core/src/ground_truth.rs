@@ -1,20 +1,31 @@
-//! The on-disk **ground-truth artifact** format: the
-//! versioned TOML file `auga capture ground-truth` writes and the evaluation
-//! harness reads.
+//! The versioned TOML ground-truth artifact, written by
+//! `auga capture ground-truth` and read by the evaluation harness.
 //!
-//! This module is the format and nothing else — plain data with `serde`
-//! derives plus [`GroundTruthFile::parse`], the reader.
+//! This module defines the shared serialized types and [`GroundTruthFile::parse`]
+//! reader. `auga_cli::capture` records ground truth; `auga_bench` computes
+//! accuracy figures. Both tools use this schema.
 //!
-//! # What the core takes on, and what it does not
+//! # Why the format lives here
 //!
-//! Nothing here reads a clock, a file or a socket.
-//! [`GroundTruthFile::parse`] takes text the caller already holds, exactly
-//! as [`crate::map::persist`] takes the `std::io` traits rather than a path;
-//! the filesystem half lives with the consumer (`auga_bench`). The types are
-//! behind the default-on `serde` feature and the reader behind `config`
-//! (which is where `toml` already is), so the `--no-default-features` and
-//! `wasm32` builds see none of it. **No dependency is added**: `serde` and
-//! `toml` were already declared by this crate.
+//! `auga_cli` is a binary with one `[[bin]]` target and no `lib` target, while
+//! `auga_bench` reads the artifact. Both can depend on `auga_core` and
+//! `auga_derive`; the latter is a proc-macro crate that exports macros only.
+//! Keeping the schema here gives the writer and reader one definition to share.
+//!
+//! The crate reserves seams for implementation plug points and requires
+//! a new format version when one is added. This module defines plain data and a reader
+//! outside [`crate::seam`], like persistence in [`crate::map::persist`], where
+//! `Map::save`, `Map::load` and `MapProvenance` define an on-disk contract.
+//!
+//! # What the core takes on
+//!
+//! The parser reads no clock or I/O. [`GroundTruthFile::parse`] accepts text
+//! held by its caller; filesystem access belongs to the consumer
+//! (`auga_bench`), just as [`crate::map::persist`] accepts `std::io` traits
+//! rather than a path. The types use the default-on `serde` feature, and the
+//! reader uses `config`, which already includes `toml`. Both are absent from
+//! `--no-default-features` and `wasm32` builds. This crate adds no dependency;
+//! `serde` and `toml` were already declared here.
 //!
 //! # The serialised form is the contract
 //!
@@ -419,9 +430,8 @@ pub struct PivotArtifactIdentity {
     pub tip_offset_m: [f64; 3],
     /// The artifact's RMS pivot residual, metres (= the pivot σ component).
     pub rms_m: f64,
-    /// A consumer judging an accuracy claim against
-    /// σ_gt should read this field: the closer to the floor, the more of the pivot
-    /// contribution [`rms_m`](Self::rms_m) is failing to account for.
+    /// Reported so readers can assess the pivot contribution to σ_gt. Values closer to the floor indicate
+    /// that [`rms_m`](Self::rms_m) accounts for less of the pivot uncertainty.
     pub rotation_spread: f64,
     /// The artifact's sample count.
     pub sample_count: usize,
@@ -575,16 +585,13 @@ pub struct CoverageRow {
 
 /// Why a ground-truth artifact could not be read.
 ///
-/// Refusals are named rather than repaired: a file this build cannot read
-/// completely is never read partially.
+/// Reports why parsing failed. The parser never returns a partially read file.
 #[cfg(feature = "config")]
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum GroundTruthError {
-    /// The text is not the TOML this format defines — bad syntax, a missing
-    /// field, a wrongly-typed value, or a key no struct here declares (every
-    /// struct is `deny_unknown_fields`, so a typo is refused rather than
-    /// silently dropped).
+    /// TOML syntax or fields do not match this format. Every struct rejects
+    /// unknown keys, so misspelled fields are reported.
     #[error("invalid ground-truth artifact: {message}")]
     Parse {
         /// The underlying TOML/serde error.

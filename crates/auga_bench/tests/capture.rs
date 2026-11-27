@@ -146,8 +146,8 @@ fn multicast_loopback_capture_bounds_hashes_and_sanitizes() {
     let s = sanitize(&image, &rule).expect("sanitize");
     verify(&image, &s.subset_container, &s.manifest).expect("subset resolves by hash");
     // 3 frames + the MODELDEF-shaped packet; the runt and liar handling:
-    // the liar peeks as id 7 so it is frame-shaped; rule keeps first 3
-    // honest frames (0,1,2) — the liar arrives after 6 frames, past N.
+    // The wrong-size packet still peeks as id 7. The rule keeps frames 0, 1, and 2;
+    // the packet arrives after frame 6, past N.
     assert_eq!(s.manifest.entries.len(), 4);
 }
 

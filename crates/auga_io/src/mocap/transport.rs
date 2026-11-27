@@ -190,8 +190,8 @@ pub struct DecodedNatNetFrame {
     pub peer: SocketAddr,
 }
 
-/// Transport and decode refusal. Every variant is a bounded failure; no
-/// malformed or untrusted datagram is substituted with a default frame.
+/// Transport and decoding errors. Malformed or untrusted datagrams are
+/// rejected without substituting a default frame.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum TransportError {

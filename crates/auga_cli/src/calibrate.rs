@@ -76,8 +76,8 @@ impl PivotFit {
 pub enum CalibrateError {
     /// Fewer pose samples than the pivot problem determines.
     #[error(
-        "refused: {found} pose sample(s) for the chosen body, but a pivot \
-         solve needs at least {MIN_SAMPLES} — record a longer pivot"
+        "refused: found {found} pose sample(s) for the chosen body; a pivot \
+         solve needs at least {MIN_SAMPLES}. Record a longer pivot."
     )]
     TooFewSamples {
         /// Samples actually available.
@@ -87,10 +87,10 @@ pub enum CalibrateError {
     /// offset is unobservable along it — the residual would be small and
     /// the answer wrong.
     #[error(
-        "refused: degenerate pivot — rotation spread {spread:.3e} is below \
-         the {MIN_ROTATION_SPREAD:.0e} floor, so the poses rotate about (at \
-         most) one axis and the tip offset is unobservable along it; sweep \
-         the wand over more than one axis and re-record"
+        "refused: degenerate pivot. Rotation spread {spread:.3e} is below the \
+         {MIN_ROTATION_SPREAD:.0e} floor. The poses rotate about at most one \
+         axis, leaving the tip offset along it unobservable. Sweep the wand \
+         across multiple axes and record again."
     )]
     DegenerateRotations {
         /// The measured `λ_min(I − S̄ᵀS̄)`.
@@ -131,7 +131,7 @@ pub enum CalibrateError {
     /// never accepted.
     #[error(
         "tip calibration rejected: RMS pivot residual {:.4} mm exceeds the \
-         {:.1} mm acceptance threshold over {samples} samples",
+         {:.1} mm acceptance threshold ({samples} samples)",
         .rms_m * 1e3,
         MAX_RMS_M * 1e3
     )]

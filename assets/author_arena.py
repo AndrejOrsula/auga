@@ -9,7 +9,7 @@ import math
 import bpy  # noqa: E402 (provided by Blender's Python)
 import numpy as np  # noqa: E402
 
-# Make the sibling heightfield module importable regardless of CWD.
+# Make the sibling heightfield module importable from any working directory.
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
@@ -39,7 +39,7 @@ def reset_scene():
     scene.render.resolution_y = 720
     scene.render.resolution_percentage = 100
     scene.render.image_settings.file_format = "PNG"
-    # World: dim ambient so the spot does the lighting (lunar-analogue dark).
+    # Keep ambient light dim so the spot defines the scene lighting.
     world = bpy.data.worlds.new("ArenaWorld")
     world.use_nodes = True
     bg = world.node_tree.nodes.get("Background")
@@ -75,7 +75,7 @@ def make_wall_material():
 def build_arena_shell(wall_mat):
     hx, hy = hf.ARENA_X / 2.0, hf.ARENA_Y / 2.0
 
-    # Floor slab (slightly below the bed, so the bed sits inside the shell).
+    # Place the floor below the bed inside the arena shell.
     bpy.ops.mesh.primitive_plane_add(size=1.0, location=(0, 0, -0.05))
     floor = bpy.context.active_object
     floor.name = "Arena_Floor"
@@ -101,7 +101,7 @@ def build_arena_shell(wall_mat):
 
 
 def build_terrain_bed(basalt_mat):
-    # Subdivided grid at bed resolution, scaled to the arena footprint.
+    # Match the bed grid resolution and arena footprint.
     bpy.ops.mesh.primitive_grid_add(
         x_subdivisions=hf.BED_RES_X,
         y_subdivisions=hf.BED_RES_Y,
@@ -151,7 +151,7 @@ def write_heightmap_to_image(img, hm):
 
 def build_light():
     light_data = bpy.data.lights.new("Spot_600W_data", type="SPOT")
-    # 600 W emitter analogue; Cycles light power in watts (radiometric).
+    # Cycles light power is radiometric.
     light_data.energy = 600.0
     light_data.spot_size = math.radians(55.0)
     light_data.spot_blend = 0.25
@@ -204,7 +204,7 @@ def build_rover_proxy():
     pose.rotation_euler = (0.0, 0.0, math.radians(25.0))
     bpy.context.collection.objects.link(pose)
 
-    # Simple parametric chassis (box body + 4 wheel cylinders).
+    # Build the chassis from a box and four wheel cylinders.
     mat = bpy.data.materials.new("Rover_Mat")
     mat.use_nodes = True
     bsdf = mat.node_tree.nodes.get("Principled BSDF")

@@ -1,7 +1,6 @@
 #!/usr/bin/env bash
-# Try the recording path with a synthetic loopback Motive; no lab access needed.
-# Writes a session, text/HTML inspection reports, and two byte-compared replays.
-# Synthetic poses do not measure terrain or count as live-take evidence.
+# Record synthetic motion on loopback, inspect it and compare two replays.
+# Poses supply no terrain measurements or live-take evidence.
 # Usage: scripts/try-auga.sh [OUT_DIR] [SECONDS] (default: temp dir, 30 s; 1–3600)
 # CARGO_TARGET_DIR defaults to /tmp/auga-try-target.
 set -euo pipefail
@@ -10,8 +9,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 out="${1:-$(mktemp -d /tmp/auga-try.XXXXXX)}"
 seconds="${2:-30}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/auga-try-target}"
-# Cargo builds from the repository root; a relative directory means the
-# caller's directory, as everywhere else on this command line.
+# Resolve the caller's build path before changing directories.
 case "$CARGO_TARGET_DIR" in
   /*) ;;
   *) CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR" ;;
@@ -40,12 +38,10 @@ echo "Building demo"
 (cd "$root" && cargo build --release -q -p auga_cli --bin auga --example loopback_motive)
 bin="$CARGO_TARGET_DIR/release"
 
-echo "Starting synthetic Motive on 127.0.0.2"
+echo "Starting simulator"
 "$bin/examples/loopback_motive" --config-out "$out/demo.toml" --seconds "$seconds" >"$out/loopback_motive.log" 2>&1 &
 sim=$!
-# The start time (field 22 of /proc/<pid>/stat, clock ticks since boot) of
-# the process now holding PID $1. The command name (field 2) may contain
-# spaces and parentheses, so fields are counted after its last ')'.
+# Field 22 is the start time. Skip the command name, which can contain spaces or parentheses.
 proc_start_time() {
   local stat
   local -a fields
@@ -57,9 +53,7 @@ proc_start_time() {
   esac
   printf '%s\n' "${fields[19]}"
 }
-# Once the simulator exits, bash reaps it and its PID can be reused by an
-# unrelated process. Prefer the /proc start time; when /proc cannot be read,
-# use Bash's own child-job table as the identity check before each signal.
+# A PID can be reused. Verify process identity before each signal.
 sim_start="$(proc_start_time "$sim")" || sim_start=
 sim_is_ours() {
   local now
@@ -69,8 +63,7 @@ sim_is_ours() {
       return
     fi
   fi
-  # /proc is unreadable (or unavailable). jobs -p is Bash's record of child
-  # jobs started by this shell. Use it afresh for every signal.
+  # Fall back to the shell's current child-job table when /proc is unreadable.
   local job
   while IFS= read -r job; do
     [ "$job" = "$1" ] && return 0
@@ -80,7 +73,6 @@ sim_is_ours() {
 sim_exited() {
   ! kill -0 "$1" 2>/dev/null
 }
-# Polls up to $2 times (default 20), 0.1 s apart, for the simulator to exit.
 poll_sim_exit() {
   local pid="$1" polls="${2:-20}" count
   for ((count = 0; count < polls; count++)); do
@@ -89,12 +81,8 @@ poll_sim_exit() {
   done
   sim_exited "$pid"
 }
-# After a complete take the simulator keeps streaming a tail of 2 x rate
-# frames, one frame period apart (crates/auga_cli/examples/loopback_motive.rs):
-# two seconds at any rate, longer on a loaded host. Wait for the tail plus
-# two seconds of margin before signalling it.
+# loopback_motive streams two more seconds. Allow two extra seconds under load.
 sim_tail_polls=40
-# The signal this script last delivered to the simulator, if any.
 sim_signalled=
 signal_sim() {
   local signal="$1" pid="$sim"
@@ -109,14 +97,11 @@ signal_sim() {
     return 1
   fi
 }
-# Reaps the simulator into $sim_status, first waiting up to $1 polls
-# (default 20) for it to exit by itself.
 finish_simulator() {
   local pid="$sim" grace="${1:-20}" wait_status
   [ -n "$pid" ] || return 0
 
-  # Never use wait as a timeout mechanism: first observe exit for a bounded
-  # interval, then escalate, polling after each signal before calling wait.
+  # Wait only after exit is confirmed.
   if ! poll_sim_exit "$pid" "$grace"; then
     if ! signal_sim TERM; then return 1; fi
     if ! poll_sim_exit "$pid"; then
@@ -132,11 +117,9 @@ finish_simulator() {
   else
     wait_status=$?
   fi
-  # 143 = 128 + SIGTERM: the simulator ended on this script's own cleanup
-  # TERM, which is expected. Any other nonzero status, including a TERM from
-  # elsewhere or a KILL after TERM went unanswered, is still a failure.
+  # Accept 143 only for our own TERM. Keep external signals and KILL as failures.
   if [ "$wait_status" -eq 143 ] && [ "$sim_signalled" = TERM ]; then
-    echo "try-auga: the simulator was still streaming; stopped it with TERM"
+    echo "try-auga: stopped the streaming simulator with TERM"
     wait_status=0
   fi
   sim_status=$wait_status
@@ -158,7 +141,7 @@ for _ in $(seq 1 100); do
 done
 [ -s "$out/demo.toml" ] || { echo "try-auga: simulator wrote no config" >&2; exit 1; }
 
-echo "Recording ${seconds} s"
+echo "Recording: ${seconds} s"
 set +e
 "$bin/auga" run --config "$out/demo.toml" --output "$out/demo.augases"
 run_status=$?
@@ -190,17 +173,17 @@ fi
 echo "Inspecting"
 "$bin/auga" inspect --session "$out/demo.augases" --html "$out/demo.html"
 
-echo "Comparing two replays"
+echo "Comparing replays"
 "$bin/auga" replay --session "$out/demo.augases" --output "$out/replay1.augaexp" >/dev/null
 "$bin/auga" replay --session "$out/demo.augases" --output "$out/replay2.augaexp" >/dev/null
 if cmp -s "$out/replay1.augaexp" "$out/replay2.augaexp"; then
-  echo "replay: the two exports are byte-identical ($(wc -c <"$out/replay1.augaexp") bytes)"
+  echo "replay: exports match byte for byte ($(wc -c <"$out/replay1.augaexp") bytes)"
 else
-  echo "replay: the two exports DIFFER" >&2
+  echo "replay: the exports differ" >&2
   exit 1
 fi
 
 echo
-echo "Synthetic run exited $run_status."
-echo "Report: $out/demo.html"
+echo "Run status: $run_status"
+echo "HTML report: $out/demo.html"
 exit "$run_status"

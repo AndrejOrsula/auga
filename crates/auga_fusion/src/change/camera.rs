@@ -100,17 +100,11 @@ pub struct FixedCameraModel {
 }
 
 impl FixedCameraModel {
-    /// Builds the model from the frozen pinhole
-    /// [`Intrinsics`] currency, the measured `Sensor → World` pose and the
-    /// elevation band. `Intrinsics` has already validated the dimensions,
-    /// focal lengths and principal point, so this constructor is infallible
-    /// today; it stays `Result` because the band/pose consistency checks a
-    /// production detector needs belong here.
+    /// Builds the model from validated pinhole [`Intrinsics`], a measured
+    /// `Sensor → World` pose, and the elevation band.
     ///
-    /// # Errors
-    ///
-    /// [`ChangeError::InvalidParams`] is reserved for future consistency
-    /// checks; no input currently rejects.
+    /// This currently returns `Ok` for every input. The result type is kept
+    /// for consistency checks if the camera model gains them.
     pub fn new(
         intrinsics: Intrinsics,
         pose: Pose<Sensor, World>,
@@ -214,8 +208,7 @@ impl FixedCameraModel {
                 }
             }
         }
-        // The z extent is the band itself: the corner hits only reproduce the
-        // two planes, and stating the band is the honest bound.
+        // Corner hits lie on the two band planes, so retain the full z band.
         let min = [
             lower_f32(*lo.first()?),
             lower_f32(*lo.get(1)?),
@@ -322,8 +315,7 @@ mod tests {
         );
     }
 
-    /// A station whose optical axis points away from the band cannot localise
-    /// anything — the honest answer is `None`, never a fabricated box.
+    /// Returns `None` when no ray intersects the elevation band.
     #[test]
     fn a_ray_that_never_meets_the_band_is_rejected() {
         // Identity rotation: optical +z points along world +z, away from the

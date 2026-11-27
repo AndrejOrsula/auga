@@ -9,7 +9,10 @@
 //!
 //! # Group `bed` (`fixtures/change_scene/`) — 20 frames, bed-only framing
 //!
-//! the four fixture states are frames 0–3 (reference, deformation-only, illumination-only, both); frame 4 is the degrade-safe camera-moved case; frames 5–19 are four sweeps that measure the detector's limits:
+//! Frames 0–3 cover the reference, deformation-only, illumination-only, and
+//! combined scenes; frame 4 is the degrade-safe
+//! camera-moved case; frames 5–19 are four sweeps whose job is to find where
+//! the detector **breaks**:
 //!
 //! * A — deformation amplitude, 1 mm … 40 mm, at fixed light;
 //! * B — illumination *gain*, the 600 W spot dimmed to 90 / 75 / 50 / 25 /
@@ -819,33 +822,26 @@ const ROVER_GAIN_SWEEP: [(&str, f64, usize, u64, u64); 5] = [
 
 /// **The scene-content axis of the operating envelope.**
 ///
-/// `illumination_gain_sweep_has_zero_false_positives` is true on a bed-only,
-/// clip-free frame. Change nothing but the camera station — same optics, same
-/// height, same spp, same seed, same 600 W spot, same detector configuration —
-/// so that the metallic rover (`Rover_Mat`) enters frame, and the same sweep
-/// produces false regions whose area grows monotonically as the light drops. A
-/// specular body's shading does not follow the global affine intensity law, so
-/// the residual it leaves is real, not noise.
+/// The bed-only, clip-free sweep has zero false positives. This case changes
+/// only the camera station, keeping the optics, height, spp, seed, 600 W spot,
+/// and detector configuration fixed while adding the metallic rover
+/// (`Rover_Mat`). Specular shading violates the global affine intensity law and
+/// produces regions that grow as illumination drops.
 ///
-/// **The result has two regimes.** Down to ×0.50 —
-/// which includes the ×0.50 gain case — every flagged pixel is on the
-/// metal: the false positives are *entirely* confined to the rover and a
-/// known-rover mask would suppress all of them. Below that they are not: at
-/// ×0.25 and ×0.10, 31.4 % and 58.9 % of the flagged area is bed (438 of 1395
-/// and 1424 of 2419 pixels). Both halves are pinned below.
+/// Through ×0.50, every flagged pixel is on the metal. A known-rover mask
+/// would suppress those false positives. At ×0.25 and ×0.10, 31.4 % and 58.9 %
+/// of flagged area is bed (438 of 1395 and 1424 of 2419 pixels). Both regimes
+/// are asserted below.
 #[test]
 fn specular_scene_content_breaks_the_gain_invariance() {
     let fx = load_rover_fixture();
     let config = ChangeConfig::spike_defaults();
 
-    // The metal's image bounding box, printed as context for the per-row box
-    // extents below. It is NOT a bound on the reported boxes: they are not
-    // contained in it, and at ×0.10 the box overruns it by 5 px in u and 21 px
-    // in v (printed per row).
-    //
-    // The bounding box is diagnostic context, not a bound on reported regions.
-    // Per-row overrun is printed; the spill and region coverage are pinned.
-    // No fixed per-side overrun limit applies to this fixture.
+    // The metal's image bounding box is printed for context, not as a bound
+    // on reported boxes. At ×0.10, one box extends 5 px past it in u and 21 px
+    // in v. `on_mask_pixels` and `touches` measure localization: a vertically
+    // mirrored mask preserves area, region count, and monotonicity but fails
+    // these checks.
     let (mut su0, mut sv0, mut su1, mut sv1) = (u32::MAX, u32::MAX, 0_u32, 0_u32);
     for (i, &on) in fx.mask.iter().enumerate() {
         if on {
@@ -985,11 +981,9 @@ fn specular_scene_content_breaks_the_gain_invariance() {
          drift back toward containment"
     );
 
-    // The reference grey levels of the false region are measured here. The reason it
-    // matters is that it separates two explanations — the sRGB toe / 8-bit
-    // clipping versus genuine non-affine shading. Clipped pairs are excluded
-    // from the residual, so clipping is not the *cause*; the range is reported
-    // so nobody has to take that on trust.
+    // Reference grey levels locate the false regions and distinguish the
+    // sRGB toe or 8-bit clipping from non-affine shading. Clipped pairs are
+    // excluded from the residual, so clipping does not cause these regions.
     let reference: Vec<u8> =
         fs::read(fx.dir.join(&fx.by_name("reference").fields["file"])).expect("reference plane");
     let span = |sel: &dyn Fn(usize) -> bool| -> (u8, u8, u64) {
@@ -1169,10 +1163,9 @@ fn a_moved_camera_degrades_to_all() {
 }
 
 /// Sweep D: how far the "fixed" camera must move before the detector notices.
-/// The honest answer includes a gap — a 0.05 m translation (3.2 px at the
-/// 15.6 mm/px ground sample distance) is NOT caught and leaks a small false
-/// region. The fixed-camera assumption has to be held by the mount, not by
-/// this algorithm.
+/// A 0.05 m translation (3.2 px at the 15.6 mm/px ground sample distance)
+/// is not caught and leaks a small false region. The camera mount must hold
+/// this fixed-camera assumption; the algorithm does not compensate for it.
 #[test]
 fn camera_motion_operating_envelope() {
     let fx = load_fixture();

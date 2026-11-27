@@ -61,9 +61,7 @@ fn covariance6() -> Covariance6 {
 /// not a private convention.
 #[test]
 fn the_boundary_answers_are_public_and_separate_markers_from_contacts() {
-    // Every assertion is a `const` block: it is checked when this external
-    // crate is **compiled**, so a boundary that moved would break this build
-    // and not merely this test.
+    // These const assertions are checked when this external crate compiles.
     const {
         assert!(!MARKER_SAMPLE_IS_SURFACE_EVIDENCE);
         assert!(!MARKER_BATCH_IS_SURFACE_EVIDENCE);
@@ -161,9 +159,8 @@ fn every_geometry_evidence_arm_demands_something_a_marker_does_not_carry() {
         // Needs a range image and a projecting camera model. A marker
         // centroid is neither, and a mocap camera is not a scene imager.
         GeometryEvidence::DepthMap { .. } => "a metric range image plus intrinsics",
-        // Needs a measured free-side normal per point. This is the whole
-        // boundary: position alone cannot define TSDF sign, and a
-        // marker sits *above* whatever it is mounted on.
+        // Each point needs a measured free-side normal. Position alone cannot
+        // define TSDF sign, and a marker sits above its mount.
         GeometryEvidence::OrientedSurfacePoints { .. } => "a measured free-side normal per point",
         // Needs surface orientation per pixel. Same missing datum, plus a
         // camera.

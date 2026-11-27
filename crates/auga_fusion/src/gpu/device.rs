@@ -104,6 +104,10 @@ impl From<layout::LayoutAllocationError> for GpuError {
 // Context (probe + client)
 
 /// A probed, validated GPU compute context.
+///
+/// Construction probes for a usable GPU device. It never panics and, on a
+/// CPU-only machine, returns
+/// [`GpuError::Unavailable`] with a printable reason.
 pub struct GpuContext {
     client: ComputeClient<WgpuRuntime>,
     adapter: String,
@@ -1230,8 +1234,8 @@ impl GpuIntegrator {
         &self.params
     }
 
-    /// The two-phase allocator (cumulative rejection counters — the same
-    /// honesty reporting as the CPU integrator).
+    /// The two-phase allocator and its cumulative rejection counters, as in
+    /// the CPU integrator.
     #[must_use]
     pub const fn allocator(&self) -> &BlockAllocator {
         &self.alloc

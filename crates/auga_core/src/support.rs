@@ -1,10 +1,7 @@
-//! Minimal honest support types for the seam currencies.
+//! Support types for the seam currencies.
 //!
-//! Everything here validates its invariant at construction and offers **no
-//! optimistic default**: there is no implicit/default zero covariance, no
-//! all-valid mask and no `Default` that would fabricate certainty.
-//! Explicit covariance matrices may contain zero entries, as validation
-//! requires only a non-negative diagonal.
+//! Constructors enforce each type's invariant. Covariance matrices may have
+//! zero entries, but no implicit zero covariance or all-valid mask is provided.
 
 /// A value that failed a support-type invariant at construction.
 ///
@@ -80,13 +77,11 @@ impl FloatScalar for f64 {
     }
 }
 
-/// A finite, strictly positive scalar — the type of every standard
-/// deviation in the geometry currency.
+/// A finite, positive scalar used for standard deviations in the geometry
+/// currency.
 ///
-/// Zero is rejected on purpose: a σ of exactly zero claims perfect
-/// certainty, which no measurement has; a provider that cannot estimate σ
-/// declares a conservative prior instead. There is deliberately no
-/// `Default`.
+/// Zero would assert perfect certainty. A provider that cannot estimate σ
+/// must declare a conservative prior. No `Default` is provided.
 ///
 /// ```
 /// use auga_core::PositiveFinite;
@@ -126,9 +121,8 @@ impl<T: FloatScalar> PositiveFinite<T> {
 /// A probability in the closed unit interval `[0, 1]`, finite by
 /// construction.
 ///
-/// The endpoints are allowed — "certainly free" and "certainly not" are
-/// legitimate statements — but they must be *stated*, never defaulted:
-/// there is no `Default`.
+/// Both endpoints are valid and must be supplied explicitly. No `Default`
+/// is provided.
 ///
 /// ```
 /// use auga_core::Probability;
@@ -167,7 +161,7 @@ impl Probability {
 
 /// An owned, contiguous buffer of evidence samples.
 ///
-/// A newtype over `Vec<T>` that provides a consistent buffer type for APIs.
+/// An owned `Vec<T>` that provides a consistent buffer type for APIs.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Buf<T>(Vec<T>);
 
@@ -205,10 +199,9 @@ impl<T> Buf<T> {
 
 /// Per-sample validity for an evidence buffer.
 ///
-/// Records which pixels/points the provider itself rejects (sky,
-/// saturation, shadow, dynamic mask). **Never silently zero-filled** and
-/// never defaulted: there is no `Default` and no all-valid convenience —
-/// a provider states validity explicitly, sample by sample.
+/// Stores the provider's per-sample validity decisions, such as rejecting
+/// sky, saturation, shadow or dynamic regions. No `Default` or all-valid
+/// constructor is provided; providers state validity sample by sample.
 ///
 /// ```
 /// use auga_core::ValidityMask;
@@ -227,11 +220,9 @@ pub struct ValidityMask {
 impl ValidityMask {
     /// Builds a mask from explicit per-sample flags.
     ///
-    /// **Allocation bound:** the mask stores `flags.len().div_ceil(64)`
-    /// words: at most one eighth of the bytes of the `flags` slice the
-    /// caller already holds, plus one 8-byte word. A caller sizing a mask
-    /// from an untrusted count rather than from a held slice uses the
-    /// fallible [`try_from_fn`](Self::try_from_fn) instead.
+    /// Stores `flags.len().div_ceil(64)` words, at most `flags.len() / 8`
+    /// bytes plus one 8-byte word. Use fallible [`try_from_fn`](Self::try_from_fn)
+    /// when the count comes from untrusted input.
     #[must_use]
     pub fn from_bools(flags: &[bool]) -> Self {
         let mut bits = vec![0_u64; flags.len().div_ceil(64)];
@@ -339,10 +330,9 @@ macro_rules! covariance_impl {
         impl $name {
             /// Validates and wraps a row-major matrix.
             ///
-            /// There is no implicit
-            /// or `Default` zero construction. Explicitly supplied zero
-            /// matrices pass this non-negative-diagonal validation and
-            /// claim perfect certainty.
+            /// Checks finiteness, symmetry within a relative tolerance, and
+            /// a non-negative diagonal. Explicit zero matrices represent zero uncertainty and
+            /// pass; no `Default` is provided.
             ///
             /// Symmetry and a non-negative diagonal are necessary, but not
             /// sufficient, for positive semidefiniteness; this constructor does
@@ -404,7 +394,6 @@ mod tests {
             PositiveFinite::new(f32::NEG_INFINITY),
             Err(InvalidValue::NonFinite)
         );
-        // Reason: value verified finite-positive on the line above's dual.
         assert_eq!(PositiveFinite::new(2.5_f64).unwrap().get(), 2.5);
     }
 
@@ -485,11 +474,9 @@ mod tests {
         );
 
         let big = [0.0; 36];
-        // All-zero is symmetric with a non-negative diagonal: constructible,
-        // but only ever *explicitly* — there is no Default to reach it.
+        // Explicit zero is valid; the type has no `Default` implementation.
         assert!(Covariance6::from_row_major(big).is_ok());
         assert_eq!(
-            // Reason: identity-diagonal input validated ok two asserts up.
             Covariance3::from_row_major(m).unwrap().diagonal(),
             [1.0, 1.0, 1.0]
         );

@@ -52,12 +52,8 @@ impl SampleRegion {
             return Err(AnalyticError::Invalid(auga_core::InvalidValue::NonFinite));
         }
         if x_min > x_max || y_min > y_max {
-            // Real cause: a reversed interval (min > max), as the `# Errors`
-            // doc states. `InvalidValue` has no dedicated reversed-interval
-            // variant and adding one to the public `#[non_exhaustive]` enum
-            // would ripple across crates, so we reuse `LengthMismatch` as an
-            // honest-enough "bounds don't agree" stand-in; the {0, 0} payload
-            // is a placeholder, not a measured length.
+            // `InvalidValue` has no reversed-interval variant. The zero
+            // `LengthMismatch` payload is a placeholder, not a measured length.
             return Err(AnalyticError::Invalid(
                 auga_core::InvalidValue::LengthMismatch {
                     expected: 0,

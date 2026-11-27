@@ -1,4 +1,4 @@
-//! Closed-form scenes and exact truth for fusion tests.
+//! Closed-form scenes and exact truth for fusion evaluation.
 //!
 //! Generators derive SDF, DEM, depth, surface points, free-space rays, and
 //! dynamic-exclusion volumes from scene parameters, independently of the
@@ -7,8 +7,8 @@
 //! committed scenes, [`dynamic`] pose trajectories, [`pose_track`] scheduled
 //! frames, [`rng`] deterministic sampling, and [`sigma`] exact-data uncertainty.
 //!
-//! Outputs depend only on parameters and seeded [`SplitMix64`] streams. No
-//! clock is read; deterministic output is covered by tests.
+//! Outputs depend on parameters and seeded [`SplitMix64`] streams. The module
+//! reads no clock, and tests check its deterministic output.
 //!
 //! ```
 //! use auga_bench::analytic::{
@@ -49,11 +49,10 @@ pub use sigma::{SigmaModel, TRUTH_EPSILON};
 
 /// A failure constructing or evaluating an analytic scene or generator.
 ///
-/// Small and explicit; nothing here panics. Notably,
-/// [`AnalyticError::Vacuous`] rejects *parameter choices* that would make
-/// a scene's truth unable to catch a defect class it exists to catch
-/// — non-vacuity is enforced at construction, not left to
-/// discipline.
+/// Explicit errors returned while constructing or evaluating analytic data.
+/// [`AnalyticError::Vacuous`] rejects parameters that would hide a defect
+/// class the scene is intended to expose. Library paths do not
+/// panic.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum AnalyticError {

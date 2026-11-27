@@ -1,43 +1,34 @@
-//! Derive `auga_core::config::ConfigSchema` for a configuration struct with
-//! `#[derive(ConfigSchema)]` and `#[param(...)]` field metadata. The generated
-//! implementation requires `auga_core` under that crate name; depend on
-//! `auga_core`, which re-exports the derive with the trait.
+//! Add `#[derive(ConfigSchema)]` to a configuration struct. The generated
+//! implementation uses `auga_core::config::ConfigSchema`. Keep the dependency
+//! name `auga_core`, which re-exports both the derive and the trait.
 //!
 //! # The attribute grammar
 //!
-//! Every field needs `#[param(...)]`; missing metadata is a compile error.
-//! Keys may be split across attributes, but each key may appear only once:
+//! Each field needs `#[param(...)]`. Use each key once, across one or more attributes.
 //!
 //! | Key | Value | Meaning |
 //! |---|---|---|
-//! | `min = EXPR` | expression comparable to the field | inclusive lower bound, checked by `validate` |
-//! | `max = EXPR` | expression comparable to the field | inclusive upper bound, checked by `validate` |
-//! | `default = EXPR` | expression | recommended value, shown in the schema output |
-//! | `unit = "…"` | string literal | physical unit, shown in the schema output |
-//! | `description = "…"` | string literal | one-line doc, shown in the schema output |
-//! | `nested` | — | the field is itself a `ConfigSchema` section |
+//! | `min = EXPR` | comparable expression | inclusive lower bound |
+//! | `max = EXPR` | comparable expression | inclusive upper bound |
+//! | `default = EXPR` | expression | recommended value |
+//! | `unit = "…"` | string literal | physical unit |
+//! | `description = "…"` | string literal | one-line description |
+//! | `nested` | flag | nested `ConfigSchema` section |
 //!
-//! - **`description` is required** on every non-`nested` field: the schema
-//!   is the self-documenting `auga config schema` output, and an
-//!   undocumented parameter would print as a bare name.
-//! - **`min`/`max` are inclusive** expressions used in generated comparisons
-//!   with the field; Rust must be able to type-check those comparisons.
-//!   `NaN` never satisfies a bound, so a `NaN` value in a bounded float field
-//!   fails validation rather than sneaking through.
-//! - **`nested`** cannot be combined with `min`, `max`, `default` or `unit`
-//!   (it may carry a `description`). The field's type must itself implement
-//!   `ConfigSchema`; its parameters appear in the schema under the composed
-//!   path (`map.voxel`), and validation errors name that full path.
-//! - **`default` is schema metadata only**: the derive neither implements
-//!   [`Default`] nor fills a missing value during deserialisation. It does not
-//!   change Serde behavior; any Serde defaults declared separately still apply.
+//! `auga config schema` lists the description, unit and recommended default.
+//! Every non-`nested` field needs a description. `validate` enforces the
+//! bounds and rejects `NaN` in bounded floats. Deriving the schema neither
+//! implements [`Default`] nor fills missing values. Serde defaults still apply.
+//!
+//! A `nested` field must implement `ConfigSchema` and accepts only an optional
+//! `description` alongside the flag. Schema entries and validation errors use
+//! the full path, such as `map.voxel`.
 //!
 //! # Compile-time errors
 //!
-//! Malformed input produces a spanned `compile_error!`, never a macro panic.
-//! Errors cover unsupported struct shapes, missing field metadata or
-//! descriptions, unknown or duplicate keys, invalid `nested` combinations,
-//! and `#[param = ...]` syntax.
+//! The macro emits a spanned `compile_error!` for unsupported structs, missing
+//! metadata or descriptions, unknown or duplicate keys, invalid `nested`
+//! combinations and `#[param = ...]` syntax.
 //!
 //! An enum does not compile:
 //!
@@ -59,8 +50,8 @@
 //! }
 //! ```
 //!
-//! Malformed *values* (an out-of-range field in a parsed config) are runtime
-//! `Err`s from `ConfigSchema::validate`, naming the exact field path — a
+//! Invalid values, such as an out-of-range field in a parsed config, produce
+//! runtime `Err`s from `ConfigSchema::validate` with the full field path. A
 //! library path must not panic.
 
 #![forbid(unsafe_code)]

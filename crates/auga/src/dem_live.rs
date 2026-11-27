@@ -4,10 +4,11 @@
 //! [`DemLive::point_cloud`] encodes measured cells as
 //! `sensor_msgs/msg/PointCloud2`.
 //!
-//! **Demonstrator.** Pose and calibration covariance are zero because
-//! the wire format carries only per-frame range σ, so the published variance
-//! understates total uncertainty. All frames use [`DEM_LIVE_PROVIDER`]; the
-//! camera serial appears only in the sensor frame identity.
+//! This demonstrator sets pose and calibration covariance to zero because
+//! the wire format carries only per-frame range σ. Its published variance
+//! therefore understates total uncertainty. Every frame uses
+//! [`DEM_LIVE_PROVIDER`], and the camera serial appears only in the sensor
+//! frame identity.
 
 use std::collections::{BTreeMap, BTreeSet};
 

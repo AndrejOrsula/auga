@@ -82,9 +82,9 @@ pub struct CompactStats {
 /// the marks but keeps their capacity, so a buffer pre-sized for the
 /// worst-case batch never reallocates in the steady state.
 ///
-/// No atomics, no interior mutability, no hidden state: identical mark
-/// multisets (in any order) against identical maps produce identical slot
-/// assignments and an identical
+/// The allocator uses no atomics, interior mutability, or hidden state.
+/// Identical mark multisets, in any order, against identical maps produce
+/// identical slot assignments and an identical
 /// [`state_hash`](auga_core::map::state_hash).
 ///
 /// [`compact`]: BlockAllocator::compact
@@ -130,11 +130,11 @@ impl BlockAllocator {
 
     /// An allocator whose mark buffer is pre-sized for `capacity` marks.
     ///
-    /// Size this for the worst-case marks per batch (for a bounded map,
-    /// [`Aabb::worst_case_block_count`] is always enough once duplicates
-    /// are marked at most once per batch; a per-batch touch estimate is
-    /// usually far smaller). A large enough buffer never reallocates —
-    /// the steady-state no-allocation property tests rely on this.
+    /// Choose capacity for the largest expected batch. For a bounded map,
+    /// [`Aabb::worst_case_block_count`] covers the map if each block is
+    /// marked at most once per batch. A per-batch touch estimate is usually
+    /// much smaller. Once the buffer has enough capacity, it does not
+    /// reallocate during steady-state use.
     ///
     /// # Errors
     ///
@@ -155,8 +155,8 @@ impl BlockAllocator {
     /// Returns `true` when the point was marked. An out-of-bounds point is
     /// rejected and counted ([`Self::rejected_out_of_bounds`]); a
     /// non-finite or lattice-overflowing point is rejected and counted
-    /// separately ([`Self::rejected_unmappable`]). Rejection is total —
-    /// nothing is clipped into range.
+    /// separately ([`Self::rejected_unmappable`]). Rejection is total:
+    /// points outside the map are never clipped into range.
     pub fn mark_point(&mut self, map: &Map, p: [f32; 3]) -> Result<bool, AllocError> {
         match map.locate(p) {
             Ok((id, _)) => {
@@ -178,8 +178,8 @@ impl BlockAllocator {
     /// Phase 1 for a known block id: marks `id` with no bounds check.
     ///
     /// Bounds are enforced at compact time (rejected ids are counted).
-    /// This — together with [`Self::mark_ids`] — is the GPU-feed seam: a
-    /// mark kernel that touches blocks directly produces ids, not points.
+    /// This and [`Self::mark_ids`] accept block IDs produced by a mark
+    /// kernel that touches blocks directly.
     pub fn mark_id(&mut self, id: BlockId) -> Result<(), AllocError> {
         self.try_reserve_marks(1)?;
         self.marks.push(id);
@@ -213,7 +213,7 @@ impl BlockAllocator {
     }
 
     /// The marks collected since the last successful [`Self::compact`],
-    /// in arrival order (carries no meaning — compact sorts).
+    /// in arrival order. Compact sorts and deduplicates them.
     #[must_use]
     pub fn marks(&self) -> &[BlockId] {
         &self.marks
@@ -226,12 +226,11 @@ impl BlockAllocator {
         self.marks.capacity()
     }
 
-    /// Total observations rejected because they lie outside the map's
-    /// bounds, cumulative over the allocator's lifetime (mark-time point
-    /// rejections plus compact-time block-id rejections, including ids in a
-    /// batch discarded on pool exhaustion). Each distinct compact-time id
-    /// is counted once. Feeds the honesty/health reporting: a
-    /// rejection is a counted event, never a silent drop.
+    /// Cumulative count of out-of-bounds observations rejected during this
+    /// allocator's lifetime. This includes point rejections at mark time and
+    /// block-ID rejections at compact time, even in a batch discarded after
+    /// pool exhaustion. Each distinct compact-time ID is counted once. The
+    /// count is available to health reporting.
     #[must_use]
     pub fn rejected_out_of_bounds(&self) -> u64 {
         self.rejected_out_of_bounds

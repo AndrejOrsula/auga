@@ -30,7 +30,7 @@ pub const SYNTHETIC_FRAME_PERIOD_NS: u64 = 8_333_333;
 fn framed(message_id: u16, payload: &[u8]) -> Vec<u8> {
     let mut d = Vec::with_capacity(4 + payload.len());
     d.extend_from_slice(&message_id.to_le_bytes());
-    // The declared size is honest here; `lying_size_packet` is the liar.
+    // The declared size matches the payload; `lying_size_packet` changes it.
     d.extend_from_slice(&(payload.len() as u16).to_le_bytes());
     d.extend_from_slice(payload);
     d
@@ -43,6 +43,9 @@ fn push_cstr_fixed(payload: &mut Vec<u8>, s: &str, width: usize) {
     payload.resize(payload.len() + (width - take), 0);
 }
 
+// Keep the transmittable NAT_CONNECT hello beside its sender in
+// [`crate::capture::net::connect_hello`].
+
 /// A SERVERINFO-shaped reply (id 1): 256-byte application-name field
 /// (synthetic label), 4-byte version, 4-byte bitstream, `u64` clock
 /// frequency, and a connection block (`u16` data port, multicast flag,
@@ -50,7 +53,7 @@ fn push_cstr_fixed(payload: &mut Vec<u8>, s: &str, width: usize) {
 pub fn serverinfo_packet() -> Vec<u8> {
     let mut p = Vec::with_capacity(280);
     push_cstr_fixed(&mut p, "SYNTHETIC", 256);
-    p.extend_from_slice(&[9, 9, 9, 9]); // "version" 9.9.9.9: obviously fake
+    p.extend_from_slice(&[9, 9, 9, 9]); // Synthetic version 9.9.9.9.
     p.extend_from_slice(&[4, 1, 0, 0]); // bitstream-shaped 4.1.0.0
     p.extend_from_slice(&10_000_000u64.to_le_bytes()); // clock freq shape
     p.extend_from_slice(&1511u16.to_le_bytes()); // data port

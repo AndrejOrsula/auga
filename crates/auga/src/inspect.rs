@@ -1,13 +1,13 @@
-//! Inspect an `AUGASES` session with [`inspect_session`]. The report includes
-//! container and config identity, event counts, selected-body track and gaps,
-//! motion statistics, source health, terrain-capable payload counts, and the
-//! replay verdict. The function prints nothing; `auga inspect` renders it.
+//! [`inspect_session`] reports an `AUGASES` session's container and config
+//! identity, event counts, selected-body track and gaps, motion statistics,
+//! source health, terrain-capable payload counts, and replay verdict. It prints
+//! nothing; `auga inspect` renders the report.
 //!
-//! Inspection is not validation: after opening the container, it reports
-//! parse and replay failures in the result. See [`SessionInspection::replay`]; only
-//! [`ReplayVerdict::Accepted`] means operational replay accepts the session.
-//! A tracked body's motion is not terrain evidence; without image or depth
-//! observations, terrain remains unmeasured and map cells stay `Unobserved`.
+//! The result includes parse and replay failures after the container opens.
+//! See [`SessionInspection::replay`]. Only [`ReplayVerdict::Accepted`] means
+//! operational replay accepts the session. Body motion does not measure
+//! terrain. Without image or depth observations, terrain remains unmeasured
+//! and map cells stay `Unobserved`.
 
 use auga_core::{ClockModel, Payload, SessionEvent, SourceId, Timestamp};
 use auga_io::mocap::health::SourceMocapHealth;
@@ -50,7 +50,7 @@ pub struct SessionInspection {
     pub stream_hash: Result<String, String>,
     /// Recorded deployment config or parse failure.
     pub config: Result<DeploymentConfig, String>,
-    /// Events by kind.
+    /// Counts by event kind.
     pub events: EventCounts,
     /// The last clock-model snapshot in stream order for the recorded
     /// source (for any source when the config does not parse); `None` when

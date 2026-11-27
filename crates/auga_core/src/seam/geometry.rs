@@ -1,5 +1,5 @@
-//! The geometry seam: [`GeometryProvider`] → [`GeometryObs`], the one
-//! currency between perception and fusion.
+//! The geometry seam connects [`GeometryProvider`] to [`GeometryObs`], which
+//! carries geometry evidence from perception to fusion.
 
 use crate::descriptor::{RowOrder, Shutter, ShutterError, SourceDescriptor};
 use crate::error::Error;
@@ -302,20 +302,18 @@ pub enum GeometryEvidence {
     },
 }
 
-/// Metric geometry referred to a known viewpoint at a known instant —
-/// the universal currency between providers and fusion.
+/// Metric geometry tied to a known viewpoint and acquisition instant.
 ///
-/// Every provider, learned or classical, emits this and nothing else. Two
-/// invariants:
+/// Every provider emits this type. Construction enforces two invariants:
 ///
 /// - the viewpoint is a tagged [`Pose<Sensor, World>`](Pose) /
-///   [`FrameRef`] — a bare `Isometry3` never crosses this boundary;
-/// - `uncertainty` (inside [`GeometryEvidence`]) and `validity` **never
-///   default to optimistic values** — none of these types implement
-///   `Default`, every σ is [`PositiveFinite`], and a provider that cannot
-///   estimate σ declares a conservative prior in its manifest through
-///   [`UncertaintyDeclaration::ConservativePrior`]; per-observation
-///   uncertainty stays required.
+///   [`FrameRef`], so a bare `Isometry3` does not cross this boundary;
+/// - [`GeometryEvidence`] requires uncertainty, and `validity` is required.
+///   Neither defaults to an optimistic value. These types do not implement
+///   `Default`, every σ is [`PositiveFinite`], and providers that cannot
+///   estimate σ declare a conservative prior in their manifest through
+///   [`UncertaintyDeclaration::ConservativePrior`]. Per-observation
+///   uncertainty remains required.
 #[derive(Debug, Clone)]
 pub struct GeometryObs {
     /// The emitting provider.
@@ -513,8 +511,8 @@ pub enum ManifestError {
 /// conservative prior matching its evidence kinds. Per-observation
 /// uncertainty remains required by [`GeometryEvidence`].
 ///
-/// **Stub:** input requirements and the cost class remain
-/// absent. [`Demand`] currently describes source and cadence requirements.
+/// **Stub:** input requirements and cost class are not
+/// represented. [`Demand`] describes only source and cadence requirements.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct ProviderManifest {
@@ -603,12 +601,11 @@ impl ProviderManifest {
 
 /// Which observations a provider wants, and at what cadence.
 ///
-/// **Stub, and still one.** The demand vocabulary is two fields: which
-/// sources, and at what cadence. Regions, change gating and batching
-/// windows have no expression here. The analytic implementor
-/// `auga_bench::analytic::AnalyticDepthProvider` states a bare
-/// `Demand::new(vec![source], None)`; `auga_fusion::rgbd::RgbdProvider` is
-/// another implementor, whose positive-geometry evidence is so far
+/// **Stub:** demand currently names only sources and cadence. It cannot
+/// express regions, change gating or batching windows. The analytic
+/// implementor `auga_bench::analytic::AnalyticDepthProvider` uses
+/// `Demand::new(vec![source], None)`. `auga_fusion::rgbd::RgbdProvider` also
+/// implements this type; its positive-geometry evidence is so far
 /// synthetic only.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -620,7 +617,7 @@ pub struct Demand {
 }
 
 impl Demand {
-    /// Creates a demand. **Stub** — see the type docs.
+    /// Creates a demand. This remains a stub; see the type documentation.
     #[must_use]
     pub fn new(sources: Vec<SourceId>, cadence_hz: Option<PositiveFinite<f64>>) -> Self {
         Self {
@@ -765,23 +762,20 @@ pub enum ProviderError {
 
 /// The geometry seam.
 ///
-/// [`GeometryObs`] is the shared representation between
-/// perception and fusion; if it leaked provider specifics, the
-/// multi-provider design would collapse. No provider name, model family or
-/// transport appears in this trait — providers are configuration values.
+/// [`GeometryObs`] carries evidence between perception and fusion. The trait
+/// keeps provider names, model families and transports out of its interface;
+/// providers are configuration values.
 ///
 /// Contract:
 ///
-/// - [`produce`](Self::produce) **may be slow**; it runs on whichever path
+/// - [`produce`](Self::produce) may be slow. It runs on whichever path
 ///   (fast/slow) configuration assigns. Output is stamped with
-///   the **acquisition** time of its inputs, never completion time, so
-///   late geometry is late but correctly placed.
+///   the acquisition time of its inputs, not its completion time.
 /// - Providers receive measured poses and uncertainty in
-///   [`ProviderBatch`]; they never query a stored "current pose".
+///   [`ProviderBatch`]. They do not query a stored "current pose".
 /// - Mocap-derived data is tracking, not terrain: no provider turns
 ///   rigid-body hulls or marker centroids into `GeometryObs`.
-/// - Synchronous by design; concurrency is the pipeline's job, not the
-///   trait's.
+/// - Calls are synchronous. The pipeline handles concurrency.
 pub trait GeometryProvider: Send {
     /// The stable identity of this provider within the session.
     fn id(&self) -> ProviderId;

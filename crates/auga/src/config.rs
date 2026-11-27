@@ -1,6 +1,6 @@
-//! Define, parse, validate, and serialize deployment settings for bounded
-//! live runs, replay, and export. A read-only NatNet handshake fills the
-//! negotiated server and model identity before recording.
+//! Define, parse, validate, and serialize settings for bounded live runs,
+//! replay, and export. Before recording, a read-only NatNet handshake fills in
+//! the negotiated server and model identity.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -20,31 +20,31 @@ pub const LEGACY_CORRECTED_STAMP_PROVENANCE: &str = "auga-session-stamp-correcte
 /// Deployment settings for `auga run`, replay, and export.
 #[derive(ConfigSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct DeploymentConfig {
-    /// Source and endpoint declaration.
-    #[param(nested, description = "NatNet source, interface and delivery")]
+    /// NatNet source, local endpoint, and delivery settings.
+    #[param(nested, description = "NatNet source, interface, delivery")]
     pub source: SourceConfig,
-    /// Clock declarations and model snapshot limits.
+    /// Clock uncertainty limits and model snapshot cadence.
     #[param(nested, description = "clock uncertainty and estimator limits")]
     pub clock: ClockConfig,
-    /// Selected tracked body identity.
+    /// Identity of the tracked rigid body.
     #[param(nested, description = "resolved rigid-body identity")]
     pub body: BodyConfig,
-    /// Dynamic hull geometry and gap policy.
+    /// Tracked hull geometry and behavior across pose gaps.
     #[param(nested, description = "tracked hull geometry and suppression")]
     pub hull: HullConfig,
-    /// Pose-buffer reach and motion envelope.
+    /// Pose interpolation range and motion limits.
     #[param(nested, description = "pose interpolation and motion bounds")]
     pub pose: PoseConfig,
-    /// Health thresholds.
+    /// Thresholds for tracking health.
     #[param(nested, description = "tracking health policy")]
     pub health: HealthConfig,
-    /// Calibration reference and content digest/record.
+    /// Calibration reference and recorded content digest.
     #[param(nested, description = "calibration provenance")]
     pub calibration: CalibrationConfig,
-    /// ROS compatibility output declaration.
+    /// ROS output frame, window, and rate.
     #[param(nested, description = "ROS frame, window and rate")]
     pub ros: RosConfig,
-    /// Runtime and serialization bounds.
+    /// Runtime and serialized-output limits.
     #[param(nested, description = "bounded runtime resources")]
     pub limits: RuntimeLimits,
     /// Negotiated server and MODELDEF identity. Input fields may be empty;
@@ -56,7 +56,7 @@ pub struct DeploymentConfig {
 /// NatNet endpoint and source declaration.
 #[derive(ConfigSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct SourceConfig {
-    /// Source id.
+    /// Identifier for this source in the session.
     #[param(min = 1, max = 4294967295, description = "session source id")]
     pub source_id: u32,
     /// Local IPv4 interface.
@@ -65,10 +65,10 @@ pub struct SourceConfig {
     /// NatNet server IPv4 address.
     #[param(description = "NatNet server IPv4 address")]
     pub server: String,
-    /// Command port.
+    /// NatNet command port on the server.
     #[param(min = 1, max = 65535, description = "NatNet command port")]
     pub command_port: u16,
-    /// Data port.
+    /// NatNet data port on the server.
     #[param(min = 1, max = 65535, description = "NatNet data port")]
     pub data_port: u16,
     /// `multicast` or `unicast`.
@@ -83,7 +83,7 @@ pub struct SourceConfig {
     /// Deployment provenance label.
     #[param(description = "deployment provenance label")]
     pub deployment: String,
-    /// Declared source rate.
+    /// Expected number of source frames per second.
     #[param(min = 0.000001, max = 10000.0, description = "declared source rate")]
     pub nominal_rate_hz: f64,
 }
@@ -99,7 +99,7 @@ pub struct ClockConfig {
         min = 0.000000001,
         max = 60.0,
         unit = "s",
-        description = "sync uncertainty"
+        description = "sync standard deviation"
     )]
     pub sync_sigma_secs: f64,
     /// One-way arrival-only latency bound, seconds.
@@ -107,14 +107,14 @@ pub struct ClockConfig {
         min = 0.000000001,
         max = 60.0,
         unit = "s",
-        description = "latency uncertainty"
+        description = "one-way arrival latency bound"
     )]
     pub latency_bound_secs: f64,
-    /// Bounded clock sample window.
+    /// Maximum number of samples in the clock estimator window.
     #[param(min = 1, max = 65536, description = "clock estimator window")]
     pub window: usize,
-    /// Snapshot cadence in accepted frames.
-    #[param(min = 1, max = 65536, description = "clock model epoch cadence")]
+    /// Number of accepted frames between clock-model snapshots.
+    #[param(min = 1, max = 65536, description = "clock-model snapshot cadence")]
     pub epoch_frames: usize,
     /// Observed tier captured by the facade before the session header is
     /// written. Zero means an input-only config, never a recorded session.
@@ -125,7 +125,7 @@ pub struct ClockConfig {
     #[param(description = "observed clock correction basis")]
     pub observed_basis: String,
     /// Observed stamp uncertainty in seconds. Zero means an input-only config.
-    #[param(description = "observed stamp uncertainty")]
+    #[param(description = "stamp standard deviation")]
     pub observed_sigma_secs: f64,
 }
 
@@ -147,7 +147,7 @@ pub struct BodyConfig {
 #[derive(ConfigSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct HullConfig {
     /// Half extents in body coordinates, metres.
-    #[param(description = "positive box half extents in metres")]
+    #[param(description = "positive body-frame half-extents in metres")]
     pub half_extents: [f64; 3],
     /// Fixed margin, metres.
     #[param(min = 0.0, max = 100.0, unit = "m", description = "hull margin")]
@@ -160,10 +160,10 @@ pub struct HullConfig {
         description = "hull geometry error"
     )]
     pub hull_error_m: f64,
-    /// Coverage multiplier.
+    /// Multiplier applied to hull uncertainty when computing coverage.
     #[param(min = 1.0, max = 100.0, description = "hull sigma multiplier")]
     pub k_sigma: f64,
-    /// Sub-step bound, milliseconds.
+    /// Maximum time between hull-motion sub-steps, in milliseconds.
     #[param(min = 1, max = 60000, unit = "ms", description = "hull sub-step")]
     pub max_substep_ms: u64,
     /// Maximum sub-steps per plan. The maximum is
@@ -171,7 +171,7 @@ pub struct HullConfig {
     /// hull policy enforces when it is built.
     #[param(min = 1, max = 1000000, description = "hull sub-step cap")]
     pub max_substeps: u32,
-    /// Explicit gap stance; currently `drop_coverage`.
+    /// Policy for pose gaps. Currently `drop_coverage`.
     #[param(description = "pose-gap policy")]
     pub gap_policy: String,
     /// Occupied weight in Q0.16.
@@ -273,16 +273,16 @@ pub struct RosConfig {
     /// ROS TF frame id.
     #[param(description = "ROS frame id")]
     pub frame_id: String,
-    /// Window origin x.
+    /// X coordinate of the DEM window origin.
     #[param(description = "DEM window minimum x")]
     pub window_x: i64,
-    /// Window origin y.
+    /// Y coordinate of the DEM window origin.
     #[param(description = "DEM window minimum y")]
     pub window_y: i64,
-    /// Window width.
+    /// Number of cells across the DEM window.
     #[param(min = 1, max = 4096, description = "DEM window width")]
     pub size_x: usize,
-    /// Window height.
+    /// Number of cells down the DEM window.
     #[param(min = 1, max = 4096, description = "DEM window height")]
     pub size_y: usize,
     /// Cell resolution in metres.
@@ -290,7 +290,7 @@ pub struct RosConfig {
         min = 0.000001,
         max = 100.0,
         unit = "m",
-        description = "DEM resolution"
+        description = "DEM cell spacing"
     )]
     pub resolution_m: f64,
     /// Declared publication rate.
@@ -306,19 +306,19 @@ pub struct RosConfig {
 /// Runtime and serialized-output limits.
 #[derive(ConfigSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct RuntimeLimits {
-    /// Maximum accepted frames in one run.
+    /// Maximum frames accepted during one run.
     #[param(min = 1, max = 10000000, description = "run frame bound")]
     pub max_frames: usize,
-    /// Maximum command/data timeout, milliseconds.
+    /// Timeout for NatNet command and data traffic, in milliseconds.
     #[param(min = 1, max = 60000, unit = "ms", description = "transport timeout")]
     pub timeout_ms: u64,
     /// Maximum datagram buffer.
     #[param(min = 65507, max = 65507, description = "full IPv4 datagram bound")]
     pub max_datagram_bytes: usize,
-    /// Maximum events in a session.
+    /// Maximum number of events recorded in a session.
     #[param(min = 1, max = 10000000, description = "session event bound")]
     pub max_events: usize,
-    /// Maximum encoded derived export bytes.
+    /// Maximum size of the encoded derived export, in bytes.
     #[param(min = 1, max = 1073741824, description = "export byte bound")]
     pub max_export_bytes: usize,
 }
@@ -714,7 +714,6 @@ impl DeploymentConfig {
         Ok(())
     }
 
-    /// Validates that the recorded calibration content and header hash agree.
     pub fn validate_recorded_calibration(
         &self,
         calibration_hash: &SessionHash,

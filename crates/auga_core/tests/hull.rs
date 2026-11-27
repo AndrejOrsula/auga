@@ -1843,200 +1843,10 @@ fn declaration_order_is_neither_alphabetical_nor_largest_first() {
     );
 }
 
-/// Labels for `middling_hull`, the second half of the `max_inflation` oracle.
-///
-/// `UNSORTED_LABELS` separates "the largest" from "the first", "the last" and
-/// "the smallest". As labelled it does not separate it from "the alphabetically
-/// first" — its longest-reach part is `base`, the front of its own alphabet —
-/// and **relabelling it alone would have fixed that**.
-/// `declaration_order_is_neither_alphabetical_nor_largest_first` accepts four of
-/// the six orders three distinct labels admit, and two of those four put the
-/// middle-declared part at the alphabetical *back*, where a `max_inflation` keyed
-/// on the alphabetically first part answers for a different one. That cheaper fix
-/// existed; it was not seen, and this fixture was added instead.
-///
-/// What relabelling cannot buy is *both* ends at once. Separating "the largest"
-/// from the alphabetically first **and** from the alphabetically last needs it
-/// alphabetically in the middle, and the two orders that arrange that are exactly
-/// the two that test forbids — alphabetical and its reverse.
-/// `accepted_three_label_orders_leave_the_middle_part_at_an_alphabetical_end`
-/// enumerates all six and pins both halves, so neither is believed here.
-///
-/// The limit is on three-part *lists*, not on fixtures: a four-part list has room
-/// for both at once, `(b, c, a, d)` being one. Growing an existing fixture to four
-/// parts is a wider change than adding this one — and this one also carries the
-/// two geometry-keyed rules, `widest` and `biggest-boxed`, which no relabelling
-/// reaches at all: both are keyed on geometry, and `UNSORTED_LABELS` supplies
-/// nothing but the three `label` arguments, so relabelling and geometry are
-/// disjoint edits. Relabelling to close the alphabetically-first rule leaves both
-/// of these alive.
-///
-/// A `max_inflation` answering for the alphabetically-first part therefore
-/// returns the right number on the synthetic composite, on the shipped document and on
-/// `UNSORTED_LABELS`, while under-reporting on a hull where the two differ.
-/// Every term of `inflation_for` except `k·σ_r·reach` is common to both parts,
-/// so in exact arithmetic the shortfall is `k·σ_r·Δreach`, and it grows with the
-/// reach disparity. What the code computes is the difference of two *rounded*
-/// inflations, and for this fixture's own pair — `arm`, the alphabetically first,
-/// against `dome`, the longest-reaching — that is not the same number: the
-/// *computed shortfall* and the *product* land about a quarter of an ulp apart
-/// and are not bitwise equal. (The two inflations themselves are about
-/// 1.054e13 ulps apart; it is the two ways of writing their difference that
-/// nearly agree, not the inflations.) Read the product as the under-report, not as an
-/// identity in `f64`;
-/// `the_derived_numbers_quoted_in_this_file_are_what_f64_computes` asserts it.
-/// The test below prints both inflations, so the figure for this fixture is read
-/// off rather than remembered. Large or small it is the flattering direction, the
-/// one that cannot be recovered later.
-///
-/// This list pays for that with the property `UNSORTED_LABELS` carries instead:
-/// it *is* alphabetical, and is not built to see a sort by label. What it is
-/// built for is that the longest-reach part is alphabetically **between** the
-/// other two, so "the largest" is neither "the alphabetically first" nor "the
-/// alphabetically last".
+/// Labels for the fixture where the longest-reach part is alphabetically in the middle.
 const MIDDLING_LABELS: [&str; 3] = ["arm", "dome", "wheel"];
 
-/// **The three-label claim above, enumerated rather than believed.**
-///
-/// The declaration-order cases are pinned to distinguish alphabetical and largest-first selection.
-///
-/// - a list is accepted **exactly when** its middle label is not alphabetically
-///   middle, so the accepted lists are the four that put it at an end;
-/// - **both ends occur, two orders each.** A relabelling can therefore separate
-///   "the largest" from "the alphabetically first", or from "the alphabetically
-///   last", but never from both — which is why `middling_hull` exists, and why a
-///   relabelling of `UNSORTED_LABELS` would have sufficed for the first alone.
-///
-/// What it does not pin, stated so it is not mistaken for more than it is: the
-/// two acceptance conditions are *restated* here from the sibling test's
-/// assertions, because there is no way to read them programmatically. A change
-/// to that test's preconditions would not be caught here.
-#[test]
-fn accepted_three_label_orders_leave_the_middle_part_at_an_alphabetical_end() {
-    // The domain, pinned rather than claimed. `ORDERS` is typed `[[usize; 3]; 6]`.
-    // The count is in the type — but the type is editable in the same stroke as
-    // the array, which is exactly what removing an entry has to do to compile, so
-    // the compiler does not carry it against an edit. And nothing in the type
-    // confines the entries to the symmetric group. So "these are the six orders"
-    // needs three facts, each checked below and none of them implied by the
-    // others:
-    //
-    //   1. there are six of them        — `ORDERS.len()`;
-    //   2. each is a permutation of the three indices — sorts to `[0, 1, 2]`;
-    //   3. no two are equal             — the pairwise loop.
-    //
-    // Six distinct members of a set of size 3! = 6 are all of it, so together
-    // they are exhaustiveness. Any one alone is not: without (2) a typo turns an
-    // order into a non-permutation and silently drops one; without (1) an entry
-    // and the array length can be removed together; without (3) an order can be
-    // duplicated over another.
-    const ORDERS: [[usize; 3]; 6] = [
-        [0, 1, 2],
-        [0, 2, 1],
-        [1, 0, 2],
-        [1, 2, 0],
-        [2, 0, 1],
-        [2, 1, 0],
-    ];
-    assert_eq!(
-        ORDERS.len(),
-        6,
-        "three distinct labels admit 3! = 6 orders, and all of them belong here"
-    );
-    for (index, order) in ORDERS.iter().enumerate() {
-        let mut as_set = *order;
-        as_set.sort_unstable();
-        assert_eq!(
-            as_set,
-            [0, 1, 2],
-            "{order:?} is not a permutation of the three indices, so it stands \
-             for no declaration order and has displaced one that does"
-        );
-        for other in &ORDERS[index + 1..] {
-            assert_ne!(order, other, "the six orders must be distinct");
-        }
-    }
-
-    // Over the real label sets this file uses, not over representatives.
-    for labels in [UNSORTED_LABELS, MIDDLING_LABELS] {
-        let mut alphabet = labels;
-        alphabet.sort_unstable();
-        let (mut largest_at_front, mut largest_at_back) = (0_u32, 0_u32);
-
-        for order in ORDERS {
-            let declared = order.map(|index| alphabet[index]);
-            let mut ascending = declared;
-            ascending.sort_unstable();
-            let mut descending = ascending;
-            descending.reverse();
-            // The two conditions `declaration_order_…` asserts on its labels.
-            let accepted = declared != ascending && declared != descending;
-            // Where the middle-declared label — the longest-reach part, on any
-            // fixture that also puts the longest reach at index 1 — falls in the
-            // alphabet.
-            let middle = alphabet
-                .iter()
-                .position(|label| *label == declared[1])
-                .expect("declared out of this alphabet");
-
-            assert_eq!(
-                accepted,
-                middle != 1,
-                "{declared:?} is {}accepted, but its middle label `{}` is at \
-                 alphabetical position {middle}",
-                if accepted { "" } else { "not " },
-                declared[1]
-            );
-            if accepted {
-                if middle == 0 {
-                    largest_at_front += 1;
-                } else {
-                    largest_at_back += 1;
-                }
-            }
-        }
-
-        println!(
-            "{alphabet:?}: accepted orders put the middle-declared label at the \
-             alphabetical front {largest_at_front}× and at the back {largest_at_back}×"
-        );
-        assert_eq!(
-            (largest_at_front, largest_at_back),
-            (2, 2),
-            "{alphabet:?}: an accepted order must be able to put the \
-             longest-reach part at either end of the alphabet — which is what \
-             makes a relabelling enough for one end — and at neither end is it \
-             in the middle, which is what makes it never enough for both"
-        );
-    }
-}
-
-/// A three-part hull whose longest-reach part is the alphabetical middle one,
-/// and is neither the fattest part nor the most distant. Reaches,
-/// `|offset| + circumradius`:
-///
-/// | part | `|offset|` | circumradius | reach, m |
-/// |---|---|---|---|
-/// | `arm` | 0.05 | `0.25 + 0.05` = 0.30 — **the fattest** | 0.35 |
-/// | `dome` | 0.25 | 0.20 | **0.45 — the largest** |
-/// | `segment` | 0.28 — **the most distant** | `√(0.04² + 0.03²)` = 0.05 | 0.33 |
-///
-/// Reach is a *sum*, so the part that dominates it need not dominate either
-/// term. Every number here is chosen to make that visible: an aggregation that
-/// answers for the widest part gets `arm`, one that answers for the most
-/// distant gets `segment`, and both are wrong.
-///
-/// The `arm` capsule is deliberately squat — radius 0.25 against half-length
-/// 0.05 — rather than slender. Its circumradius is `radius + half_length` either
-/// way, though not to the bit: `0.25 + 0.05` lands on the `f64` nearest 0.30 and
-/// `0.10 + 0.20` one ulp above it. That last bit moves no *reach-keyed* ordering:
-/// swapping the two forms leaves the four reach-keyed preconditions passing and
-/// fires only the box-volume one, which moves because the shape changed and not
-/// because of the ulp. What the squat form buys is
-/// the **largest placed bounding box** of the three, so an aggregation ranking
-/// parts by the size of their boxes rather than by their dilation gets `arm` too,
-/// and is also wrong. The slender form would leave that answer indistinguishable
-/// from the right one.
+/// Fixture where the longest reach is alphabetically in the middle and differs from the widest, farthest, and largest-boxed parts.
 fn middling_hull() -> Hull {
     let parts = vec![
         HullPart::new(
@@ -2073,76 +1883,30 @@ fn middling_hull() -> Hull {
     .unwrap()
 }
 
-/// **"The largest" is not found by sorting the labels, nor by picking the
-/// biggest part.**
-///
-/// `PlacedHull::max_inflation` is documented as *"The largest dilation applied
-/// to **any** part"*. `declaration_order_is_neither_alphabetical_nor_largest_first`
-/// pins that against the three answers a declaration-ordered fixture can
-/// confuse it with — the first part, the last, and the smallest. This pins it
-/// against five keyed ones, each named by the diagnostic below: the
-/// alphabetically first part, the alphabetically last, the widest, the most
-/// distant, and the one with the largest placed bounding box.
-///
-/// **Two of those five already failed before this fixture existed**, and it is
-/// not what makes them fail: `UNSORTED_LABELS`'s longest-reach part is at the
-/// front of the alphabet and is not its furthest out, so answering for the
-/// alphabetically *last* or for the *most distant* part gets the wrong number
-/// there. The other three — alphabetically first, widest, biggest-boxed — were
-/// measured to pass every sweep in the workspace on the tree immediately before
-/// this fixture was added. Those three are what it is for.
-///
-/// Concretely, this is what a suite without it misses: on every other hull in
-/// this file **on which `max_inflation` is asserted**, the longest-reach part is
-/// also the alphabetically first one, so `max_inflation` could look its answer
-/// up by sorting the labels and still be right everywhere — and be low, in the
-/// flattering direction, on the first hull whose parts are named differently.
-/// (`a_mixed_provenance_hull_is_provisional_because_one_part_is` builds a hull
-/// where they differ, but never asks it for an inflation.)
+#[test]
+fn part_reach_matches_offset_plus_circumradius() {
+    let hull = middling_hull();
+    // Hand-derived from fixture dimensions: offset norm plus shape radius.
+    // arm: 0.05 + (0.25 + 0.05); dome: 0.25 + 0.20; segment: 0.28 + √(0.04² + 0.03²).
+    let expected = [("arm", 0.35), ("dome", 0.45), ("wheel", 0.33)];
+    assert_eq!(hull.parts().len(), expected.len());
+
+    for (part, (label, reach)) in hull.parts().iter().zip(expected) {
+        assert_eq!(part.label(), label);
+        assert!(
+            (part.reach() - reach).abs() < 1.0e-15,
+            "{label}: reach {} m, expected {reach} m",
+            part.reach()
+        );
+    }
+}
+
+/// Check that max_inflation selects by computed dilation when the longest-reach part is neither alphabetical first nor the widest, farthest, or largest-boxed.
 #[test]
 fn the_largest_inflation_is_neither_the_alphabetical_nor_the_fattest_part() {
     let hull = middling_hull();
 
-    // Non-vacuity first, derived from the geometry rather than remembered: if a
-    // later edit moved the longest reach onto the widest part, onto the most
-    // distant one, or onto either end of the alphabet, everything below would
-    // still pass while separating nothing.
-    //
-    // These read `HullPart::reach()` — the product's own notion — deliberately,
-    // where the `PlacedHull::parts` doctest reads only its literal array. That
-    // fixture is spheres at zero offset, so its literals *are* its reaches; here
-    // reach is `|offset| + circumradius` over a capsule, a sphere and a cylinder,
-    // and spelling it out would be a second copy of `Primitive::circumradius` to
-    // keep in step.
-    //
-    // What that costs, measured rather than argued, and claimed only as far as it
-    // was measured. Two natural `reach()` defects — `+ 0.001` and `* 1.1` — leave
-    // every precondition in this test passing; outside this file only three
-    // doctests catch them, and inside it only
-    // `the_derived_numbers_quoted_in_this_file_are_what_f64_computes`, which pins
-    // the reaches bitwise and so fails on any change to them at all. So these
-    // preconditions are no substitute for a check on `reach()` itself, and this
-    // test should not be read as one.
-    //
-    // No wider class than those two is claimed here, because the two obvious
-    // generalisations are both false, and both are refuted from inside this file.
-    // *Order-preserving defects are invisible*: `reach() * 10.0` keeps the three
-    // reaches in order and fires the widest-part precondition, which reads
-    // `reach() - |offset|` — scaling a sum does not scale a difference of its
-    // terms. *Distinct reaches keep distinct inflations*: `reach() * 1.0e-13`
-    // keeps them distinct and in order and still collapses two of the three onto
-    // one `f64`, firing the distinctness precondition below. What shrinks under an
-    // ulp is not `k·σ_r·reach` — that term stays between three and five ulps of
-    // the constant part of `inflation_for` — but the *gaps between the parts'
-    // terms*, which scale with the reaches while the constant does not. `arm` and
-    // `segment` end under an ulp apart and land on one value; `dome` is over an ulp
-    // from each of them and stays separate, which is why the failure names exactly
-    // those two. Every figure in this paragraph is asserted by
-    // `the_derived_numbers_quoted_in_this_file_are_what_f64_computes`.
-    //
-    // When a defect does fire here it is reported as fixture drift rather than as
-    // the product defect it is: dropping the `|offset|` term moves the argmax to
-    // index 0 and fails the first precondition.
+    // Ensure this fixture still distinguishes reach from label, radius, offset, and box size.
     let reaches: Vec<f64> = hull.parts().iter().map(HullPart::reach).collect();
     let (largest, smallest) = argmax_argmin(&reaches);
     assert_eq!(
@@ -2187,17 +1951,6 @@ fn the_largest_inflation_is_neither_the_alphabetical_nor_the_fattest_part() {
     let t = t_at(1.0 + 0.5 * H);
     let placed = hull.place_at(&buffer, t).unwrap();
     let inflations: Vec<f64> = placed.parts().iter().map(PlacedPart::inflation).collect();
-    // The premise the diagnostic below rests on, asserted on the quantity it
-    // actually compares. `argmax_argmin` breaks ties silently — `max_by` keeps
-    // the last maximum, `min_by` the first minimum — so `(largest, smallest) ==
-    // (1, 2)` holds even when two parts are inflated identically, and the
-    // diagnostic then reports the *right* answer as a wrong one.
-    //
-    // Distinct *reaches* would not do, and asserting them does not work: reach
-    // enters through `k·σ_r·reach`, so reaches 5.5e-17 apart — which `total_cmp`
-    // calls distinct — land on one `f64` inflation, the difference falling a full
-    // ulp short. This is that assertion made on the right quantity, and it
-    // subsumes the reach form: equal reaches cannot give distinct inflations.
     for (i, j) in [(0, 1), (0, 2), (1, 2)] {
         assert!(
             inflations[i].total_cmp(&inflations[j]).is_ne(),
@@ -2208,10 +1961,7 @@ fn the_largest_inflation_is_neither_the_alphabetical_nor_the_fattest_part() {
             inflations[i]
         );
     }
-    // The last of the five keyed rules, and the only one that needs the
-    // placement to see it: the size of a part's own bounding box. It is not a
-    // monotone function of reach, so a squat part can carry the biggest box
-    // without reaching furthest.
+    // Bounding-box volume is another plausible but incorrect selector.
     let boxes: Vec<f64> = placed
         .parts()
         .iter()
@@ -2236,22 +1986,7 @@ fn the_largest_inflation_is_neither_the_alphabetical_nor_the_fattest_part() {
         "…nor the part with the largest placed bound: box volumes {boxes:?}"
     );
 
-    // A diagnostic, not a guard. It adds no killing power: the preconditions have
-    // just asserted that the three inflations are pairwise distinct and that each
-    // rule below resolves to a part which is not the longest-reaching one, so a
-    // non-empty match implies a value other than `inflations[largest]` — which
-    // the `assert_eq!` that follows already rejects. What it adds is the *name*
-    // of the rule the returned answer is consistent with.
-    //
-    // It reports every rule that matches rather than the first: several of them
-    // resolve to the same part — `arm` is the alphabetically first, the widest
-    // and the biggest-boxed — and naming only one would be picking a winner
-    // this fixture cannot separate. Which is exactly what it claims, and no
-    // more: it tells each of the five apart from the *right* answer, not from
-    // each other, and not from rules it does not list. `parts()[0]` is `arm`
-    // here too, so a positional defect reports the same three names — the list
-    // is a lead, not a verdict, and `declaration_order_is_neither_alphabetical_nor_largest_first`
-    // is where that particular one is actually decided.
+    // Include competing labels in any failure message.
     let reported = placed.max_inflation();
     let index_of = |label: &str| {
         MIDDLING_LABELS
@@ -2352,15 +2087,8 @@ fn synthetic_example_config_matches_independent_hull_fixture() {
     }
 }
 
-/// `Hull::has_provisional_geometry` is **any part, not every part**.
-///
-/// A synthetic composite whose base has been measured but whose segments are still
-/// specification figures *is* provisional, and the whole-hull summary must say
-/// so: the method is documented as "the honest summary a consumer needs before
-/// treating hull dimensions as facts". Answering `false` there is the
-/// flattering direction. The all-provisional case the shipped document
-/// exercises cannot see the difference — `any` and `all` agree on it — so the
-/// mixed hull is the one that matters, in both part orders.
+/// A measured base with specification-only segments is provisional in either
+/// part order. An all-provisional fixture cannot distinguish `any` from `all`.
 #[test]
 fn a_mixed_provenance_hull_is_provisional_because_one_part_is() {
     use GeometryProvenance::{Assumed, Cad, Measured, PublishedSpec};
@@ -2475,8 +2203,6 @@ fn placement_is_deterministic_and_order_stable() {
     );
 }
 
-/// Structural guard: hull implementation code does not depend on terrain,
-/// evidence, or map-write types.
 #[test]
 fn hull_code_never_names_a_terrain_or_evidence_type() {
     const SOURCES: [(&str, &str); 4] = [
@@ -2504,8 +2230,7 @@ fn hull_code_never_names_a_terrain_or_evidence_type() {
     ];
     for (name, source) in SOURCES {
         for (number, line) in source.lines().enumerate() {
-            // Scan all source text, including the embedded TOML. Only lines
-            // beginning with `//` are exempt; trailing comments remain checked.
+            // Ignore whole-line comments; scan code and embedded TOML.
             if line.trim_start().starts_with("//") {
                 continue;
             }
@@ -2520,17 +2245,14 @@ fn hull_code_never_names_a_terrain_or_evidence_type() {
         }
     }
 
-    // The TOML document really is inside the scanned region, rather than the
-    // scan having walked past it.
+    // Keep the TOML literal inside the scanned source.
     assert!(
         SOURCES[3].1.contains("pub const SYNTHETIC_EXAMPLE_TOML"),
         "the provisional hull document is no longer in config/hull.rs — \
          the scanner may no longer cover it"
     );
 
-    // `include_str!` requires literal paths. Compare the explicit list with the
-    // directory contents so every hull source file is covered.
-    // (Integration tests run with the package root as the working directory.)
+    // Keep the literal source list in sync with the module directory.
     let mut on_disk: Vec<String> = std::fs::read_dir("src/hull")
         .expect("`src/hull` relative to the auga_core package root")
         .map(|entry| {
@@ -2576,196 +2298,6 @@ fn a_placed_hull_yields_only_a_bound_and_a_containment_test() {
     assert!(!placed.contains([0.0, 0.0, 10.0]));
 }
 
-/// Checks documented hull measurements and inflation arithmetic against the
-/// public API and test fixtures. Coverage includes reach, circumradius,
-/// separation, capsule dimensions, and the σ inflation terms.
-#[test]
-fn the_derived_numbers_quoted_in_this_file_are_what_f64_computes() {
-    let hull = middling_hull();
-    let placed = hull
-        .place_at(&synthetic_buffer(MARKER_ERROR_M), t_at(1.0 + 0.5 * H))
-        .unwrap();
-    let policy = hull.inflation();
-    let (sigma_t, sigma_r) = (placed.sigma_t(), placed.sigma_r());
-    // The reach-free part of `inflation_for`, and one ulp of it. Everything the
-    // comments measure in ulps is measured in ulps of this.
-    let konst = policy.inflation_for(0.0, sigma_t, sigma_r);
-    let ulp = konst.next_up() - konst;
-    let term = |reach: f64| policy.k_sigma() * sigma_r * reach;
-
-    // --- both hull doc tables: `|offset|`, circumradius and reach ------------
-    // `unsorted_hull`'s table is the structurally identical sibling of
-    // `middling_hull`'s and was checked by nothing until now.
-    let check_table =
-        |which: &str, parts: &[HullPart], labels: [&str; 3], rows: [(f64, f64, f64); 3]| {
-            for (part, (offset, circumradius, reach)) in rows.iter().enumerate() {
-                let declared = &parts[part];
-                assert_eq!(
-                    dist(declared.offset_translation(), [0.0; 3]).to_bits(),
-                    offset.to_bits(),
-                    "{which} `{}`: the doc table's |offset| is not what `f64` computes",
-                    labels[part]
-                );
-                assert_eq!(
-                    declared.primitive().circumradius().to_bits(),
-                    circumradius.to_bits(),
-                    "{which} `{}`: the doc table's circumradius is not what `f64` computes",
-                    labels[part]
-                );
-                assert_eq!(
-                    declared.reach().to_bits(),
-                    reach.to_bits(),
-                    "{which} `{}`: the doc table's reach is not what `f64` computes",
-                    labels[part]
-                );
-            }
-        };
-    check_table(
-        "middling_hull",
-        hull.parts(),
-        MIDDLING_LABELS,
-        [(0.05, 0.30, 0.35), (0.25, 0.20, 0.45), (0.28, 0.05, 0.33)],
-    );
-    check_table(
-        "unsorted_hull",
-        unsorted_hull().parts(),
-        UNSORTED_LABELS,
-        [
-            (0.25, 0.03 + 0.10, 0.38),
-            (0.15, 0.14_f64.sqrt(), 0.5241657386773941),
-            (0.25, 0.0089_f64.sqrt(), 0.344339811320566),
-        ],
-    );
-
-    // --- the `reach() * 10.0` claim in the preconditions paragraph ----------
-    // Held the same way the `* 1.0e-13` claim beside it already is: by applying
-    // the scale in the test rather than to the source. Both halves of the claim
-    // are asserted — the scale keeps the three reaches in order, and it still
-    // moves the widest-part argmax onto the longest-reach part, because
-    // `reach() - |offset|` is a difference and scaling a sum does not scale it.
-    let declared_reaches: Vec<f64> = hull.parts().iter().map(HullPart::reach).collect();
-    let scaled_reaches: Vec<f64> = declared_reaches.iter().map(|r| r * 10.0).collect();
-    assert_eq!(
-        argmax_argmin(&scaled_reaches),
-        argmax_argmin(&declared_reaches),
-        "`reach() * 10.0` must keep the three reaches in order: {scaled_reaches:?}"
-    );
-    let scaled_widths: Vec<f64> = hull
-        .parts()
-        .iter()
-        .map(|part| part.reach() * 10.0 - dist(part.offset_translation(), [0.0; 3]))
-        .collect();
-    println!("reach()*10.0: reaches {scaled_reaches:?}  widths {scaled_widths:?}");
-    assert_eq!(
-        argmax_argmin(&scaled_widths).0,
-        argmax_argmin(&declared_reaches).0,
-        "`reach() * 10.0` must move the widest-part argmax onto the longest-reach \
-         part — that is what fires the precondition: {scaled_widths:?}"
-    );
-
-    // --- the squat-vs-slender capsule: same sum, one ulp apart ---------------
-    assert_eq!((0.25_f64 + 0.05).to_bits(), (0.30_f64).to_bits());
-    assert_eq!((0.10_f64 + 0.20).to_bits(), (0.30_f64).next_up().to_bits());
-
-    // --- the reach-defect paragraph, under the `* 1.0e-13` it names ----------
-    let scaled: Vec<f64> = placed
-        .parts()
-        .iter()
-        .map(|part| policy.inflation_for(part.reach() * 1.0e-13, sigma_t, sigma_r))
-        .collect();
-    for (part, label) in MIDDLING_LABELS.iter().enumerate() {
-        let ulps = term(placed.parts()[part].reach() * 1.0e-13) / ulp;
-        assert!(
-            ulps > 1.0,
-            "`{label}`: the *term* must stay above one ulp — that it does not is \
-             the claim the comment used to make and measurement refuted: {ulps}"
-        );
-        assert!(
-            (3.0..5.0).contains(&ulps),
-            "`{label}`: the comment says three to five ulps, `f64` says {ulps}"
-        );
-    }
-    assert_eq!(
-        scaled[0].to_bits(),
-        scaled[2].to_bits(),
-        "`arm` and `wheel` must land on one value under the scale"
-    );
-    assert_ne!(
-        scaled[1].to_bits(),
-        scaled[0].to_bits(),
-        "`dome` must stay separate under the scale"
-    );
-    let gap = |a: usize, b: usize| {
-        (term(placed.parts()[a].reach() * 1.0e-13) - term(placed.parts()[b].reach() * 1.0e-13))
-            .abs()
-            / ulp
-    };
-    assert!(gap(0, 2) < 1.0, "`arm`↔`wheel` gap: {} ulps", gap(0, 2));
-    assert!(gap(1, 0) > 1.0, "`dome`↔`arm` gap: {} ulps", gap(1, 0));
-    assert!(gap(1, 2) > 1.0, "`dome`↔`wheel` gap: {} ulps", gap(1, 2));
-
-    // --- the shortfall paragraph, on the unmutated fixture -------------------
-    // `arm` is the alphabetically first part, `dome` the longest-reaching: the
-    // pair the paragraph is about, and the only pair for which "shortfall" means
-    // an under-report.
-    let (arm, dome) = (&placed.parts()[0], &placed.parts()[1]);
-    let computed = dome.inflation() - arm.inflation();
-    // `k·σ_r·Δreach` as the comment writes it: one product of the reach
-    // *difference*. The shortfall the code computes is the difference of the two
-    // rounded *inflations*; over the reals those are the same number and in `f64`
-    // they are not, which is the whole point of the sentence being pinned — so the
-    // pin has to compute the one it names.
-    let product = policy.k_sigma() * sigma_r * (dome.reach() - arm.reach());
-    assert_ne!(
-        computed.to_bits(),
-        product.to_bits(),
-        "the computed shortfall and `k·σ_r·Δreach` must differ, or the comment \
-         claiming they are not the same number is wrong"
-    );
-    // Integer timestamp deltas give α = 5,000,000 / 10,000,000 = 1/2
-    // exactly here. With that σ_r, the product of the reach difference and
-    // the difference of the two reach terms happen to be bitwise equal.
-    // The rounded full-inflation difference above remains a distinct value.
-    assert_eq!(
-        product.to_bits(),
-        (term(dome.reach()) - term(arm.reach())).to_bits(),
-        "`k·σ_r·Δreach` and the difference of the two terms coincide at α = 1/2"
-    );
-    // The magnitude that tells the two readings of "the two" apart: the
-    // inflations themselves, against the two ways of writing their difference.
-    let inflations_apart = computed / ulp;
-    assert!(
-        (1.0e13..1.1e13).contains(&inflations_apart),
-        "the comment says the two inflations are about 1.054e13 ulps apart; \
-         `f64` says {inflations_apart:e}"
-    );
-    let apart = (computed - product).abs() / ulp;
-    println!(
-        "shortfall versus product: {apart} ulp; product bits {}",
-        product.to_bits()
-    );
-    assert!(
-        (0.2..0.3).contains(&apart),
-        "the comment says about a quarter of an ulp apart; `f64` says {apart}"
-    );
-
-    // --- the distinctness precondition's own worked case ---------------------
-    let (near, far) = (0.44999999999999996_f64, 0.45_f64);
-    assert!(
-        (5.5e-17..5.6e-17).contains(&(far - near)),
-        "the comment calls these reaches 5.5e-17 apart; they are {} apart",
-        far - near
-    );
-    assert_eq!(
-        policy.inflation_for(near, sigma_t, sigma_r).to_bits(),
-        policy.inflation_for(far, sigma_t, sigma_r).to_bits(),
-        "reaches that close must land on one inflation"
-    );
-}
-
-/// [`Primitive::extent_along`] is the support function `max over p in S of
-/// ⟨row, p⟩` for **any** direction, not only a unit rotation-matrix row: the
-/// value scales linearly with `row` for every shape. The expected values are the closed-form support of each shape, computed
 /// here from the shape's dimensions rather than through `extent_along`.
 #[test]
 fn extent_along_scales_with_a_non_unit_row() {

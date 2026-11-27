@@ -1,10 +1,9 @@
 //! Synthetic loopback server for trying `auga run` without lab hardware.
-//! It is not Motive or evidence: it identifies as `LoopbackMotive (synthetic)`
-//! and streams only planned data. It binds command/data sockets on `127.0.0.2`,
-//! writes deployment TOML to `--config-out`, answers SERVERINFO and MODELDEF,
-//! then sends NatNet 4.1 frames of one rigid body on a figure-eight across a
-//! 12 × 8 m window. The take includes a 2 s occlusion at 12 s and a 0.15 s
-//! flicker at 21 s. Frames are paced by sleeping; timestamps use frame indices.
+//! It identifies as `LoopbackMotive (synthetic)` and sends planned NatNet 4.1
+//! data from `127.0.0.2`. It writes deployment TOML to `--config-out`, answers
+//! SERVERINFO and MODELDEF, then sends one rigid body along a figure-eight in a
+//! 12 × 8 m window. The take has a 2 s occlusion at 12 s and a 0.15 s flicker
+//! at 21 s. Frames are paced by sleeping; timestamps use frame indices.
 //!
 //! ```sh
 //! cargo run -p auga_cli --example loopback_motive -- --config-out /tmp/demo.toml &
@@ -87,7 +86,7 @@ fn checked_max_substeps(seconds: u32) -> Result<u32, String> {
     }
 }
 
-/// Unicast loopback deployment sized for this take.
+/// Build the unicast loopback deployment for this take.
 fn deployment(args: &Args, command_port: u16, data_port: u16) -> DeploymentConfig {
     let frames = args.seconds as usize * args.rate as usize;
     let mut config = DeploymentConfig::example();

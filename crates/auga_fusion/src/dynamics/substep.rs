@@ -44,9 +44,7 @@ impl SubStepPlan {
     /// The plan for `[from, until]`.
     ///
     /// `count = min(⌈span / max_substep⌉, max_substeps)`, at least 1. A
-    /// degenerate window (`until == from`) is one sub-step of zero length —
-    /// the honest answer for the first call of a policy that has no earlier
-    /// instant to span from.
+    /// degenerate window (`until == from`) is one zero-length sub-step.
     ///
     /// **Total, never panicking.** A reversed window collapses to the
     /// single instant `until`; a non-positive `max_substep` or a zero

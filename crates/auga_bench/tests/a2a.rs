@@ -103,8 +103,7 @@ fn a2a_rms_is_at_most_one_millimetre_per_scene_and_voxel_size() {
                 .expect("valid DEM counts")
                 * 100.0,
         );
-        // Honesty wiring: the printed report always carries the gap
-        // fractions and the memory measurement.
+        // The report includes gap fractions and the memory measurement.
         let text = report.to_string();
         assert!(
             text.contains("Unobserved"),

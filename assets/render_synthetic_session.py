@@ -16,7 +16,6 @@ if _HERE not in sys.path:
 import heightfield as hf  # noqa: E402
 
 
-# --------------------------------------------------------------------------
 def _args():
     argv = sys.argv
     a = argv[argv.index("--") + 1:] if "--" in argv else []
@@ -37,7 +36,6 @@ def _args():
     }
 
 
-# --------------------------------------------------------------------------
 def configure_exact_render(scene, res_x, res_y):
     """Force a deterministic, single-primary-ray-per-pixel data render."""
     scene.render.engine = "CYCLES"
@@ -51,8 +49,7 @@ def configure_exact_render(scene, res_x, res_y):
     scene.render.resolution_percentage = 100
     scene.render.pixel_aspect_x = 1.0
     scene.render.pixel_aspect_y = 1.0
-    # Point pixel filter: each pixel sampled at its own centre, no area blur,
-    # so Depth/Position/Normal are the exact primary-hit values of one ray.
+    # Sample each pixel at its centre without area blur.
     scene.render.filter_size = 0.01
     # Depth of field off (exact pinhole).
     if scene.camera and scene.camera.data:
@@ -81,8 +78,7 @@ def setup_compositor(scene, out_dir):
     fo = ng.nodes.new("CompositorNodeOutputFile")
     fo.directory = out_dir
     fo.file_name = ""
-    # Blender 5.x compositor File Output writes OPEN_EXR_MULTILAYER only; each
-    # linked item becomes a named layer in one full-float EXR per frame.
+    # Blender 5.x writes linked File Output items as layers in one full-float EXR.
     fo.format.color_depth = "32"
     fo.format.exr_codec = "NONE"
     items = fo.file_output_items
@@ -99,7 +95,6 @@ def setup_compositor(scene, out_dir):
     return fo
 
 
-# --------------------------------------------------------------------------
 def camera_intrinsics(scene, cam_obj, res_x, res_y):
     """Pinhole intrinsics (pixels) from the Blender camera + render settings.
 
@@ -151,7 +146,6 @@ def camera_extrinsics(cam_obj):
     }
 
 
-# --------------------------------------------------------------------------
 def load_multilayer(path):
     """Read a Blender multilayer OPEN_EXR into pass arrays via OpenImageIO.
 
@@ -194,14 +188,12 @@ def write_bin(path, arr):
         f.write(arr.tobytes())
 
 
-# --------------------------------------------------------------------------
 def camera_path(cam_obj, n_frames):
-    """A short deterministic dolly: n_frames camera poses, always re-aimed at
- the arena centre. Fixed, seed-free arithmetic -> reproducible."""
+    """Return deterministic dolly poses aimed at the arena centre."""
     base = np.array(cam_obj.location, dtype=np.float64)
     poses = []
     for i in range(n_frames):
-        # Small lateral + height steps (metres); deterministic, no randomness.
+        # Apply fixed lateral and height offsets in metres.
         loc = base + np.array([0.6 * i, 0.25 * i, -0.15 * i])
         d = np.array([0.0, 0.0, 0.0]) - loc
         d = d / np.linalg.norm(d)
@@ -227,8 +219,7 @@ def main():
     os.makedirs(exr_dir, exist_ok=True)
     fo = setup_compositor(scene, exr_dir)
 
-    # Exact analytic DEM (the ground-truth heightfield the bed was displaced
-    # from) — committed once, shared by every frame.
+    # Save the analytic heightfield DEM once for all frames.
     hm = hf.heightmap("undisturbed")
     dem = hf.dem_from_heightmap(hm)  # (BED_RES_Y, BED_RES_X) f64, metres
     dem_path = os.path.join(opts["fixture"], "dem.f64")
@@ -254,10 +245,9 @@ def main():
         intr = camera_intrinsics(scene, cam_obj, res_x, res_y)
         extr = camera_extrinsics(cam_obj)
 
-        # Deterministic per-slot filenames: Blender appends the frame number.
+        # Blender appends the frame number to each output slot name.
         scene.frame_set(fi)
-        # Isolate this frame's outputs in their own subdir so the per-pass
-        # filenames the OutputFile node picks are trivial to resolve by name.
+        # Keep each frame's pass files in a separate directory.
         frame_dir = os.path.join(exr_dir, f"frame_{fi}")
         os.makedirs(frame_dir, exist_ok=True)
         fo.directory = frame_dir
@@ -273,24 +263,18 @@ def main():
         depth = passes["depth"][:, :, 0]
         position = passes["position"][:, :, :3]
 
-        # Validity: a primary ray that hit scene geometry. Cycles writes a huge
-        # Z (~1e10) at background/sky pixels; the enclosed arena means most
-        # pixels hit, but we mask honestly rather than read sky as range.
+        # Cycles writes a large Z (~1e10) for background pixels; exclude them.
         valid = np.isfinite(depth) & (depth > 0.0) & (depth < 1.0e6)
 
-        # Blender's Z pass is planar optical z-depth already (verified in Rust
-        # against the Position pass to float precision). Store f32 metres; at
-        # invalid pixels store 0.0 filler (the mask is authoritative).
+        # Z is planar optical depth, verified against Position to float precision.
+        # Store metres as f32; validity marks filler.
         depth_out = np.where(valid, depth, 0.0).astype("<f4")
         pos_out = position.astype("<f4")
         rgb_out = srgb_u8(rgb)
         valid_out = valid.astype(np.uint8)
 
-        # The Normal pass stays enabled (it costs nothing and is available in
-        # the unversioned EXR) but is NOT committed: the pure-Rust loader never
-        # reads normals, so a committed `frame_*.normal_f32` was dead weight.
-        # The committed fixture is exactly what the
-        # loader consumes — RGB, planar depth, Position, validity.
+        # Keep Normal in the EXR; the fixture loader reads RGB, depth, Position
+        # and validity only.
         write_bin(os.path.join(opts["fixture"], f"frame_{fi}.rgb_u8"), rgb_out)
         write_bin(os.path.join(opts["fixture"], f"frame_{fi}.depth_f32"), depth_out)
         write_bin(os.path.join(opts["fixture"], f"frame_{fi}.position_f32"), pos_out)

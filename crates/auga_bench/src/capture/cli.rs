@@ -1,5 +1,8 @@
-//! Argument parsing and output writing for the `natnet_capture` binary —
-//! kept in the library so the refusal behaviour is unit-testable.
+//! Argument parsing and output writing for the `natnet_capture` binary. The
+//! parser lives in the library so refusal behavior can be tested.
+//!
+//! The parser requires an explicit `--iface`, `--mode`, and `--endpoint`.
+//! Interface, mode, endpoint, and bounds have no defaults.
 
 use std::ffi::OsString;
 use std::fs::{File, OpenOptions};
@@ -59,7 +62,7 @@ impl std::error::Error for CliError {}
 
 /// Usage text printed on any refusal.
 pub const USAGE: &str = "\
-natnet_capture — bounded READ-ONLY NatNet raw capture (auga)
+natnet_capture: bounded, read-only NatNet raw capture (auga)
 
 USAGE:
   natnet_capture capture --iface <ipv4> --mode multicast --endpoint <group:port> --duration-s <n> --max-packets <n> --max-bytes <n> --out <file>
@@ -67,11 +70,10 @@ USAGE:
   natnet_capture sanitize --full <file> --subset <file> --manifest <file> --first-frames <n>
   natnet_capture verify --full <file> --subset <file> --manifest <file>
 
-Every argument is required; there are no defaults. The tool refuses to
-infer the interface, mode or endpoint. The only
-datagram it can ever transmit is the unicast NAT_CONNECT hello. Capture and
-sanitize outputs are created exclusively; existing paths, including FIFOs,
-are refused without opening them.";
+Every argument is required; no values are defaulted. Set the interface, mode,
+and endpoint explicitly (explicit-interface requirement). Unicast capture can
+transmit only the NAT_CONNECT hello. Capture and sanitize outputs use exclusive
+creation. Existing paths, including FIFOs, are refused without opening them.";
 
 fn refuse(msg: impl Into<String>) -> CliError {
     CliError(format!("{}\n\n{USAGE}", msg.into()))
@@ -108,8 +110,9 @@ fn parse_num<T: core::str::FromStr>(s: &str, what: &str) -> Result<T, CliError> 
         .map_err(|_| refuse(format!("{what}: {s:?} is not a number")))
 }
 
-/// Strict token walk: the argument list must be exactly `--flag value`
-/// pairs of known flags.
+/// Requires `--flag value` pairs from the known flag set. Unknown flags,
+/// single-dash typos, and stray positional tokens are refused so operators
+/// cannot mistake an unbounded capture for a bounded one.
 fn known_flags(args: &[String], allowed: &[&str]) -> Result<(), CliError> {
     let mut i = 0;
     while i < args.len() {
@@ -471,6 +474,8 @@ pub fn parse(args: &[String]) -> Result<Command, CliError> {
 mod tests {
     use super::*;
 
+    // These tests call `parse` only.
+
     fn argv(s: &str) -> Vec<String> {
         s.split_whitespace().map(str::to_owned).collect()
     }
@@ -607,6 +612,7 @@ mod tests {
 
     #[test]
     fn stray_positionals_and_single_dash_tokens_are_refused() {
+        // Unknown tokens are refused unless they form a known flag-value pair.
         let e = parse(&argv("verify --full f --subset s --manifest m junk"))
             .expect_err("stray positional must be refused");
         assert!(e.0.contains("unexpected token"), "{e}");

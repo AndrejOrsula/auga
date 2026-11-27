@@ -1,23 +1,8 @@
-//! Honest uncertainty for analytically exact data.
+//! Uncertainty values for analytically exact observations.
 //!
-//! [`PositiveFinite`] forbids `σ = 0` by design: a zero σ claims
-//! perfect certainty and no *measurement* has it. Analytic truth is the one
-//! case that genuinely is exact — but rather than weaken the type, this
-//! module states the exactness explicitly:
-//!
-//! - [`SigmaModel::truth`] fills every σ with [`TRUTH_EPSILON`] =
-//!   `1e-9` (SI base unit of the field: metres or radians or seconds).
-//!   The value is **not a measurement-noise claim**; it is the honest
-//!   encoding of "exact up to the arithmetic itself" — comfortably above
-//!   `f64` rounding of scene-scale quantities and far below any tolerance
-//!   a test or the fusion core would ever weight against.
-//! - [`SigmaModel::synthetic`] is the configurable variant for future
-//!   noise-injection scenes: every σ is caller-stated, nothing defaults.
-//!
-//! Ray confidence is a [`Probability`], whose *endpoints are legal when
-//! stated* — analytic free-space rays really are certainly free, so
-//! `truth()` states `1.0` explicitly rather than inventing a fake doubt.
-
+//! [`PositiveFinite`] requires σ > 0: exact truth is not a perfectly certain
+//! measurement. Frame and point uncertainties describe the synthetic sensor
+//! contract, not error in the analytic geometry.
 use auga_core::{
     Covariance3, Covariance6, FrameTransformUncertainty, InvalidValue, PositiveFinite, Probability,
 };
@@ -55,9 +40,8 @@ impl SigmaModel {
     ///
     /// # Errors
     ///
-    /// Never in practice — the constants satisfy every validator; the
-    /// `Result` only exists because the honest constructors are fallible
-    /// and this crate does not panic.
+    /// Never for these constants. The result preserves the fallible
+    /// constructors and avoids panics.
     pub fn truth() -> Result<Self, InvalidValue> {
         Ok(Self {
             // `TRUTH_EPSILON` is representable exactly enough in f32 for a

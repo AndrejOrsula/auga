@@ -4,12 +4,9 @@
 //! as TOML text, read back through [`auga_bench::ground_truth::load`], and
 //! judged by [`auga_bench::accuracy::evaluate_gt_points`].
 //!
-//! **The two populations are compared directly**: with one ground-truth point
-//! at each column centre, the point and cell statistics for the same view are
-//! *bit-identical*. Moving those points four tenths of a cell off centre on the
-//! same map, truth function, columns, and count multiplies RMS by about five
-//! while leaving the noise term unchanged. The statistics measure different
-//! quantities despite matching at the column centres.
+//! At DEM-column centres, point and cell statistics are bit-identical. Moving
+//! the same points 0.4 cell off centre in the same columns, map, and truth
+//! raises RMS by about five times while leaving noise unchanged.
 
 #![allow(
     clippy::unwrap_used,
@@ -29,16 +26,14 @@ use auga_bench::ground_truth::load;
 use auga_core::{DemColumn, Duration, ProviderId, Timestamp};
 use auga_fusion::dem::{DemSigmaInputs, DemView, DemViewParams};
 
-/// The committed miniature session for this file. Deliberately **not** the
-/// tier-1 golden's session (`tests/golden.rs` owns that one and nothing
-/// here may move its pins): a different plane, a different camera and a
-/// different stamp.
+/// Independent fixture for this file, with its own plane, camera, and stamp.
+/// `tests/golden.rs` owns the tier-1 golden session.
 const VOXEL_M: f32 = 0.01;
 const PLANE: (f64, f64, f64) = (0.15, -0.08, 0.20);
 const STAMP_NANOS: i64 = 4_000_000;
 
-/// The evaluated square, metres — inside the nadir view's footprint but
-/// close enough to its edge that the DEM has honest gaps to account for.
+/// Evaluation square in metres. It lies inside the nadir footprint near its
+/// edge, so some cells remain unobserved.
 const EVAL: (f64, f64) = (-0.15, 0.15);
 
 fn scene() -> InclinedPlane {
@@ -229,14 +224,8 @@ fn evaluate(name: &str, text: &str, view: &DemView) -> GtPointAccuracy {
     evaluate_gt_points(&file, view, VOXEL_M).unwrap()
 }
 
-/// Compare point and cell statistics on identical ground truth: one point at every
-/// column centre of the evaluated square, carrying the scene's exact height:
-/// the point statistic and the cell statistic of the *same* view are
-/// bit-identical, over the same count, with the same gaps counted.
-///
-/// That is the one configuration in which the two populations are the same
-/// quantity — and it is why the percentile convention is shared while the
-/// type is not.
+/// With one exact-truth point at each evaluated column centre, point and cell
+/// statistics are bit-identical for the same view, count, and gaps.
 #[test]
 fn at_column_centres_the_point_statistic_equals_the_cell_statistic_exactly() {
     let view = session(STAMP_NANOS, Duration::from_secs(60));
@@ -357,11 +346,7 @@ fn off_centre_points_are_a_different_number_on_the_same_map() {
         off_stats.rms_m * 1e3,
         predicted * 1e3,
     );
-    // **This is why bias is reported apart from noise.** Shifting every
-    // point by the same vector adds a constant to every error, so the whole
-    // 5× move in RMS is bias: the noise term is unchanged to within a part
-    // in a million, and an RMS quoted alone would read as five times worse
-    // measurement when nothing about the measurement got noisier.
+    // The fixed offset changes bias while leaving the noise term unchanged.
     assert!(
         off_stats.bias_m.abs() > 4.0 * centre_stats.bias_m.abs(),
         "off-centre bias {:.4} mm vs {:.4} mm",
@@ -515,8 +500,7 @@ fn an_unusable_voxel_size_is_refused_before_anything_is_scored() {
             "{bad}: {error}"
         );
     }
-    // Control: the same file and the same view at the real voxel size do
-    // produce a figure, so the refusals above are the voxel size.
+    // At the configured voxel size, evaluation succeeds and scores one point.
     let accuracy = evaluate_gt_points(&file, &view, VOXEL_M).unwrap();
     assert_eq!(accuracy.total(), Some(1));
 }

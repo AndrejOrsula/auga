@@ -1,51 +1,5 @@
-//! Tests exercise closed-form trajectories with synthetic pose data.
-//!
-//! Run with `--nocapture` for the evidence lines.
-//!
-//! # What the three dynamics properties are measured by
-//!
-//! 1. *A hull driven through an analytic scene never becomes static
-//!    terrain* —
-//!    [`the_maximal_effect_on_a_voxel_is_the_identity`],
-//!    [`the_mask_can_only_reduce_a_weight`] and the `compile_fail`
-//!    doctests on `auga_fusion::dynamics`.
-//! 2. *Exclusion follows `pose_at(t)` per sub-step* —
-//!    [`substep_volumes_contain_the_closed_form_hull_at_every_instant`],
-//!    [`each_substep_boundary_is_a_fresh_pose_at_query`] and
-//!    [`one_pose_per_frame_would_have_missed_the_hull`].
-//! 3. *A gap expands uncertainty **or** removes coverage rather than
-//!    reusing a stale pose* — the policy takes the second branch, for **both** documented causes of
-//!    `PoseError::Gap`:
-//!    [`both_documented_causes_of_gap_are_present_in_the_fixtures`],
-//!    [`dropout_gap_removes_coverage`],
-//!    [`envelope_falsification_gap_removes_coverage`] and
-//!    [`a_mixed_substep_emits_no_volume_and_reports_the_loss`] — the last
-//!    covering the `(Ok, Err)` sub-step, where one boundary answers and the
-//!    other does not, which is the first sub-step of every real dropout.
-//!    All three coverage-loss tests measure the *residual* as well as the
-//!    report: during a gap this mask attenuates **nothing**, including
-//!    where the entity actually is.
-//!
-//! # The conditional bound
-//!
-//! The sub-step volume bounds the hull only where the buffer's declared
-//! motion envelope holds across the whole sub-step. `PoseBuffer::at`
-//! checks that declaration only on a bracket a query *interpolates
-//! within* — never on an exact-sample hit, which is what a sub-step
-//! boundary usually is — so the policy asks
-//! `PoseBuffer::assess_interval` about every sub-step and emits a volume
-//! only on `Assessed`.
-//! [`a_falsified_bracket_inside_a_substep_is_refused_and_reported`]
-//! measures that on the configuration that used to emit an unreported
-//! volume; [`no_fixed_probe_of_the_pose_seam_sees_the_falsified_bracket`]
-//! keeps the instrument showing that no rule reading only point answers
-//! could have; and
-//! [`a_dropout_inside_a_substep_is_reported_as_a_dropout`],
-//! [`a_substep_past_the_newest_sample_is_reported_unassessable`],
-//! [`an_evicted_history_substep_is_reported_as_evicted`] and
-//! [`the_declared_speed_boundary_is_bounded_and_one_nanosecond_less_is_falsified`]
-//! pin each refusal the gate reports. `Assessed` is sampled consistency,
-//! not proof of continuous motion between samples.
+//! Synthetic tests cover tracking, swept bounds, gap handling, and mask limits.
+//! `Assessed` means sampled consistency, not proof of continuous motion.
 
 #![allow(
     clippy::unwrap_used,
@@ -75,14 +29,9 @@ use auga_fusion::response::{RESP_ONE, attenuate_weight};
 /// The tracked body every fixture uses.
 const ROVER: BodyId = BodyId::new(7);
 
-/// Declared synthetic rover motion envelope: translational speed 5 m/s,
-/// angular speed 5 rad/s, translational acceleration 5 m/s², and angular
-/// acceleration 5 rad/s². The stock envelope uses 20 for each rate.
-///
-/// Declaring more than actual motion is conservative because σ increases
-/// monotonically with the envelope; declaring less violates the contract.
-/// The fixture's analytic motion is checked against these values in
-/// [`the_fixture_stays_inside_its_declared_envelope`].
+/// Assumed motion envelope for the synthetic rover fixture, in m/s, rad/s,
+/// m/s² and rad/s². Platform specifications provide no such rates; the
+/// analytic trajectory is checked against these values below.
 const ENVELOPE: [f64; 4] = [5.0, 5.0, 5.0, 5.0];
 
 /// The tracker residual the fixtures declare, metres. Not a measurement of
@@ -113,10 +62,8 @@ fn circle(omega: f64) -> CircleTrajectory {
     CircleTrajectory::new(ROVER, [0.0, 0.0, 0.30], PATH_RADIUS_M, omega, 0.0, 0.15).unwrap()
 }
 
-/// The rover hull, declared so that the largest part is **neither first nor
-/// last** — the fixture shape [`PlacedHull::max_inflation`]'s own example
-/// uses, so that a `max_inflation` answering for `parts()[0]` is visible
-/// here too.
+/// The largest part is second, so the test distinguishes `max_inflation`
+/// from using `parts()[0]`.
 fn rover_parts() -> Vec<HullPart> {
     vec![
         HullPart::new(
@@ -326,7 +273,8 @@ fn the_fixture_stays_inside_its_declared_envelope() {
     );
 }
 
-/// The uncertainty values are re-derived from the stated assumptions.
+/// Checks the inherited uncertainty figures and the 1 rad/s yaw assumption
+/// needed to reproduce the rotational values.
 #[test]
 fn inherited_sigma_figures_re_measured() {
     fn sigma_at_20ms(envelope: f64, yaw_rate_rad_s: f64) -> (f64, f64) {
@@ -507,18 +455,8 @@ fn one_pose_per_frame_would_have_missed_the_hull() {
     // that is `substep_volumes_contain_the_closed_form_hull_at_every_instant`.
 }
 
-/// The sub-step **bridge** is not decoration: the union of the two
-/// boundary placements alone does not contain the hull at every instant
-/// inside the sub-step, because a rotating box's axis-aligned extent has
-/// interior maxima. Measured here, together with how conservative the
-/// declared-envelope bound is relative to that need.
-///
-/// The containment half of this test is **directional only**: it fails for
-/// a bridge of zero, but this fixture's actual need is ~200x smaller than
-/// the declared-envelope bound, so containment would also pass for a bridge
-/// two orders of magnitude too small. The *magnitude* is asserted
-/// separately, against its closed form, in
-/// [`the_substep_bridge_equals_its_declared_envelope_closed_form`].
+/// Shows that endpoint placements miss interior rotational maxima and
+/// checks containment. The separate closed-form test pins bridge magnitude.
 #[test]
 fn the_substep_bridge_covers_what_the_endpoints_miss() {
     // A tight hull (no margin, no declared hull error, k = 1, zero marker
@@ -611,15 +549,8 @@ fn the_substep_bridge_covers_what_the_endpoints_miss() {
     );
 }
 
-/// The bridge **magnitude**, asserted against the closed form the module
-/// derives — `(v_max + w_max*max_reach)*h/2` — re-derived here from the
-/// buffer's declared envelope and the hull's own largest part reach, for
-/// every sub-step of five sub-step lengths.
-///
-/// Why this exists: no containment assertion in this suite measures the
-/// constant (see the note printed by
-/// [`the_substep_bridge_covers_what_the_endpoints_miss`]), so without this
-/// the `0.5` factor would be pinned only by the golden digest.
+/// Checks each bridge against `(v_max + w_max*max_reach)*h/2` for five
+/// sub-step lengths. Containment alone does not pin the magnitude.
 #[test]
 fn the_substep_bridge_equals_its_declared_envelope_closed_form() {
     let (_traj, poses) = analytic_sweep();
@@ -836,8 +767,8 @@ fn an_out_of_order_call_does_not_move_the_evaluation_cursor_backwards() {
 
 // Tracking gaps
 
-/// Buffer with a **tracking dropout**: two clusters 60 ms apart, which is
-/// wider than the 20 ms `max_extrapolation`. Cause 1 of `PoseError::Gap`.
+/// Two sample clusters 60 ms apart, exceeding the 20 ms extrapolation
+/// limit. This is cause 1 of `PoseError::Gap`.
 fn dropout_buffer() -> (CircleTrajectory, PoseBuffer) {
     let traj = circle(OMEGA_RAD_S);
     let mut poses = envelope_buffer();
@@ -857,10 +788,8 @@ fn dropout_buffer() -> (CircleTrajectory, PoseBuffer) {
     (traj, poses)
 }
 
-/// Buffer whose samples are all **10 ms apart** — inside
-/// `max_extrapolation`, so this is *not* a dropout — but whose observed
-/// motion falsifies the declared 5 m/s envelope with a 1 m jump. Cause 2 of
-/// `PoseError::Gap`.
+/// Samples are 10 ms apart, but a 1 m jump falsifies the declared 5 m/s
+/// envelope. This is cause 2 of `PoseError::Gap`.
 fn falsified_envelope_buffer() -> PoseBuffer {
     let mut poses = envelope_buffer();
     for (i, x) in [0.0_f64, 0.01, 1.01, 1.02].into_iter().enumerate() {
@@ -926,12 +855,8 @@ fn both_documented_causes_of_gap_are_present_in_the_fixtures() {
     );
 }
 
-/// The coverage loss must be **reported**, not merely absent: the uncovered
-/// windows must name the body, carry the refusal's own reason, and tile the
-/// evaluated window exactly — one per sub-step, contiguous, `from` to
-/// `until`, no hole and no overlap. A policy that quietly emitted nothing
-/// at all fails the tiling; one that emitted a volume from any pose fails
-/// the first two assertions.
+/// Checks that every lost sub-step is reported for the body and refusal
+/// reason, with contiguous windows covering the evaluated interval.
 fn assert_loss_is_reported(
     mask: &HullMask,
     from: Timestamp,

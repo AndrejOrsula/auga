@@ -3,11 +3,9 @@
 
 use core::sync::atomic::{AtomicU64, Ordering};
 
-/// Why [`SlabPool::new`] could not build a pool.
-///
-/// Both cases are reported instead of panicking or aborting: a
-/// capacity is configuration, so a capacity this process cannot hold is a
-/// configuration the caller must change, not a crash.
+/// Why [`SlabPool::new`] could not build a pool. Capacity and allocation
+/// failures return errors, allowing the caller to adjust the requested
+/// capacity or memory requirements.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SlabPoolError {
@@ -109,7 +107,7 @@ pub struct SlabPool<T> {
 
 impl<T: Default> SlabPool<T> {
     /// A pool of exactly `capacity` slots, each initialised to
-    /// `T::default()`, allocated here and never again. A zero capacity is
+    /// `T::default()` during construction. A zero capacity is
     /// valid: the pool is born exhausted.
     ///
     /// The pool has exactly `capacity` logical slots; each backing vector
@@ -118,6 +116,10 @@ impl<T: Default> SlabPool<T> {
     /// returned error, never an abort, and no partial pool is kept.
     ///
     /// # Errors
+    ///
+    /// [`SlabPoolError::CapacityExceedsHandleSpace`] when `capacity` does
+    /// not fit the `u32` handle space; [`SlabPoolError::AllocationFailed`] when a
+    /// reservation fails.
     pub fn new(capacity: usize) -> Result<Self, SlabPoolError> {
         let cap = u32::try_from(capacity)
             .map_err(|_| SlabPoolError::CapacityExceedsHandleSpace { capacity })?;

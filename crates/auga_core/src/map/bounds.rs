@@ -1,16 +1,15 @@
 //! Axis-aligned mapping bounds.
 //!
-//! `bounds` sizes the hash table and the slab pool for a stated worst case
-//! and hard-rejects observations outside the volume — it never clips a
-//! point into range and never pre-materialises blocks.
+//! `bounds` sets a worst-case capacity for the hash table and slab pool.
+//! Points outside the volume are rejected, and blocks are created only when
+//! observations allocate them.
 
 use super::MapError;
 
 /// A closed axis-aligned bounding box in world metres.
 ///
-/// Containment is **inclusive on every face**: a point exactly on the
-/// boundary is inside. Rejection is total — there is no clamping API by
-/// design.
+/// Containment includes every face, so points on the boundary are inside.
+/// Points outside the box are rejected.
 ///
 /// ```
 /// use auga_core::map::Aabb;
@@ -90,6 +89,10 @@ impl Aabb {
     /// Worst-case number of blocks a map bounded by this box can ever hold
     /// for a given voxel size — the slab-pool capacity that makes
     /// steady-state pool exhaustion impossible.
+    ///
+    /// The two-phase allocator in `auga_fusion` uses this value for
+    /// `MapParams::block_capacity`. This prevents a bounded map from
+    /// exhausting its pool or allocating in the hot loop.
     ///
     /// **Formula.** A block `b` (per axis, edge `s = 8 · voxel_size`) spans
     /// the cube `[b·s, b·s + s]` and is allocatable iff that closed cube

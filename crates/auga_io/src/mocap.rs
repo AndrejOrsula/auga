@@ -78,9 +78,7 @@ pub fn world_pose_from_rigid_body(
         .map_err(|error| SourceError::Decode(error.to_string()))
 }
 
-/// The adapter's wire-id → [`BodyId`] mapping. The core's ids need not equal
-/// wire ids (id.rs); the adapter owns this. Negative NatNet streaming IDs do
-/// not identify usable bodies and return `None`.
+/// Maps a NatNet streaming ID to a [`BodyId`]. Negative IDs return `None`.
 #[must_use]
 pub fn body_id_for(streaming_id: i32) -> Option<BodyId> {
     u32::try_from(streaming_id).ok().map(BodyId::new)
@@ -97,7 +95,10 @@ pub struct DecodedNatNetPoses {
     pub dropped_non_finite_translations: usize,
 }
 
-/// A sans-io NatNet → [`Observation`] decoder for one tracking source.
+/// A socket-free NatNet decoder for one tracking source.
+///
+/// The protocol [`Version`] comes from SERVERINFO negotiation. Socket receive
+/// and clock correction are handled by [`transport`].
 #[derive(Debug, Clone, Copy)]
 pub struct NatNetDecoder {
     source: SourceId,
@@ -138,10 +139,9 @@ impl NatNetDecoder {
         Ok(())
     }
 
-    /// Decodes one FrameOfData datagram with the negotiated layout and strict
-    /// validation.
-    /// Parses one datagram exactly once for callers that need to share the
-    /// immutable frame between clock, pose and health products.
+    /// Parses one datagram with the negotiated layout and strict validation.
+    /// Callers can share the resulting frame between clock, pose, and health
+    /// processing without parsing it again.
     pub fn parse_frame(&self, datagram: &[u8]) -> Result<FrameOfData, SourceError> {
         FrameOfData::parse_with_policy(datagram, self.protocol, ParsePolicy::Strict)
             .map_err(|e| SourceError::Decode(e.to_string()))

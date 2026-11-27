@@ -1,6 +1,5 @@
 //! Configure a deployment, record a bounded NatNet session, replay and export
-//! sessions, inspect recordings, or assemble a live DEM from external depth
-//! frames.
+//! sessions, inspect recordings, or build a live DEM from external depth frames.
 //!
 //! - [`config`] defines deployment TOML and its recorded identity.
 //! - [`run`] records live NatNet observations in an `AUGASES` session.

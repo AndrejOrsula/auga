@@ -1,4 +1,4 @@
-//! Benchmarks and fixtures for measuring accuracy and replaying captures.
+//! Development-only benchmarks and fixtures. This crate is never published.
 //!
 //! - [`analytic`] generates seeded, closed-form geometry and pose evidence.
 //! - [`accuracy`] evaluates the CPU fusion path against analytic truth.
@@ -10,9 +10,10 @@
 //! - [`golden`] provides deterministic comparison scaffolding; no golden data
 //!   is committed.
 //!
-//! Synthetic truth is not a real-world accuracy claim. The point-based score
-//! is distinct from the analytic cell-based score. This crate compares points
-//! with extracted DEM values; it does not provide an interpolated TSDF query.
+//! Synthetic truth does not establish real-world accuracy. Point-based scores
+//! evaluate captured points; analytic scores evaluate DEM cells. The TSDF
+//! signed-distance comparison is unavailable because the workspace
+//! has no interpolated query. Nearest-voxel values are not interpolated.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

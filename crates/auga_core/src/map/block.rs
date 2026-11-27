@@ -75,9 +75,8 @@ pub fn sdf_from_fixed(v: i16, truncation: f32) -> Option<f32> {
     Some((normalised * f64::from(truncation)) as f32)
 }
 
-/// One voxel's stored state, as a plain value (a read/write *view* — the
-/// storage inside [`VoxelBlock`] is field-major arrays, not an array of
-/// this struct).
+/// One voxel's stored state. [`VoxelBlock`] stores these fields in
+/// field-major arrays rather than as an array of `Voxel` values.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Voxel {
     /// Signed distance, fixed-point normalised by the truncation distance
@@ -205,8 +204,9 @@ impl VoxelBlock {
 
 /// Lifecycle state of an allocated block.
 ///
-/// The enum is `#[non_exhaustive]`, so downstream code can handle states
-/// added in future versions.
+/// Allocated blocks currently have [`BlockState::Active`] state. The map
+/// model does not implement eviction or streaming. `#[non_exhaustive]`
+/// allows additional states without a breaking change.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 #[non_exhaustive]
 pub enum BlockState {

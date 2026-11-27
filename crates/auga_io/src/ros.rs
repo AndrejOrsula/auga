@@ -38,8 +38,8 @@ use auga_core::Timestamp;
 
 /// A refusal to encode a compatibility message.
 ///
-/// Every variant is a *refusal to fabricate*: the encoder returns an error
-/// rather than substituting a plausible value.
+/// The encoder returns an error instead of substituting a plausible value.
+/// Invalid input therefore cannot fabricate a measurement or cause a panic.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RosEncodeError {
@@ -76,13 +76,10 @@ pub enum RosEncodeError {
         /// Grid cells or cloud points requested.
         cells: usize,
     },
-    /// A **measured** cell carried a non-finite height or variance. This
-    /// cannot arise from `auga_fusion`'s extraction (σ is
-    /// [`PositiveFinite`](auga_core::PositiveFinite) and the height is a
-    /// finite interpolation), so it means the caller supplied a cell from
-    /// somewhere else. The encoder refuses rather than putting a NaN in a
-    /// cloud it declares dense, or a NaN elevation under a `state` that
-    /// says "measured".
+    /// A **measured** cell carried a non-finite height or variance. Fusion
+    /// extraction produces finite values, so this indicates caller-supplied
+    /// data. The encoder rejects it rather than writing NaN under a measured
+    /// state or into a cloud declared dense.
     #[error("measured cell at ({x}, {y}) carries a non-finite {what}")]
     NonFiniteMeasurement {
         /// Column x.

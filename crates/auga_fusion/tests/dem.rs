@@ -183,8 +183,8 @@ fn sphere_heights_match_truth_within_derived_tolerance() {
     let mut ground_checked = 0_u32;
     for (column, cell) in patch.cells() {
         // The patch also covers allocated-but-never-filled edge columns
-        // (block footprints are 8 columns wide); those are honestly
-        // NeverObserved and outside this test's accuracy question.
+        // (block footprints are 8 columns wide); they are NeverObserved and
+        // outside this test's accuracy region.
         if !(-10..12).contains(&column.x) || !(-12..10).contains(&column.y) {
             continue;
         }
@@ -700,7 +700,7 @@ fn clean_columns_are_not_recomputed_poisoning_proof() {
         "clean column was recomputed (poison leaked into the output)"
     );
 
-    // Once the poisoned blocks ARE dirtied, the column honestly changes.
+    // The column changes once its poisoned blocks are marked dirty.
     let patch = view.update(&map, &DirtySet::from_blocks(poisoned));
     assert_eq!(
         patch.get(probe),

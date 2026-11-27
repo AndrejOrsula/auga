@@ -502,7 +502,8 @@ fn view_extra_session_is_rejected_before_scoring() {
 
 #[test]
 fn manifest_refuses_two_entries_for_one_stream() {
-    // A stream cannot be both reconstruction input and held-out validation data.
+    // The same stream is held out under one config and fed to the map under
+    // another.
     let error = EvaluationManifest::new(vec![
         SessionRoleEntry::new(
             session_with_config("stream", "config-1"),

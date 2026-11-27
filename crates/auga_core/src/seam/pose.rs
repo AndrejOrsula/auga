@@ -1,13 +1,11 @@
-//! The pose seam: [`PoseSource`], [`PoseBuffer`] and the tracked-pose
-//! currency.
+//! The pose seam: [`PoseSource`], [`PoseBuffer`] and tracked poses.
 //!
-//! **Pose is queried at an instant**: nothing here stores or
-//! exposes a "current pose". The only way to a pose is
-//! [`PoseBuffer::at(body, t)`](PoseBuffer::at) — a time-indexed query whose
-//! honest failure modes ([`PoseError::Gap`], [`PoseError::Extrapolation`],
-//! [`PoseError::EvictedHistory`]) are part of the contract.
-//! [`PoseBuffer::assess_interval`] answers the interval question beside it:
-//! whether the declared motion envelope holds over `[from, until]`.
+//! Query [`PoseBuffer::at(body, t)`](PoseBuffer::at) for a pose at a specific
+//! instant. The buffer does not store or expose a "current
+//! pose". Queries report [`PoseError::Gap`], [`PoseError::Extrapolation`] or
+//! [`PoseError::EvictedHistory`] when the history cannot answer them.
+//! [`PoseBuffer::assess_interval`] separately checks whether the declared
+//! motion envelope holds over `[from, until]`.
 
 use core::f64::consts::{PI, TAU};
 use core::num::NonZeroUsize;
@@ -30,25 +28,23 @@ const SIGMA_T_FLOOR_M: f64 = 1e-6;
 /// Floor on the rotational 1-σ, radians. See [`SIGMA_T_FLOOR_M`].
 const SIGMA_R_FLOOR_RAD: f64 = 1e-6;
 
-/// Margin applied on top of the *exact* two-point remainder bound (see
-/// [`Interval::sigma`]) when folding interpolation/extrapolation error into σ.
+/// Factor applied to the *exact* two-point remainder bound (see
+/// [`Interval::sigma`]) when adding interpolation or extrapolation error to σ.
 ///
-/// The underlying inequality is already tight: a body accelerating uniformly
-/// at exactly the declared `max_acceleration` attains it with **equality**,
-/// so a factor of `1.0` would make σ a knife-edge that floating-point
-/// rounding alone can push below the true error. `2.0` keeps it a bound —
-/// this library prefers a loose honest σ to a tight optimistic one.
+/// Uniform acceleration at the declared `max_acceleration` reaches the
+/// inequality's exact bound. A factor of `1.0` could therefore make σ fall
+/// below the true error through floating-point rounding. The factor `2.0`
+/// preserves the bound with margin.
 ///
-/// Note what this factor multiplies: a bound derived from the caller's
-/// **declared** limit on the second derivative, never a finite difference of
-/// the same samples the interpolation is being checked against.
+/// The factor multiplies a bound derived from the caller's **declared** limit
+/// on the second derivative. It does not multiply a finite difference of the
+/// samples being checked.
 const REMAINDER_SAFETY: f64 = 2.0;
 
-/// The default `max_extrapolation`. Caps two
-/// things at once: how far past the last (or before the first) sample the
-/// buffer will extrapolate, and the widest inter-sample interval it will
-/// interpolate across — a larger separation is a tracking dropout it refuses
-/// to bridge ([`PoseError::Gap`]).
+/// The default `max_extrapolation`. It limits
+/// extrapolation beyond the first or last sample and the widest interval the
+/// buffer interpolates across. A wider interval is treated as a tracking
+/// dropout ([`PoseError::Gap`]).
 const DEFAULT_MAX_EXTRAPOLATION: Duration = Duration::from_millis(20);
 
 /// The default retention window: a body keeps the samples no older
@@ -67,28 +63,26 @@ const DEFAULT_RETENTION_COUNT: NonZeroUsize = NonZeroUsize::MIN.saturating_add(6
 const MIN_RING_CAPACITY: usize = 4;
 
 /// Default declared translational motion envelope, metres per second
-/// (see [`PoseBuffer::with_motion_envelope`]). 20 m/s = 72 km/h is far above
-/// anything a tracking volume holds, so the default *over*-declares — which
-/// is the safe direction: σ is monotone non-decreasing in the declared
-/// envelope.
+/// (see [`PoseBuffer::with_motion_envelope`]). At 20 m/s (72 km/h), this
+/// exceeds the speed expected in a tracking volume. A wider declaration can
+/// only increase σ.
 const DEFAULT_MAX_SPEED_M_S: f64 = 20.0;
 
 /// Default declared rotational motion envelope, radians per second
 /// (≈ 3.2 revolutions per second). See [`DEFAULT_MAX_SPEED_M_S`].
 const DEFAULT_MAX_ANGULAR_RATE_RAD_S: f64 = 20.0;
 
-/// Default declared bound on `|p̈|`, metres per second squared. The
-/// arithmetic: 20 m/s² ≈ 2 g reaches the declared
-/// [`DEFAULT_MAX_SPEED_M_S`] in one second, and is several times the peak a
-/// wheeled or tracked lab platform can put down through its contact patch.
-/// It is a *declaration*, not a measurement: a hand-thrown or aerial body
-/// needs a wider one ([`PoseBuffer::with_motion_envelope`]), and a bracket
-/// whose own samples contradict the declaration is refused rather than
-/// answered.
+/// Default declared bound on `|p̈|`, metres per second squared. At 20 m/s²
+/// (about 2 g), this acceleration reaches the declared
+/// [`DEFAULT_MAX_SPEED_M_S`] in one second. It is several times the peak a
+/// wheeled or tracked lab platform can apply through its contact patch. This
+/// is a *declaration*, not a measurement. A hand-thrown or aerial body needs
+/// a wider bound ([`PoseBuffer::with_motion_envelope`]); a bracket whose
+/// samples contradict the declaration is refused.
 const DEFAULT_MAX_ACCELERATION_M_S2: f64 = 20.0;
 
-/// Default declared bound on `|ω̇|`, radians per second squared — the
-/// rotational twin of [`DEFAULT_MAX_ACCELERATION_M_S2`], reaching the
+/// Default declared bound on `|ω̇|`, radians per second squared. It is the
+/// rotational counterpart of [`DEFAULT_MAX_ACCELERATION_M_S2`], reaching the
 /// declared [`DEFAULT_MAX_ANGULAR_RATE_RAD_S`] in one second.
 const DEFAULT_MAX_ANGULAR_ACCELERATION_RAD_S2: f64 = 20.0;
 
@@ -99,11 +93,9 @@ const ENVELOPE_SLACK: f64 = 1.0 + 1e-9;
 
 /// One tracked rigid-body pose sample as ingested from a tracking source.
 ///
-/// A sample exists **only for tracking-valid frames**: an occluded or
-/// untracked body produces *no sample* — a gap in the buffer — never a
-/// stale repeat. Axis convention is already the
-/// Z-up `World` frame; wire-frame conversion (e.g. Motive's Y-up) is the
-/// adapter's job.
+/// Samples exist only for tracking-valid frames. Occlusion or lost tracking
+/// leaves a gap in the buffer. The adapter converts wire conventions
+/// such as Motive's Y-up frame to the Z-up `World` frame.
 #[derive(Debug, Clone, Copy)]
 pub struct RigidBodySample {
     /// The tracked body.
@@ -136,32 +128,31 @@ pub struct PoseSample {
 
 /// Why a pose query has no answer.
 ///
-/// Silence is a valid, reportable answer — geometry that needs a body with
-/// no pose is **not fused**, never fused with a guess.
+/// A missing pose is a reportable result. Geometry that needs that body is
+/// **not fused**, because the buffer does not substitute a guess.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum PoseError {
     /// A computed pose has a non-finite translation.
     #[error(transparent)]
     Build(#[from] crate::PoseBuildError),
-    /// The queried instant lies beyond `max_extrapolation` from the
-    /// nearest sample; extrapolating would be guessing.
+    /// The queried instant is farther than `max_extrapolation` from the
+    /// nearest sample.
     #[error("instant beyond max extrapolation from the nearest sample")]
     Extrapolation,
-    /// The queried instant cannot be served from a **continuous** stretch of
-    /// this body's history. Two causes, one meaning — the samples on either
-    /// side are not two views of one uninterrupted track:
+    /// The queried instant is not covered by a **continuous** stretch of
+    /// this body's history. This can happen when:
     ///
     /// - the bracketing (or anchoring) samples are separated by more than
-    ///   `max_extrapolation` — a tracking dropout;
+    ///   `max_extrapolation` (a tracking dropout); or
     /// - their observed motion **falsifies the declared**
-    ///   [motion envelope](PoseBuffer::with_motion_envelope) — a step no body
-    ///   inside the declaration could have taken, which is what a dropout
-    ///   with marker re-association looks like from the outside.
+    ///   [motion envelope](PoseBuffer::with_motion_envelope), such as a step
+    ///   no body within the declared limits could take. Marker
+    ///   re-association can produce this pattern.
     ///
-    /// A downstream consumer should treat both the same way: this body has no
-    /// usable pose at this instant. The second cause additionally means the
-    /// declaration is wrong for this body and should be widened.
+    /// In either case, the body has no usable pose at this instant. The second
+    /// case also means the declaration is too narrow for this body and should
+    /// be widened.
     #[error("tracking gap at the queried instant")]
     Gap,
     /// The body is not tracked by this buffer.
@@ -170,12 +161,12 @@ pub enum PoseError {
     /// The sample's declared body does not match its pose endpoint.
     #[error("pose sample body does not match its pose endpoint")]
     BodyMismatch,
-    /// Distinct from [`Gap`](Self::Gap), [`Extrapolation`](Self::Extrapolation)
-    /// and [`UnknownBody`](Self::UnknownBody): the history that would have
-    /// answered existed and was discarded, so the buffer neither extrapolates
-    /// backwards from the oldest retained sample nor reports a dropout it
-    /// cannot see. A body whose history was never evicted keeps the ordinary
-    /// answers before its first sample.
+    /// Unlike [`Gap`](Self::Gap), [`Extrapolation`](Self::Extrapolation) and
+    /// [`UnknownBody`](Self::UnknownBody), this means the needed history once
+    /// existed but was discarded. The buffer does not extrapolate backward
+    /// from the oldest retained sample or report an unseen dropout. If the
+    /// body's history was never evicted, queries before its first sample use
+    /// the ordinary extrapolation rules.
     #[error("instant precedes the body's retained pose history (older samples were evicted)")]
     EvictedHistory,
     /// [`PoseBuffer::assess_interval`] was asked about an interval whose
@@ -205,9 +196,10 @@ pub enum PoseError {
 /// envelope holds over an interval of a body's history.
 ///
 /// **`Assessed` means sampled consistency, not proof of continuous motion.**
-/// Finitely many samples consistent with the declaration are never evidence
-/// that the body stayed inside it between them; they only fail to falsify
-/// it.
+/// Samples consistent with the declaration show only that the data did not
+/// falsify it. They do not show that the body stayed within the envelope
+/// between samples. A dropout, falsified interval or interval the buffer
+/// cannot assess returns [`Gap`](Self::Gap).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum IntervalAssessment {
@@ -253,10 +245,10 @@ pub enum GapReason {
 
 /// The ingest side of the pose seam.
 ///
-/// The `at(t)` query — served by [`PoseBuffer::at`] —
-/// not a cached pose, is what makes latency benign. A `PoseSource` only
-/// *feeds* samples; it never answers "where is the body now", and no
-/// implementor may cache a current pose.
+/// The [`PoseBuffer::at`] query makes latency manageable because it resolves
+/// a pose at the requested time. A `PoseSource` only *feeds* samples; it does
+/// not answer "where is the body now". Implementors must not cache a current
+/// pose.
 pub trait PoseSource: Send {
     /// The bodies this source tracks.
     fn bodies(&self) -> &[BodyId];
@@ -378,73 +370,63 @@ fn reserve_exact(samples: &mut VecDeque<Stored>, additional: usize) -> Result<()
 /// Per-body time-indexed pose history answering interpolated queries at
 /// arbitrary instants.
 ///
-/// **Storage.** One time-sorted, bounded ring of samples per body. A body appears only after its first ingested tracking-valid
-/// sample; an un-ingested body is [`PoseError::UnknownBody`], never a
-/// fabricated pose.
+/// Each body has a time-sorted, bounded sample ring, keyed by raw [`BodyId`]
+/// in a `BTreeMap` for deterministic iteration. A body enters the
+/// buffer after its first tracking-valid sample. Queries for an un-ingested
+/// body return [`PoseError::UnknownBody`].
 ///
-/// **Retention.** Each body's history is bounded by session time and
-/// by count: by default a body keeps the samples no older than 10 s before
-/// its own newest sample, and at most 65,536 of them
-/// ([`with_retention`](Self::with_retention) changes both). Eviction runs
-/// after each insertion, oldest sample first, and reads no clock. A query
-/// before the oldest retained sample of a body whose history was evicted is
-/// [`PoseError::EvictedHistory`] — refused, not extrapolated from what is
-/// left. A window of `i64::MAX` ns is no time bound. The ring grows through
-/// fallible reservations up to its count bound plus one (the slot an
-/// insertion occupies before eviction) and then reuses its storage; a
-/// refused reservation is
-/// [`PoseError::ReservationFailed`].
+/// Each body's history is bounded by session time and count. By
+/// default it retains samples from the 10 s before that body's newest sample
+/// and at most 65,536 samples. [`with_retention`](Self::with_retention)
+/// changes both limits. After each insertion, eviction removes the oldest
+/// samples first and reads no clock. If eviction has occurred, a query before
+/// the oldest retained sample returns [`PoseError::EvictedHistory`]. A window
+/// of `i64::MAX` ns imposes no time bound. The ring grows through fallible
+/// reservations to the count bound plus one slot, then reuses its storage. A
+/// failed reservation returns [`PoseError::ReservationFailed`].
 ///
-/// **Bracketing & answer (see [`at`](Self::at)).** A query is served by the
-/// two samples bracketing `t`: translation by linear interpolation, rotation
-/// by quaternion **SLERP**. The miss of that interpolation is bounded and
-/// folded into [`PoseSample::sigma_t`]/[`sigma_r`](PoseSample::sigma_r).
+/// [`at`](Self::at) answers from the samples bracketing `t`: translation uses
+/// linear interpolation and rotation uses quaternion **SLERP**. The
+/// interpolation error bound is included in
+/// [`PoseSample::sigma_t`]/[`sigma_r`](PoseSample::sigma_r).
 ///
 /// # What σ guarantees, exactly
 ///
-/// **Claim, with its preconditions, in one sentence.** For every trajectory
-/// that is twice differentiable, passes through the stored samples and stays
-/// inside the caller-declared
-/// [motion envelope](Self::with_motion_envelope) — `|ṗ| ≤ max_speed`,
-/// `|ω| ≤ max_angular_rate`, `|p̈| ≤ max_acceleration`,
-/// `|ω̇| ≤ max_angular_acceleration` — the interpolation term folded into
-/// the reported [`sigma_t`] and [`sigma_r`] bounds the translational and
-/// geodesic-rotational distance from the reported pose to that trajectory,
-/// and the guarantee is conditional on that declaration and on **nothing
-/// else**: nothing is assumed about the shape of the path or about how it is
-/// traversed in time.
+/// For every twice-differentiable trajectory that passes through the stored
+/// samples and stays within the caller-declared
+/// [motion envelope](Self::with_motion_envelope), the interpolation term in
+/// [`sigma_t`] and [`sigma_r`] bounds the translational and geodesic
+/// rotational distance from the reported pose to that trajectory. The
+/// envelope requires `|ṗ| ≤ max_speed`, `|ω| ≤ max_angular_rate`,
+/// `|p̈| ≤ max_acceleration` and `|ω̇| ≤ max_angular_acceleration`. This
+/// guarantee assumes only those limits. It makes no assumption about path
+/// shape or timing.
 ///
-/// **What it does not bound.** The stored samples are tracker measurements,
-/// not the truth, and the bound treats them as exact, so it covers the
-/// interpolation miss only. The tracker's own error enters [`sigma_t`] as a
-/// 1-σ proxy — the sample's mean marker residual, added in quadrature — and
-/// enters [`sigma_r`] not at all beyond its floor. Neither σ therefore
-/// bounds the error against the true pose: a tracker that reports a wrong
-/// pose with a small marker residual yields a small σ.
+/// The stored samples are tracker measurements. The interpolation bound
+/// treats them as exact and therefore covers only interpolation error. The
+/// tracker's mean marker residual enters [`sigma_t`] as a 1-σ proxy, added in
+/// quadrature. Tracker error does not enter [`sigma_r`] beyond its floor.
+/// Neither σ bounds error against the true pose. A tracker can report an
+/// incorrect pose with a small marker residual and produce a small σ.
 ///
 /// [`sigma_t`]: PoseSample::sigma_t
 /// [`sigma_r`]: PoseSample::sigma_r
 ///
-/// That last clause is the whole point, and it is what the two earlier
-/// attempts at this bound got wrong. Both inferred the trajectory's
-/// smoothness *from the very samples whose interpolation they were bounding*
-/// — first a finite second difference (which aliases in lockstep with the
-/// interpolation), then an exact circle fitted through the sample triple
-/// (exact about the path, but silently assuming the path is traversed at
-/// uniform speed). An estimate drawn from the samples is blind to precisely
-/// the between-sample behaviour that produces the error. So σ is derived
-/// instead from a **declared** limit on the second derivative, through a
-/// theorem that needs no hypothesis about shape or timing:
+/// A finite second difference or a circle fitted through sample triples
+/// cannot bound motion between samples. The first aliases with the
+/// interpolation; the second assumes uniform speed along the fitted path.
+/// The σ bound instead uses the caller's **declared** second-derivative limit
+/// and the following theorem, which requires no assumption about path shape
+/// or timing:
 ///
 /// > **Two-point remainder.** Let `d` be twice differentiable on an interval
 /// > containing `t₀`, `t₁` and `t`, with `d(t₀) = d(t₁) = 0` and `|d̈| ≤ K`.
 /// > Then `|d(t)| ≤ ½·K·|t − t₀|·|t − t₁|`.
 ///
-/// (Proof: for any unit `u`, `f = ⟨d, u⟩` is a scalar function vanishing at
-/// both nodes, so Newton's remainder gives `f(t) = ½·f''(ξ)·(t−t₀)(t−t₁)`
-/// for some `ξ`; take `u = d(t)/|d(t)|`. The formula holds for `t` outside
-/// `[t₀, t₁]` too, which is what makes the extrapolation side the same
-/// theorem rather than a second argument.)
+/// (For any unit `u`, `f = ⟨d, u⟩` vanishes at both nodes. Newton's remainder
+/// gives `f(t) = ½·f''(ξ)·(t−t₀)(t−t₁)` for some `ξ`; choose
+/// `u = d(t)/|d(t)|`. The formula also holds for `t` outside `[t₀, t₁]`, so
+/// it covers extrapolation.)
 ///
 /// Applied with `d = trajectory − reported`, where the trajectory passes
 /// through the stored samples, so `d` vanishes at both bracketing samples:
@@ -452,9 +434,8 @@ fn reserve_exact(samples: &mut VecDeque<Stored>, additional: usize) -> Result<()
 /// 1. **Translation.** The lerp is linear, so `d̈ = p̈` and `K = a_max`. The
 ///    bound is `½·a_max·|t−t₀|·|t−t₁|`, i.e. `½·a_max·h²·α(1−α)` inside a
 ///    bracket and `½·a_max·dt·(dt+h)` when continuing `dt` past it. It is
-///    exact for a parabola, and it is the reason an accelerating *straight*
-///    line — the case a curvature model reports as error-free — gets an
-///    honest σ.
+///    exact for a parabola. It also covers an accelerating *straight* line,
+///    which a curvature model would report as error-free.
 /// 2. **Rotation.** Derived in full in the source (`Interval::sigma`): the
 ///    SLERP arc and the true attitude are compared as curves in the ambient `R⁴` of unit
 ///    quaternions, where `|q̈| ≤ ¼·|ω|² + ½·|ω̇|` **for any motion, including
@@ -463,45 +444,41 @@ fn reserve_exact(samples: &mut VecDeque<Stored>, additional: usize) -> Result<()
 ///    converted to a geodesic angle by `Ω = 4·asin(chord/2)`, and capped at
 ///    `π`, the diameter of SO(3).
 ///
-/// σ is the smaller of that bound and a **reachability** bound that needs
-/// only the first-derivative half of the declaration: the truth can be no
+/// σ is the smaller of the remainder bound and a **reachability** bound that
+/// needs only the first-derivative limits: the truth can be no
 /// further from the nearer anchor sample than `v_max·|t − t_anchor|` while
 /// the reported pose is exactly `(c/h)·|t − t_anchor|` from it, so the miss
 /// is at most `(v_max + c/h)·|t − t_anchor|` (and rotationally the same with
-/// `ω_max` and `θ₀/h`, capped at `π`). **Both arms are valid on their own,
-/// for every query that can reach them**, so their minimum is valid too.
-/// Neither arm is ever `0`: there is no regime with zero interpolation
-/// uncertainty.
+/// `ω_max` and `θ₀/h`, capped at `π`). Both bounds hold independently for
+/// every query that can reach them, so their minimum also holds. Neither
+/// bound reaches `0`; interpolation uncertainty is always positive.
 ///
-/// **Why an envelope is unavoidable.** Two impossibility results, both
-/// tested rather than asserted. A body circling at `2π − 0.1` rad per sample
+/// The samples alone cannot determine motion between them. A body circling
+/// at `2π − 0.1` rad per sample
 /// deposits a sample stream *identical* (to floating-point noise) to one
 /// circling at `0.1` rad per sample the other way, while its true
 /// mid-interval miss is `≈ 2R` instead of `≈ R·0.00125`. And a body at rest
 /// between two samples deposits the same two samples as one that darts out
 /// and back between them. No algorithm separates either pair from the
-/// samples, so no σ computed from samples alone bounds both. The declared
-/// envelope is exactly the extra, explicit information that resolves it —
-/// stated as an assumption rather than hidden in a formula, checked
-/// against the data where the data can check it, and monotone: declaring a
-/// wider envelope can only widen σ.
+/// samples, so σ computed from samples alone cannot bound both. The declared
+/// envelope supplies the needed assumption. The buffer checks it
+/// against the samples where possible, and a wider envelope can only widen σ.
 ///
-/// **Honest refusals.** Beyond `max_extrapolation` from the nearest sample →
-/// [`PoseError::Extrapolation`]; a query whose bracketing (or anchoring)
-/// samples are not a continuous track → [`PoseError::Gap`], never a lerp
-/// across it. That covers a time gap wider than `max_extrapolation` *and* a
-/// pair or triple of samples whose own observed motion exceeds the
+/// A query beyond `max_extrapolation` from the nearest sample returns
+/// [`PoseError::Extrapolation`]. A query whose bracketing or anchoring samples
+/// do not describe a continuous track returns [`PoseError::Gap`]. This
+/// includes a time gap wider than `max_extrapolation` and a pair or triple of
+/// samples whose observed motion exceeds the
 /// declaration — chord against `max_speed·h`, folded angle against
 /// `max_angular_rate·h`, and the second divided difference of the sample
 /// positions and quaternions against `max_acceleration` and
 /// `¼·max_angular_rate² + ½·max_angular_acceleration`. A divided difference
 /// used this way can only *refuse*; it never enters σ, so it cannot make σ
-/// optimistic the way estimating it would.
+/// optimistic, as a sample-derived estimate could.
 ///
-/// This is *not* a cached "current pose": it only ever
-/// answers the `at(t)` query and the
-/// [`assess_interval`](Self::assess_interval) question, from a history
-/// bounded as above.
+/// The buffer answers `at(t)` and
+/// [`assess_interval`](Self::assess_interval) from the bounded history. It
+/// does not cache a "current pose".
 #[derive(Debug)]
 pub struct PoseBuffer {
     by_body: BTreeMap<u32, History>,
@@ -513,17 +490,16 @@ pub struct PoseBuffer {
 }
 
 impl Default for PoseBuffer {
-    /// The same empty buffer as [`PoseBuffer::new`] — including its
+    /// Returns the same empty buffer as [`PoseBuffer::new`], including its
     /// `max_extrapolation` and motion envelope. A zeroed envelope would
-    /// refuse every query, which is honest but useless.
+    /// refuse every query.
     fn default() -> Self {
         Self::new()
     }
 }
 
 impl PoseBuffer {
-    /// An empty buffer honestly answers every
-    /// query with an error — there is nothing optimistic to default to.
+    /// Queries return an error until samples are ingested.
     #[must_use]
     pub fn new() -> Self {
         Self {
@@ -541,11 +517,10 @@ impl PoseBuffer {
         }
     }
 
-    /// The same buffer with a caller-chosen retention bound: each
-    /// body keeps the samples no older than `window` before its own newest
-    /// sample, and at most `count` of them. Additive configuration — the
-    /// frozen [`new`](Self::new)/[`at`](Self::at) signatures are unchanged,
-    /// and no configuration key carries it.
+    /// Sets the retention bound: each body keeps samples no older
+    /// than `window` before its newest sample, up to `count` samples. The
+    /// [`new`](Self::new) and [`at`](Self::at) signatures remain unchanged;
+    /// this setting has no configuration key.
     ///
     /// A use that must look further back
     /// than that — fiducial alignment over a long window, a whole-session
@@ -582,9 +557,8 @@ impl PoseBuffer {
         self.retention_count
     }
 
-    /// The same buffer with a caller-chosen `max_extrapolation`. Additive
-    /// configuration — the frozen [`new`](Self::new)/[`at`](Self::at)
-    /// signatures are unchanged.
+    /// Sets `max_extrapolation`. The [`new`](Self::new) and
+    /// [`at`](Self::at) signatures remain unchanged.
     ///
     /// The bound caps both the extrapolation reach past the end samples and
     /// the widest interval the buffer bridges by interpolation; a larger gap
@@ -601,25 +575,23 @@ impl PoseBuffer {
         self.max_extrapolation
     }
 
-    /// The same buffer with a caller-**declared** motion envelope: bounds on
+    /// Sets the caller-**declared** motion envelope: bounds on
     /// how fast the tracked bodies translate (`max_speed`, m/s) and rotate
     /// (`max_angular_rate`, rad/s), and on how hard they accelerate
-    /// (`max_acceleration`, m/s²) and angularly accelerate
-    /// (`max_angular_acceleration`, rad/s²). Additive configuration — the
-    /// frozen [`new`](Self::new)/[`at`](Self::at) signatures are unchanged.
+    /// (`max_acceleration`, m/s²) and angular acceleration
+    /// (`max_angular_acceleration`, rad/s²). The [`new`](Self::new) and
+    /// [`at`](Self::at) signatures remain unchanged.
     ///
-    /// **This declaration is the one and only assumption the σ guarantee
-    /// rests on** (see the [type documentation](Self)). The second-derivative
-    /// pair is what makes σ independent of the path's shape and of how it is
-    /// traversed; the first-derivative pair supplies the fallback
-    /// reachability bound and the wrap test. Three consequences, all
-    /// deliberate:
+    /// The σ guarantee depends on this declaration (see the [type
+    /// documentation](Self)). The second-derivative limits make σ independent
+    /// of path shape and timing. The first-derivative limits provide the
+    /// reachability bound and wrap test:
     ///
     /// - **Over-declaring is safe.** σ is monotone non-decreasing in every
     ///   one of the four limits, so a wider declaration can only *raise* it.
     ///   Under-declaring is what risks optimism, which is why the defaults
     ///   over-declare (20 m/s, 20 rad/s, 20 m/s², 20 rad/s²).
-    /// - **Under-declaring is out of contract, not merely loose.** A body
+    /// - **Under-declaring violates the guarantee.** A body
     ///   that really does exceed a declared limit between two samples can
     ///   miss by more than the reported σ. That is the price of the
     ///   impossibility results in the [type documentation](Self); there is no
@@ -744,32 +716,30 @@ impl PoseBuffer {
             .ok_or(PoseError::UnknownBody(body))
     }
 
-    /// Interpolated pose of `body` at the instant `t` — the only way to a
-    /// pose.
+    /// Returns the interpolated pose of `body` at instant `t`.
     ///
-    /// Returns `Err(PoseError::Extrapolation)` beyond `max_extrapolation`
-    /// rather than guessing, `Err(PoseError::Gap)` across a tracking dropout
-    /// — or across a bracket whose observed displacement exceeds the
-    /// declared [motion envelope](Self::with_motion_envelope) —
-    /// `Err(PoseError::EvictedHistory)` before the oldest retained sample of
-    /// a body whose history was evicted ([`with_retention`](Self::with_retention)),
-    /// and `Err(PoseError::UnknownBody)` for a body never ingested.
-    /// [`PoseError::Build`] refuses a non-finite computed translation.
-    /// Interpolation uncertainty reaches
-    /// [`PoseSample::sigma_t`]/[`sigma_r`](PoseSample::sigma_r) instead of
-    /// vanishing, as an upper bound on the true miss (see [the type
-    /// documentation](Self) for exactly what that bound assumes).
+    /// Returns [`PoseError::Extrapolation`] when `t` is beyond
+    /// `max_extrapolation`, [`PoseError::Gap`] across a tracking dropout or a
+    /// bracket whose observed displacement exceeds the declared [motion
+    /// envelope](Self::with_motion_envelope), [`PoseError::EvictedHistory`]
+    /// before the oldest retained sample after eviction
+    /// ([`with_retention`](Self::with_retention)), and
+    /// [`PoseError::UnknownBody`] for a body with no ingested sample.
+    /// [`PoseError::Build`] reports a non-finite computed translation. The
+    /// interpolation error bound contributes to
+    /// [`PoseSample::sigma_t`]/[`sigma_r`](PoseSample::sigma_r); see the [type
+    /// documentation](Self) for its assumptions.
     ///
-    /// An exact sample instant is answered with the raw sample and checks no
-    /// interval; whether the declaration holds *around* it is
-    /// [`assess_interval`](Self::assess_interval)'s question.
+    /// At an exact sample instant, the buffer returns the raw sample and
+    /// checks no interval. Use [`assess_interval`](Self::assess_interval) to
+    /// check whether the declaration holds around that instant.
     ///
     /// # Errors
     ///
     /// [`PoseError::UnknownBody`], [`PoseError::EvictedHistory`],
     /// [`PoseError::Extrapolation`], [`PoseError::Gap`], or
-    /// [`PoseError::Core`] if a σ somehow fails its positivity invariant (it
-    /// cannot in practice — the floors guarantee it).
+    /// [`PoseError::Core`] if σ fails its positivity invariant. The floors
+    /// should prevent this in practice.
     pub fn at(&self, body: BodyId, t: Timestamp) -> Result<PoseSample, PoseError> {
         let history = self.history(body)?;
         let series = &history.samples;
@@ -820,29 +790,32 @@ impl PoseBuffer {
     /// Whether the declared [motion envelope](Self::with_motion_envelope)
     /// holds for `body` over the closed interval `[from, until]`.
     ///
-    /// Sample intervals with positive-length overlap are checked as before:
-    /// retained samples no more than `max_extrapolation` apart, chord and
-    /// folded angle within declared rates, and the second divided differences
-    /// of adjacent triples. A point query strictly inside a sample interval
-    /// requires those same checks.
+    /// For sample intervals with positive-length overlap, the method checks
+    /// that retained samples are no more than `max_extrapolation` apart, the
+    /// chord and folded angle satisfy the declared rates, and adjacent
+    /// triples satisfy the second divided-difference limits. A point query
+    /// strictly inside a sample interval requires the same checks.
     ///
-    /// An outside interval touching the query only at a sampled `from` or
-    /// `until` contributes only falsification: if that interval or an adjacent
-    /// triple contradicts the envelope, the shared sample is impeached and
-    /// the query is [`Gap(Falsified)`](IntervalAssessment::Gap). Its dropout
-    /// or unassessable checks do not remove coverage within the query. A point
-    /// query at an exact sample checks both neighbours for falsification only.
-    /// [`at`](Self::at) still answers an exact hit with the raw sample.
+    /// An outside interval that touches the query only at sampled `from` or
+    /// `until` is checked for falsification. If that interval or an adjacent
+    /// triple contradicts the envelope, its shared sample is falsified and
+    /// the query returns [`Gap(Falsified)`](IntervalAssessment::Gap). A
+    /// dropout or unassessable result from that outside interval does not
+    /// remove coverage inside the query. A point query at an exact sample
+    /// checks both neighbours for falsification only. [`at`](Self::at) still
+    /// returns the raw sample for an exact hit.
     ///
-    /// [`IntervalAssessment::Assessed`] means sampled consistency, never
-    /// proof of continuous motion between samples. Other outcomes report a
-    /// [`GapReason`]: dropout, falsification, or unassessable coverage. The
-    /// latter includes queries before the first or after the newest retained
-    /// sample (even where `at` extrapolates), a body with only one sample,
-    /// and positive-length overlap with the oldest retained interval of an
-    /// evicted history, whose earlier triple needs the evicted sample.
+    /// [`IntervalAssessment::Assessed`] means the samples are consistent
+    /// with the declaration; it does not prove continuous motion. Other
+    /// outcomes return a [`GapReason`]: dropout, falsification or
+    /// unassessable coverage. Unassessable cases include queries before the
+    /// first or after the newest retained sample (even when `at` extrapolates),
+    /// a body with one sample, and positive-length overlap with the oldest
+    /// retained interval after eviction when checking its earlier triple
+    /// would require the evicted sample.
     ///
-    /// Reads only: [`at`](Self::at)'s answers do not depend on it.
+    /// This method reads the history only; [`at`](Self::at) does not depend
+    /// on its result.
     ///
     /// # Errors
     ///
@@ -1015,10 +988,8 @@ impl PoseBuffer {
         // stamps are de-duplicated on ingest.
         let alpha = nanos_between(t, s0.stamp) as f64 / h_ns as f64;
 
-        // If the bracket's own samples already contradict the declared
-        // envelope, the assumption σ rests on is false here and nothing
-        // honest can be reported — refuse rather than answer
-        // (see [`PoseBuffer`]).
+        // The bracket contradicts the declared envelope, so return a gap
+        // instead of reporting σ from a false assumption (see [`PoseBuffer`]).
         let env = self.envelope;
         let iv = Interval::between(s0, s1);
         if !self.envelope_holds(series, i) {
@@ -1028,14 +999,11 @@ impl PoseBuffer {
         let translation: [f64; 3] = core::array::from_fn(|k| {
             s0.translation[k] + alpha * (s1.translation[k] - s0.translation[k])
         });
-        // SLERP traces the great circle σ_r's derivation is anchored on: the
-        // whole rotational bound compares the truth against *that* curve. If
-        // the shortest arc is not unique, `slerp` declines and the reported
-        // rotation is not that curve, so the derivation does not apply and
-        // the only honest σ_r left is `π`, the diameter of SO(3). (With
-        // nalgebra 0.35 this branch is unreachable — it flips the sign so the
-        // dot product is non-negative before interpolating — but the
-        // guarantee should not rest on a dependency's internal branch.)
+        // The rotational bound compares truth with SLERP's great-circle path.
+        // If the shortest arc is not unique, `slerp` declines and the bound no
+        // longer applies; use `π`, the diameter of SO(3), for σ_r. Nalgebra
+        // 0.35 currently flips quaternion signs to avoid this branch, but the
+        // bound does not rely on that implementation detail.
         let slerped = slerp(&s0.rotation, &s1.rotation, alpha);
         let on_geodesic = slerped.is_some();
         let rotation = slerped.unwrap_or(s1.rotation);
@@ -1547,13 +1515,12 @@ fn distance(a: &[f64; 3], b: &[f64; 3]) -> f64 {
     norm(&sub(a, b))
 }
 
-/// The one model-neutral sensor-mount contract: a sensor rigidly
-/// mounted to a tracked body, with the body→sensor transform and its
-/// uncertainty.
+/// Model-neutral contract for a sensor rigidly mounted to a tracked body. It carries the body→sensor transform and its uncertainty.
 ///
-/// The transform and its
-/// covariance are *calibration*, never inferred from a body pose.
-/// BLAKE3 digest of the calibration artifact that produced a mount.
+/// The transform is a typed [`Pose<Sensor, Body>`], and the extrinsics
+/// uncertainty is a translation-first [`Covariance6`] in m² / rad². Both
+/// come from calibration; neither is inferred from a body pose. The mount
+/// also records the BLAKE3 digest of its calibration artifact.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct CalibrationHash(pub [u8; 32]);
 
@@ -1637,7 +1604,7 @@ pub enum MountProvenance {
     },
 }
 
-/// One model-neutral, provenance-bearing sensor mount.
+/// A sensor mount with model-neutral calibration provenance.
 #[non_exhaustive]
 #[derive(Debug, Clone)]
 pub struct SensorMount {
@@ -1657,7 +1624,7 @@ pub struct SensorMount {
 }
 
 impl SensorMount {
-    /// Creates a sensor mount with explicit calibration identity and provenance.
+    /// Creates a sensor mount with its calibration identity and provenance.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         sensor: SourceId,
@@ -1696,24 +1663,21 @@ impl SensorMount {
 /// the mount with the tracked-body pose:
 /// **`T_world←sensor(t) = T_world←body(t) · T_body←sensor`**.
 ///
-/// The returned [`FrameTransformUncertainty`] carries every uncertainty term
-/// of the resolution, none dropped (which of them fusion weights today is
-/// stated on that type):
+/// The returned [`FrameTransformUncertainty`] carries these uncertainty
+/// terms. Which terms fusion weights is documented on that type:
 /// - `pose_covariance`: the pose-buffer answer's σ (translation `sigma_t`,
-///   rotation `sigma_r`) as a 6×6 diagonal, **plus** the lever-arm coupling
-///   — body rotational uncertainty acting on the mount offset `L` adds
-///   `(sigma_r·|L|)²` of translational variance (the standard `δp = δθ × r`
+///   rotation `sigma_r`) as a 6×6 diagonal, plus lever-arm coupling. Body
+///   rotational uncertainty acting on mount offset `L` adds
+///   `(sigma_r·|L|)²` translational variance (the standard `δp = δθ × r`
 ///   term), folded conservatively and isotropically;
 /// - `calibration_covariance`: the mount extrinsics `covariance`, rotated
 ///   into the world frame by the body orientation (`R·Σ·Rᵀ` on each 3×3
 ///   block);
-/// - `stamp_std_dev`: the acquisition clock uncertainty, passed in
-///   (`clock_std_dev`) — this function carries it and computes nothing
-///   about it.
+/// - `stamp_std_dev`: the acquisition clock uncertainty passed in as
+///   `clock_std_dev`. This function carries it without computing it.
 ///
-/// The calibration digest is not duplicated in this return value. Callers
-/// retain the [`SensorMount`] used for the query, including its hash and
-/// provenance.
+/// The return value does not duplicate the calibration digest. Callers retain
+/// the [`SensorMount`] used for the query, including its hash and provenance.
 ///
 /// # Errors
 ///
