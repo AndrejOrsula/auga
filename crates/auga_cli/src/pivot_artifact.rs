@@ -1,72 +1,20 @@
-//! The pivot artifact: the file `auga calibrate wand-pivot --output` writes
-//! and the ground-truth capture tool ([`crate::capture`]) consumes.
+//! Versioned TOML written by `auga calibrate wand-pivot --output` and read
+//! by ground-truth capture. It stores the accepted fit, source-session
+//! identity, body id, tip offset and pivot residual.
 //!
-//! Two invariants carry the
-//! design:
+//! An artifact is written only for a fit accepted at RMS ≤ 0.5 mm and
+//! rotation spread ≥ 0.02. Loading rejects unknown versions, malformed TOML,
+//! unknown keys, non-finite fit values, fewer than three samples, residuals
+//! outside the acceptance gate, and rotation spread outside 0.02–1.0.
 //!
-//! - **Existence implies acceptance.** The artifact is written only after a
-//!   fit passes the gate ([`crate::calibrate::MAX_RMS_M`]);
-//!   a rejected or refused fit writes nothing, and
-//!   [`PivotArtifact::from_accepted`] refuses a non-accepted fit even if a
-//!   caller tries. It also refuses a rotation spread above the 1.0 maximum,
-//!   with the loader's own check, so it never builds an artifact the loader
-//!   refuses on that ground.
-//! - **Loading re-verifies.** A load refuses, each **by name** in its
-//!   message — defence against a hand-edited file — an unknown format
-//!   version; a recorded residual that is non-finite, strictly negative, or
-//!   above the acceptance threshold; and the other acceptance-implied
-//!   invariants the format can represent: sample count below the solver's
-//!   minimum, rotation spread non-finite, below the degeneracy floor or
-//!   above its mathematical maximum of 1.0, and a non-finite component in
-//!   either fit vector. Beneath those, the schema
-//!   itself refuses malformed TOML, a missing field and an unknown key
-//!   (every struct is `deny_unknown_fields`), so a typo is an error rather
-//!   than a silently defaulted value.
+//! Loading checks field plausibility, not provenance: it does not recompute
+//! the fit or compare session hashes. Hashes are recorded as strings, not
+//! validated as digests. Check the named session and physical wand before
+//! relying on an artifact; a wrong wand with the same body id is not detected.
 //!
-//!   Two precisions, since this bullet is claimed exhaustive below. The
-//!   refusals are named in their *messages*, not one enum variant each:
-//!   `UnknownVersion`, `ResidualAboveThreshold` and `Parse` are distinct,
-//!   while the remaining invariant failures share
-//!   [`ArtifactError::InvariantViolated`] and are distinguished by its
-//!   `reason`. And "strictly negative" is literal — the test is
-//!   `rms_m < 0.0`, so `-0.0` is admitted; it squares to zero and so cannot
-//!   affect the σ_gt this residual feeds.
-//!
-//! ## What loading does **not** verify
-//!
-//! The bullet above enumerates every check there is, so read it as
-//! exhaustive rather than illustrative. Three things a reader might
-//! reasonably expect are *not* checked, and no error variant exists for
-//! them:
-//!
-//! - **The recorded fit is never re-derived.** The loader validates that the
-//!   numbers describe a fit `auga calibrate wand-pivot` *could* have accepted;
-//!   it does not re-run the solve to confirm they are the fit it *did*
-//!   produce. A file whose fields are individually plausible but jointly fabricated loads clean.
-//!   The only remedy is to re-run `auga calibrate wand-pivot` on the named
-//!   session and compare.
-//! - **The `[session]` hashes are recorded, not checked.** Nothing compares
-//!   them against any session — not the one the fit came from, and
-//!   deliberately not the capture session either, since a pivot session is
-//!   *supposed* to differ from the capture session it is used on. They are
-//!   provenance to be carried forward and audited by a human, not a
-//!   constraint the loader enforces. `capture.rs` echoes both identities
-//!   side by side in the output header for exactly that purpose.
-//! - **The hash fields are not validated as digests.** They are `String`s
-//!   written as 64 lowercase hex characters, but an empty or malformed value
-//!   parses and is then echoed into the ground-truth header as provenance.
-//!
-//! The residual exposure these leave is a correct-looking artifact from the
-//! wrong physical wand carrying the same body id — real, and outside
-//! anything this format can detect.
-//!
-//! Format: versioned TOML. `format_version` is a root key; `[fit]` carries
-//! the body id, fitted tip offset (body frame, metres), pivot point (world,
-//! metres), RMS residual (metres), rotation spread and sample count;
-//! `[session]` carries the source session's identity — the recorded config
-//! hash, the recorded calibration hash, and the BLAKE3 stream hash of the
-//! session's canonical event encoding
-//! ([`auga_io::session::stream_hash`]) as the container's own identity.
+//! The format carries tip offset and pivot coordinates in metres, RMS
+//! residual in metres, rotation spread, sample count, and source-session
+//! config, calibration and canonical `AUGASES` stream hashes.
 
 use std::io::Read;
 use std::path::Path;

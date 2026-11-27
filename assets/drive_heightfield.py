@@ -1,14 +1,9 @@
-"""External driver for the deformable arena bed.
+"""Drive the arena bed from a generated or external heightmap.
 
-The arena bed (`TerrainBed`) carries a DISPLACE modifier bound to the packed
-IMAGE texture `arena_heightfield`. This script *drives that bed from outside*
-the committed asset: it opens `arena.blend`, overwrites the heightmap image
-pixels with a new deterministic field (or an arbitrary external heightmap array
-supplied via ``--heightmap file.npy``), then renders and/or exports the exact
-DEM sampled from the resulting deformed geometry. The committed `.blend` is not
-modified on disk.
-
-External modes and heightmaps can change the bed for rendering or DEM export.
+The script updates the packed `arena_heightfield` in memory, then can render
+the bed and export its exact metric DEM. It does not overwrite the committed
+`.blend` asset. External arrays are nearest-resampled to bed resolution and
+clipped to [0, 1].
 
 Usage (headless)::
 

@@ -1,21 +1,11 @@
-//! # What this is
+//! [`RefDiffChangeDetector`] keeps a reference image per camera, normalizes
+//! each frame, and reports changed world-space boxes as a [`ChangeMask`](auga_core::ChangeMask).
 //!
-//! A prototype implementation of the frozen
-//! [`ChangeDetector`](auga_core::ChangeDetector) seam:
-//! [`RefDiffChangeDetector`] keeps one reference image per camera, normalises
-//! each new frame against it photometrically, and reports the world-space
-//! boxes that still differ as
-//! [`ChangeMask::Regions`](auga_core::ChangeMask::Regions). It is a prototype whose detection quality is measured in
-//! `tests/change.rs`; it is not a production detector.
-//!
-//! # It is a hint. It never writes geometry
-//!
-//! Nothing in this module produces a surface, a height, a free-space claim,
-//! an SDF value, a weight or a [`DemCell`](auga_core::DemCell). The only
-//! value that leaves it is a [`ChangeMask`](auga_core::ChangeMask) — a set of
-//! world boxes that *may* need re-measuring — plus the [`ChangeReport`]
-//! diagnostics. It holds no `&mut Map`, calls nothing in [`crate::cpu`],
-//! [`crate::dem`] or [`crate::alloc`], and no fusion path calls into it.
+//! This module emits only remeasurement hints and diagnostics. It does not
+//! write geometry, access the map, or participate in fusion. The affine fit
+//! handles global gain and offset in unclipped 8-bit images; spatially varying
+//! light, specular content, and clipped pixels remain limitations described
+//! below.
 //!
 //! # The algorithm, and why it is illumination-robust *by construction*
 //!

@@ -1,35 +1,13 @@
-//! Dynamic-entity hulls: composable primitives rigidly attached to a tracked
-//! body.
+//! Dynamic-entity hulls: primitives rigidly attached to a tracked body. A [`Hull`] is a configured label and list of boxes,
+//! cylinders, capsules or spheres declared in configuration
+//! ([`crate::config::hull`]) and bound to one [`BodyId`].
+//! [`Hull::place_at`] queries [`PoseBuffer::at`] at an instant; no pose is
+//! stored.
 //!
-//! A [`Hull`] is a *label plus a list of rigidly attached primitives* — box,
-//! cylinder, capsule, sphere — declared in configuration
-//! ([`crate::config::hull`]) and bound to one [`BodyId`]. It is placed in the
-//! world by querying the pose seam at an instant
-//! ([`Hull::place_at`] → [`PoseBuffer::at`]); nothing here stores a pose.
-//!
-//! # What this module is not
-//!
-//! A hull is **geometry attached to a tracked entity, and nothing else**.
-//! Nothing in this module produces a height, a TSDF sample, a
-//! [`GeometryObs`](crate::GeometryObs), a [`DemCell`](crate::DemCell) or free
-//! space, and a hull sweep infers no deposition. The compile-fail doctests on
-//! [`PlacedHull`] are the machine-checked half of that claim.
-//!
-//! # Over-approximation is the direction
-//!
-//! The design is asymmetric on purpose: over-exclusion loses coverage, which is
-//! reportable; under-exclusion corrupts terrain, which is not. Every
-//! approximation in this module therefore rounds *outward*:
-//!
-//! - inflation grows a primitive along every axis
-//!   ([`Primitive::inflated`]) — for a capsule or a sphere that is the exact
-//!   Minkowski sum with a ball, for a box or a cylinder a superset of it;
-//! - the axis-aligned bound of a rotated primitive is its exact support
-//!   function, then rounded *outward* when it is narrowed from `f64` to the
-//!   `f32` of [`Aabb`](crate::map::Aabb) ([`PlacedHull::aabb`]);
-//! - the pose-error term uses the worst-case sum `σ_t + σ_r·reach`, not the
-//!   quadrature combination a covariance would use
-//!   ([`InflationPolicy::inflation_for`]).
+//! A hull is attached geometry only; this module produces no height,
+//! TSDF sample, [`GeometryObs`](crate::GeometryObs),
+//! [`DemCell`](crate::DemCell) or free space; sweeping a hull infers no
+//! deposition. Compile-fail examples for [`PlacedHull`] show this boundary.
 
 use std::sync::Arc;
 

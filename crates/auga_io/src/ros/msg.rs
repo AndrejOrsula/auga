@@ -1,15 +1,9 @@
-//! Every type here corresponds to a message that ships with a stock ROS 2
-//! installation (`builtin_interfaces`, `std_msgs`, `geometry_msgs`,
-//! `sensor_msgs`, `diagnostic_msgs`, `grid_map_msgs`).
-//!
-//! # What these types are, and what they are not
-//!
-//! These Rust structs mirror upstream ROS `.msg` definitions; they are not a wire format. This module provides no CDR serializer, type-support hash, or topic name. No automated check compares the definitions with upstream message files.
-//!
-//! The one exception is [`PointCloud2`], whose `data` field *is* a raw byte
-//! buffer by definition: its layout is self-describing through
-//! [`PointField`], so [`cloud`](super::cloud) writes the real bytes and
-//! [`tests/ros_encoding.rs`](../../../tests/ros_encoding.rs) reads them back.
+//! These structs represent message fields and order; they are not a wire
+//! format. [`cdr`](super::cdr) serializes them, while the encoders build DEM
+//! and diagnostic messages. The 15 mirrored types were compared manually with
+//! the six installed Jazzy message packages; this is not an
+//! automated drift check. [`PointCloud2`] contains its self-describing data
+//! buffer as defined by the standard message.
 
 use std::vec::Vec;
 

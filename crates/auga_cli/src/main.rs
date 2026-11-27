@@ -1,7 +1,8 @@
 //! Command-line interface for `auga`.
 //!
-//! The binary never panics on its own paths: every failure is a message on
-//! stderr and a nonzero exit code.
+//! Record, inspect, replay, and publish auga sessions. Ground-truth capture is evaluation-only; it never
+//! feeds the map. Failures print to stderr and exit nonzero (clap usage errors
+//! exit 2).
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -48,205 +49,186 @@ const DEM_LIVE_MAX_QUEUE: i64 = {
     about = "Terrain mapping for lunar-analogue facilities"
 )]
 struct Cli {
-    /// The command to run.
+    /// Requested operation.
     #[command(subcommand)]
     command: Command,
 }
 
-/// Top-level subcommands.
+/// CLI commands.
 #[derive(Subcommand, Debug)]
 enum Command {
-    /// Configuration tooling.
+    /// Inspect configuration.
     Config {
-        /// The config operation to run.
+        /// Configuration operation.
         #[command(subcommand)]
         command: ConfigCommand,
     },
-    /// Calibration tooling.
+    /// Calibrate a wand pivot.
     Calibrate {
-        /// The calibration operation to run.
+        /// Calibration operation.
         #[command(subcommand)]
         command: CalibrateCommand,
     },
+    /// Capture ground truth for evaluation.
     Capture {
-        /// The capture operation to run.
+        /// Capture operation.
         #[command(subcommand)]
         command: CaptureCommand,
     },
-    /// Record a bounded receive-only NatNet session.
+    /// Record a receive-only NatNet session.
     ///
-    /// Once the first frame establishes a session, an early receive, health,
-    /// or recorder failure still writes the accepted events to the output.
-    /// An existing output path is refused before connecting.
+    /// An existing output path blocks connection. After the first frame, a
+    /// receive, health or recorder failure still saves accepted events.
     Run {
-        /// Deployment TOML.
+        /// Deployment configuration TOML.
         #[arg(long)]
         config: PathBuf,
-        /// Output AUGASES session path.
+        /// New AUGASES session path.
         #[arg(long)]
         output: PathBuf,
-        /// Optional bound overriding limits.max_frames.
+        /// Frame limit; overrides `limits.max_frames`.
         #[arg(long)]
         max_frames: Option<usize>,
-        /// Print `connected …` / `progress …` lines instead of the live panel
-        /// even when stderr is a terminal. Without a terminal the lines are
-        /// always used. The panel needs at least 80 columns and a terminal
-        /// that draws East Asian Ambiguous characters (box drawing, `·`, `●`)
-        /// one cell wide, the default outside CJK width settings; use
-        /// `--plain` otherwise.
+        /// Print progress lines. This is automatic off-terminal. Use on
+        /// terminals under 80 columns or with double-width ambiguous glyphs.
         #[arg(long)]
         plain: bool,
     },
-    /// Inspect a recorded AUGASES session: identity, track, tracking gaps,
-    /// health and the replay verdict.
+    /// Inspect tracking, health and replay status.
     ///
-    /// Prints a text report on stdout; `--html` also writes one
-    /// self-contained HTML report (no network access) with a top view of the
-    /// body path, a tracking timeline and the tables. Inspection is
-    /// structural: it exits 0 whenever the container opens, also when replay
-    /// refuses the session — the report's replay line is the validation
-    /// status. An existing `--html` path is refused.
+    /// Prints session identity, path and gaps. Exit 0 means the container opened.
+    /// Read the replay verdict for validation. `--html` adds an offline report
+    /// with a top view and tracking timeline.
     Inspect {
-        /// Input AUGASES session path.
+        /// Input AUGASES session.
         #[arg(long)]
         session: PathBuf,
-        /// Optional path the HTML report is written to (must not exist).
+        /// New path for the HTML report.
         #[arg(long)]
         html: Option<PathBuf>,
     },
     /// Replay an AUGASES session and write deterministic AUGAEXP/1 bytes.
     Replay {
-        /// Input AUGASES session path.
+        /// Input AUGASES session.
         #[arg(long)]
         session: PathBuf,
         /// Output export path (must not already exist).
         #[arg(long)]
         output: PathBuf,
     },
-    /// Publish a validated recorded-session timeline on the stock ROS topics.
+    /// Publish a recorded session to ROS 2.
     ///
-    /// Requires `ZENOH_CONFIG` to name a Zenoh JSON, JSON5 or YAML
-    /// configuration file (`.json`, `.json5`, `.yaml` or `.yml`). Uses ROS
-    /// domain 0 and publishes `/auga/dem`, `/auga/cloud` and `/auga/health`.
+    /// Set ZENOH_CONFIG to a .json, .json5, .yaml or .yml file. After
+    /// validation, replay publishes /auga/dem, /auga/cloud and /auga/health
+    /// on domain 0.
     PublishReplay {
-        /// Input AUGASES session path.
+        /// Input AUGASES session.
         session: PathBuf,
-        /// Root-namespace ROS graph node name (1–255 ASCII letters/digits/_;
-        /// first character must be a letter or _).
+        /// Root ROS node name (1–255 ASCII letters, digits or _; starts with
+        /// a letter or _).
         #[arg(long, default_value = "auga_replay")]
         node_name: Box<str>,
-        /// Publish without ROS graph liveliness tokens.
+        /// Omit ROS graph liveliness tokens.
         #[arg(long)]
         no_graph: bool,
     },
     /// Export replayed products as deterministic AUGAEXP/1 bytes.
     Export {
-        /// Input AUGASES session path.
+        /// Input AUGASES session.
         #[arg(long)]
         session: PathBuf,
         /// Output export path (must not already exist).
         #[arg(long)]
         output: PathBuf,
     },
-    /// Subscribes to depth --key and --change-key on the same session.
-    /// Integrates valid depth into a TSDF whose voxel is --resolution and
-    /// publishes measured DEM cells on --topic after both queues settle for
-    /// --settle-ms, or the newest accepted input stamp advances --period-ms.
-    /// No clock is read. Cloud stamps and --stale-after-ms use depth stamps.
-    /// Change hints retain measured heights as Stale until a strictly later
-    /// depth pixel re-observes their column. Disable hints with --no-change.
-    /// Without --connect/--listen, the session uses ZENOH_CONFIG.
-    /// Maturity: demonstrator; variances omit range, pose and calibration
-    /// uncertainty.
+    /// Publish a live elevation map from external depth.
+    ///
+    /// Fuses auga.ext.depth/1 frames and publishes measured cells as
+    /// sensor_msgs/msg/PointCloud2. Depth and change keys share one session.
+    /// Publishes when both queues settle or accepted input stamps advance by
+    /// --period-ms. Cloud time and stale age use depth stamps alone.
+    /// Change hints keep heights Stale until a strictly later depth pixel
+    /// observes that column. Without explicit endpoints, uses ZENOH_CONFIG.
+    /// Demonstrator variances omit range, pose and calibration uncertainty.
     DemLive {
-        /// Root-namespace ROS graph node name (1–255 ASCII letters/digits/_;
-        /// first character must be a letter or _).
+        /// Root ROS node name (1–255 ASCII letters, digits or _; starts with
+        /// a letter or _).
         #[arg(long, default_value = "auga_dem_live")]
         node_name: Box<str>,
-        /// Publish without ROS graph liveliness tokens.
+        /// Omit ROS graph liveliness tokens.
         #[arg(long)]
         no_graph: bool,
-        /// DEM cell and TSDF voxel edge, metres.
+        /// DEM cell and TSDF voxel size, metres.
         #[arg(long, default_value_t = 0.025)]
         resolution: f32,
-        /// TSDF truncation band, voxels.
+        /// TSDF truncation distance, voxels.
         #[arg(long, default_value_t = 4.0)]
         truncation_voxels: f32,
-        /// TSDF block-pool capacity.
+        /// TSDF block capacity.
         #[arg(long, default_value_t = 65_536)]
         block_capacity: usize,
-        /// Integrator weight cap.
+        /// Maximum integration weight.
         #[arg(long, default_value_t = 100)]
         w_max: u16,
-        /// Contradiction decay λ, within [0, 1]: on a voxel sign flip
-        /// the stored weight is multiplied by λ before averaging. 1 is
-        /// neutral; lower values let newer evidence of a changed surface
-        /// replace the older one sooner.
+        /// On a TSDF sign flip, multiply stored weight by λ before averaging
+        /// ([0, 1]; 1 is neutral, lower values favor newer evidence).
         #[arg(long, default_value_t = 1.0)]
         contradiction_lambda: f32,
-        /// Clear a change-marked column's earlier evidence when a later depth
-        /// frame observes it, so the new surface replaces the old one.
+        /// Clear earlier evidence when later depth re-observes a changed column.
         #[arg(long)]
         change_reset: bool,
-        /// Input-stamp interval after which a cloud is due even while inputs
-        /// keep arriving, milliseconds.
+        /// Publish interval by input stamp after the first cloud, even during
+        /// continuous traffic (ms).
         #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
         period_ms: u64,
-        /// Receive silence after which a batch counts as complete and a
-        /// cloud is published, milliseconds.
+        /// Queue silence that completes a batch and triggers publication (ms).
         #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u64).range(1..))]
         settle_ms: u64,
-        /// Age, measured from the newest frame stamp, after which a
-        /// measured cell is reported Stale; never when omitted.
+        /// Mark measured cells Stale at this age from the newest depth stamp.
         #[arg(long)]
         stale_after_ms: Option<u64>,
-        /// Point-cloud topic.
+        /// ROS point-cloud topic.
         #[arg(long, default_value = "/auga/cloud")]
         topic: String,
-        /// TF frame id of the cloud.
+        /// Point-cloud TF frame.
         #[arg(long, default_value = "map")]
         frame_id: String,
-        /// ROS domain id.
+        /// ROS domain.
         #[arg(long, default_value_t = 0)]
         domain: u32,
-        /// Zenoh key expression of the depth frames.
+        /// Depth-frame Zenoh key expression.
         #[arg(long, default_value = auga_io::ext_depth::KEY_EXPR)]
         key: String,
-        /// Change-report key expression; reports mark measured cells Stale
-        /// until a strictly later depth pixel re-observes their column.
+        /// Change-report key; cells stay Stale until later depth re-observes them.
         #[arg(long, default_value = auga_io::ext_change::KEY_EXPR)]
         change_key: String,
-        /// Disable external change reports.
+        /// Ignore external change reports.
         #[arg(long)]
         no_change: bool,
-        /// Zenoh mode with explicit endpoints: `peer` or `client`.
+        /// Zenoh mode for explicit endpoints: `peer` or `client`.
         #[arg(long, default_value = "peer")]
         mode: String,
-        /// Zenoh endpoint to connect to (repeatable), e.g. tcp/127.0.0.1:7447.
+        /// Connect endpoint (repeatable), e.g. `tcp/127.0.0.1:7447`.
         #[arg(long)]
         connect: Vec<String>,
-        /// Zenoh endpoint to listen on (repeatable).
+        /// Listen endpoint (repeatable).
         #[arg(long)]
         listen: Vec<String>,
-        /// Capacity of each depth/change receive queue; oldest dropped when
-        /// full. Each queued sample is at most `auga_io::ext_depth::MAX_FRAME_BYTES`
-        /// (about 64 MiB); a `ZENOH_CONFIG` session keeps its own
-        /// `max_message_size` only where that is tighter. At most
-        /// `auga_io::ext_depth::MAX_QUEUE` (4096).
+        /// Capacity per receive queue; drops oldest when full. Maximum queue
+        /// is 4096; sample size is bounded by the protocol (about 64 MiB), or
+        /// by tighter `ZENOH_CONFIG` `max_message_size`.
         #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..=DEM_LIVE_MAX_QUEUE))]
         queue: u16,
         /// Stop after this many accepted frames.
         #[arg(long)]
         max_frames: Option<u64>,
-        /// Stop after this many clouds offered to the publisher (an empty
-        /// or dropped cloud does not count).
+        /// Stop after this many clouds offered to the publisher. Empty or
+        /// dropped clouds do not count.
         #[arg(long)]
         max_clouds: Option<u64>,
-        /// Stop after this many seconds without an accepted frame or change report,
-        /// counted in `--settle-ms` receive timeouts (no clock is read).
-        /// Refused inputs do not reset the count, but they arrive instead
-        /// of a timeout, so a gapless flood of refused traffic delays the
-        /// exit; stop such a run with a signal.
+        /// Stop after this many seconds without accepted depth or change input,
+        /// counted by `--settle-ms` receive timeouts. Refused traffic does not
+        /// reset the count. Continuous refused traffic delays exit. Use a signal to stop.
         #[arg(long)]
         idle_exit_s: Option<u64>,
     },
@@ -255,17 +237,14 @@ enum Command {
 /// `auga capture …` subcommands.
 #[derive(Subcommand, Debug)]
 enum CaptureCommand {
-    /// Capture uncertainty-bearing ground-truth contact points.
+    /// Capture wand contacts for evaluation.
     ///
-    /// Reads a recorded `AUGASES` session, a pivot artifact written by
-    /// `auga calibrate wand-pivot --output`, and a capture config; detects
-    /// dwells of the calibrated wand tip; and writes contact points, each
-    /// carrying its composed σ_gt, plus coverage against the configured
-    /// stratified plan. The capture config selects a material and a validated
-    /// characterisation file; the material's positive finite penetration σ
-    /// and maturity are taken from that file. Characterisation paths are
-    /// resolved relative to the capture config's directory. These points are
-    /// evaluation-only and never feed the map.
+    /// Uses recorded wand dwells and a calibrated pivot. Writes each contact's
+    /// σ_gt and stratified-plan coverage. The config selects a characterisation
+    /// file. After validation, the material's
+    /// positive finite penetration σ and maturity are taken from that file.
+    /// Paths are resolved relative to the capture config's directory. Contacts
+    /// never feed the map.
     GroundTruth {
         /// Path to the recorded `AUGASES` capture session.
         #[arg(long)]
@@ -285,23 +264,19 @@ enum CaptureCommand {
 /// `auga calibrate …` subcommands.
 #[derive(Subcommand, Debug)]
 enum CalibrateCommand {
-    /// Solve the wand tip offset from a recorded pivot session.
+    /// Fit the wand-tip offset from a recorded pivot.
     ///
-    /// Reads the pose samples of the chosen body from a recorded `AUGASES`
-    /// session, solves the pivot least-squares problem, and accepts the fit
-    /// only when its RMS residual is at or below 0.5 mm. A fit above the
-    /// threshold, or a degenerate pivot (single-axis rotation, too few
-    /// samples), exits nonzero with the reason on stderr — there is no flag
-    /// that overrides the acceptance gate.
+    /// Requires RMS residual ≤ 0.5 mm and a nondegenerate fit. A single
+    /// rotation axis or too few samples can invalidate the fit. On failure,
+    /// exits nonzero and explains why on stderr.
     WandPivot {
-        /// Path to the recorded `AUGASES` session file.
+        /// Recorded AUGASES session.
         #[arg(long)]
         session: PathBuf,
-        /// Identifier of the wand rigid body inside the session.
+        /// Wand rigid-body ID in the session.
         #[arg(long)]
         body: u32,
-        /// Optional path for a new pivot artifact — only on acceptance; an
-        /// existing path, rejected fit or refused fit writes nothing.
+        /// Write a new pivot artifact on acceptance; refuses existing paths.
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -310,11 +285,9 @@ enum CalibrateCommand {
 /// `auga config …` subcommands.
 #[derive(Subcommand, Debug)]
 enum ConfigCommand {
-    /// Print the self-documenting configuration schema.
-    ///
-    /// Lists every parameter with its full field path, type, unit,
-    /// description, bounds and default for both the demo and deployment
-    /// configurations.
+    /// List fields and defaults for both the demo and deployment configurations.
+    /// Lists each field's path, type, unit, description, bounds and default for
+    /// both the demo and deployment configurations.
     Schema,
 }
 

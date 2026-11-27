@@ -1,19 +1,12 @@
-//! Procedural macros for `auga`: `#[derive(ConfigSchema)]` / `#[param(...)]`.
-//!
-//! This crate provides `#[derive(ConfigSchema)]`, which turns a plain
-//! configuration struct into a self-describing, self-validating config
-//! section. The generated code implements
-//! `auga_core::config::ConfigSchema`, so a crate using the derive must have
-//! `auga_core` in scope under that name — depend on `auga_core` (which
-//! re-exports this derive next to the trait) rather than on this crate
-//! directly.
+//! Derive `auga_core::config::ConfigSchema` for a configuration struct with
+//! `#[derive(ConfigSchema)]` and `#[param(...)]` field metadata. The generated
+//! implementation requires `auga_core` under that crate name; depend on
+//! `auga_core`, which re-exports the derive with the trait.
 //!
 //! # The attribute grammar
 //!
-//! Every field needs `#[param(...)]` metadata — a field with no `param`
-//! attribute is a compile error, so nothing is silently excluded from the
-//! schema. Keys may be split across multiple `#[param(...)]` attributes, but
-//! each key may appear only once across all of a field's attributes. The keys:
+//! Every field needs `#[param(...)]`; missing metadata is a compile error.
+//! Keys may be split across attributes, but each key may appear only once:
 //!
 //! | Key | Value | Meaning |
 //! |---|---|---|
@@ -39,21 +32,14 @@
 //!   [`Default`] nor fills a missing value during deserialisation. It does not
 //!   change Serde behavior; any Serde defaults declared separately still apply.
 //!
-//! # What is a compile error
+//! # Compile-time errors
 //!
-//! Malformed derive input is rejected at compile time with a spanned
-//! `compile_error!`, never a panic in the macro:
+//! Malformed input produces a spanned `compile_error!`, never a macro panic.
+//! Errors cover unsupported struct shapes, missing field metadata or
+//! descriptions, unknown or duplicate keys, invalid `nested` combinations,
+//! and `#[param = ...]` syntax.
 //!
-//! - deriving on an enum, union, tuple struct or unit struct;
-//! - a field with no `#[param(...)]` attribute;
-//! - a non-`nested` field without a `description`;
-//! - an unknown key (`#[param(foo = 1)]`);
-//! - a duplicate key, including one repeated across multiple
-//!   `#[param(...)]` attributes;
-//! - `nested` combined with `min`/`max`/`default`/`unit`;
-//! - `#[param = ...]` instead of `#[param(...)]`.
-//!
-//! For example, deriving on an enum does not compile:
+//! An enum does not compile:
 //!
 //! ```compile_fail
 //! #[derive(auga_derive::ConfigSchema)]
@@ -63,7 +49,7 @@
 //! }
 //! ```
 //!
-//! …and neither does a field without a `description`:
+//! A non-nested field also requires a description:
 //!
 //! ```compile_fail
 //! #[derive(auga_derive::ConfigSchema)]
@@ -91,10 +77,7 @@ use syn::{
 };
 
 /// Derives `auga_core::config::ConfigSchema` for a configuration struct.
-///
-/// See the crate-level documentation for the full `#[param(...)]` attribute
-/// grammar and the list of compile-time errors. Working examples live on
-/// `auga_core::config`, which re-exports this derive next to the trait.
+/// See the crate-level documentation for `#[param(...)]` syntax and errors.
 #[proc_macro_derive(ConfigSchema, attributes(param))]
 pub fn derive_config_schema(input: TokenStream) -> TokenStream {
     let input = parse_macro_input!(input as DeriveInput);

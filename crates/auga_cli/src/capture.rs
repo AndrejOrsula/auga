@@ -1,590 +1,97 @@
-//! Ground-truth capture: wand-pose stream → uncertainty-bearing contact
-//! points in the mocap frame.
-//!
-//! Reads a recorded `AUGASES` session, a pivot artifact
-//! ([`crate::pivot_artifact`]) and a capture config, and emits dwell-detected
-//! ground-truth contact points, each carrying its σ_gt. Held-out
-//! wand points remain evaluation-only.
-//!
-//! # Tip trajectory
-//!
-//! For each tracking-valid [`RigidBodySample`] of the wand body (the body id
-//! comes from the pivot artifact, which recorded which body it calibrated),
-//! the tip position is `R·p + t` in the mocap/world frame, with `p` the
-//! artifact's fitted tip offset. Invalid frames are already absent by the
-//! seam contract.
-//!
-//! # Dwell detection
-//!
-//! A contact point is a **dwell**: the tip stationary within a configured
-//! radius for a configured minimum duration. The exact rule, anchored so it
-//! is reproducible from the config with no hidden defaults:
-//!
-//! - A candidate dwell starts at an *anchor* sample and extends over
-//!   consecutive samples while (a) each next sample lies within
-//!   `dwell.radius_m` of the **anchor** position and (b) the timestamp gap
-//!   to the previous sample does not exceed `dwell.max_gap_s`. Both
-//!   comparisons are exact at their own boundary — see *Thresholds are
-//!   compared in whole nanoseconds* below.
-//! - A gap larger than `max_gap_s` always **closes** the candidate — an
-//!   occlusion gap is never silently bridged; the samples after the gap
-//!   start a new candidate, so a dwell interrupted by a long occlusion
-//!   yields **two** candidates, each tested independently (either may then
-//!   fail the acceptance gates and emit nothing).
-//! - A closed candidate becomes a contact point only if **all three** of
-//!   these hold: its duration (`t_last − t_first`) is at least
-//!   `dwell.min_duration_s`; it contains at least `dwell.min_samples`
-//!   samples; and its **net displacement** — the distance from the anchor's
-//!   position to the last sample's position — is at most half of
-//!   `dwell.radius_m` ([`MAX_NET_DISPLACEMENT_FRACTION`]). Otherwise the
-//!   scan re-anchors at the sample after the previous anchor, so a moving
-//!   lead-in cannot mask a genuine dwell behind it.
-//! - An accepted candidate's point is the **centroid** of its samples; its
-//!   scatter is the RMS distance of the samples from that centroid.
-//!
-//! All four parameters come from the config; none has a default that could
-//! silently loosen the definition. The net-displacement bound is *derived*
-//! from `radius_m` rather than configured, so there is no fifth knob that
-//! could be set wide enough to disable it.
-//!
-//! **All three coordinates are compared.** The radius test, the
-//! net-displacement gate and the scatter are Euclidean distances over
-//! `(x, y, z)`: a wand tapped on a sloped bed moves vertically, and that
-//! motion counts against every one of them exactly as horizontal motion does.
-//! The only planar rule here is the *stratum* assignment, which is a plan over
-//! the bed's `(x, y)` extent and ignores height by design
-//! ([`assign_stratum`]). Pinned by
-//! `the_radius_gate_the_displacement_gate_and_the_scatter_read_all_three_axes`,
-//! which runs one fixture on each axis in turn and asserts the same outcome.
-//!
-//! ## Thresholds are compared in whole nanoseconds
-//!
-//! Every instant on the session timeline is an `i64` count of nanoseconds
-//! ([`auga_core::Timestamp`]), so both time gates compare **integers**:
-//! `dwell.max_gap_s` and `dwell.min_duration_s` are converted to integer
-//! nanoseconds **once, when the config is validated**, and the detector
-//! never converts a span to seconds to compare it.
-//!
-//! The conversion is `round(seconds × 10⁹)` — round to nearest — and the
-//! result must be at least 1 ns and at most `2⁵³` ns; a threshold outside
-//! that range is refused by name at config-validation time rather than
-//! clamped ([`CaptureError::ConfigInvalid`]).
-//!
-//! **Why round to nearest, and not the direction each comparison wants.**
-//! The comparison a config author writes is against the *decimal* they
-//! wrote, but the tool only ever sees the `f64` TOML parsed it into, and
-//! `seconds × 10⁹` in `f64` does not reliably land on the integer that
-//! decimal denotes. Measured over **10 000** decimals — every `k/10ʲ` for
-//! `j = 0…9` and `k` = 1…1000, each formatted as decimal text and parsed
-//! back, which is the population
-//! `the_rounding_survey_reproduces_over_a_stated_population` enumerates and
-//! asserts:
-//!
-//! | rounding of `seconds × 10⁹` | decimals whose nanosecond count it misses |
-//! |---|---|
-//! | `floor` | **187** (e.g. `4.1` → `4099999999.9999995` → 4 099 999 999) |
-//! | `ceil` | **190** (e.g. `0.067` → `67000000.00000001` → 67 000 001) |
-//! | `round` | **0** |
-//!
-//! `floor` and `ceil` are the *exact* integer equivalents of the two real
-//! comparisons (`g > x` ⟺ `g > ⌊x⌋` and `d ≥ x` ⟺ `d ≥ ⌈x⌉` for integer
-//! `g`, `d`) and they do point opposite ways — but applied to that product
-//! they reintroduce the defect they were proposed to fix, on **~1.9 %** of
-//! this population each.
-//!
-//! **Round-to-nearest is exact in every binade below `2⁵¹` ns (≈ 26 days),
-//! and that is the statement to rely on** — it is a property of the magnitude
-//! rather than of the sampled universe. It is an analytic bound, not a survey
-//! result: with `u = 2⁻⁵³` the recovery condition is `N < 0.5/(2u + u²)`, and
-//! that quantity **evaluated in `f64`** is exactly `2 251 799 813 685 248` =
-//! `2⁵¹`, so no population needs to be quoted for it. In exact arithmetic it
-//! is `2⁵¹/(1 + 2⁻⁵⁴)`, a fraction of a unit *below* `2⁵¹` — but `N` is an
-//! integer and the largest integer below either quantity is `2⁵¹ − 1`, so the
-//! bound is the same one under both readings. Above it misses exist and
-//! **`4194305.572173 s` → 4 194 305 572 173 000 ns is one**, inside
-//! `[2⁵¹, 2⁵²)` — a single named decimal a reader can check, rather than the
-//! smallest of an unstated sampling, which is what this sentence used to
-//! claim. **That example carries a premise worth stating**: its product is
-//! exactly `4 194 305 572 173 000.5`, an exact half-nanosecond tie, so it is a
-//! miss because `f64::round` resolves ties away from zero — under
-//! round-half-to-even it would land back on the even `…000` and recover. Both
-//! halves are asserted by
-//! `the_rounding_survey_reproduces_over_a_stated_population`. Between `2⁵¹` ns
-//! and the accepted cap of `2⁵³` ns the conversion can therefore be off by one
-//! nanosecond; below `2⁵¹` ns it cannot. No dwell threshold comes near 26
-//! days.
-//!
-//! **So the safe direction is applied where it is the only thing left to
-//! decide: the exact half-nanosecond tie**, and there it does point opposite
-//! ways, because the two comparisons do. A threshold landing exactly halfway
-//! between two nanoseconds rounds **down** for `max_gap_s` (`>` — so the
-//! smaller threshold splits more) and **up** for `min_duration_s` (`>=` — so
-//! the larger threshold admits less). Both directions refuse more rather
-//! than less: a sub-nanosecond residue the timeline cannot represent is
-//! never resolved in favour of publishing a point.
-//!
-//! A gap of *exactly* `max_gap_s` is therefore kept and a duration of
-//! *exactly* `min_duration_s` is therefore accepted, for every threshold the
-//! conversion accepts — no longer a property of which decimal you wrote.
-//!
-//! ## What `radius_m` also decides: the resolution limit, and the sweep
-//!
-//! `radius_m` is not only a stationarity tolerance — it is **the minimum
-//! separation at which two distinct contacts can be told apart**, and that
-//! is the more consequential reading of the number.
-//!
-//! **What the caller gets instead depends on the tracking jitter, and one of
-//! the outcomes is a silently dropped contact. Read this before relying on a
-//! capture with closely-spaced targets.**
-//!
-//! | jitter amplitude | published | samples | positions |
-//! |---|---|---|---|
-//! | 0.0, 0.1, 0.2, 0.3, 0.5 mm | **1 point** | 60 | the **second** contact only |
-//! | 0.7 mm | 2 points | 58, 60 | one per contact |
-//! | 1.0 mm | 2 points | 59, 60 | one per contact |
-//!
-//! **The transition on this pair is at 0.5 mm, not at 0.6 mm**, and on this
-//! pair it is a genuine edge: the last merged amplitude `5.000000000000004e-4 m`
-//! and the first split one `5.000000000000006e-4 m` are **adjacent `f64`s**,
-//! and the outcome flips exactly **once** over 10 001 consecutive `f64` around
-//! them. (Not every transition here is an edge — the re-merge at `j+` is a
-//! fringe; see the table below.) So **at 0.5 mm of jitter or
-//! less on this 4 mm pair, the first contact is silently dropped** — a
-//! perfectly still 60-sample, 0.59 s contact that clears every gate on its own
-//! publishes nothing, because every anchor inside it yields a window that
-//! reaches the second contact, whose net displacement is 4 mm and so fails the
-//! half-radius bound. It
-//! is visible only as an under-count in the coverage row, and nothing in the
-//! output marks it. 0.5 mm is the *upper* end of the losing range rather than a
-//! corner of it: every smaller amplitude loses the contact too.
-//!
-//! ### The gates are general; a table of outcomes is not
-//!
-//! Write `r` for `radius_m`, `s` for the separation, and `j` for **the
-//! amplitude of this fixture's four-phase ±cycle** — not for tracking jitter in
-//! general. `j±` below is a property of that cycle and does not transfer to
-//! another noise shape.
-//!
-//! **Three gates, each a true statement about one comparison the loop makes.**
-//! Each is a derivation from the rule stated at the top of this module, not an
-//! empirical fit.
-//!
-//! - **The merged window.** The scan's first anchor sits `+j` toward the second
-//!   contact in *x*, and the window's last sample sits `−j` in *y* —
-//!   **perpendicular** to the separation, which is where the second square
-//!   comes from. So `dx = s − j`, `dy = −j`, and the merged window's net
-//!   displacement is `√((s − j)² + j²)` — smaller than `s` itself over a band
-//!   of amplitudes. (Measured at `s` = 3.5, `j` = 1.5 mm: anchor
-//!   `[1.0015, 1.0, 0.0]`, last sample `[1.0035, 0.9985, 0.0]`, `dx` = +2.000,
-//!   `dy` = −1.500, net 2.500 mm.) It is accepted — publishing **one
-//!   120-sample point at the pair's midpoint** — exactly while that is at most
-//!   `r/2`, i.e. for `j` between the roots
-//!
-//!   ```text
-//!   j± = [s ± √(r²/2 − s²)] / 2
-//!   ```
-//!
-//!   which are real only for `s ≤ r/√2` (**3.536 mm** at `r` = 5 mm).
-//! - **The phase-2 anchor** sits `−j` in *x*, so it sees `s + 2j` and closes
-//!   its window once that exceeds `r`: `j > (r − s)/2`.
-//! - **The phase-1 anchor** sits `+j` in *y*, so it sees
-//!   `√((s + j)² + j²)` and closes once that exceeds `r`:
-//!   `j > [−s + √(2r² − s²)]/2`.
-//!
-//! **One consequence of them is general, and it is the one to carry away:
-//! above `j = r/2` nothing publishes at all** — both contacts are lost,
-//! silently. The cycle's own peak-to-peak excursion is `2j`, so past half the
-//! radius no window of more than two samples survives the radius test, and
-//! every two-sample window is a pair of adjacent phases whose own displacement
-//! `j√2` exceeds `r/2` well before that. Measured identically at **2, 3, 3.5, 4
-//! and 4.5 mm** of separation — last publishing amplitude
-//! `2.5000000000000022e-3` m, first silent `2.5000000000000027e-3` m at every
-//! one — and independently at eleven separations from 0 to 50 mm. It does
-//! **not** depend on `min_samples` or `min_duration_s`: measured with
-//! `min_samples = 2` and `min_duration_s = 0.01 s`, `j` = 2.55, 3 and 4 mm
-//! still publish nothing, because the displacement gate refuses the two-sample
-//! window that the radius test would have let through.
-//!
-//! Two of those expressions cross at `s = r(4 + √6)/10` = **3.224745 mm** at
-//! `r` = 5 mm — that is arithmetic between `(r − s)/2` and `j−`, checkable with
-//! a calculator and independent of what the detector does.
-//!
-//! **What is *not* general is any formula for where the pair first splits.**
-//! **Four** have been proposed for this module — `(r − s)/2` alone; a
-//! three-row table built from two of the gates; `max(j+, j_reach)`; and `j+`
-//! else `min(j_reach, (r − s)/2)` — and **each is refuted by a measured
-//! counterexample**. The counterexamples are assertions in
-//! `no_closed_form_predicts_where_the_pair_first_splits`, not numbers quoted
-//! here, so a reader can check any one of them by running the suite rather
-//! than by trusting a score. Deliberately no hit rates: a hit rate is a search
-//! result that depends on a tolerance, a grid and a population, none of which
-//! a reader could recover from the text.
-//!
-//! The gates survive because each describes one comparison against one anchor.
-//! What defeats every summary is the **composition**: the scan re-anchors on
-//! failure, so which anchor decides depends on the phase it lands on *and* on
-//! whether that anchor's own truncated window then clears the displacement
-//! bound — a search, not an expression. **Read the code for mechanism and the
-//! measurement for an answer.** `the_pair_outcome_map_is_measured_not_derived`
-//! is that measurement, executed on every build.
-//!
-//! **Two consequences an operator can act on, both verified exhaustively over
-//! that grid.** They are in the *recovery* direction, so a table that gets them
-//! wrong warns about a hazard that does not occur and stays silent about one
-//! that does:
-//!
-//! - **Below `s = r(√3 − 1)/2` ≈ 1.83 mm the pair never splits at any
-//!   amplitude.** Every separation from 0.05 to 1.80 mm publishes the midpoint
-//!   phantom or one point, and then runs straight into silence at `j = r/2`.
-//! - **At exactly `s = r/2` = 2.5 mm it never splits either** — an *isolated*
-//!   separation, with 2.45 mm and 2.55 mm both splitting on either side of it,
-//!   because `j+(r/2) = r/2` lands exactly on the silence edge.
-//!
-//! **There is a third phantom shape, and it does not sit at the midpoint.**
-//! Above the merged window's band the scan re-anchors three samples in and can
-//! still accept, publishing a **117-sample** window — the full pair minus its
-//! first three samples. Its centroid is therefore the *weighted* mean of 57
-//! samples at the first contact and 60 at the second,
-//! `(57·x₁ + 60·x₂)/117`, which is displaced from the pair's midpoint by
-//! exactly **`s/78`**. That is one line of arithmetic from the sample counts,
-//! not a fit, and it is measured: **0.641, 6.410, 12.821 and 19.231 µm** off
-//! the midpoint at separations of 0.05, 0.5, 1.0 and 1.5 mm — `s/78` at each,
-//! to three digits. (The amplitude that produces the 117-sample window differs
-//! per separation; the four `(s, j)` pairs are written out in the test rather
-//! than here, so every number in this paragraph is reproducible from one of
-//! the two.)
-//!
-//! So **a consumer cannot recognise a phantom by testing whether a point sits
-//! exactly between two known targets.** This one does not, it is off in the
-//! direction of the *second* contact, and the offset grows with the
-//! separation. `scatter_m` remains the signal that it is not a contact, as for
-//! the other two shapes. Pinned by
-//! `the_pair_outcome_map_is_measured_not_derived`, which asserts the sample
-//! count and the offset rather than only the point count.
-//!
-//! **Some of these transitions are edges and some are fringes, and which is
-//! which is measurable per transition.** Neither universal is true, and this
-//! module has now asserted both of them. Measured by stepping `f64` by `f64`
-//! across each transition and counting how often the outcome changes:
-//!
-//! | transition | shape |
-//! |---|---|
-//! | the split at `(r − s)/2`, on the 4.0, 3.5, 4.5 and 4.9 mm pairs | an **edge**: the last unsplit and first split amplitudes are *adjacent* `f64`s at all four, and the single change of outcome sits at **+5, −761, −512 and −832 ULP** of `(r − s)/2` respectively — a *different* offset on each, so a window must be chosen from those positions and not around the formula |
-//! | the re-merge at `j+`, on the 3.5 mm pair | a **bounded alternating region**: the outcome changes exactly **7** times, at seven `f64` offsets from `j+` — **−890, −763, −378, −250, −123, +261, +389 ULP** — and is constant on either side of them |
-//!
-//! **Those offsets are measured from a computed `j+`, and the frame is the
-//! point.** `j+` here is the module's own expression evaluated on the shipped
-//! `radius_m` — `(s + √(r²/2 − s²))/2` — which is **one ULP below** the literal
-//! `2.0e-3`, because `r²/2 − s²` rounds to `2.499999999999993e-7`. Quote the
-//! same seven flips against the literal instead and every number is one lower.
-//! The regression fixture, `the_re_merge_transition_is_a_bounded_alternating_region`,
-//! computes the origin from `radius_m` and asserts the one-ULP relationship,
-//! pinning the frame used by the build.
-//!
-//! **Differences are frame-free; positions are not** — which is the whole of
-//! it. A width obtained by scanning is a fact about the scan window: it is
-//! *(the lower rim) + (the last merged offset)*. Both terms are measured from
-//! the same origin, so their difference
-//! survives a change of frame even though neither term does. That is why it
-//! reports **3387** from either origin (3000 + 387 against the literal,
-//! 2999 + 388 against `j+`) and **5387** when the half-window is 5000. Both are
-//! arithmetic from the positions above and can be checked without re-running
-//! anything — which is exactly what the original number did not allow.
-//!
-//! **The window-independent facts are the seven positions and the count**, and
-//! the count is what is stable: 7 at every half-window from 1 000 to
-//! 100 000 ULP, with the outcome constant at every sampled offset out to
-//! ±10⁶ ULP on both sides. A window narrower than the region under-counts —
-//! 5 flips at ±500 ULP — which is exactly how the artifact arose.
-//! `the_re_merge_transition_is_a_bounded_alternating_region` varies that
-//! parameter and asserts all of this, so the claim is checked rather than
-//! described.
-//!
-//! **The count is exhaustive, not sampled, and that is part of its
-//! definition.** A coarser step does not measure the same quantity badly, it
-//! measures a different one — the flip count of the sub-sampled sequence — and
-//! that quantity is not even stable under the things a sampler is free to
-//! choose. Holding the window at ±1200 and the step at 150 and moving only the
-//! **phase**, the count is **5** starting at the window's lower rim and **7**
-//! starting **25 ULP** above it — the phase is measured in single `f64` steps,
-//! not in multiples of the 150-ULP stride. Same window, same stride, different
-//! answer.
-//! `the_re_merge_transition_is_a_bounded_alternating_region` asserts that pair.
-//!
-//! An earlier version of this paragraph quoted a triple — 5, 3 and 1 at steps
-//! of 150, 300 and 500 — which reproduces only at a half-window between 1100
-//! and 2000 with the phase at the rim, and the window appeared nowhere in this
-//! text while the phase appeared nowhere at all. So: a flip count over a
-//! discrete domain is only defined at step 1, and "exhaustive" is the
-//! resolution this one is quoted at. **Window, origin and phase are free
-//! parameters a quantity must be invariant under; resolution is not one of
-//! them, it is part of what the quantity *is*.**
-//!
-//! So a bisected boundary is worth quoting as a pair of adjacent `f64`s where
-//! it is an edge, and must be quoted as *positions* rather than a width where
-//! it is not — check before quoting. Either way the expressions locate a
-//! transition to about **one part in 10¹³** and no better, and a bare
-//! `f64`-step count is not the thing to ship, because it also depends on how
-//! `s` is spelled: `4.5 * 1e-3` is one ULP from the literal `0.0045`, and the
-//! cancellation in `(r − s)/2` turns that into eight.
-//!
-//! **The mechanism of the two-point rows is the jitter, not the separation —
-//! but the two rows close on different anchors, and only one of them is the
-//! `√(5² + 1²)` case.** The scan re-anchors in order, so a row is decided by
-//! the first anchor whose window both closes early and then passes the
-//! displacement gate. At ±1 mm that is the anchor at index **1**, which sits
-//! `+j` in *y*, so the second contact's phase-0 samples land at
-//! `√((separation + j)² + j²) = √(5² + 1²) = 5.099 mm` — outside the
-//! **radius** test. At ±0.7 mm that same distance is only 4.752 mm, inside the
-//! radius, so index 1's window still spans both contacts and is refused on
-//! displacement; the row is decided one anchor later, at index **2**, which
-//! sits `−j` in *x* and so sees `separation + 2j = 5.400 mm` in *x* alone.
-//! The index-2 geometry is what the `(r − s)/2` branch of the map above is:
-//! that anchor's own `−j` offset is where the factor of two comes from. Remove
-//! the jitter and neither anchor ever closes.
-//!
-//! **The merge limit is fixture-dependent for the same reason.** On the
-//! zero-jitter pair the boundary is exactly `radius_m/2`: separations
-//! 0…2.5 mm merge into one 120-sample phantom at the midpoint, 2.6…5.0 mm
-//! publish one 60-sample point at the second contact with the first lost, and
-//! only at 5.1 mm — past a full `radius_m`, where the radius test itself
-//! splits — do two points appear. With the ±1 mm cycle the merge persists to
-//! about 3.2 mm, because the displacement measured is anchor-position to
-//! last-sample-position and both are jittered.
-//!
-//! Every row above is pinned by
-//! `two_contacts_inside_the_radius_are_recovered_only_when_jitter_crosses_the_radius`,
-//! whose NULL control is the same pair at **zero** separation — one physical
-//! contact, one point of 120 samples — so the outcomes come from the
-//! separation and the jitter rather than from the fixture's two halves.
-//!
-//! **That is a property of this separation, not a general one, and the
-//! midpoint phantom is not abolished** — it can still return. Four outcomes
-//! were measured on this
-//! fixture and there are no others between 0 and 3 mm of jitter. All four bands
-//! are pinned by
-//! `two_contacts_inside_the_radius_are_recovered_only_when_jitter_crosses_the_radius`.
-//! The rule to carry away is the contract below, not a claim that midpoints
-//! are gone.
-//!
-//! **A sweep that never stops used to be multiplied**, and is now bounded
-//! rather than eliminated. Read the contract first, because it is the only
-//! statement here that holds whatever the sampling does:
-//!
-//! > **Every published point's window has a net displacement of at most
-//! > `radius_m / 2`.**
-//!
-//! **What is *proved*, and under exactly which premise.** For a
-//! **uniformly-sampled** traverse, a candidate whose window closed *because
-//! the tip left the anchor's ball* is refused whenever that window has three
-//! or more samples: its last sample sits at `⌊radius_m/step⌋ · step`, which
-//! exceeds `radius_m − step`, and a window of `m ≥ 3` samples forces
-//! `step ≤ radius_m/2`. **The premise is "radius-closed and uniformly
-//! sampled", and both halves are load-bearing.**
-//!
-//! **What happens when the premise fails, measured.** A window can also close
-//! because the data ran out, or because a gap exceeded `max_gap_s`. Neither is
-//! covered by the proof, and the second is ordinary operator behaviour:
-//!
-//! - **A dragged wand chopped by occlusion publishes a row of points.**
-//!   Measured at the shipped config — `radius_m = 5 mm`,
-//!   `min_duration_s = 0.5 s`, `min_samples = 5`, `max_gap_s = 50 ms`,
-//!   100 Hz — with the tip dragged at **4 mm/s** and a **60 ms occlusion
-//!   after every 60 samples** (a dropout above the 50 ms bound, i.e. a mocap
-//!   occlusion, not an exotic input): **ten** published points, at ten
-//!   distinct positions the tip only passed through, each of 60 samples
-//!   spanning 2.36 mm over 590 ms, with full σ_gt and full coverage credit.
-//!   The NULL control — the same fixture and the same gap pattern at **zero**
-//!   speed — is also ten points, all at one position, so the row of *distinct*
-//!   positions is the drag and not the gap pattern. Every one of the ten
-//!   honours the contract above (2.36 mm ≤ 2.5 mm); what fails is any claim
-//!   about *how many* points a traverse can leave.
-//! - **A terminal window can publish**, where the trajectory simply ends
-//!   inside half a radius of travel and the truncated window still clears
-//!   `min_duration_s` and `min_samples`.
-//!
-//! Both are pinned by `a_traverse_publishes_only_where_its_window_does_not_close_on_the_radius`.
-//!
-//! **Two levers control this, and they are not the same one.** For a drag at
-//! speed `v`, a gap-closed window that just clears `min_duration_s` has
-//! travelled about `v · min_duration_s`, and it publishes only if that stays
-//! inside `radius_m/2`. So the pair that decides whether a gap-closed window
-//! can qualify **at all** is `min_duration_s` and `radius_m`, and the
-//! inequality to satisfy is `v · min_duration_s > radius_m/2` for the slowest
-//! drag worth refusing; `max_gap_s` does not appear in it. Measured on the
-//! drag above, varying only `min_duration_s`: at **0.5 s** the travel is
-//! 2.0 mm against a 2.5 mm bound and **ten** points publish; at **0.7 s** it
-//! is 2.8 mm and **none** does.
-//!
-//! `max_gap_s` is the other lever, and what it decides is whether gap-closed
-//! windows **exist**: a dropout at or below the bound is not a gap at all, so
-//! the drag is never chopped into windows. Measured on the same drag, varying
-//! only the periodic interval: **10, 20, 40 and 50 ms** each leave **one**
-//! terminal point of 63 samples, and **51 ms** — the first interval above the
-//! 50 ms bound — leaves **ten**. Set the two together, and screen a capture
-//! taken through intermittent occlusion for rows of near-collinear,
-//! near-equally-spaced points.
-//!
-//! **Travel and displacement are different quantities, and the gate is on
-//! displacement.** A tip circling inside the anchor's radius never leaves
-//! it at any speed, so distance travelled says nothing about whether a
-//! candidate forms; what decides acceptance is where the tip *ended up*
-//! relative to where the window anchored. The measured case that separates
-//! the two — `radius_m = 5 mm`, `min_duration_s = 0.5 s`,
-//! `min_samples = 5`, `max_gap_s = 50 ms`, 100 Hz, a **2 mm-radius circle
-//! of 300 samples**, whose diameter is 4 mm and so never leaves a 5 mm
-//! radius — is recorded on the unit test
-//! `the_sweep_gate_is_on_displacement_not_travel`, with its outcome at 10,
-//! 100 and 500 mm/s (travelling 29.9, 295.9 and 1135.0 mm) and with the
-//! straight run of the same speed, sample count and travelled distance as
-//! its control. Read the outcome from that test, which is executed on every
-//! build, rather than from a number transcribed here.
-//!
-//! **A returning path whose *net displacement* stays inside half a radius
-//! still publishes a centroid the tip never occupied**, and `scatter_m` is the
-//! only signal a consumer has that it did. What the gate bounds is the
-//! displacement, never the path: the 2 mm circle above has a 4 mm diameter, so
-//! its samples reach **4.000 mm** from the window's anchor — well outside the
-//! 2.5 mm half-radius — and its published point sits **1.817 / 1.990 /
-//! 1.994 mm** from the nearest sample at 10 / 100 / 500 mm/s, with
-//! `scatter_m` = **1.992 / 2.000 / 2.000 mm**. That is the number carried into
-//! σ_gt.
-//!
-//! Nor is the effect confined to a small circle. A 2.5 mm-radius ring centred
-//! 2.5 mm from the anchor and traced in the **x–z** plane — so it climbs as
-//! well as turns — has samples reaching a full `radius_m` from the anchor, and
-//! still publishes **one 300-sample point whose centroid is 2.500 mm from
-//! every sample**, with `scatter_m` = 2.500 mm. `scatter_m` is an RMS distance
-//! to the centroid, so it can never be smaller than the distance to the
-//! nearest sample.
-//!
-//! Choose `radius_m` accordingly: it must exceed the tracking jitter of a
-//! genuine dwell — by enough that a dwell's *first-to-last* excursion stays
-//! inside half of it — and stay below the closest spacing of the intended
-//! sampling plan. **The dominant effect of getting that wrong is truncation,
-//! not refusal**: a jittery dwell whose excursion approaches `radius_m/2` is
-//! usually still published, from a later anchor, with fewer samples and a
-//! shorter `duration_s` — which moves the centroid without saying so. Outright
-//! refusal takes a larger jitter still. A radius-plus-duration dwell rule with
-//! no displacement gate has the multiplication behaviour described above; that
-//! is a property of the rule, and this module states which rule it implements
-//! rather than claiming anything about rules it does not.
-//!
-//! # σ_gt composition — the load-bearing part
-//!
-//! Every emitted point carries `σ_gt` composed from three named components:
-//!
-//! - **tracking** — `√(scatter² + m̄²)`, where `scatter` is the dwell's
-//!   positional RMS about its centroid and `m̄` is the mean of the samples'
-//!   [`mean_marker_error`](RigidBodySample::mean_marker_error). The scatter
-//!   is deliberately **not** reduced by `√n`: tracking error within a dwell
-//!   is not assumed independent sample-to-sample, so the centroid is not
-//!   credited with averaging it away.
-//!
-//!   **`mean_marker_error` is a proxy, not a tip σ.** It is the tracker's
-//!   mean *marker* residual for the rigid body — a fit-quality number about
-//!   the marker cloud, in metres, which this rule reuses as though it were a
-//!   positional standard deviation of the tip. It is not that. In
-//!   particular the tip sits at the end of a lever arm from the body origin
-//!   — the artifact's own `‖tip_offset_m‖`, so the number is in front of the
-//!   reader rather than assumed — and the body's *orientation* error is
-//!   amplified into tip position by roughly that arm length, which **this
-//!   term does not model at all**.
-//!   - **pivot** — the artifact's RMS pivot residual, **which is a floor on
-//!   the pivot contribution and not a bound on it.**
-//!
-//!   The residual measures how consistently the pivot samples fit; it does
-//!   *not* bound how wrong the fitted tip offset is. So a
-//!   near-degenerate but *accepted* artifact can drive a σ_gt that is an
-//!   order of magnitude too small with nothing in the arithmetic saying so.
-//!   The observability measure `λ_min` is therefore carried into the output
-//!   header as
-//!   [`rotation_spread`](PivotArtifactIdentity::rotation_spread), so a
-//!   consumer can see it — this tool reports it and never acts on it.
-//!   - **penetration** — taken from the validated characterisation selected by
-//!   `[material].material_id`; the config carries no σ value. The measured
-//!   material σ is copied into every point and format-2 material identity.
-//!
-//! Composition rule: **sum in quadrature**,
-//! `σ_gt = √(tracking² + pivot² + penetration²)`. Under the same stated model the tracking
-//! sub-components (dwell scatter, marker residual) are composed in
-//! quadrature too.
-//!
-//! Taking the two caveats above together: the composed σ_gt is honest about
-//! *what it composed*, and every component is carried named into the output
-//! so none of it is opaque — but it is a **lower bound** on the true
-//! ground-truth uncertainty, not an estimate of it, for as long as the pivot
-//! term is a residual and the tracking term is a marker-fit proxy.
-//! An accuracy claim smaller than its own ground-truth uncertainty is not a claim;
-//! a consumer must therefore read
-//! `rotation_spread` alongside σ_gt rather than σ_gt alone.
-//!
-//! # The stratified plan
-//!
-//! The default plan covers ~200 points per pass: a stratified grid over the bed plus
-//! deliberate clusters on the hard cases. The plan is declared in config —
-//! a `rows × cols` grid over a configured bed extent with a per-cell target,
-//! plus named cluster regions — and is **reproducible from config**, not
-//! hardcoded. Stratum assignment is by the point's `(x, y)`:
-//!
-//! - cluster regions are checked first, in declaration order (a cluster is
-//!   a deliberate oversampling *within* the bed, so it wins over the grid
-//!   cell beneath it);
-//! - otherwise the grid cell containing the point. **This is an interval
-//!   convention with computable endpoints, not a division.** Cell `k`
-//!   (`0 ≤ k < count`) is `[b(k), b(k+1))`, closed at the top for the last
-//!   cell, where the boundary is
-//!
-//!   ```text
-//!   b(k) = min + (max − min) * k / count
-//!   ```
-//!
-//!   evaluated in `f64` in exactly that association whenever the intermediate
-//!   product is finite. If multiplying the span by `k` would overflow, the
-//!   equivalent fraction is formed first to keep the boundary finite. The
-//!   assigned cell is
-//!   the **largest `k` with `b(k) ≤ v`**, found by binary search rather than
-//!   by dividing; `b` is non-decreasing in `k` because every operation in it
-//!   is monotone in `k`, so the search is well defined. Columns index `x`,
-//!   rows index `y`, and `b(0) = min`, so every point the extent test
-//!   admitted lands in a cell.
-//!
-//!   The consequence, and the reason the rule is written this way: a point
-//!   sitting **exactly on** `b(k)` lands in cell `k` — the upper cell —
-//!   wherever `b` is **strictly** increasing, because the comparison is
-//!   against the very `f64` the boundary is defined to be. `b` is only
-//!   guaranteed *non-decreasing*, and where consecutive boundaries collide the
-//!   collided cells are empty and the search returns the highest of them: on
-//!   `x ∈ [1e10, 1e10 + 1e-6]` with 1000 columns — a config the validator
-//!   accepts, since the extent is finite and non-empty — the per-cell width is
-//!   far below one ULP of the origin and 998 of the 1000 boundaries do not
-//!   land in their own cell. Equivalently: **the guarantee holds for every bed
-//!   whose per-cell width exceeds one ULP of its boundary values**, which is
-//!   every physically plausible bed and is not a claim about all of them. The previous rule,
-//!   `⌊(v − min)/width⌋` with `width = (max − min)/count`, did not have that
-//!   property: it is arithmetic on `f64`, and the **origin** participates
-//!   through `v − min`, so a dyadic width is not enough. Under it,
-//!   `x ∈ [0.4, 2.4]` with 2 columns — width exactly 1.0, the same width and
-//!   column count as this crate's own test fixture — put the interior
-//!   boundary `1.4` in column **0**, and on `x ∈ [1.83, 3.785]` with 13
-//!   columns it misplaced **5 of the 12** interior boundaries (`b(1)`,
-//!   `b(2)`, `b(4)`, `b(7)`, `b(9)`), each into its lower neighbour. Both
-//!   beds are pinned by tests, and both tests use a non-zero origin, because
-//!   a bed at the origin cannot see the defect.
-//!
-//!   **What this does *not* claim:** that `b(k)` equals the real midpoint of
-//!   the extent. It is an `f64` computation and need not. Measured on the
-//!   three same-width, 2-column beds the tests use, `b(1)` is bit-equal to
-//!   the decimal `1.4` on `[0.4, 2.4]` and to `1.1` on `[0.1, 2.1]`, but on
-//!   `[0.3, 2.3]` it is **one ULP below** `1.3`. The guarantee is the
-//!   convention — a point at `b(k)` is in cell `k`, and the assignment is
-//!   monotone in `v` — not the location of `b(k)` to the last bit. Both
-//!   neighbouring cells are planned strata in any case, so a point within
-//!   one ULP of a boundary is credited to a neighbour and nothing is lost or
-//!   unplanned;
-//! - otherwise the point is **unplanned** — reported as such, never
-//!   dropped. The plan is a plan, not a filter: capture is never rejected
-//!   for deviating from it; the deviation is what gets reported.
+//! Ground-truth capture turns recorded wand poses into uncertainty-bearing
+//! contact observations through a calibrated probe, never marker-centroid
+//! observations. It reads an `AUGASES` session, a
+//! verified pivot artifact and a validated capture config. Output is for
+//! evaluation only; it never feeds the map or fusion pipeline.
+//!
+//! ## Dwell rule
+//!
+//! The calibrated tip position is `R·p + t`; invalid pose frames remain
+//! gaps. A candidate starts at an anchor and extends while every sample stays
+//! within `dwell.radius_m` of that anchor and every time gap is at most
+//! `dwell.max_gap_s`. A longer gap closes it; samples after the gap start a
+//! new candidate. A closed candidate emits its centroid only when duration is
+//! at least `dwell.min_duration_s`, it has at least `dwell.min_samples`, and
+//! anchor-to-last-sample displacement is at most half the radius. Otherwise
+//! scanning re-anchors at the next sample. Radius, displacement and scatter
+//! use all three coordinates. The displacement bound is a fixed half-radius,
+//! not a configurable fifth threshold.
+//!
+//! Time thresholds convert once at config validation to integer nanoseconds
+//! using `round(seconds × 10⁹)`. Values outside 1 ns–2⁵³ ns are refused, not
+//! clamped. The conversion is exact below 2⁵¹ ns (about 26 days); between
+//! 2⁵¹ and the accepted 2⁵³ ns cap it can differ from the decimal's exact
+//! nanosecond count by 1 ns. For example, `4194305.572173 s` is an exact
+//! half-nanosecond tie and rounds up. On ties, `max_gap_s` rounds down and
+//! `min_duration_s` rounds up, so both comparisons resolve toward refusing a
+//! point. A gap exactly at `max_gap_s` is kept; duration exactly at
+//! `min_duration_s` is accepted. `the_rounding_survey_reproduces_over_a_stated_population`
+//! pins
+//! the tie and conversion cases.
+//!
+//! ## Close contacts and sweeps
+//!
+//! `radius_m` sets the resolution limit as well as stationarity: nearby
+//! contacts with no intervening transit sample or overlong gap can enter one
+//! candidate. At `radius_m = 5 mm`, `min_duration_s = 0.5 s`,
+//! `min_samples = 5`, `max_gap_s = 50 ms`, and 100 Hz, a 4 mm-separated pair
+//! of 60-sample contacts behaves differently as four-phase ±jitter changes:
+//! up to 0.5 mm, one point is emitted at the second contact and the first is
+//! silently dropped; at 0.7 mm two points contain 58 and 60 samples; at
+//! 1.0 mm they contain 59 and 60. At 3 mm separation, 0.6–2.4 mm jitter
+//! instead merges both contacts into a 120-sample midpoint phantom; at
+//! 2.55 mm neither publishes. Thus midpoint phantoms are reduced in some
+//! cases, not eliminated. These are measured fixture outcomes, not a general
+//! jitter rule; `two_contacts_inside_the_radius_are_recovered_only_when_jitter_crosses_the_radius`
+//! and `the_pair_outcome_map_is_measured_not_derived` pin the examples.
+//!
+//! Every emitted window is bounded by half a radius in **net displacement**;
+//! the gate does not bound path length. A returning path can still yield a
+//! centroid the tip never touched, with `scatter_m` as the warning. At a
+//! 5 mm radius, a 300-sample 2 mm-radius circle reaches 4 mm from its anchor
+//! yet publishes because its net displacement passes. Its centroid is
+//! 1.817–1.994 mm from the nearest sample and scatter is 1.992–2.000 mm in the
+//! tested speed cases. Read `scatter_m` per point, not `σ_gt` alone.
+//! Choose `radius_m` above genuine-dwell jitter and below intended target
+//! spacing. Near the half-radius limit, jitter tends to truncate a dwell and
+//! shift its centroid before it causes refusal.
+//!
+//! A window closed by occlusion or end-of-session can publish even when a
+//! radius-closed traverse would fail. With the shipped 5 mm / 0.5 s / 5
+//! samples / 50 ms config at 100 Hz, dragging at 4 mm/s with a 60 ms
+//! occlusion after each 60 samples emits ten points at positions the tip only
+//! passed through. Dropouts at or below `max_gap_s` do not split the run.
+//! Screen captures through occlusion for near-collinear point rows.
+//! `a_traverse_publishes_only_where_its_window_does_not_close_on_the_radius`
+//! pins this distinction. The gate measures displacement, not travel;
+//! `the_sweep_gate_is_on_displacement_not_travel` covers returning paths.
+//!
+//! ## Uncertainty and output
+//!
+//! Tracking σ combines dwell scatter and mean marker residual in quadrature;
+//! scatter is not divided by √n. Marker residual is a proxy, not tip σ, and
+//! does not model orientation error amplified by the tip's lever arm. A
+//! reviewed accepted fit had 5.3e-16 m RMS residual yet a 10.0 mm offset
+//! error. Pivot RMS is a floor on pivot uncertainty, not a bound on
+//! tip-offset error; near-degenerate fits can hide large errors. Read
+//! `rotation_spread` with σ_gt. Penetration σ comes from the validated
+//! characterisation selected by `[material].material_id`.
+//!
+//! The composition `σ_gt = √(tracking² + pivot² + penetration²)` assumes
+//! independent components; this is a model, not an established fact. Because
+//! marker residual is only a proxy and pivot RMS is only a floor, treat σ_gt
+//! as a lower bound on true ground-truth uncertainty, not a complete estimate.
+//!
+//! Output is versioned TOML with non-optional `sigma_gt_m`, named uncertainty
+//! components, pivot and capture-session identities, the validated config
+//! echoed verbatim as structured TOML, penetration σ and tool version.
+//! Plan assignment uses `(x, y)`: clusters are checked in declaration order,
+//! then grid cells. Cell `k` is `[b(k), b(k+1))`, except the last includes
+//! its upper edge. Boundaries use `b(k) = min + (max − min) * k / count`
+//! with overflow-safe `f64` evaluation. An exact computed boundary belongs
+//! to the upper cell. Points outside the configured plan are reported as
+//! unplanned, never dropped; coverage reports them but never filters or
+//! rejects capture points.
 
 use std::io::{self, Read, Write};
 use std::path::Path;
@@ -1868,13 +1375,10 @@ pub fn capture_ground_truth(
     })
 }
 
-/// The `auga capture ground-truth` entry point: loads the three inputs,
-/// captures, writes the output file, and prints the coverage summary.
-///
-/// The config is validated first, with its characterisation file and
-/// selected material (so a missing or invalid characterisation, or a
-/// material it does not define, is refused before any other input is
-/// touched), then the artifact (re-verified on load), then the session.
+/// Runs `auga capture ground-truth`: validates config and selected
+/// characterisation, verifies the pivot artifact, reads the session, writes
+/// new ground-truth TOML, then prints coverage. Characterisation paths are
+/// resolved relative to the config file.
 ///
 /// # Errors
 ///

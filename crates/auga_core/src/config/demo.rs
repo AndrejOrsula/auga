@@ -1,9 +1,5 @@
-//! A small demonstration schema for the `[map]` section. It is not the
-//! deployment schema. The public types provide a schema for the CLI's
-//! `auga config schema` command and a stable input for round-trip and hash checks.
-//!
-//! Values are plain numbers. Units are specified as schema metadata, such as
-//! `unit = "m"`.
+//! They are not the deployment schema. Parameter units are schema
+//! metadata; values are plain numbers expressed in those units.
 
 use serde::{Deserialize, Serialize};
 
@@ -41,9 +37,8 @@ pub struct DemoMapConfig {
     )]
     pub truncation: u32,
 
-    /// Demo saturation weight. Deployment configuration derives this from
-    /// the sustained observation rate; this fixture's `32.0`
-    /// default is illustrative, not deployment-derived.
+    /// Demo saturation weight. The `32.0` default is illustrative;
+    /// deployment derives this from sustained observation rate.
     #[param(
         min = 1.0,
         max = 1024.0,
@@ -75,7 +70,7 @@ pub struct DemoConfig {
 }
 
 impl DemoConfig {
-    /// The documented example values, also used as the declared defaults.
+    /// Example config using the declared defaults.
     #[must_use]
     pub fn example() -> Self {
         Self {

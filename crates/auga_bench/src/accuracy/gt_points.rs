@@ -1,71 +1,31 @@
-//! Scoring a captured **ground-truth artifact** against an extracted DEM.
+//! Scores a captured ground-truth artifact against a DEM at each point's
+//! `(x, y)`.
 //!
-//! # The population, stated first, because it is the whole point
+//! This reports statistics over artifact points, distinct from
+//! [`DemAccuracy`](super::harness::DemAccuracy), which scores DEM cells
+//! against analytic truth. Both share percentile and fraction conventions.
 //!
-//! Everything in this module is a statistic over **ground-truth points** —
-//! the [`GtPoint`]s of one [`GroundTruthFile`], each a wand contact with its
-//! own `(x, y, z)` and its own `sigma_gt_m`. That is **not** the population
-//! of [`DemAccuracy`](super::harness::DemAccuracy) next door, which is a
-//! statistic over **DEM cells** of a rectangular region scored against a
-//! closed-form scene. The two answer different questions and are not
-//! comparable, so they are different types with different names.
-//! Ground-truth accuracy and uncertainty calibration use distinct measurements;
-//! conflating them would make a lenient gate look strict.
+//! In `tests/gt_accuracy.rs`, one point at each DEM-column centre, scored
+//! against the same closed-form truth, gives bit-identical RMS and the same
+//! `Observed` count as cell scoring. Moving those same points 0.4 cell off
+//! centre on the same map raises RMS about fivefold, with noise unchanged.
+//! The DEM is piecewise constant per column, so the offset adds sub-cell
+//! bias (approximately `|∇h · offset|`); this is a point-versus-cell effect,
+//! not map error. Interpolating across columns would instead fill gaps,
+//! including `Unobserved` cells. This is a synthetic test result, not
+//! a field measurement.
+//! A point uses the DEM column containing it; unextracted columns are counted
+//! outside the domain, not interpolated across.
 //!
-//! **What is shared is the *convention*, not the type**: `harness`'s own
-//! `nearest_rank` (`index = ceil(q·n) − 1` on ascending-sorted `|error|`)
-//! and its `fraction` (`0/0 → 0.0`) are called by both — one definition
-//! each, `pub(super)` for exactly this reason — so a percentile or a
-//! fraction cannot come to mean two things.
+//! The requested TSDF signed-distance comparison is unavailable: the
+//! workspace has no interpolated query at arbitrary `(x, y, z)`. The nearest
+//! voxel value is not a substitute, and interpolation across unobserved
+//! voxels is forbidden.
 //!
-//! **When the two coincide, exactly** — measured, not argued: place one
-//! ground-truth point at the centre of every column of an
-//! [`EvalRegion`](super::harness::EvalRegion), give it the same closed-form
-//! truth, and this module's RMS is *bit-identical* to
-//! [`evaluate_dem`](super::harness::evaluate_dem)'s over the same view, with
-//! the same `Observed` count. Move those same points four tenths of a cell
-//! off centre — same map, same columns, same population size — and the RMS
-//! rises about **fivefold** while the noise term does not move at all,
-//! because the DEM is **piecewise constant per column** and a point away
-//! from the centre picks up a sub-cell term `≈ |∇h · offset|`, which is
-//! *bias*. Both runs are in `tests/gt_accuracy.rs`. That term is a property
-//! of comparing a cell-wise product against a point measurement — it is not
-//! an error of the map, and it is not removed by interpolating between
-//! columns, which would be gap-filling across cells whose state may be
-//! `Unobserved`.
-//!
-//! # The DEM at a point's own `(x, y)`
-//!
-//! Each ground-truth point is compared against the DEM at its `(x, y)`.
-//! The DEM's value at `(x, y)` is the cell of the column that
-//! **contains** the point — `⌊x/v⌋, ⌊y/v⌋`, the same global-voxel mapping
-//! [`auga_core::map::locate_point`] uses — never a blend of neighbouring
-//! columns. A point whose column the view never extracted is out of domain
-//! and is counted, never scored ([`DemView::cell`] returns `None` there).
-//!
-//! # Evaluation scope
-//!
-//! This scorer compares each ground-truth point with the extracted DEM column
-//! containing it. It does not query TSDF distance at arbitrary 3-D positions,
-//! so surfaces the DEM cannot represent are not evaluated.
-//!
-//! # Reporting requirements
-//!
-//! - No headline figure exists without its population size and its σ_gt:
-//!   [`GtPointErrorStats`] carries `n` and [`GtPointErrorStats::sigma_gt`]
-//!   **inside** the statistic, so even a caller that reads a field out of
-//!   the struct has both in hand.
-//! - [`GtPointErrorStats`] deliberately has **no `Display`**, so the only
-//!   printing boundary is [`GtPointAccuracy`]'s, which always prints the
-//!   cell-state accounting with its fractions, the σ_gt summary and the
-//!   coverage-against-plan line. `format!("{}", stats)` does not compile;
-//!   there is a `compile_fail` example on the type, paired with a compiling
-//!   one that differs from it by the format string alone.
-//! - `Some` iff the population is non-empty: a state with no point yields
-//!   `None`, never a fabricated number and never a `NaN`.
-//! - Coverage is reported even when every planned count is met: each result
-//!   includes captured and targeted totals, the number of short strata, and
-//!   the largest shortfall when one exists.
+//! Statistics carry population size and `sigma_gt`; empty populations yield
+//! no statistic. [`GtPointAccuracy`] includes state accounting and capture
+//! coverage. [`GtPointErrorStats`] has no `Display`, preventing a headline
+//! score from omitting that context.
 
 use auga_core::ground_truth::{GroundTruthFile, GtPoint};
 use auga_core::{DemCell, DemColumn};

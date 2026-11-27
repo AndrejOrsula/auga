@@ -1,42 +1,10 @@
-//! DEM → `sensor_msgs/msg/PointCloud2`.
+//! DEM to `sensor_msgs/msg/PointCloud2`.
 //!
-//! # The one rule that matters
-//!
-//! **A cell with no measurement contributes no point.** An
-//! [`Unobserved`](auga_core::DemCell::Unobserved) column and a column the
-//! view never scanned are simply absent from the cloud — not a point at
-//! `z = 0`, not a NaN point, not a point with a huge σ. A point in this
-//! cloud is a claim that a surface was measured there, and `auga` does not
-//! make that claim without evidence.
-//!
-//! [`DemCell::Stale`] **does** contribute: it is
-//! a real past measurement. It is distinguishable, because every point
-//! carries the same `state` code the `grid_map` `state` layer uses
-//! ([`CellState`]), so nothing in the cloud silently
-//! promotes a stale estimate to a current one.
-//!
-//! # Point layout
-//!
-//! Five `FLOAT32` fields, little-endian, `point_step = 20`:
-//!
-//! | Field | Offset | Meaning |
-//! |---|---|---|
-//! | `x` | 0 | column centre x, metres |
-//! | `y` | 4 | column centre y, metres |
-//! | `z` | 8 | measured surface height, metres |
-//! | `variance` | 12 | σ², m² — the composed 1-σ, squared |
-//! | `state` | 16 | `1.0` current, `2.0` stale (never `0.0`/`-1.0`) |
-//!
-//! `x`, `y`, `z` first and in that order is what makes the cloud readable by
-//! a stock consumer that knows nothing about `auga`; `variance` and `state`
-//! are ordinary extra `PointField`s, not a new message type.
-//!
-//! `height = 1`, `width = points`, `is_bigendian = false`, `is_dense = true`
-//! — and `is_dense` is honest because a non-finite measurement is refused
-//! ([`RosEncodeError::NonFiniteMeasurement`]), never written.
-//!
-//! Points are emitted in ascending [`DemColumn`] order, so the byte buffer
-//! is a deterministic function of the window and the cell set.
+//! Only measured cells become points; `Unobserved` and unscanned columns are
+//! omitted. Stale measurements remain marked stale. Points are deterministic
+//! in ascending [`DemColumn`] order and use five little-endian `FLOAT32`
+//! fields (`x`, `y`, `z`, variance, state) at offsets 0, 4, 8, 12, and 16.
+//! Non-finite measured values are rejected.
 
 use auga_core::{DemCell, DemColumn};
 

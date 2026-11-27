@@ -1,19 +1,16 @@
-//! Change hints from an external service, `auga.ext.change/1`.
+//! External change hints, `auga.ext.change/1`, on
+//! `auga/ext/change/<provider>/<source>`. The little-endian 40-byte header
+//! stores magic, version, source, sequence, nanosecond stamp, box count and
+//! provenance length; UTF-8 provenance is followed by four-`f64` boxes
+//! `[x_min, x_max, z_min, z_max]` in Motive metres. Boxes describe vertical
+//! prisms, not geometry. Zero boxes are valid; payload length must match.
 //!
-//! One report per put on `auga/ext/change/<provider>/<source>`. All fields
-//! are little-endian: magic at 0, version u32 at 8, source u32 at 12,
-//! sequence u64 at 16, stamp i64 at 24, box count u32 at 32, provenance
-//! length u32 at 36; UTF-8 provenance starts at 40, then boxes of four f64
-//! values `[x_min, x_max, z_min, z_max]` in Motive metres. Boxes are vertical
-//! prisms, never geometry. Zero boxes is valid. Length must match exactly.
-//!
-//! With `ros`, the change callback refuses oversized payloads before queue
-//! retention. Its owned payload queue is bounded by `max(capacity, 1) ×
-//! MAX_REPORT_BYTES` bytes, plus bounded keys and queue metadata. Drop-oldest
-//! overflow matches depth. The unchanged depth ring retains at most
-//! `max(capacity, 1) × ext_depth::MAX_FRAME_BYTES` payload bytes when the
-//! shared session receive cap is applied. These are retained queue bounds;
-//! transport reassembly and transient copies are additional.
+//! With `ros`, oversized reports are refused before retention. The
+//! drop-oldest payload queue retains at most `max(capacity, 1) ×
+//! MAX_REPORT_BYTES`, plus bounded keys and metadata. The shared receive cap
+//! also bounds depth-ring payloads by `max(capacity, 1) ×
+//! ext_depth::MAX_FRAME_BYTES`; transport reassembly and transient copies are
+//! additional.
 
 /// Wire magic.
 pub const MAGIC: [u8; 8] = *b"AUGACHG1";

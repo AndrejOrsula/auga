@@ -1,0 +1,77 @@
+# Public dependency policy for the supported target set.
+
+[graph]
+targets = [
+    { triple = "aarch64-unknown-linux-gnu" },
+    { triple = "aarch64-apple-darwin" },
+    { triple = "x86_64-unknown-linux-gnu" },
+    { triple = "x86_64-unknown-linux-musl" },
+    { triple = "x86_64-apple-darwin" },
+    { triple = "x86_64-pc-windows-gnu" },
+    { triple = "x86_64-pc-windows-msvc" },
+    { triple = "wasm32-unknown-unknown" },
+]
+all-features = true
+
+# Used by `cargo deny check advisories`
+# https://embarkstudios.github.io/cargo-deny/checks/advisories/cfg.html
+[advisories]
+# Review unmaintained direct and transitive dependencies.
+unmaintained = "all"
+ignore = [
+    # cubecl-core and Zenoh token-cell use paste for macros. Recheck on upgrades.
+    { id = "RUSTSEC-2024-0436", allow = ["cubecl-core@0.10.0", "token-cell@2.1.1"], reason = "These CubeCL and Zenoh dependencies still use the unmaintained paste macro. Revisit as their published versions change." },
+    # zenoh-transport 1.10.2 compiles
+    # decompress_into only with transport_compression; this workspace enables
+    # transport_tcp only. Recheck on upgrade.
+    { id = "RUSTSEC-2026-0041", allow = ["zenoh-transport@1.10.2"], reason = "zenoh-transport 1.10.2 requires lz4_flex ^0.10.0. Its fixed releases are outside that range. The vulnerable block decompression routine is compiled only with transport_compression." },
+    # Keep operator-supplied YAML support. Recheck if
+    # the configuration format changes.
+    { id = "RUSTSEC-2024-0449", allow = ["serde_yaml@0.9.34+deprecated"], reason = "zenoh-config 1.10.2 requires serde_yaml ^0.9.34, which uses unmaintained unsafe-libyaml 0.2.11. No patched release exists. Revisit when Zenoh changes its YAML reader." },
+    # The ROS runtime uses this dependency.
+    { id = "RUSTSEC-2026-0542", allow = ["uhlc@0.8.2", "zenoh-util@1.10.2"], reason = "zenoh-util 1.10.2 and uhlc 0.8.2 use humantime 2.4.0 for time parsing and formatting. RustSec marks all releases unmaintained and lists no patched version. Recheck at the next Zenoh upgrade." },
+]
+
+# Used by `cargo deny check bans`
+# https://embarkstudios.github.io/cargo-deny/checks/bans/cfg.html
+[bans]
+multiple-versions = "warn"
+wildcards = "allow"
+deny = []
+skip = []
+skip-tree = []
+
+# Used by `cargo deny check licenses`
+# https://embarkstudios.github.io/cargo-deny/checks/licenses/cfg.html
+[licenses]
+private = { ignore = false }
+confidence-threshold = 0.9
+allow = [
+    "Apache-2.0 WITH LLVM-exception", # https://spdx.org/licenses/LLVM-exception.html
+    "Apache-2.0",                     # https://spdx.org/licenses/Apache-2.0.html
+    "BSD-2-Clause",                   # https://spdx.org/licenses/BSD-2-Clause.html
+    "MIT",                           # https://spdx.org/licenses/MIT.html
+    "Unicode-3.0",                    # https://spdx.org/licenses/Unicode-3.0.html
+    # Licenses required by the CubeCL and wgpu dependency tree.
+    "BSL-1.0",  # xxhash-rust (cubecl-common hashing) — https://spdx.org/licenses/BSL-1.0.html
+    "CC0-1.0",  # hexf-parse (float parsing, via naga) — https://spdx.org/licenses/CC0-1.0.html
+    "ISC",      # libloading (dlopen loader, via ash/gpu-allocator) — https://spdx.org/licenses/ISC.html
+    # MPL-2.0: option-ext (via dirs <- cubecl-common). This weak file-level
+    # copyleft is compatible with using an unmodified dependency under
+    # Apache-2.0 OR MIT.
+    "MPL-2.0",  # https://spdx.org/licenses/MPL-2.0.html
+    "Zlib",     # foldhash (via hashbrown), slotmap (via glow) — https://spdx.org/licenses/Zlib.html
+]
+exceptions = [
+    # `subtle 2.6.1` is BSD-3-Clause via `digest 0.10.7` under
+    # `zenoh-crypto`; this is a dependency exception for this crate only. Do not add
+    # BSD-3-Clause to the general allowlist; review future uses individually.
+    # BSD-3-Clause is compatible with this workspace's `Apache-2.0 OR MIT`.
+    { crate = "subtle@2.6.1", allow = ["BSD-3-Clause"] },
+]
+
+# Used by `cargo deny check sources`
+# https://embarkstudios.github.io/cargo-deny/checks/sources/cfg.html
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

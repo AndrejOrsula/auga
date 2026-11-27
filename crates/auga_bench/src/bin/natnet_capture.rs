@@ -1,10 +1,8 @@
-//! Capabilities: `capture` (raw bounded capture → container + SHA-256),
-//! `sanitize` (committable subset + manifest), `verify` (prove subset
-//! resolves against the full capture by hash). Refuses to run without an
-//! explicit `--iface` bind address and explicit `--mode` + `--endpoint`;
-//! the only datagram it can ever transmit is the unicast NAT_CONNECT
-//! hello. It contains no `SetProperty` code path and decodes
-//! nothing beyond the 4-byte id+size framing peek (telemetry only).
+//! Bounded, read-only NatNet raw capture, sanitization, and verification.
+//!
+//! Requires explicit `--iface`, `--mode`, and `--endpoint`; only the unicast
+//! NAT_CONNECT hello may be transmitted. Decoding stops at the 4-byte
+//! id-and-size framing peek. No `SetProperty` path exists.
 
 #![forbid(unsafe_code)]
 

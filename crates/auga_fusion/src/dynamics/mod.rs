@@ -1,5 +1,5 @@
-//! The `MocapHull` dynamics policy: time-indexed exclusion volumes swept
-//! from a tracked body's hull and its pose history.
+//! Time-indexed exclusions for tracked bodies, built from configured hulls
+//! and pose history.
 //!
 //! # What this module produces, and what it can never produce
 //!

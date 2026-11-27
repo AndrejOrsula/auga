@@ -1,6 +1,5 @@
-//! Live receive-only run assembly. All network/protocol work stays in
-//! `auga_io`; this module only records corrected observations and clock
-//! snapshots into the existing `AUGASES` container.
+//! Record corrected NatNet observations and clock snapshots in an `AUGASES`
+//! session. Network and protocol handling is provided by `auga_io`.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
@@ -127,7 +126,7 @@ pub struct RunSummary {
     pub stop: RunStop,
 }
 
-/// Executes a bounded read-only NatNet run and writes one complete session.
+/// Record a bounded, read-only NatNet run to a new session file.
 ///
 /// An output path that already exists is refused before connecting. Once a
 /// first frame establishes the session header, a receive, health, or recorder
@@ -146,13 +145,11 @@ pub fn run_session(
     run_session_with_progress(config_path, output_path, frame_limit, |_| {})
 }
 
-/// Executes [`run_session`] and reports connection and periodic count and
-/// health updates through `progress`. The first call is always the connection
-/// report: the resolved body name and NatNet id, with all counts zero and no
-/// health monitor yet. Later calls are periodic count updates, about once per
-/// second of nominal stream time (counted in received frames), with health
-/// queried at session time. The callback runs on the receive thread and
-/// should stay quick.
+/// Run [`run_session`] and report connection, count, and health updates.
+/// The first callback reports the resolved body name and NatNet id, with zero
+/// counts and no health monitor. Later callbacks occur about once per second
+/// of nominal stream time (measured in received frames); health is queried at
+/// session time. The callback runs on the receive thread and should be quick.
 pub fn run_session_with_progress<F>(
     config_path: &Path,
     output_path: &Path,

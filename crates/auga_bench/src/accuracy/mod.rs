@@ -1,23 +1,16 @@
-//! End-to-end accuracy harness for the 1 mm RMS limit.
+//! CPU fusion accuracy harness for analytic scenes.
 //!
-//! The harness measures **the fusion machinery only, no perception and no
-//! renderer**. The analytic accuracy criterion feeds exact analytic evidence
-//! directly to the TSDF through the real
-//! [`CpuIntegrator`](auga_fusion::cpu::CpuIntegrator), the DEM is derived
-//! by the real [`DemView`](auga_fusion::dem::DemView), and the result is
-//! compared against the scene's **closed-form** DEM truth
-//! ([`AnalyticScene::dem_height`](crate::analytic::AnalyticScene::dem_height))
-//! — truth by mathematics, never a second implementation.
+//! Analytic evidence passes through `CpuIntegrator` and `DemView`, then is
+//! scored against closed-form DEM truth. No perception or renderer runs in
+//! this path. [`harness`] scores DEM cells; [`gt_points`] separately scores
+//! captured ground-truth points. The populations and result types differ.
+//! [`experiment`] defines the analytic accuracy matrix, [`memory`] measures map bytes,
+//! [`sigma_calibration`] evaluates uncertainty, and [`timing`] reports
+//! bench-only wall-clock measurements with environment labels.
 //!
-//! # Determinism
-//!
-//! Everything on the accuracy path is a pure function of stated
-//! parameters and seeds: evidence comes from [`crate::analytic`]'s seeded
-//! generators, camera poses are built from **exact rational quaternions**
-//! (no trigonometric library calls whose last ulp could differ between
-//! libm builds), the integrator and view are the deterministic tier-1
-//! implementations, and every reduction here iterates in sorted order.
-//! Wall-clock exists only in [`timing`] and never influences a result.
+//! Accuracy results depend on stated parameters and seeds. Camera poses use
+//! exact rational quaternions, and reductions use sorted order; clocks affect
+//! timing only.
 
 pub mod experiment;
 pub mod gt_points;

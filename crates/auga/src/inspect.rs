@@ -1,19 +1,13 @@
-//! [`inspect_session`] opens a session image and reports what is in it: the
-//! container identity, the recorded deployment config, event counts, the
-//! selected body's per-frame track with its tracking gaps, derived motion
-//! statistics, the source health report folded exactly as replay folds it,
-//! and the replay verdict. It prints nothing; `auga inspect` renders it.
+//! Inspect an `AUGASES` session with [`inspect_session`]. The report includes
+//! container and config identity, event counts, selected-body track and gaps,
+//! motion statistics, source health, terrain-capable payload counts, and the
+//! replay verdict. The function prints nothing; `auga inspect` renders it.
 //!
-//! **Inspection is not validation.** Everything after a successful container
-//! open is reported, including a config that does not parse and a session
-//! that replay refuses. The validation status is [`SessionInspection::replay`]:
-//! only [`ReplayVerdict::Accepted`] means the operational replay path accepts
-//! the session.
-//!
-//! **Mocap is not terrain**. A tracked body's path says where the body
-//! was, never where the ground is. The inspection counts terrain-capable
-//! payloads (images and depth) and, when there are none, states that no
-//! terrain was measured, so every map cell stays `Unobserved`.
+//! Inspection is not validation: after opening the container, it reports
+//! parse and replay failures in the result. See [`SessionInspection::replay`]; only
+//! [`ReplayVerdict::Accepted`] means operational replay accepts the session.
+//! A tracked body's motion is not terrain evidence; without image or depth
+//! observations, terrain remains unmeasured and map cells stay `Unobserved`.
 
 use auga_core::{ClockModel, Payload, SessionEvent, SourceId, Timestamp};
 use auga_io::mocap::health::SourceMocapHealth;
@@ -22,15 +16,13 @@ use auga_io::session::{SessionReplayer, stream_hash};
 use crate::config::DeploymentConfig;
 use crate::pipeline::{replay_health_monitor, replay_session};
 
-/// Most per-frame samples kept in [`BodyTrack::frames`]. Counts and gaps
-/// cover every frame; only the stored series stops here, and
-/// [`BodyTrack::series_truncated`] says so. 1 000 000 frames is 2.7 h at
-/// 100 Hz.
+/// Maximum stored per-frame samples in [`BodyTrack::frames`]. Counts and
+/// gaps still cover every frame; [`BodyTrack::series_truncated`] signals a
+/// truncated series.
 pub const MAX_SERIES_FRAMES: usize = 1_000_000;
 
-/// Most tracking gaps kept in [`BodyTrack::gaps`]. The gap count and the
-/// longest gap cover every gap; [`BodyTrack::gaps_truncated`] says when the
-/// list stops.
+/// Maximum stored gaps in [`BodyTrack::gaps`]. Counts and longest-gap data
+/// cover all gaps; [`BodyTrack::gaps_truncated`] signals a truncated list.
 pub const MAX_LISTED_GAPS: usize = 10_000;
 
 /// Why a session could not be inspected at all.

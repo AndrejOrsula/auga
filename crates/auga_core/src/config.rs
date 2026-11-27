@@ -1,29 +1,15 @@
-//! Configuration schema, validation, canonical TOML and the config hash.
+//! Configuration schemas, validation, canonical TOML and BLAKE3 identity.
 //!
-//! A config type derives [`ConfigSchema`] (the derive macro re-exported here
-//! next to the trait) and annotates every field with `#[param(...)]`. That
-//! single annotation yields:
-//!
-//! - **introspection** — [`ConfigSchema::schema`] returns a [`Schema`] whose
-//!   [`Display`](core::fmt::Display) output is the self-documenting listing
-//!   printed by `auga config schema`;
-//! - **validation** — [`ConfigSchema::validate`] checks every `min`/`max`
-//!   bound and names the exact field path (`map.voxel`) on failure;
-//! - **canonical serialisation** — [`to_canonical_toml`] emits the one TOML
-//!   spelling of a validated config (see [Canonical form](#canonical-form));
-//! - **identity** — [`ConfigHash`] is the BLAKE3 hash of that canonical
-//!   form: the replay key that seeds every RNG.
+//! Derive [`ConfigSchema`] and annotate fields with `#[param(...)]` to expose
+//! schema metadata, validate bounds with field paths, serialize validated
+//! values, and hash their canonical form for replay.
 //!
 //! # Canonical form
 //!
-//! The canonical serialisation is `toml::to_string` over the config value,
-//! after validation. Field order is **declaration order** — the order the
-//! struct's fields are written in the source, which `serde` preserves — not
-//! sorted order; it keeps the output aligned with the schema listing and
-//! never touches a runtime map. Config types must therefore be plain structs
-//! (no `HashMap` fields), so no map iteration order can reach the hash, and
-//! nothing on this path reads a clock. Same config value ⇒ same bytes ⇒ same
-//! [`ConfigHash`], across process restarts and machines.
+//! [`to_canonical_toml`] validates, then uses `toml::to_string`. Struct field
+//! declaration order is preserved; config types must not contain maps. The
+//! same value therefore yields the same bytes and [`ConfigHash`] across
+//! process restarts and machines. This path reads no clock.
 //!
 //! # Example
 //!
@@ -67,20 +53,19 @@ pub use auga_derive::ConfigSchema;
 pub mod demo;
 pub mod hull;
 
-/// A self-describing, self-validating configuration section.
+/// A configuration section with introspection and validation from one schema.
 ///
-/// Implement via `#[derive(ConfigSchema)]` — the derive is the only intended
-/// implementor; a hand-written impl forfeits the guarantee that the schema,
-/// the validation and the struct never drift apart.
+/// Use `#[derive(ConfigSchema)]` so schema metadata and validation bounds
+/// stay tied to the annotated fields.
 pub trait ConfigSchema {
     /// The introspectable schema of this section: every parameter's type,
     /// bounds, default, unit and description, in declaration order.
     fn schema() -> Schema;
 
-    /// Validates this value with `path` as the field-path prefix.
+    /// Validates this value, prefixing errors with `path` (for example,
+    /// `map` produces `map.voxel` for the `voxel` field).
     ///
-    /// `path` is `""` at the root; nested sections receive their composed
-    /// prefix (`map`), so a failing leaf names its full path (`map.voxel`).
+    /// Pass `""` at the root.
     ///
     /// # Errors
     ///
@@ -88,7 +73,7 @@ pub trait ConfigSchema {
     /// parameter that violates a `min`/`max` bound.
     fn validate_at(&self, path: &str) -> Result<(), ConfigError>;
 
-    /// Validates this value as a configuration root.
+    /// Validates this value at the configuration root.
     ///
     /// # Errors
     ///
@@ -99,11 +84,10 @@ pub trait ConfigSchema {
     }
 }
 
-/// The introspectable schema of one config section.
+/// Introspectable schema for one config section.
 ///
-/// Produced by [`ConfigSchema::schema`]; all strings are `'static` because
-/// they come from the derive's literals. The [`Display`](fmt::Display)
-/// rendering is the `auga config schema` output.
+/// [`ConfigSchema::schema`] produces it. Strings are `'static` derive
+/// literals; [`Display`](fmt::Display) renders the `auga config schema` listing.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Schema {
     /// The Rust type name of the section (`DemoMapConfig`).
@@ -134,8 +118,8 @@ pub struct ParamSpec {
 }
 
 impl Schema {
-    /// Writes the human-readable listing with `prefix` as the field-path
-    /// prefix (`""` at the root) and one two-space indent per `depth` level.
+    /// Writes the listing with the field-path `prefix` and two-space
+    /// indentation per `depth` level.
     fn write_listing(&self, f: &mut fmt::Formatter<'_>, prefix: &str, depth: usize) -> fmt::Result {
         for param in &self.params {
             let path = join_path(prefix, param.name);
@@ -210,7 +194,7 @@ pub fn join_path(prefix: &str, name: &str) -> String {
     }
 }
 
-/// Errors produced by config validation, parsing and serialisation.
+/// Errors from config validation, parsing and serialization.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ConfigError {
@@ -235,12 +219,7 @@ pub enum ConfigError {
     Parse(String),
 }
 
-/// Serialises a **validated** config to its canonical TOML form.
-///
-/// Validation runs first: a config that fails its own bounds has no
-/// canonical form and no hash. See the [module docs](self#canonical-form)
-/// for what "canonical" means (declaration-order fields, no maps, no
-/// wall-clock input).
+/// Validates and serializes a config to canonical TOML.
 ///
 /// # Errors
 ///
@@ -255,9 +234,9 @@ where
     toml::to_string(config).map_err(|e| ConfigError::Serialise(e.to_string()))
 }
 
-/// Parses a config from TOML and validates it.
+/// Parses TOML into a config and validates it.
 ///
-/// The parse is lossless with respect to [`to_canonical_toml`]:
+/// Parsing canonical output preserves the config value:
 /// `from_toml_str(to_canonical_toml(c)) == c`.
 ///
 /// # Errors

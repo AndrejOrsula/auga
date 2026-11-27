@@ -1,10 +1,8 @@
 //! Typed rigid-body transforms.
 //!
-//! [`Pose<From, To>`] is the hybrid design: the frame *kind* is static (a
-//! zero-sized [`Frame`] marker in the type), the frame *instance* is a
-//! runtime [`FrameInstance`] field checked on composition. A bare nalgebra
-//! `Isometry3` never crosses this API — translations are `[f64; 3]` metres
-//! and rotations are the tagged [`Rotation`] wrapper.
+//! [`Pose<From, To>`] checks frame kinds in its type and frame instances at
+//! composition. Its public API uses metre translations and [`Rotation`], not
+//! nalgebra transforms.
 
 use core::marker::PhantomData;
 
@@ -13,9 +11,8 @@ use nalgebra::{Isometry3, Point3, Quaternion, Translation3, Unit, UnitQuaternion
 use crate::error::{Error, Result};
 use crate::frame::{Frame, FrameInstance};
 
-/// A 3-D rotation, tagged so that no bare nalgebra type crosses the public
-/// API. Internally a unit quaternion over `f64`; angles are
-/// radians (SI).
+/// A 3-D rotation backed by an `f64` unit quaternion. Angles use
+/// radians; nalgebra types stay internal.
 ///
 /// ```
 /// use auga_core::Rotation;
@@ -42,12 +39,10 @@ impl Rotation {
         Self(UnitQuaternion::identity())
     }
 
-    /// Builds a rotation from quaternion components in `(w, x, y, z)` order,
-    /// normalising them. Reconstructing a rotation from
-    /// [`quaternion`](Self::quaternion) preserves the represented rotation,
-    /// but is not bit-exact: normalisation may change the component values by
-    /// a few floating-point bits. Compare rotations geometrically when
-    /// equality up to tolerance is intended.
+    /// Builds a rotation from `(w, x, y, z)` quaternion components and
+    /// normalizes them. Reconstructing from [`quaternion`](Self::quaternion)
+    /// preserves the rotation but may change component bits; compare
+    /// geometrically when equality up to tolerance is intended.
     ///
     /// # Errors
     ///
@@ -79,8 +74,8 @@ impl Rotation {
             ))
     }
 
-    /// Builds a rotation of `angle` radians about `axis` (metres-scale
-    /// direction vector; it is normalised, only its direction matters).
+    /// Builds a rotation of `angle` radians about `axis`; only the axis
+    /// direction matters.
     ///
     /// # Errors
     ///
@@ -126,14 +121,8 @@ impl Rotation {
         Self(self.0.inverse())
     }
 
-    /// Composes two rotations: apply `self` first, then `next` — the same
-    /// left-to-right reading as [`Pose::then`], and the same algebra
-    /// (`next ∘ self`).
-    ///
-    /// Composition happens on the stored unit quaternions, so it never
-    /// round-trips through the four `f64` components of
-    /// [`quaternion`](Self::quaternion) and cannot pick up the
-    /// re-normalisation drift that reconstructing a rotation from them would.
+    /// Composes rotations by applying `self` first, then `next` (`next ∘ self`),
+    /// matching [`Pose::then`].
     ///
     /// ```
     /// use auga_core::Rotation;
@@ -181,12 +170,10 @@ impl Default for Rotation {
     }
 }
 
-/// A rigid transform that maps coordinates expressed in frame `From` into
-/// frame `To`, tagged with the runtime [`FrameInstance`] of both endpoints.
-///
-/// Mixing frame *kinds* is a compile error; mixing frame *instances* (two
-/// different bodies, say) is a runtime [`Error::FrameInstanceMismatch`] from
-/// [`Pose::then`]. SI units: metres, radians. Right-handed.
+/// Rigid transform from frame `From` to `To`, with runtime identities for
+/// both endpoints. Kind mismatches are compile errors; instance mismatches
+/// return [`Error::FrameInstanceMismatch`] from [`Pose::then`]. Units are
+/// metres and radians; frames are right-handed.
 ///
 /// Composition and inversion:
 ///
@@ -253,12 +240,10 @@ pub enum PoseBuildError {
 }
 
 impl<A: Frame, B: Frame> Pose<A, B> {
-    /// The identity transform between the given frame instances.
-    ///
-    /// Instances are typed per frame kind — an id for [`Body`](crate::Body)
-    /// and [`Sensor`](crate::Sensor), `()` for the singleton
-    /// [`World`](crate::World) and [`Map`](crate::Map) — so a construction
-    /// with the wrong instance kind does not compile.
+    /// Identity transform between the given frame instances. Instance types
+    /// are frame-specific: IDs for [`Body`](crate::Body) and
+    /// [`Sensor`](crate::Sensor), `()` for [`World`](crate::World) and
+    /// [`Map`](crate::Map).
     #[must_use]
     pub fn identity(from: A::Instance, to: B::Instance) -> Self {
         // Zero translation is finite by construction.
@@ -328,23 +313,20 @@ impl<A: Frame, B: Frame> Pose<A, B> {
         Rotation(self.iso.rotation)
     }
 
-    /// Maps a point expressed in `A` (metres) into `B`.
+    /// Maps a point in `A` (metres) into `B`.
     #[must_use]
     pub fn transform_point(&self, point: [f64; 3]) -> [f64; 3] {
         self.iso.transform_point(&Point3::from(point)).coords.into()
     }
 
-    /// Rotates a direction vector expressed in `A` into `B` (no
-    /// translation).
+    /// Rotates a direction vector from `A` into `B`, without translation.
     #[must_use]
     pub fn transform_vector(&self, vector: [f64; 3]) -> [f64; 3] {
         self.iso.transform_vector(&Vector3::from(vector)).into()
     }
 
     /// Composes `self` (`A`→`B`) with `next` (`B`→`C`) into `A`→`C`.
-    ///
-    /// The shared kind `B` is enforced at compile time; the shared *instance*
-    /// is checked here.
+    /// Frame kind `B` is checked at compile time and its instance at runtime.
     ///
     /// # Errors
     ///

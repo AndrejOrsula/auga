@@ -1,40 +1,12 @@
-//! # The four layers, cell by cell
+//! DEM to `grid_map_msgs/msg/GridMap`.
 //!
-//! | Layer | `Observed` | `Stale` | `Unobserved` | not extracted |
-//! |---|---|---|---|---|
-//! | `elevation` | height, m | height, m | **NaN** | **NaN** |
-//! | `variance` | σ², m² | σ², m² | **NaN** | **NaN** |
-//! | `state` | `1.0` | `2.0` | `0.0` | `-1.0` |
-//! | `age` | age, s | age, s | **NaN** | **NaN** |
+//! The message carries `elevation`, `variance`, `state`, and `age` layers.
+//! Observed and stale cells retain their measurements; unobserved and
+//! not-extracted cells use NaN in measurement layers and distinct finite
+//! `state` codes. Nothing is interpolated or filled with a default height.
 //!
-//! Three properties of that table are the whole point:
-//!
-//! 1. **Nothing without a measurement gets a number.** Not zero, not a
-//!    neighbour's value, not an interpolation — NaN, in every float layer
-//!    that could otherwise be mistaken for data.
-//! 2. **`state` is total and always finite.** It is the layer that carries
-//!    the meaning, so a consumer that reads only `state` is never left
-//!    guessing what a NaN meant. `basic_layers = ["elevation"]` additionally
-//!    makes `grid_map`'s own validity notion agree: a NaN-elevation cell is
-//!    an invalid cell to any stock `grid_map` consumer.
-//!
-//! Another code, [`CellState::NotExtracted`] (`-1.0`), exists because a
-//! rectangle and a sparse map disagree: a published window can contain
-//! columns the `auga_fusion::dem::DemView` has never scanned.
-//!
-//! # Index convention
-//!
-//! `grid_map` stores a rectangle whose index `(0, 0)` is the **maximum-x,
-//! maximum-y** corner: the row index grows as x *decreases*, the column
-//! index grows as y *decreases*. `Float32MultiArray::data` is column-major
-//! (`data[col * n_rows + row]`), with
-//! `dim = [{"column_index", n_cols, n_rows·n_cols}, {"row_index", n_rows, n_rows}]`.
-//! [`DemWindow::data_index`] is that rule, and its unit tests pin all four
-//! corners by hand.
-//!
-//! This is the convention as documented by `grid_map`.
-//!
-//! The round-trip checks stock-consumer deserialization and NaN preservation. It does not validate index orientation against upstream `grid_map`; `DemWindow::data_index` unit tests are the only check of that convention.
+//! The rectangle is column-major. Index `(0, 0)` is the maximum-x,
+//! maximum-y corner; rows advance toward lower x and columns toward lower y.
 
 use auga_core::{DemCell, DemColumn};
 
@@ -408,18 +380,13 @@ pub fn census(window: &DemWindow, cells: &[(DemColumn, DemCell)]) -> DemCensus {
     c
 }
 
-/// Cells outside `window` are ignored; [`census`] reports how many, so a
-/// caller can refuse a window that silently loses data.
+/// Cells outside the window are ignored; use [`census`] to count them.
 ///
 /// # Errors
 ///
-/// [`RosEncodeError::NonFiniteMeasurement`] when a cell reported as
-/// measured carries a non-finite height or σ — the encoder refuses rather
-/// than writing a NaN under a `state` code that says "measured".
-/// [`RosEncodeError::WindowTooLarge`] when the layout's strides do not fit
-/// `u32`.
-/// [`RosEncodeError::InvalidWindow`] when the finite window inputs derive a
-/// non-finite extent or pose.
+/// [`RosEncodeError::NonFiniteMeasurement`] for non-finite measured values,
+/// [`RosEncodeError::WindowTooLarge`] for strides outside `u32`, or
+/// [`RosEncodeError::InvalidWindow`] for a non-finite derived extent or pose.
 pub fn grid_map(
     window: &DemWindow,
     cells: &[(DemColumn, DemCell)],

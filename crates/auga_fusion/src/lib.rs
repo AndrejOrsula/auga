@@ -1,25 +1,20 @@
-//! CubeCL kernels, fusion engine and derived views for `auga`.
+//! CPU and optional GPU fusion, change detection, dynamic exclusion, and DEM views.
+//! The crate updates the map defined by `auga_core` and derives products from
+//! its measurements. It does not turn missing evidence into geometry.
 //!
-//! Configured via
-//!   [`FusionResponseConfig`](auga_core::config::FusionResponseConfig)
-//!   (schema'd in `auga_core`, converted here).
+//! - [`cpu`] is the deterministic reference integrator. Its documented update
+//!   rules define the behavior the GPU backend compares against.
+//! - [`dem`] extracts observed zero crossings and preserves `Stale` and
+//!   `Unobserved` states.
+//! - [`response`] and [`change`] handle changing evidence. Change detection
+//!   emits remeasurement hints; it does not write the map.
+//! - [`dynamics`] builds time-indexed exclusions from tracked hulls. Hulls
+//!   suppress static evidence but never create terrain or permanent free space.
+//! - [`gpu`] provides the optional CubeCL backend. CPU-only response curves are not applied on the GPU.
 //!
-//! Nothing here
-//!   produces terrain: a hull is never fused, its swept path is never
-//!   permanent free space, and no deposition is inferred.
-//!
-//! A [`HullMask`](dynamics::HullMask) is applied at the two places
-//!   evidence can enter, both strictly **before**
-//!   [`cpu::fuse_voxel_response`]: an element whose measured location the
-//!   mask fully suppresses is refused in the **mark** phase (so it
-//!   allocates nothing and the map-state hash is unchanged by it), and a
-//!   candidate voxel inside an active exclusion has its weight multiplied
-//!   by the mask's Q0.16 factor through the same
-//!   [`response::apply_factor_q16`] primitive `r(age)` uses. The factor is
-//!   `≤ RESP_ONE`, so nothing here can raise a weight, write a signed
-//!   distance or create a zero crossing; with an empty mask the whole path
-//!   is the arithmetic identity and [`cpu::CpuIntegrator::integrate`] is
-//!   defined as exactly that call.
+//! [`alloc`] keeps block assignment deterministic by sorting marked block IDs
+//! before allocation. `observability`, `rgbd`, and `weights` provide sensor
+//! diagnostics, RGB-D projection, and evidence weighting utilities.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

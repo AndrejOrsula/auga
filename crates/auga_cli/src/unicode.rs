@@ -1,6 +1,6 @@
 //! Unicode character properties shared by CLI renderers.
 
-/// Unicode format characters can invisibly reorder or join terminal text.
+/// Unicode format controls can invisibly reorder or join terminal text.
 pub(crate) fn is_format_char(c: char) -> bool {
     matches!(u32::from(c), 0x00AD | 0x0600..=0x0605 | 0x061C | 0x06DD | 0x070F
         | 0x0890..=0x0891 | 0x08E2 | 0x180E | 0x200B..=0x200F | 0x202A..=0x202E
@@ -9,9 +9,8 @@ pub(crate) fn is_format_char(c: char) -> bool {
         | 0x1D173..=0x1D17A | 0xE0001 | 0xE0020..=0xE007F)
 }
 
-/// Unicode combining marks: General_Category `Mn` (nonspacing) and `Me`
-/// (enclosing). A mark draws onto the character before it, so an unescaped
-/// leading mark in a body name would alter the label printed before the name.
+/// General_Category `Mn` and `Me` marks, which can alter the preceding label
+/// when a body name starts with one.
 pub(crate) fn is_combining_mark(c: char) -> bool {
     let c = u32::from(c);
     COMBINING_MARKS
@@ -27,15 +26,12 @@ pub(crate) fn is_combining_mark(c: char) -> bool {
         .is_ok()
 }
 
-/// Inclusive code point ranges of General_Category `Mn` and `Me` in the
-/// Unicode 16.0.0 Character Database: 354 ranges, sorted, disjoint and with
-/// adjacent ranges merged, covering 2,033 code points. Generated from the
-/// UCD 16.0.0 `NONSPACING_MARK` and `ENCLOSING_MARK` tables of regex-syntax
-/// 0.8.11 (`ucd-generate` 0.3.1) and checked to cover exactly the `Mn` and
-/// `Me` code points of the official `DerivedGeneralCategory-16.0.0.txt`
-/// (dated 2024-04-30). Unicode 15.1.0 has 1,998 such code points; this table
-/// differs from it by the 36 code points 16.0 newly assigned as marks, all
-/// unassigned in 15.1, and by U+1171E, which 16.0 moved from `Mn` to `Mc`.
+/// Sorted, disjoint inclusive ranges for Unicode 16.0 `Mn` and `Me` (2,033
+/// code points). Generated from regex-syntax 0.8.11's UCD tables using
+/// `ucd-generate` 0.3.1; checked against official
+/// `DerivedGeneralCategory-16.0.0.txt` (2024-04-30). Compared with Unicode
+/// 15.1, the table adds 36 newly assigned marks and excludes U+1171E, changed
+/// from `Mn` to `Mc` in Unicode 16.0.
 #[rustfmt::skip]
 pub(crate) const COMBINING_MARKS: &[(u32, u32)] = &[
     (0x0300, 0x036F), (0x0483, 0x0489), (0x0591, 0x05BD), (0x05BF, 0x05BF),

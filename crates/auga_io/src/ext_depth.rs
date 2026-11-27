@@ -1,6 +1,6 @@
 //! # Layout
 //!
-//! Little-endian throughout, at fixed byte offsets:
+//! All fields are little-endian at these fixed offsets:
 //!
 //! | offset | type | field |
 //! |---|---|---|

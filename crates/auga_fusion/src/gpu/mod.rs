@@ -1,6 +1,4 @@
-//! The CubeCL GPU integrator — the first
-//! tier-2 backend, specified by and compared against the tier-1
-//! [`CpuIntegrator`](crate::cpu::CpuIntegrator).
+//! Optional CubeCL backend compared with the CPU reference.
 //!
 //! `GpuIntegrator::integrate_masked` takes the richer [`crate::dynamics::HullMask`].
 //! An observation stamped inclusively in an uncovered window is suppressed

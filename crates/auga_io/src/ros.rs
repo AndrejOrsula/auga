@@ -94,19 +94,16 @@ pub enum RosEncodeError {
     },
 }
 
-/// Builds a `std_msgs/msg/Header` from a **session** timestamp and a TF
-/// frame name.
+/// Builds a ROS `Header` from session time and a TF frame name.
 ///
-/// The stamp is the product's session time, never a wall-clock read: `sec` is the floor of the session instant in seconds and
-/// `nanosec` is the non-negative remainder, so a negative session instant
-/// stays exactly representable.
+/// Negative instants use floor seconds plus a non-negative nanosecond
+/// remainder; no wall clock is read.
 ///
 /// # Errors
 ///
-/// [`RosEncodeError::EmptyFrameId`] when `frame_id` is empty;
-/// [`RosEncodeError::NulFrameId`] when `frame_id` contains a NUL byte;
-/// [`RosEncodeError::TimestampOutOfRange`] when the whole-second part does
-/// not fit `i32`.
+/// [`RosEncodeError::EmptyFrameId`] or [`RosEncodeError::NulFrameId`] for an
+/// invalid frame name, and [`RosEncodeError::TimestampOutOfRange`] when the
+/// whole-second value does not fit `i32`.
 ///
 /// ```
 /// use auga_core::Timestamp;

@@ -1,39 +1,15 @@
-//! Hulls are *declared*, never hard-coded: a deployment states its bodies,
-//! primitives, offsets, provenance and inflation in TOML, and
-//! [`HullSetConfig::build`] turns a validated configuration into
-//! [`Hull`] values.
+//! Schema-validated hull configuration.
 //!
-//! **Exactly what that claim covers, and what it does not.** Swapping a
-//! provisional primitive for a *measured* one — new dimensions, new offset,
-//! `provenance = "measured"` or `"cad"` — is a document edit; that is what
-//! `measured_geometry_replaces_the_provisional_shovel_by_config_alone`
-//! proves. The enum is `#[non_exhaustive]`, so
-//! that addition is additive rather than breaking — but it is code, and this
-//! module does not claim otherwise.
+//! Deployment TOML declares tracked bodies, primitive shapes, offsets,
+//! provenance and inflation. [`HullSetConfig::build`] constructs [`Hull`]
+//! values.
 //!
-//! # Two independent gates, deliberately
-//!
-//! 1. **Schema validation** ([`ConfigSchema::validate`], run by
-//!    [`from_toml_str`](super::from_toml_str)) checks every declared
-//!    `min`/`max` and names the exact field path — including the index inside
-//!    a list, e.g. `hulls[0].parts[2].geometry.cylinder.radius`.
-//! 2. **Construction** ([`HullSetConfig::build`]) re-checks every dimension
-//!    through the runtime constructors, which know nothing about the schema.
-//!
-//! A malformed hull is rejected by both, and by neither is it defaulted. The
-//! second gate exists because the first cannot express every invariant a
-//! `#[param]` bound can state — the provenance vocabulary, for one.
-//!
-//! # Why three hand-written `ConfigSchema` impls
-//!
-//! [`ShapeConfig`], [`HullPartsConfig`] and [`HullListConfig`] implement the
-//! trait by hand. Each of
-//! the three impls is **pure delegation** — it restates no bound and no
-//! description of its own, and forwards to the derived schema and the derived
-//! `validate_at` of the leaf types, with the variant name or the list index
-//! appended to the field path. Nothing can drift, because nothing is
-//! duplicated. The leaves — where every actual `min`/`max` lives — are all
-//! derived.
+//! Parsing validates schema bounds and reports full field paths. Building
+//! rechecks runtime invariants; invalid values are never defaulted. The shape
+//! choice and part list implement [`ConfigSchema`] manually because the derive
+//! handles scalar and nested structs, not enums or lists. Those implementations
+//! delegate to derived leaf schemas and validation, adding variant names or
+//! list indices to paths.
 
 use serde::{Deserialize, Serialize};
 

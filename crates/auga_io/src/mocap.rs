@@ -251,23 +251,16 @@ impl NatNetDecoder {
         })
     }
 
-    /// Decodes a FrameOfData datagram into a **tracking** [`Observation`]
-    /// (a [`Payload::Poses`]). Tracking-invalid rigid bodies are omitted
-    /// (a gap, not a stale repeat), as are tracked bodies whose translations
-    /// are non-finite.
-    /// This direct helper uses the frame's provisional software timestamp;
-    /// the live transport uses corrected camera mid-exposure time.
+    /// Decodes one datagram into a pose observation. Invalid bodies and
+    /// non-finite translations are omitted; the helper uses NatNet software
+    /// time, not the corrected live-transport timestamp.
     ///
     /// # Errors
     ///
-    /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
-    /// at this protocol version, its timestamp is non-finite or cannot be
-    /// represented in nanoseconds, its frame number is negative, or a tracked
-    /// body with a non-negative streaming ID and finite translation has a
-    /// non-finite or negative reported residual, or a degenerate orientation.
-    /// A body whose streaming ID is negative is dropped before any of
-    /// those per-body checks, so its data never fails the frame; the drop is
-    /// counted by [`decode_frame_with_stats`](Self::decode_frame_with_stats).
+    /// [`SourceError::Decode`] for malformed input, an invalid timestamp or
+    /// frame number, a malformed residual on an otherwise eligible body, or
+    /// an invalid orientation. Negative streaming IDs are omitted and counted
+    /// by [`decode_frame_with_stats`](Self::decode_frame_with_stats).
     pub fn decode_frame(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
         let frame = self.parse_frame(datagram)?;
         let stamp = Self::stamp(&frame)?;
@@ -293,17 +286,14 @@ impl NatNetDecoder {
         self.decode_parsed_frame_with_stats(&frame, stamp)
     }
 
-    /// Decodes a FrameOfData datagram into a **markers** [`Observation`]
-    /// (a [`Payload::Markers`]): every marker-set point, re-expressed in the
-    /// `World` frame. Markers are tracking diagnostics, never geometry.
-    /// This direct helper uses the frame's provisional software timestamp;
-    /// the live transport uses corrected camera mid-exposure time.
+    /// Decodes marker-set points into a `World`-frame marker observation.
+    /// Markers are diagnostics, not terrain geometry. This helper uses the
+    /// frame's uncorrected NatNet software timestamp.
     ///
     /// # Errors
     ///
-    /// [`SourceError::Decode`] if the datagram is not a decodable FrameOfData
-    /// at this protocol version, its timestamp is non-finite or cannot be
-    /// represented in nanoseconds, or its frame number is negative.
+    /// [`SourceError::Decode`] for an undecodable frame, invalid timestamp,
+    /// or negative frame number.
     pub fn decode_markers(&self, datagram: &[u8]) -> Result<Observation, SourceError> {
         let frame = self.parse_frame(datagram)?;
         let stamp = Self::stamp(&frame)?;

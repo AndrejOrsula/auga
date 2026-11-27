@@ -1,19 +1,14 @@
-//! Analytic scenes and exact ground truth for the fusion pipeline.
+//! Closed-form scenes and exact truth for fusion tests.
 //!
-//! Everything here is **truth by mathematics, not by a reference
-//! implementation**: signed distances, DEM heights, depth maps, oriented
-//! surface points, free-space rays and dynamic-exclusion volumes are all
-//! closed-form expressions of scene parameters, checkable by hand. No
-//! integrator, no accumulation, no code shared with the thing under test —
-//! so the truth cannot inherit its defects.
+//! Generators derive SDF, DEM, depth, surface points, free-space rays, and
+//! dynamic-exclusion volumes from scene parameters, independently of the
+//! integrator. [`generate`] emits [`auga_core::GeometryEvidence`]; [`provider`]
+//! adapts depth maps to [`auga_core::GeometryProvider`]. [`scene`] defines
+//! committed scenes, [`dynamic`] pose trajectories, [`pose_track`] scheduled
+//! frames, [`rng`] deterministic sampling, and [`sigma`] exact-data uncertainty.
 //!
-//! # Determinism
-//!
-//! Generators are pure functions of `(scene parameters, generator
-//! parameters, seed)`. Seeds are derived with `seed_for(hash, stream)`;
-//! the only PRNG is [`SplitMix64`] with a frozen output sequence. No wall
-//! clock is read anywhere, and byte-identical outputs per seed are
-//! asserted by the committed determinism tests.
+//! Outputs depend only on parameters and seeded [`SplitMix64`] streams. No
+//! clock is read; deterministic output is covered by tests.
 //!
 //! ```
 //! use auga_bench::analytic::{

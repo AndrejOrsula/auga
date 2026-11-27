@@ -1,44 +1,14 @@
-//! The **type boundary** between optical marker centroids and calibrated
-//! contact observations.
+//! Type boundary between mocap markers and calibrated contact evidence.
 //!
-//! # The claim, stated exactly
+//! Marker centroids cannot produce terrain [`GeometryObs`]. The sealed
+//! [`SurfaceEvidenceSource`] has one implementation,
+//! [`CalibratedContactSet`], whose samples require a measured unit normal and
+//! angular uncertainty. Proximity alone does not establish which side of a
+//! surface is free.
 //!
-//! *An arbitrary labelled or unlabelled marker centroid cannot be converted
-//! into a terrain [`GeometryObs`].* This module makes that a **type-level**
-//! property rather than a convention nobody happens to have broken yet:
-//!
-//! 1. [`SurfaceEvidenceSource`] is the one capability in this crate that
-//!    yields a [`GeometryObs`] carrying a positive terrain surface.
-//! 2. It is **sealed** — its supertrait lives in a private module — so no
-//!    code outside `auga_io` can implement it for anything, and no code
-//!    inside `auga_io` can implement it for a marker type without first
-//!    breaking the seal in this file.
-//! 3. The only implementor is [`CalibratedContactSet`], whose samples cannot
-//!    be constructed without a **measured unit normal** and its angular σ
-//!    ([`ContactSample::new`] refuses anything else). A marker centroid
-//!    carries a position and an optional label and nothing else, so it cannot
-//!    supply the missing terms — the free side of the surface is exactly the
-//!    information [`GeometryEvidence`] requires and a marker does not have.
-//! 4. [`SurfaceEvidenceProbe`] turns 1–3 into two compile-time assertions,
-//!    one negative and one positive, checked on every build.
-//!
-//! The boundary applies to conversions from marker data. A marker cannot
-//! supply the measured normal and angular uncertainty required for a calibrated
-//! contact observation.
-//!
-//! # Why proximity is not contact
-//!
-//! A retroreflective marker sits **above** the surface it is mounted on, and
-//! an unlabelled marker may not be attached to terrain at all. A
-//! marker near a surface is a marker near a surface: no distance threshold,
-//! however small, turns one into a surface sample, because the missing datum
-//! is not distance but *orientation* — which side is free. That is why the
-//! boundary is drawn at a type carrying a normal rather than at a runtime
-//! proximity check, and why nothing in this module reads a marker position.
-//!
-//! No source, provider or ingest path in this crate produces a
-//! [`CalibratedContactSet`]. The type exists so the boundary is explicit and checkable now, and so
-//! that calibrated contact data includes a measured normal.
+//! No current source or ingest path constructs calibrated contacts; that
+//! requires a calibrated tip and recorded contact protocol. Held-out
+//! evaluation-wand contacts remain outside fusion.
 
 use core::marker::PhantomData;
 
@@ -335,19 +305,9 @@ fn collect_exact<T>(
 
 // The compile-time proof
 
-/// Compile-time question: *may `T` become terrain surface evidence?*
-///
-/// `SurfaceEvidenceProbe::<T>::IS_SURFACE_EVIDENCE` resolves to the inherent
-/// `true` when `T: SurfaceEvidenceSource`, and otherwise falls back to a
-/// private blanket trait constant that is `false`. The answers are asserted in
-/// `const` context below, so the compiler checks them on every build, and both
-/// ways of breaking the boundary are compile errors:
-///
-/// - adding `impl SurfaceEvidenceSource for MarkerSample` fails on the seal
-///   (`the trait bound MarkerSample: Sealed is not satisfied`);
-/// - additionally adding `impl sealed::Sealed for MarkerSample` compiles the
-///   impl but flips this probe, and the negative `const` assertion below then
-///   fails to evaluate.
+/// Compile-time probe for whether `T` implements the sealed
+/// [`SurfaceEvidenceSource`] capability. Const assertions below verify that
+/// markers fail the bound and calibrated contact samples satisfy it.
 pub struct SurfaceEvidenceProbe<T: ?Sized>(PhantomData<T>);
 
 /// The negative arm: every type gets `false`, and the inherent `true` on

@@ -1,8 +1,7 @@
-//! Deterministic replay and facade-owned `AUGAEXP/1` products.
+//! Replay `AUGASES` sessions into deterministic `AUGAEXP/1` products.
 //!
-//! Replay consumes only the corrected timestamps and raw observations in an
-//! `AUGASES` stream. It never reruns the live clock estimator and never trusts
-//! a derived result from the input bytes.
+//! Replay uses recorded corrected timestamps and raw observations. It does
+//! not rerun clock estimation or trust derived results stored in the input.
 
 use std::{collections::BTreeMap, fmt, num::NonZeroUsize};
 

@@ -1,19 +1,13 @@
-//! The tier-1 CPU reference integrator — the executable specification of
-//! the fusion update.
+//! Deterministic CPU reference integrator for the fusion update. Its fixed-point rules and traversal order define the tier-1
+//! golden behavior used to compare the GPU backend.
 //!
-//! Plain sequential Rust throughout — no SIMD
-//! intrinsics, no rayon, no `cubecl-cpu`, no atomics, no wall-clock.
+//! Integration is sequential Rust with no SIMD, worker pool, atomics, or
+//! wall-clock reads. CPU-only weight curves default to identity and are not applied
+//! by the GPU backend.
 //!
-//! Timestamp-motion
-//! uncertainty joins the pose input with a declared speed bound.
-//! Incidence is defined by [`crate::weights`] but is
-//! neutral here because the current seam does not provide both a view and
-//! normal at the update site. Curves default to exact identity. The GPU
-//! backend does not apply these CPU-only curves.
-//!
-//! **Masked integration.** [`CpuIntegrator::integrate_masked`] takes a
-//! dynamics mask and applies it **before** the static update — see
-//! "Dynamic exclusion" below.
+//! [`CpuIntegrator::integrate_masked`] applies dynamic exclusions before
+//! fusion. [`CpuIntegrator::integrate`] uses an empty mask and preserves the
+//! unmasked result.
 //!
 //! # Dynamic exclusion — where a tracked entity is stopped
 //!

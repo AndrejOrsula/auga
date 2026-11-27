@@ -1,11 +1,8 @@
-//! The DEM derived view — per-column zero-crossing extraction over the
-//! dirty set.
-//!
-//! Candidate discovery currently traverses all allocated
-//! blocks; voxel-column scans are limited to dirty footprints. It produces
-//! [`DemCell`] values whose honesty is
-//! carried by the type system (an `Unobserved` cell has no height, σ or
-//! source field at all).
+//! Incremental DEM view built from observed voxel columns.
+//! [`DemView`] rescans dirty columns, selects their topmost observed
+//! zero-crossing, and reports `Unobserved` when no valid crossing exists.
+//! Candidate discovery visits allocated blocks; voxel scans are limited to
+//! dirty footprints. An unobserved cell has no height, uncertainty, or source.
 //!
 //! # The zero-crossing rule, exactly
 //!

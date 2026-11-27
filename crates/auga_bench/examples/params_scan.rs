@@ -1,19 +1,9 @@
-//! `params_scan` — read a `natnet_capture` container and report every
-//! transition of `FrameOfData::params`, and of its bit 0 in particular.
+//! Scans a capture for `FrameOfData::params` changes, especially bit 0
+//! (documented as recording). It reads files only; it opens no socket.
 //!
-//! This exists for one open question: `natnet` documents
-//! `params` bit 0 as *recording*, and across 144 356 consecutive captured
-//! frames it is `0x0000` with zero transitions — including a window
-//! believed at the time to contain a running Take. Either Motive
-//! 3.1.2.1 does not reflect Take state in that bit, or no Take was running.
-//! Passive listening cannot choose between those; a capture taken while
-//! someone presses record can.
-//!
-//! Read-only in the strongest sense: it opens a file and decodes it.
-//!
-//! The decode is `natnet`'s own, not a second implementation of it — the
-//! bitstream version comes from the capture's SERVERINFO when one is present,
-//! rather than being assumed.
+//! The decoder uses `SERVERINFO` when available, otherwise assumes NatNet
+//! 4.1 and labels the assumption. Supports both `natnet_capture` containers
+//! and the headerless `u64 LE nanos | u32 LE len | bytes` lab capture.
 //!
 //! Usage:
 //!   cargo run --release -p auga_bench --example params_scan -- <file.aucap>

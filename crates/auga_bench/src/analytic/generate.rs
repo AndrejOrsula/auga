@@ -1,28 +1,10 @@
-//! Generators turning closed-form scenes into exact [`GeometryObs`]
-//! evidence.
+//! Seeded generators for exact [`GeometryObs`] data.
 //!
-//! Every emitted value is either a closed-form quantity of the scene or a
-//! caller-stated parameter; the only randomness is *where* the truth is
-//! sampled, drawn from a [`SplitMix64`] stream seeded by
-//! the caller (derive seeds with [`auga_core::seed_for`]) — same seed, same
-//! bytes, on every machine.
-//!
-//! # Camera convention (frozen for this module)
-//!
-//! The synthetic pinhole camera uses the standard optical frame: `+x`
-//! right, `+y` down, `+z` forward along the optical axis; SI metres. Pixel
-//! `(u, v)` is sampled at its centre `(u + ½, v + ½)`; its sensor-frame ray
-//! direction is `((u + ½ − cx)/fx, (v + ½ − cy)/fy, 1)`, so the ray
-//! parameter `t` of a hit **is** the metric z-depth, which is what the
-//! depth buffer stores (row-major, `v` major).
-//!
-//! # Validity is stated, never defaulted
-//!
-//! Depth pixels whose ray misses the scene or hits beyond `max_range`
-//! carry `0.0` in the buffer and `false` in the [`ValidityMask`]; every σ
-//! slot is still filled (a [`PositiveFinite`](auga_core::PositiveFinite)
-//! cannot encode "absent"), and consumers must consult the mask — exactly
-//! the contract real providers live under.
+//! Values come from closed-form scene truth or caller parameters. Sampling
+//! uses [`SplitMix64`] with caller-derived seeds, so inputs determine output.
+//! Cameras use the optical frame `+x` right, `+y` down, `+z` forward, with
+//! pixel-centre rays and planar metric z-depth. Misses and out-of-range hits
+//! carry zero filler plus an invalid [`ValidityMask`]; the mask is authoritative.
 
 use auga_core::{
     Buf, FrameInstance, FrameRef, FrameTransformUncertainty, GeometryEvidence, GeometryObs,

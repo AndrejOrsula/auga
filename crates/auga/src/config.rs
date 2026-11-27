@@ -1,9 +1,6 @@
-//! Facade-owned deployment configuration for bounded live runs.
-//!
-//! The schema is intentionally separate from `DemoConfig`: it names every
-//! timing, geometry, health, ROS and resource declaration needed to assemble a
-//! bounded run. The negotiated server/model identity is filled in by the
-//! read-only NatNet handshake before a session header is written.
+//! Define, parse, validate, and serialize deployment settings for bounded
+//! live runs, replay, and export. A read-only NatNet handshake fills the
+//! negotiated server and model identity before recording.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -13,16 +10,14 @@ use auga_io::session::SessionHash;
 use auga_io::{NatNetIdentity, TransportError};
 use serde::{Deserialize, Serialize};
 
-/// This is facade provenance, not a change to the AUGASES v1 event format or
-/// v2 container format. A replay must see this marker before treating stamps
-/// as corrected.
+/// Provenance marker required before replay treats recorded stamps as
+/// corrected. It does not change the `AUGASES` event or container formats.
 pub const CORRECTED_STAMP_PROVENANCE: &str = "auga-session-stamp-affine-v2";
 
-/// Legacy marker for timestamps recorded with the earlier corrected-stamp
-/// mapping. Replay refuses it in AUGASES v1 sessions.
+/// Obsolete timestamp provenance marker; replay refuses sessions carrying it.
 pub const LEGACY_CORRECTED_STAMP_PROVENANCE: &str = "auga-session-stamp-corrected-v1";
 
-/// Full deployment configuration consumed by `auga run`, replay and export.
+/// Deployment settings for `auga run`, replay, and export.
 #[derive(ConfigSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct DeploymentConfig {
     /// Source and endpoint declaration.
@@ -52,8 +47,8 @@ pub struct DeploymentConfig {
     /// Runtime and serialization bounds.
     #[param(nested, description = "bounded runtime resources")]
     pub limits: RuntimeLimits,
-    /// Negotiated server and MODELDEF identity. Empty fields are accepted in
-    /// an input config and are replaced before recording.
+    /// Negotiated server and MODELDEF identity. Input fields may be empty;
+    /// the handshake replaces them before recording.
     #[param(nested, description = "negotiated protocol provenance")]
     pub identity: IdentityConfig,
 }

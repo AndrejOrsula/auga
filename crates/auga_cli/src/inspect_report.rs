@@ -1,10 +1,7 @@
-//! The HTML file fetches nothing: styles, the SVG figures and a small script
-//! (the time scrubber) are inline, and every string that came from the session
-//! is escaped. The figures draw the selected body's path and tracking state.
-//! They never draw terrain: a body path is not a terrain measurement,
-//! and the ROS window is labelled terrain `Unobserved` when the session
-//! carries no terrain-capable payload, and terrain `not evaluated` when it
-//! carries image or depth payloads this report does not evaluate.
+//! The HTML is self-contained: inline styles, SVG figures and a time scrubber;
+//! session strings are escaped. Figures show the body's path and tracking
+//! state, never terrain. The ROS window says `Unobserved` only when no
+//! terrain-capable payload exists; image/depth payloads are `not evaluated`.
 
 use std::fmt::Write as _;
 
@@ -22,7 +19,7 @@ const HTML_GAP_ROWS: usize = 200;
 /// kept on top of this, so thinning never bridges a gap.
 const HTML_SAMPLE_BUDGET: usize = 20_000;
 
-/// The last recorded clock-model snapshot, or that none was recorded.
+/// The last recorded clock model, or `none recorded`.
 fn latest_clock(model: Option<&auga_core::ClockModel>) -> String {
     model.map_or_else(
         || "none recorded".to_owned(),
@@ -82,8 +79,7 @@ fn pct(value: Option<f64>) -> String {
     value.map_or_else(|| "–".to_owned(), |v| format!("{} %", num(v * 100.0, 1)))
 }
 
-/// `stamp` in seconds since the track origin (the first recorded pose
-/// frame), the timeline every other time in the report uses.
+/// Seconds since the track origin, the first recorded pose frame.
 fn relative_secs(stamp: auga_core::Timestamp, origin: Option<auga_core::Timestamp>) -> f64 {
     let origin = origin.map_or(0, |o| o.as_nanos());
     (i128::from(stamp.as_nanos()) - i128::from(origin)) as f64 * 1.0e-9
@@ -246,19 +242,16 @@ pub fn render_text(inspection: &SessionInspection, name: &str) -> String {
     if inspection.terrain_payloads() == 0 {
         let _ = writeln!(
             out,
-            "  0 terrain-capable payloads: no terrain was measured, so every map cell is Unobserved.\n  The body path above is where the body was, not where the ground is."
+            "  0 terrain-capable payloads. The path tracks the body.\n  Terrain: every map cell is Unobserved."
         );
     } else {
         let _ = writeln!(
             out,
-            "  {} terrain-capable payloads (image/depth); this inspection does not evaluate them.",
+            "  {} image/depth payloads. Terrain not evaluated.",
             inspection.terrain_payloads()
         );
     }
-    let _ = writeln!(
-        out,
-        "\nInspection is structural: the replay line at the top is the validation status."
-    );
+    let _ = writeln!(out, "\nSee the replay verdict for validation.");
     out
 }
 
@@ -314,8 +307,7 @@ fn text_config(out: &mut String, config: &DeploymentConfig) {
     );
 }
 
-/// Caveats a reader of the track must see: truncated lists and frames whose
-/// position could not be used.
+/// Track caveats: truncated lists and unusable positions.
 fn track_notes(track: &BodyTrack) -> Vec<String> {
     let mut notes = Vec::new();
     if track.series_truncated {
@@ -430,10 +422,7 @@ fn text_track(out: &mut String, track: &BodyTrack) {
 
 fn text_health(out: &mut String, health: &SourceMocapHealth, origin: Option<auga_core::Timestamp>) {
     let c = health.continuity;
-    let _ = writeln!(
-        out,
-        "\nHealth (re-folded with the recorded policy, as replay does)"
-    );
+    let _ = writeln!(out, "\nHealth (recorded policy)");
     let _ = writeln!(out, "  state         {}", health_state(health, origin));
     let _ = writeln!(out, "  reasons       {}", health_reasons(health));
     let _ = writeln!(
@@ -572,9 +561,8 @@ impl View {
     }
 }
 
-/// The terrain state the HTML labels claim: `Unobserved` only when the
-/// session carries no terrain-capable payload; image or depth payloads exist
-/// but are not evaluated here, so they are not called unobserved terrain.
+/// `Unobserved` requires no terrain-capable payload; image/depth payloads
+/// are not evaluated here.
 fn terrain_label(inspection: &SessionInspection) -> &'static str {
     if inspection.terrain_payloads() == 0 {
         "terrain Unobserved"
@@ -792,9 +780,8 @@ fn grid_values(lo: f64, hi: f64, step: f64) -> impl Iterator<Item = f64> {
         .take_while(move |g| *g <= hi)
 }
 
-/// The tracked / lost / not-yet-seen timeline, from the exact gap list. When
-/// the gap list is truncated, time after the first unlisted gap is drawn as
-/// not listed, never as tracked.
+/// Tracking timeline from the gap list. After a truncated list, later time
+/// is marked unlisted, never tracked.
 fn timeline(track: &BodyTrack) -> String {
     let span = track.stats.span_secs.unwrap_or(0.0).max(1e-9);
     let (w, h, pad) = (760.0, 54.0, 28.0);
@@ -1078,8 +1065,8 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
     let _ = write!(
         html,
         r#"<div class="card"><h2>Top view — World X–Y (Z-up), metres</h2>{top}
-<div class="legend"><span><i class="sw" style="background:#4fc3f7"></i>tracked path</span><span><i class="sw" style="background:#ffb74d"></i>gap (not measured, straight connector)</span><span><i class="sw" style="background:#66bb6a"></i>start</span><span><i class="sw" style="background:#ef5350"></i>end</span><span><i class="sw" style="background:repeating-linear-gradient(45deg,#3a4250 0 2px,#141821 2px 6px);border:1px dashed #59657a"></i>ROS window, {}</span></div>
-<div class="scrub"><input id="scrub" type="range" min="0" max="{}" value="0" aria-label="time"><span id="readout">drag to scrub through the take</span></div></div>"#,
+<div class="legend"><span><i class="sw" style="background:#4fc3f7"></i>tracked path</span><span><i class="sw" style="background:#ffb74d"></i>gap (unmeasured connector)</span><span><i class="sw" style="background:#66bb6a"></i>start</span><span><i class="sw" style="background:#ef5350"></i>end</span><span><i class="sw" style="background:repeating-linear-gradient(45deg,#3a4250 0 2px,#141821 2px 6px);border:1px dashed #59657a"></i>ROS window, {}</span></div>
+<div class="scrub"><input id="scrub" type="range" min="0" max="{}" value="0" aria-label="time"><span id="readout">Choose a time</span></div></div>"#,
         terrain_label(inspection),
         drawn.len().saturating_sub(1)
     );
@@ -1094,7 +1081,7 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
         let _ = write!(
             html,
             r#"<div class="card"><h2>Tracking timeline</h2>{}
-<div class="legend"><span><i class="sw" style="background:#2e7d32"></i>tracked</span><span><i class="sw" style="background:#e53935"></i>lost (gap)</span><span><i class="sw" style="background:#5c6370"></i>not yet seen</span><span><i class="sw" style="background:#3a4250"></i>beyond the listed gaps</span></div></div>
+<div class="legend"><span><i class="sw" style="background:#2e7d32"></i>tracked</span><span><i class="sw" style="background:#e53935"></i>lost (gap)</span><span><i class="sw" style="background:#5c6370"></i>not yet seen</span><span><i class="sw" style="background:#3a4250"></i>unlisted</span></div></div>
 <div class="card"><h2>Height</h2>{}</div><div class="card"><h2>Speed</h2>{}</div>"#,
             timeline(track),
             series_chart(&drawn, span, "height z", "m", &z),
@@ -1195,7 +1182,7 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
     ));
     html.push_str("</table></div>");
 
-    html.push_str(r#"<div class="card"><h2>Health (re-folded as replay does)</h2><table>"#);
+    html.push_str(r#"<div class="card"><h2>Health (recorded policy)</h2><table>"#);
     match &inspection.health {
         Some(Ok(health)) => {
             let c = health.continuity;
@@ -1281,13 +1268,13 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
     }
 
     let terrain = if inspection.terrain_payloads() == 0 {
-        "This session carries no image or depth payload, so no terrain was measured and every map cell is <b>Unobserved</b>. The path above is where the tracked body was, not where the ground is."
+        "The path tracks the body. With no image or depth payloads, every map cell is <b>Unobserved</b>."
     } else {
-        "This session carries image or depth payloads; this report does not evaluate them as terrain."
+        "Image or depth payloads are present. Terrain was not evaluated."
     };
     let _ = write!(
         html,
-        r#"<div class="card note"><p>{terrain}</p><p>Inspection is structural. The replay badge at the top is the validation status: only an accepted replay means <code>auga replay</code> accepts this session. Times are seconds since the first recorded pose frame on the corrected session timeline.</p></div>"#
+        r#"<div class="card note"><p>{terrain}</p><p>The replay badge shows whether <code>auga replay</code> accepts the session. Times are corrected seconds since the first recorded pose frame.</p></div>"#
     );
 
     // Scrubber data: numbers only, so no session string reaches the script.

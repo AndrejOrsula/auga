@@ -1,49 +1,10 @@
-//! # The absence clause, published
+//! DEM and sink health encoded as `diagnostic_msgs/msg/DiagnosticArray`.
 //!
-//! > Exact provider provenance that cannot be represented losslessly in
-//! > float layers stays in the canonical session/API and **is documented as
-//! > absent from the compatibility topic**.
-//!
-//! A doc comment in this repository is not visible to someone subscribed to
-//! the topic, so [`dem_status`] carries the absence as a
-//! [`KeyValue`] on each DEM status it builds. The caller must include that
-//! status in the published array for a consumer to see it; sink statuses do
-//! not carry this key
-//! ([`PROVENANCE_ABSENCE_KEY`] / [`PROVENANCE_ABSENCE_NOTE`]). Two things
-//! are named as absent:
-//!
-//! - **per-cell provider provenance** —
-//!   [`NonEmptySourceMask`](auga_core::NonEmptySourceMask) is an 8-bit mask
-//!   over [`ProviderId`](auga_core::ProviderId)s 0–7. Its current integer
-//!   value fits exactly in `f32`, but this compatibility view has no layer
-//!   that carries that mask and its provider semantics;
-//! - **the reason a cell is unobserved** —
-//!   [`UnobservedReason`](auga_core::UnobservedReason) is
-//!   `#[non_exhaustive]`, so no fixed float code can be closed over it. The
-//!   `state` layer says *that* there is no estimate, never *why*.
-//!
-//! Both remain in the canonical Rust/session API. The compatibility view
-//! does not carry them and must not be read as carrying them.
-//!
-//! # Levels
-//!
-//! | Component | Level |
-//! |---|---|
-//! | sink, no reported loss | `OK` |
-//! | sink, `dropped > 0` | `WARN` |
-//! | sink, `encoding_failures > 0` or `transport_failures > 0` | `ERROR` |
-//! | DEM, at least one current measurement | `OK` |
-//! | DEM, measurements exist but every one is stale | `STALE` |
-//! | DEM, no measurement at all | `OK` |
-//!
-//! The last row is deliberate. A DEM that measured nothing is not a fault —
-//! a mocap-only session legitimately has no terrain — and reporting it as
-//! `ERROR` would train a consumer to ignore the level. The counts and level
-//! reflect what the sink observed and reported. A transport that silently
-//! loses a sample can still report `OK` here; this status is not proof of
-//! delivery or loss-free operation.
-//!
-//! `hardware_id` is empty on every status; these diagnostics contain no hardware identity.
+//! DEM status includes a key-value note that per-cell provider provenance and
+//! unobserved reasons are absent from this compatibility message; both remain
+//! available through the canonical API. Sink status distinguishes reported
+//! drops and encoding or transport failures. A DEM with no measurements is
+//! not itself an error.
 
 use auga_core::Rate;
 

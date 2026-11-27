@@ -1,13 +1,12 @@
-//! The command reads no clock. Accepted frames and change
-//! reports trigger publication after queue silence of `settle`, or when
-//! the newest accepted input stamp is `period` past the last published input.
-//! After each depth wait, change input is drained immediately before deciding
-//! whether to publish. The change queue stays locked through publication: a
-//! report delivered to it before that lock is handled first (unless dropped
-//! on overflow). Callbacks blocked during publication, and reports delivered
-//! after it, are handled for the next publication. This is a queue-delivery
-//! guarantee, not a network-arrival deadline. Cloud/map stamps remain depth
-//! stamps. Every wait is a receive timeout.
+//! `auga dem-live` integrates external `auga.ext.depth/1` frames into a
+//! TSDF and publishes measured DEM cells as `sensor_msgs/msg/PointCloud2`.
+//! It reads no clock. Accepted depth or change input triggers publication
+//! after queue silence (`settle`), or when input stamps advance by `period`.
+//! Before each publish, the command drains change input after the depth wait
+//! and holds that queue through publication. Reports delivered before the lock
+//! are handled first unless overflow drops them; blocked or later reports wait
+//! for the next publish. This guarantees queue delivery order, not network
+//! arrival deadlines. Map and cloud stamps remain depth stamps.
 
 use std::collections::BTreeMap;
 use std::io::Write as _;
@@ -49,7 +48,7 @@ pub(super) struct Options {
     pub idle_exit: Option<Duration>,
 }
 
-/// Running totals for the stderr period lines and the stdout summary.
+/// Counts reported to stderr and in the stdout summary.
 #[derive(Debug, Default)]
 struct Totals {
     accepted: u64,
@@ -67,9 +66,8 @@ struct Totals {
     provenance: Option<String>,
 }
 
-/// Serials whose sequence numbers are tracked for gap counting; frames from
-/// further serials are still integrated but counted as untracked, so the
-/// table cannot grow with the wire.
+/// Track sequence gaps for at most this many serials; integrate others without
+/// gap tracking to keep memory bounded.
 const MAX_TRACKED_SERIALS: usize = 1024;
 
 pub(super) fn run(options: &Options) -> Result<(), String> {
@@ -261,8 +259,7 @@ fn run_session(options: &Options, session: &RosSession, live: &mut DemLive) -> R
     .map_err(|e| e.to_string())
 }
 
-/// Handle the bounded queue snapshot and publish in the same critical section.
-/// Continuous traffic cannot extend this drain: callbacks wait for its return.
+/// Snapshot the bounded queue and publish while holding its lock.
 fn with_changes<R>(
     subscriber: Option<&ExtChangeSubscriber>,
     live: &mut DemLive,
@@ -285,8 +282,7 @@ fn with_changes<R>(
         .map_err(|e| e.to_string())
 }
 
-/// Decodes and integrates one payload, counting every outcome; `true` when
-/// the frame was integrated.
+/// Decode and integrate one payload; count its outcome.
 fn receive(live: &mut DemLive, totals: &mut Totals, payload: &[u8]) -> bool {
     let frame = match decode(payload) {
         Ok(frame) => frame,
@@ -336,7 +332,7 @@ fn receive(live: &mut DemLive, totals: &mut Totals, payload: &[u8]) -> bool {
     }
 }
 
-/// Accepts a report as publish-triggering input, including empty reports.
+/// Accept a report as a publish trigger, including empty reports.
 fn receive_change(live: &mut DemLive, totals: &mut Totals, payload: &[u8]) -> bool {
     let report = match ext_change::decode(payload) {
         Ok(report) => report,
@@ -368,7 +364,7 @@ fn receive_change(live: &mut DemLive, totals: &mut Totals, payload: &[u8]) -> bo
     true
 }
 
-/// Rebuilds the DEM, publishes its cloud and prints one period line.
+/// Rebuild the DEM, publish its cloud and print a period line.
 fn publish(
     options: &Options,
     live: &mut DemLive,

@@ -1,80 +1,28 @@
-//! Emission: independent per-sink rates, a publisher seam, and reported-drop
-//! accounting.
+//! Per-sink ROS rates, publisher seam, and loss accounting.
 //!
-//! # The contract
-//!
-//! > Sinks run at their own configured rates and never block the
-//! > integrator; a slow sink drops its own updates and reports the drop.
-//!
-//! [`RosSink`] implements the rate gate and one-call policy independently of
-//! transport. Publishers must return promptly without blocking:
-//!
-//! - **Own rate.** [`RateGate`] compares caller-supplied session
-//!   [`Timestamp`]s against the sink's [`Rate`]. Two sinks over the same
-//!   product stream decimate independently — neither can see or affect the
-//!   other's gate.
-//! - **One call.** One due offer performs **at most one**
-//!   [`RosPublisher::try_publish`] call. There is no retry, sleep, or
-//!   queue-drain loop. The Zenoh implementation encodes then uses a bounded
-//!   queue's `try_send`. A dedicated publisher thread performs zenoh's
-//!   synchronous put waits; a full hand-off queue returns `WouldBlock`.
-//! - **Counts reported backpressure.** A publisher's
-//!   [`PublishError::WouldBlock`] becomes [`EmitOutcome::Dropped`] and
-//!   increments [`SinkStats::dropped`]. It is never propagated back to the
-//!   caller as a reason to wait.
-//!
-//! # Rate decimation is not a drop
-//!
-//! [`SinkStats::skipped_by_rate`] and [`SinkStats::dropped`] are separate
-//! counters and must stay separate. Skipping an update the sink was never
-//! due to send is the rate working; losing an update the sink *was* due to
-//! send is a loss. Merging them would let a wholly stalled sink at 1 Hz look
-//! identical to a healthy one at 1 Hz offered at 100 Hz.
-//!
-//! # What a drop counts, exactly
-//!
-//! The gate records the instant of every **due** attempt, whether the
-//! publisher took the message or refused it. So
+//! Each sink gates on caller-supplied session timestamps and makes at most one
+//! publisher call per due offer. Rate skips are not drops. `WouldBlock` is a
+//! due update refused at handoff and increments `dropped`; the gate records
+//! every due attempt, including a refusal. Before counter saturation:
 //!
 //! ```text
 //! emitted + dropped + encoding_failures + transport_failures == due attempts
 //! offered == due attempts + skipped_by_rate + skipped_non_monotonic
 //! ```
 //!
-//! These identities describe the counters before any `u64` counter saturates;
-//! increments use saturating arithmetic. `dropped` is "due updates this
-//! sink's publisher refused with [`PublishError::WouldBlock`]" — commensurable
-//! with successful hand-offs, and independent of how fast the caller happens
-//! to offer. A transport that silently loses an update is not counted. The
-//! alternative (leaving the gate un-recorded on
-//! a drop, so the sink retries at the *offer* rate) would report a number
-//! that grows with the integrator's speed rather than with the sink's loss,
-//! and would also turn a stalled sink into a busy one. Both are rejected
-//! here; [`SinkStats::accounts_for_every_offer`] checks the identity in code
-//! until the counters saturate.
+//! These counters cover losses reported by the publisher; a silent transport
+//! discard is not counted. Publishers must return promptly. The Zenoh
+//! publisher queues work for a dedicated thread, while
+//! [`BoundedQueuePublisher`] is an in-process test implementation.
 //!
-//! # Product encoding and the core sink
-//!
-//! [`RosSink`] mirrors the core seam method for method
-//! ([`accepts`](RosSink::accepts), [`rate`](RosSink::rate),
-//! [`emit_message`](RosSink::emit_message) returning the seam's own
-//! [`SinkError`]) but still does not implement the trait itself, for one
-//! reason that has nothing to do with the seam: **`Sink::emit` receives a
-//! [`Product`], and turning a product into a [`RosMessage`] needs encoding
-//! configuration `RosSink` does not hold** — the published rectangle
-//! ([`DemWindow`]) and the TF `frame_id`. [`DemRosSink`] is that missing
-//! configuration plus a `RosSink`, and it is the type that implements the
-//! trait. `RosSink` keeps its transport-shaped, product-agnostic job.
+//! [`RosSink`] provides rate gating and accounting but is product-agnostic.
+//! [`DemRosSink`] carries the DEM window and frame needed to implement the core
+//! `Sink` seam. The dense conversion is bounded by the configured window but allocates five
+//! buffers per due offer on the caller's thread.
 //!
 //! ## Matching a product downstream
 //!
-//! Downstream matches must account for the non-exhaustive `Product` type.
-//! Compile-fail examples show incomplete matches; a wildcard arm handles
-//! variants not matched explicitly.
-//!
-//! **1. An empty match is refused.** `Product` has variants and is
-//! `#[non_exhaustive]`, so a downstream match must cover all cases.
-//!
+//! An empty match fails because `Product` has variants and is non-exhaustive.
 //! ```compile_fail,E0004
 //! // error[E0004]: non-exhaustive patterns: `_` not covered
 //! fn emit(product: &auga_core::Product) -> u8 {
@@ -82,9 +30,7 @@
 //! }
 //! ```
 //!
-//! **2. A match that covers only `Dem` is refused.** Because `Product` is
-//! non-exhaustive, downstream matches must include a wildcard arm for
-//! variants not handled explicitly.
+//! Matching only the DEM also fails.
 //!
 //! ```compile_fail,E0004
 //! use auga_core::{DemProduct, Product, ProductKind};
@@ -98,8 +44,8 @@
 //! assert_eq!(kind_of(&dem), ProductKind::Dem);
 //! ```
 //!
-//! **3. A wildcard arm makes the match exhaustive.** The wildcard delegates
-//! to [`Product::kind`] for variants not matched explicitly.
+//! The same match compiles with a wildcard. The added arm is the
+//! only change to the example, which isolates the exhaustiveness check.
 //!
 //! ```
 //! use auga_core::{DemProduct, Product, ProductKind};
@@ -116,9 +62,7 @@
 //!
 //! ## The seam, end to end, in one doctest
 //!
-//! A `Sink` that receives a real `Product::Dem` through the frozen trait
-//! and can show what it got — no wildcard `Ok(())`, which would be a stub
-//! that does not say it is one:
+//! A DEM sink can inspect a real product through the core `Sink` trait.
 //!
 //! ```
 //! use auga_core::{
@@ -173,11 +117,6 @@
 //! // one contributed nothing at all — no zero, no NaN, no row.
 //! assert_eq!(probe.received, vec![(DemColumn::new(0, 0), 0.25)]);
 //! ```
-//!
-//! # Deterministic rate gating
-//!
-//! Every decision is arithmetic on caller-supplied session timestamps. [`RateGate::decide`] is a pure function of `(period,
-//! last, t)`.
 
 use std::collections::VecDeque;
 
@@ -238,15 +177,12 @@ pub enum PublishError {
     Failed(String),
 }
 
-/// The transport seam.
+/// Synchronous publisher seam. Implementations must return promptly; return
+/// [`PublishError::WouldBlock`] when immediate handoff is unavailable.
 ///
-/// # Contract
-///
-/// Implementations must return promptly and must not block: no sleep,
-/// blocking send, or wait on a peer. This synchronous trait cannot enforce
-/// that requirement; callers inherit the implementation's behavior. If the
-/// message cannot be handed off immediately, return
-/// [`PublishError::WouldBlock`] and let the sink account for that refusal.
+/// The trait cannot enforce non-blocking behavior. [`BoundedQueuePublisher`]
+/// is the in-process implementation; [`ZenohRosPublisher`](crate::ros::transport::ZenohRosPublisher)
+/// sends through Zenoh.
 pub trait RosPublisher {
     /// Hands one message to the transport. Implementations must return
     /// promptly without blocking; the trait cannot enforce this requirement.
@@ -747,71 +683,14 @@ impl RosPublisher for BoundedQueuePublisher {
     }
 }
 
-/// A [`RosSink`] wired to the frozen [`Sink`] trait for
-/// [`Product::Dem`].
+/// Adapts DEM products to GridMap messages through the core [`Sink`] seam.
 ///
-/// This is what [`RosSink`] alone cannot be: `Sink::emit` receives a
-/// [`Product`], and encoding one as a `grid_map_msgs/msg/GridMap` needs
-/// two things a transport-shaped sink has no business holding — the
-/// rectangle being published ([`DemWindow`], which carries the map's voxel
-/// size) and the TF `frame_id`.
-///
-/// # What `emit` does, in order
-///
-/// 1. **Refuses a product it does not accept.** [`accepts`](Sink::accepts)
-///    is [`ProductKind::Dem`]; anything else is returned as an error
-///    naming both kinds. No such product can be built today — `Product`
-///    has one variant — so this arm is an obligation of
-///    `#[non_exhaustive]`, not a tested instrument, and it is documented
-///    as such rather than counted. It does **not** increment
-///    [`refused`](Self::refused); see *Two counters* below for what that
-///    counter does and does not cover.
-/// 2. **Applies the sink's own rate** before any encoding. A non-monotonic
-///    or not-yet-due instant is counted in [`SinkStats`]
-///    (`skipped_non_monotonic` / `skipped_by_rate`) and returns `Ok(())`
-///    without encoding anything.
-/// 3. **Encodes** a due DEM, through [`super::header`] and
-///    [`grid_map`](super::grid_map()). Either can refuse (a session instant
-///    outside `builtin_interfaces/msg/Time`; a *measured* cell carrying a
-///    non-finite height or variance). 4. **Offers** the encoded message: it is counted as offered, gets at
-///    most one hand-off with no retry or wait of its own, the gate records
-///    the due instant, and the outcome is counted, exactly as
-///    [`RosSink::offer`] does. Output-format encoding happens in the
-///    publisher on this path; a refusal there is counted in
-///    [`SinkStats::encoding_failures`], not [`refused`](Self::refused).
-///
-/// # The rate gate runs before the encode
-///
-/// A decimated offer costs one gate decision and a counter, not an encode.
-/// [`SinkStats`] accounts for every offer that reaches the wrapped
-/// `RosSink`: skipped offers are counted at the gate and due offers once
-/// encoded, so [`SinkStats::accounts_for_every_offer`] keeps holding. A later output-format encoding
-/// refusal occurs inside the publisher, reaches it, and is counted by
-/// [`SinkStats::encoding_failures`]. The encode is bounded but not *cheap*: every due offer
-/// **allocates**, on
-/// `emit`'s own thread, five fresh `size_x · size_y` buffers — the placement
-/// vector inside `DemWindow::place` and the four layer buffers built by
-/// [`grid_map`](super::grid_map()) — plus the layer names and layouts of
-/// the message itself. Bounded and wait-free is what the frozen contract
-/// asks for; a transport-grade sink should nonetheless reuse its buffers.
-///
-/// # Reporting an encode refusal
-///
-/// The publisher-side refusal reaches the
-/// publisher and increments [`SinkStats::encoding_failures`] instead.
-/// [`SinkError::Dropped`] reports backpressure, and
-/// [`SinkError::Transport`] reports output failures.
-///
-/// # Two counters, and why they do not overlap
-///
-/// The two together are **not** an account of every offer this sink
-/// receives: a product of a kind it does not accept (step 1 above) is
-/// refused without incrementing either. That is not reachable today —
-/// `Product` has exactly one variant — and it is left uncounted rather
-/// than counted-but-untestable, because an increment on an unreachable
-/// arm is a line no test can fire and no mutant can kill. **When the
-/// second variant lands, that arm must both count and be tested**, and
-/// this sentence is the record of that obligation.
+/// Unsupported kinds return an error without incrementing either counter.
+/// Publisher-side encoding
+/// failures are counted in `SinkStats::encoding_failures`; backpressure and
+/// transport errors map to their matching [`SinkError`] cases. Due offers
+/// allocate five buffers sized to the fixed window: bounded work, with
+/// allocation on the caller's thread.
 #[derive(Debug, Clone)]
 pub struct DemRosSink<P> {
     inner: RosSink<P>,

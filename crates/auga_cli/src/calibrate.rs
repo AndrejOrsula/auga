@@ -1,62 +1,13 @@
-//! Wand tip-offset calibration by pivot fit.
+//! Pivot calibration estimates a tracked wand's fixed tip offset `p` in its
+//! body frame and pivot point `c` in world coordinates from recorded poses:
+//! `R_i p + t_i ≈ c`. It reads one body's samples from an `AUGASES` session,
+//! solves the joint least-squares fit and reports its RMS residual.
 //!
-//! The wand is a tracked rigid body whose tip sits at a fixed but unknown
-//! offset `p` in the body frame. During calibration the tip rests on a fixed
-//! but unknown world point `c` while the body pivots, so every tracked pose
-//! `(R_i, t_i)` satisfies, up to tracking noise,
-//!
-//! ```text
-//! R_i · p + t_i = c
-//! ```
-//!
-//! which is linear in the joint unknowns `(p, c)`. This module solves that
-//! least-squares problem — the algebraic form of the
-//! "sphere fit": the tip traces a sphere of unknown centre `c` — over the
-//! pose samples of one chosen body replayed from a recorded `AUGASES`
-//! session, and reports the RMS of `‖R_i p + t_i − c‖` at the solution.
-//! The acceptance gate is [`MAX_RMS_M`],
-//! and there is no path that turns a failing residual into an accepted exit.
-//!
-//! # The solve, exactly
-//!
-//! Minimise `J(p, c) = Σ_i ‖R_i p + t_i − c‖²`. Stationarity in `c` gives
-//! `c* = S̄ p + t̄` with `S̄ = (1/n) Σ R_i` and `t̄ = (1/n) Σ t_i`.
-//! Substituting `c*` back leaves `J(p) = Σ_i ‖(R_i − S̄) p + (t_i − t̄)‖²`
-//! with the 3×3 normal equation
-//!
-//! ```text
-//! G p = h,   G = (1/n) Σ (R_i − S̄)ᵀ(R_i − S̄) = I − S̄ᵀS̄,
-//!            h = −(1/n) Σ (R_i − S̄)ᵀ(t_i − t̄),
-//! ```
-//!
-//! where `G = I − S̄ᵀS̄` uses `R_iᵀR_i = I` and `Σ (R_i − S̄) = 0`. Block
-//! elimination of a least-squares normal system is exact, so whenever `G` is
-//! invertible this `(p, c*)` **is** the joint 6-unknown least-squares
-//! solution, not an approximation to it. `G` is solved through its
-//! symmetric eigendecomposition, which doubles as the degeneracy detector.
-//!
-//! # Degeneracy detection
-//!
-//! `λ_min(G) = 1 − σ_max(S̄)²` (eigenvalues of `I − S̄ᵀS̄` are `1 − σ_j²`
-//! of the singular values of `S̄`) measures how far the rotation set is from
-//! sharing a fixed axis:
-//!
-//! - **one shared axis `u`**: `R_i u = u` for every `i`, so `S̄ u = u`,
-//!   `σ_max = 1` and `λ_min(G) = 0` *exactly* — the component of `p` along
-//!   `u` is unobservable, and the residual can be tiny while the tip is
-//!   wrong by centimetres along `u`;
-//! - **all rotations equal** (a special case of the above for every axis):
-//!   `G = 0`, nothing about `p` is observable;
-//! - **two samples**: the axis of the relative rotation `R_1ᵀR_2` is always
-//!   shared, so `λ_min(G) = 0` again — two poses never determine a pivot.
-//!
-//! A solve with `λ_min(G) <` [`MIN_ROTATION_SPREAD`] is therefore refused
-//! with a named reason ([`CalibrateError::DegenerateRotations`]), never
-//! returned as a small-residual success. At the floor, per-sample tracking
-//! noise of RMS ε amplifies into a worst-axis tip-offset error of at most
-//! about `ε / √λ_min` (the reduced stacked matrix has smallest singular
-//! value `√(n·λ_min)`), i.e. ≤ ~7 ε at `λ_min = 0.02` — bounded, and small
-//! against the centimetres a single-axis pivot can silently hide.
+//! Acceptance requires RMS ≤ 0.5 mm. Fits below three samples, with rotation
+//! spread below 0.02, or above the residual threshold are refused. Rotation
+//! about one axis leaves the offset along that axis unobservable; sweep the
+//! wand across multiple axes and re-record. A small residual alone does not
+//! make a degenerate fit safe.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -432,13 +383,9 @@ pub fn calibrate_wand_pivot(
     Ok(fit)
 }
 
-/// The `auga calibrate wand-pivot` entry point: reads the session file,
-/// calibrates, prints an accepted fit to `out`, and — when `output` is
-/// given — writes the pivot artifact ([`crate::pivot_artifact`]).
-///
-/// The artifact is written **only on acceptance**: every refusal and
-/// rejection returns before the write, so an artifact's existence implies
-/// an accepted fit.
+/// Runs `auga calibrate wand-pivot`. Prints an accepted fit and, when
+/// `output` is set, writes its pivot artifact. Refused or rejected fits write
+/// no artifact; an existing output path is never replaced.
 ///
 /// # Errors
 ///

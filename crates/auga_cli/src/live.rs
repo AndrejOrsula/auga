@@ -1,14 +1,9 @@
-//! When stderr is a terminal, `auga run` redraws this panel in place on every
-//! progress report instead of printing `progress …` lines. Rendering is a pure
-//! function of the panel state and the latest [`RunProgress`], so it is tested
-//! without a terminal. Run duration is stream time — recorded frames over the
-//! nominal rate — and health entry times use the session timeline; neither is
-//! a wall-clock reading. Clock-corrected observation stamps are
-//! receive-equivalent: the one-way envelope fit cannot separate the clock
-//! offset from the minimum transport latency, so a corrected stamp lies near
-//! the acquisition instant plus that unknown minimum latency (capped at the
-//! receive stamp), and a health age measured from it carries that
-//! uncertainty.
+//! `auga run` redraws this panel on stderr when attached to a terminal; otherwise
+//! it prints `progress …` lines. Rendering depends only on panel state and the
+//! latest [`RunProgress`]. Duration uses recorded frames and nominal rate;
+//! health times use the session timeline, not wall time. Corrected observation
+//! stamps are receive-equivalent: the one-way fit cannot separate clock offset
+//! from minimum transport latency. Health ages inherit that uncertainty.
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -23,10 +18,9 @@ use crate::unicode::{is_combining_mark, is_format_char};
 
 /// Top-view map width in character cells, border excluded.
 const MAP_COLS: usize = 42;
-/// Top-view map height in character cells, border excluded. Terminal cells
-/// are about twice as tall as wide, so 42 × 14 cells draw a 3:2 area.
+/// Top-view map height in character cells; 42 × 14 cells approximate a 3:2 area.
 const MAP_ROWS: usize = 14;
-/// Trail points kept (one per progress report, about one per second).
+/// Trail points retained (about one per second).
 const TRAIL_LEN: usize = 240;
 /// Progress bar width in cells.
 const BAR_CELLS: usize = 20;
@@ -41,8 +35,7 @@ pub struct Arena {
 }
 
 impl Arena {
-    /// The ROS window of `config` in `World` metres, or `None` when it is
-    /// degenerate.
+    /// Configured ROS window in `World` metres, or `None` if degenerate.
     pub fn from_config(config: &DeploymentConfig) -> Option<Self> {
         let resolution = config.ros.resolution_m;
         let min_x = config.ros.window_x as f64 * resolution;
@@ -70,8 +63,7 @@ impl Arena {
         self.height
     }
 
-    /// The map cell of a floor-plane point, clamped to the border, and
-    /// whether it had to be clamped.
+    /// Clamped map cell and whether the point was outside the window.
     fn cell(&self, x: f64, y: f64) -> Option<(usize, usize, bool)> {
         if !x.is_finite() || !y.is_finite() {
             return None;
@@ -112,25 +104,16 @@ impl Style {
     }
 }
 
-/// Widest body name and output path the panel prints, in terminal cells;
-/// with the fixed labels every panel line fits 80 columns.
+/// Body-name and output-path widths, in terminal cells; fixed labels keep lines
+/// within 80 columns.
 const NAME_COLS: usize = 44;
 const PATH_COLS: usize = 68;
-/// Widest run outcome the panel prints after `auga run  `, in terminal
-/// cells, so a caller's outcome cannot wrap the first line either.
+/// Maximum run-outcome width, in terminal cells.
 const OUTCOME_COLS: usize = 70;
 
-/// At most the terminal cells `c` takes, without a width table dependency.
-/// Unicode has no East Asian Wide or Fullwidth character below U+1100, so
-/// those count one; above it only blocks with no wide character count one
-/// (Latin and Greek extended, punctuation, super- and subscripts, currency,
-/// letterlike and number forms, arrows, mathematical operators, box drawing,
-/// block elements, geometric shapes but U+25FD–U+25FE, checked against the
-/// Unicode 15.0 East Asian Width data) and everything else counts two. The
-/// estimate errs towards a shorter line, never a wrapped one. East Asian
-/// Ambiguous characters, which the panel itself draws (box drawing, `·`,
-/// `●`), count one: the panel assumes a terminal that draws them narrow, and
-/// `--plain` serves the others.
+/// Estimate terminal width without a width-table dependency. Ambiguous glyphs
+/// used by the panel count as one cell; `--plain` serves terminals that draw
+/// them wider. The estimate favors shorter lines to avoid wrapping.
 fn cells(c: char) -> usize {
     match u32::from(c) {
         0..=0x10FF | 0x1E00..=0x20CF | 0x2100..=0x22FF | 0x2500..=0x25FC => 1,

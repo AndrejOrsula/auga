@@ -1,4 +1,4 @@
-//! Finite publication of validated replay snapshots on the stock ROS topics.
+//! Publish a validated replay timeline once on the stock ROS topics.
 
 use std::fs;
 use std::path::Path;
@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use auga::pipeline::{ReplayTimeline, replay_timeline};
 use auga_io::ros::transport::{DIAGNOSTIC_ARRAY, GRID_MAP, POINT_CLOUD2, RosSession, RosTopic};
 
-/// Reads and validates a complete timeline before opening the ROS transport.
+/// Read and validate the full timeline before opening ROS transport.
 pub(super) fn run(session_path: &Path, node_name: &str, no_graph: bool) -> Result<(), String> {
     let bytes = fs::read(session_path)
         .map_err(|error| format!("cannot read {}: {error}", session_path.display()))?;
@@ -25,7 +25,7 @@ pub(super) fn run(session_path: &Path, node_name: &str, no_graph: bool) -> Resul
     print_summary(&timeline, counts)
 }
 
-/// Runs one publication attempt and closes its owned session exactly once.
+/// Publish once, then close the owned session.
 fn publish_and_close<S>(
     session: S,
     publish: impl FnOnce(&S) -> Result<AcceptedPuts, PublishFailure>,
@@ -47,7 +47,7 @@ fn publish_and_close<S>(
     }
 }
 
-/// Recorded offsets from the first corrected stamp, checked before transport.
+/// Validate recorded offsets from the first corrected stamp before transport.
 fn validate_timeline(timeline: &ReplayTimeline) -> Result<i64, String> {
     let Some(first) = timeline.snapshots.first() else {
         return Err("validated replay timeline has no snapshots".to_owned());
@@ -95,7 +95,7 @@ impl PublishFailure {
     }
 }
 
-/// Declares the established topics and sends each snapshot's stored CDR.
+/// Declare the standard topics and send each snapshot's stored CDR.
 fn publish_timeline(
     session: &RosSession,
     timeline: &ReplayTimeline,
@@ -137,7 +137,7 @@ fn publish_timeline(
         cause: format!("cannot declare health publisher: {cause}"),
     })?;
 
-    // Transport setup is complete; recorded time now maps to process-local time.
+    // Map recorded offsets to process-local deadlines after transport setup.
     let origin = Instant::now();
     let publication = (|| -> Result<(), String> {
         for (index, snapshot) in timeline.snapshots.iter().enumerate() {
@@ -170,8 +170,7 @@ fn publish_timeline(
         ("cloud", cloud, &mut counts.cloud),
         ("health", health, &mut counts.health),
     ] {
-        // Settle accepted counts even on failure: finish consumes the publisher
-        // and returns only the error when a put failed. Always join all three.
+        // Drain and finish every publisher so accepted counts survive failures.
         let _ = publisher.drain(Duration::MAX);
         *count = publisher.published();
         match publisher.finish() {
@@ -187,7 +186,7 @@ fn publish_timeline(
     Ok(counts)
 }
 
-/// Prints timeline accounting separately from successful transport puts.
+/// Print timeline accounting separately from accepted transport puts.
 fn print_summary(timeline: &ReplayTimeline, counts: AcceptedPuts) -> Result<(), String> {
     use std::io::Write as _;
 

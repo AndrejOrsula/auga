@@ -1,20 +1,10 @@
-//! This module is **sans-io**: it re-exposes the `natnet` command builders and
-//! immutable validated [`Request`] values, and structures a Tier-1 write as
-//! the canary-first + re-read obligation, but it owns no socket and transmits
-//! nothing. The receive-only NatNet adapter enables `natnet`'s `net` feature
-//! in `mocap::transport`; this command module remains send-free and never
-//! invokes those write-capable socket APIs.
-//!
-//! # The gate, restated at the auga boundary
-//!
-//! - **Tier 2** (transmission type/interface/port, Live/Edit, recording,
-//!   calibration, asset definition) is **refused by default**:
-//!   [`SetProperty::plan`] returns [`CommandError::Tier2Refused`], and the
-//!   authorized path is unconstructible without an explicit
-//!   [`Tier2Grant`]. auga never mints a grant in-process.
-//! - **Tier 1** (per-camera `Enabled` / `Video Mode`, streaming-pane asset
-//!   toggles) is structured through [`Tier1Write`], which carries the
-//!   canary-first + re-read obligation in its type.
+//! Send-free Motive property planning at the `auga` boundary.
+//! Tier-1 camera `Enabled`, `Video Mode` and streaming asset writes are
+//! represented by [`Tier1Write`], which requires a canary and re-read. Tier-2
+//! properties (including transmission settings, Live/Edit, recording,
+//! calibration and asset definitions) are refused unless an explicit
+//! [`Tier2Grant`] is supplied; `auga` does not mint grants. This module owns no
+//! socket and sends no commands.
 
 pub use natnet::command::{
     CanaryStep, CommandError, CommandResponse, ProgressLog, ProgressPhase, ProgressRecord,

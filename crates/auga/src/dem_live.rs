@@ -1,21 +1,13 @@
-//! Each [`ExtDepthFrame`] becomes one
-//! [`GeometryEvidence::DepthMap`] observation, integrated by the CPU
-//! integrator into a sparse TSDF [`Map`] whose voxel size is the requested
-//! DEM resolution. [`DemLive::dem`] rebuilds the [`DemView`] at the newest
-//! integrated stamp and returns its cells; [`DemLive::point_cloud`] (`ros`
-//! feature) encodes the measured cells as `sensor_msgs/msg/PointCloud2`.
+//! Convert each [`ExtDepthFrame`] to a [`GeometryEvidence::DepthMap`] and
+//! integrate it into a sparse [`Map`]. [`DemLive::dem`] rebuilds the
+//! [`DemView`] at the newest integrated stamp; with the `ros` feature,
+//! [`DemLive::point_cloud`] encodes measured cells as
+//! `sensor_msgs/msg/PointCloud2`.
 //!
-//! **Maturity: demonstrator.** Two documented limitations:
-//!
-//! - The per-frame pose and calibration covariances are **zero**: the wire
-//!   format carries one range σ per frame and nothing about the camera pose
-//!   or calibration uncertainty, so the published variance is the TSDF's
-//!   own and understates the error budget.
-//! - Every frame is attributed to one provider, [`DEM_LIVE_PROVIDER`]; the
-//!   camera serial is carried by the sensor frame identity only.
-//!
-//! Frames are processed in the order the caller supplies them. No clock is
-//! read here: the view's `now` is the newest integrated frame stamp.
+//! **Demonstrator.** Pose and calibration covariance are zero because
+//! the wire format carries only per-frame range σ, so the published variance
+//! understates total uncertainty. All frames use [`DEM_LIVE_PROVIDER`]; the
+//! camera serial appears only in the sensor frame identity.
 
 use std::collections::{BTreeMap, BTreeSet};
 

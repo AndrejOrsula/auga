@@ -1,26 +1,13 @@
-//! Bounded, read-only NatNet **raw-byte** capture tooling.
+//! Bounded, read-only NatNet raw-byte capture tooling.
 //!
-//! It records datagrams
-//! **verbatim** into a versioned little-endian container
-//! ([`container`]), bounded by duration, packet count and bytes
-//! ([`net`]), hashes everything with SHA-256 ([`sha256`]), and extracts a
-//! committable subset that provably resolves against the full capture
-//! ([`sanitize`]). Synthetic NatNet-4.1-*shaped* fixtures live in
-//! [`synthetic`]; the `natnet_capture` binary's argument handling (with
-//! its explicit-interface refusals) in [`cli`].
+//! Captures verbatim datagrams in a versioned container, with duration,
+//! packet, and byte limits; SHA-256 hashes; and hash-verifiable sanitized
+//! subsets. Synthetic fixtures are NatNet-4.1-shaped and prove loopback
+//! behavior only, not live Motive behavior.
 //!
-//! # The raw-bytes line (binding)
-//!
-//! NatNet decoding is limited to the four-byte id and size framing peek in [`frame`], used for telemetry and subset selection rather than validation.
-//!
-//! The capture engine transmits at most the NAT_CONNECT hello
-//! (`"Ping\0"`) needed for unicast subscription. No `GetProperty`, no
-//! MODELDEF request, and **no `SetProperty` code path exists anywhere in
-//! this crate**.
-//!
-//! # Timing scope
-//!
-//! Receive timestamps leave the tool as data in the container; the integration path does not read a clock.
+//! The only decoding is the 4-byte `u16 id + u16 size` framing peek for
+//! telemetry and subset selection. The tool can send only the NAT_CONNECT
+//! hello required for unicast subscription; it has no `SetProperty` path. Clock reads are confined to the bench capture engine.
 
 pub mod cli;
 pub mod container;

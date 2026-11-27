@@ -1,13 +1,10 @@
-//! **Not Motive and not evidence**: the server names itself
-//! `LoopbackMotive (synthetic)`, and everything it streams is planned here.
-//!
-//! It binds a command and a data socket on `127.0.0.2`, writes a matching
-//! deployment TOML to `--config-out`, answers `auga run`'s SERVERINFO and
-//! MODELDEF requests, then streams NatNet 4.1 frames of one rigid body
-//! walking a figure-eight across a 12 × 8 m window, with a 2 s full
-//! occlusion at 12 s and a 0.15 s flicker at 21 s. Frames are paced by
-//! sleeping one frame period; frame times come from the frame index, so the
-//! example reads no clock.
+//! Synthetic loopback server for trying `auga run` without lab hardware.
+//! It is not Motive or evidence: it identifies as `LoopbackMotive (synthetic)`
+//! and streams only planned data. It binds command/data sockets on `127.0.0.2`,
+//! writes deployment TOML to `--config-out`, answers SERVERINFO and MODELDEF,
+//! then sends NatNet 4.1 frames of one rigid body on a figure-eight across a
+//! 12 × 8 m window. The take includes a 2 s occlusion at 12 s and a 0.15 s
+//! flicker at 21 s. Frames are paced by sleeping; timestamps use frame indices.
 //!
 //! ```sh
 //! cargo run -p auga_cli --example loopback_motive -- --config-out /tmp/demo.toml &
@@ -34,18 +31,18 @@ use natnet::{
     Version,
 };
 
-/// Loopback server address; the run binds `127.0.0.1`.
+/// Synthetic server address; the client binds `127.0.0.1`.
 const SERVER: Ipv4Addr = Ipv4Addr::new(127, 0, 0, 2);
-/// NatNet id of the synthetic body.
+/// Synthetic body NatNet ID.
 const BODY_ID: i32 = 1;
-/// Camera clock of the synthetic server, ticks per second (Motive's 10 MHz).
+/// Synthetic camera clock frequency (Motive uses 10 MHz).
 const CLOCK_HZ: u64 = 10_000_000;
 const MAX_HULL_SUBSTEPS: u32 = 1_000_000;
 
-/// A synthetic Motive on loopback.
+/// Serve planned NatNet data over loopback.
 #[derive(Parser, Debug)]
 struct Args {
-    /// Where to write the deployment TOML for `auga run` (must not exist).
+    /// New deployment TOML path for `auga run`.
     #[arg(long)]
     config_out: PathBuf,
     /// Seconds to stream.
@@ -57,7 +54,7 @@ struct Args {
     /// Rigid-body name served in MODELDEF.
     #[arg(long, default_value = "demo-body")]
     body_name: String,
-    /// Seconds to wait for `auga run` to connect.
+    /// Wait limit for `auga run` to connect, seconds.
     #[arg(long, default_value_t = 120)]
     wait: u64,
 }
@@ -90,8 +87,7 @@ fn checked_max_substeps(seconds: u32) -> Result<u32, String> {
     }
 }
 
-/// The deployment the try-out records with: unicast loopback, sized for the
-/// planned take.
+/// Unicast loopback deployment sized for this take.
 fn deployment(args: &Args, command_port: u16, data_port: u16) -> DeploymentConfig {
     let frames = args.seconds as usize * args.rate as usize;
     let mut config = DeploymentConfig::example();
@@ -119,8 +115,7 @@ fn deployment(args: &Args, command_port: u16, data_port: u16) -> DeploymentConfi
     config
 }
 
-/// The planned `World` pose (Z-up) at `t`: a 20 s figure-eight, carried at
-/// hand height with a slight bob, heading along the path.
+/// Planned Z-up pose at `t`: a 20 s figure-eight at hand height with a slight bob.
 fn world_pose(t: f64) -> ([f64; 3], f64) {
     let w = TAU / 20.0;
     let x = 4.0 * (w * t).sin();

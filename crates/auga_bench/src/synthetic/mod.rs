@@ -1,29 +1,14 @@
-//! # Two cleanly separated stages (Blender never enters the build)
+//! Pure-Rust replay of the committed Blender render fixture.
 //!
-//! 1. **Offline render** (`assets/render_synthetic_session.py`, host Blender
-//!    5.2.0): a short deterministic session of `assets/arena.blend` is
-//!    rendered to exact Cycles data passes — RGB, planar metric depth (Z,
-//!    metres), world normals, world position — plus the exact analytic DEM
-//!    from `assets/heightfield.py`. 2. **This module** (pure Rust, no `bpy`/PyO3/native dep): reads the
-//!    committed fixture and emits it through the frozen
-//!    [`auga_core::StreamSource`] seam — RGB → [`Payload::Image`], depth →
-//!    [`Payload::Depth`] with an explicit [`ValidityMask`]. The
-//!    reprojection correctness check runs here, in Rust.
+//! The offline render writes RGB, planar metric depth, normals, world
+//! positions, and exact analytic DEM data under `fixtures/synthetic_session/`.
+//! This module emits RGB and depth through `StreamSource`; Blender and native
+//! dependencies are not part of the build.
 //!
-//! # Honesty
-//!
-//! The twin's depth/normals/DEM are **exact** truth for the *pipeline's*
-//! geometry, never a claim about real-world accuracy: synthetic imagery is
-//! not real imagery. Background/sky pixels are carried as *invalid* in the mask,
-//! never read as zero range.
-//!
-//! # What is proven
-//!
-//! - **Reprojection.** [`FrameData::reproject`] back-projects a rendered
-//!   depth pixel through the camera intrinsics + extrinsics into a `World`
-//!   point; it lands on the exact rendered surface (the Position pass) with
-//!   the planar-depth convention closing to `f32` precision. See the
-//!   `tests/synthetic.rs` acceptance tests.
+//! Reprojection is checked against the rendered Position pass. Background
+//! pixels are invalid, not zero-range measurements. The fixture has no sensor
+//! noise model, and its exact truth is not a real-world accuracy claim.
+//! Emitted observations are byte-deterministic for a given fixture and seed.
 
 use std::collections::HashSet;
 use std::io::Read;

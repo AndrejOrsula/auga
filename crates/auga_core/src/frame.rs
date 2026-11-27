@@ -1,12 +1,8 @@
-//! Coordinate frames.
+//! Coordinate-frame kinds and runtime frame identities.
 //!
-//! SI throughout: metres, seconds, radians. Right-handed frames.
-//!
-//! The frame *kind* is a zero-sized marker type checked at compile time;
-//! the specific runtime *instance* — which body, which sensor — is a
-//! [`FrameInstance`] value checked when poses are composed. Enum
-//! const-generic parameters would express the kind more directly but require
-//! the unstable `adt_const_params`; marker types work on stable today.
+//! Frames are right-handed and use SI units: metres, seconds and radians.
+//! Zero-sized marker types check frame kinds at compile time;
+//! [`FrameInstance`] checks the specific body or sensor when poses compose.
 
 use crate::id::{BodyId, SourceId};
 
@@ -18,11 +14,7 @@ mod sealed {
     impl Sealed for super::Sensor {}
 }
 
-/// A coordinate-frame kind, implemented only by the zero-sized markers
-/// [`World`], [`Map`], [`Body`] and [`Sensor`].
-///
-/// The trait is sealed: the set of frame kinds is closed by design, so downstream crates pick from these four rather than adding
-/// their own.
+/// One of the sealed frame kinds: [`World`], [`Map`], [`Body`] or [`Sensor`].
 pub trait Frame: sealed::Sealed + Copy + core::fmt::Debug + 'static {
     /// The runtime identity a value of this frame kind carries: `()` for the
     /// singleton frames ([`World`], [`Map`]), an id for the instanced ones
@@ -36,21 +28,20 @@ pub trait Frame: sealed::Sealed + Copy + core::fmt::Debug + 'static {
     fn instance(id: Self::Instance) -> FrameInstance;
 }
 
-/// The global metric reference frame.
+/// Global metric reference frame. Mocap adapters map their world axes to
+/// right-handed Z-up; otherwise configuration defines this frame.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct World;
 
-/// The map's voxel-lattice origin frame: identical to [`World`] by
-/// construction (same origin and orientation; no offset is configurable).
+/// Voxel-lattice origin frame, identical in origin and orientation to [`World`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Map;
 
-/// The frame of a tracked rigid body (rover, tool, calibration wand);
-/// instanced by [`BodyId`].
+/// Tracked rigid-body frame, identified by [`BodyId`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Body;
 
-/// A sensor's optical frame; instanced by [`SourceId`].
+/// Sensor optical frame, identified by [`SourceId`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Sensor;
 
@@ -86,12 +77,8 @@ impl Frame for Sensor {
     }
 }
 
-/// The erased runtime identity of a frame: which concrete world, map, body
-/// or sensor a pose endpoint refers to.
-///
-/// Composition of two poses compares these values on the shared endpoint and
-/// returns [`Error::FrameInstanceMismatch`](crate::Error::FrameInstanceMismatch)
-/// when they differ.
+/// Runtime identity of a pose endpoint. Composition rejects unequal shared
+/// endpoints with [`Error::FrameInstanceMismatch`](crate::Error::FrameInstanceMismatch).
 ///
 /// ```
 /// use auga_core::{BodyId, FrameInstance};

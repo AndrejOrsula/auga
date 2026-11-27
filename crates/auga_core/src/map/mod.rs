@@ -1,27 +1,17 @@
-//! The map data model: sparse block-hashed TSDF, CPU types only.
+//! CPU-only logical map model: a sparse block-hashed TSDF. It
+//! provides block/voxel indexing, voxel layout, the sparse block table, a
+//! pre-sized slab pool and mapping bounds. It has no device, I/O or clock;
+//! `auga_fusion` mirrors the bytes on-device and owns residency and kernels.
 //!
-//! Device residency and kernels are handled separately from host-side map state.
+//! The struct is [`map::Map`](Map), not `auga_core::Map`, which names the
+//! coordinate frame. The lattice is anchored at that frame's
+//! origin. [`Map::locate`] therefore uses World points directly: block
+//! `(0, 0, 0)` starts at the World origin, with lattice axes aligned to
+//! World. A non-identity offset requires an end-to-end change to configuration hashes,
+//! fusion transforms, persisted provenance, export frames and goldens.
 //!
-//! Naming: the map struct is [`map::Map`](Map) — it is *not* re-exported at
-//! the crate root because `auga_core::Map` is already the map coordinate
-//! *frame* marker. The two are related (the lattice this module
-//! indexes is anchored at that frame's origin) but distinct.
-//!
-//! Frame: the map frame and [`World`](crate::World) share origin
-//! and orientation by construction. [`MapParams`] is transform-free and no
-//! Map-to-World offset is configurable, so [`Map::locate`] takes World
-//! points as they are: block `(0, 0, 0)` starts at the World origin and the
-//! lattice axes are the World axes. Supporting a non-identity offset is a
-//! later end-to-end change (configuration hash, fusion transforms,
-//! persisted provenance, export frames, goldens), not a parameter.
-//!
-//! Determinism: every traversal API here is sorted by [`BlockId`];
-//! no hash-order iteration is exposed. Nothing reads a clock —
-//! [`BlockMeta::last_update`] is always caller-supplied session time.
-//!
-//! Format 2 adds the required
-//! [`MapSourceProvenance`]: the sessions, calibrations and session-time
-//! spans the map was built from, checked on load.
+//! Traversal APIs sort by [`BlockId`]; hash iteration is never exposed. The caller supplies session time to [`BlockMeta::last_update`];
+//! no clock is read.
 
 mod block;
 mod bounds;

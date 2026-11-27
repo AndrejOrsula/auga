@@ -1,29 +1,14 @@
-//! A **synthetic NatNet pose source**: caller-supplied `World`-frame
-//! pose records → NatNet wire bytes at the requested protocol version → the
-//! strict negotiated decoder →
-//! [`RigidBodySample`](auga_core::RigidBodySample)s, for exercising the pose
-//! pipeline end to end with exact ground truth.
+//! Deterministic, sans-io NatNet source for exercising the pose pipeline. It converts caller-supplied `World` poses to Motive wire values,
+//! serializes with [`natnet::SyntheticServer`], then decodes through the same
+//! negotiated path as live ingest. Round trips retain `f32` wire precision;
+//! scheduled dropouts decode as gaps, and the injected timestamp offset is
+//! available to clock-estimation tests. Poses are supplied per call, never
+//! cached; [`PoseBuffer`](auga_core::PoseBuffer) answers `at(t)` queries.
 //!
-//! This is the **inverse companion** to [`mocap`](crate::mocap): where the
-//! decoder converts Motive Y-up → `World` Z-up, this converts `World` →
-//! Motive so a caller can drive [`natnet::SyntheticServer`] with poses
-//! expressed in the frame the rest of `auga` uses. Emitting through the
-//! generator and decoding back is a genuine round-trip (`decode(emit(p)) ≈
-//! p`, to `f32` wire precision), so it flexes the *same* decode path the live
-//! NatNet source uses — no shortcut around the wire.
-//!
-//! Sans-io and deterministic: the source owns no socket and no clock; it
-//! turns caller-supplied frames into bytes and back, using the protocol
-//! version and clock parameters supplied at construction.
-//!
-//! **No cached pose.** The source holds no "current pose"; it
-//! only converts and decodes. Poses live in a [`PoseBuffer`](auga_core::PoseBuffer),
-//! answered by `at(t)`.
-
-//! The bytes are real NatNet wire
-//! bytes produced by `natnet`'s own checked serializer, and they come
-//! back through the strict negotiated decoder — no shortcut around the wire, and the
-//! external crate stays external.
+//! [`PlannedTracking`] and [`PlannedMarkerSet`] add tracker residuals and
+//! reconstructed marker sets for health-path tests. The checked
+//! `natnet` serializer emits their wire representation; no `natnet` changes or
+//! decode shortcuts are involved.
 
 use auga_core::{Body, BodyId, Observation, Pose, Rotation, SourceError, SourceId, World};
 use natnet::{MarkerSet, PlannedBody, SyntheticServer, Version};

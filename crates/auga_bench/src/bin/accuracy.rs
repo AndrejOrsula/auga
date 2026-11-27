@@ -1,12 +1,6 @@
-//! The analytic accuracy evidence CLI: runs the committed
-//! accuracy matrix — analytic evidence → `CpuIntegrator` → `DemView` →
-//! closed-form DEM truth — and prints per-scenario evidence lines, the
-//! memory measurement against the envelope and the bench-only
-//! wall-clock latency numbers, all labelled with
-//! device/environment.
-//!
-//! Exit status is non-zero when any scenario misses the 1 mm RMS target, so
-//! the invocation itself is a gate.
+//! Runs the analytic accuracy matrix through `CpuIntegrator` and `DemView`, then
+//! reports DEM accuracy, memory, and bench-only latency with environment
+//! labels. Exit status is nonzero if any scenario misses its target.
 
 #![forbid(unsafe_code)]
 

@@ -1,17 +1,9 @@
-"""Shared heightfield model for the arena twin.
+"""Shared deterministic bed heightmap and exact DEM model for the arena twin.
 
-This module is the single source of truth for the deformable bed. It is
-imported by both the authoring script (`author_arena.py`) and the external
-driver (`drive_heightfield.py`) so that the *same* deterministic function
-produces the displacement heightmap in every context.
-
-The bed is a subdivided grid carrying a Blender ``DISPLACE`` modifier bound to
-an IMAGE texture. Deforming the bed from outside is therefore just: regenerate
-the heightmap image pixels and reload the texture. A texture value of 0.5 maps
-to zero vertical displacement (the modifier ``mid_level``); values above/below
-0.5 raise/lower the surface by up to ``strength`` metres.
-
-No third-party deps beyond numpy (bundled with Blender 5.2.0).
+`author_arena.py` and the external drivers use the same field. Values in
+[0, 1] map through Blender's DISPLACE modifier: 0.5 is zero elevation, and
+`(value - mid_level) * strength` gives vertical displacement in metres.
+Only NumPy is required beyond Blender's bundled Python.
 """
 
 from __future__ import annotations

@@ -1,17 +1,9 @@
 #!/usr/bin/env bash
-# try-auga.sh — try the whole recording path on this machine, no lab needed.
-#
-# Starts a SYNTHETIC Motive on loopback (crates/auga_cli/examples/
-# loopback_motive.rs), records it with `auga run` (live panel on a terminal),
-# writes the `auga inspect` text and HTML reports, then replays the session
-# twice and checks both exports are byte-identical.
-#
-# Runs the deterministic synthetic session through the software path.
-#
-# Usage: scripts/try-auga.sh [OUT_DIR] [SECONDS]
-#   OUT_DIR  where the take and reports go (default: a new /tmp/auga-try.*)
-#   SECONDS  length of the synthetic take, 1 to 3600 (default 30)
-# Environment: CARGO_TARGET_DIR (default /tmp/auga-try-target).
+# Try the recording path with a synthetic loopback Motive; no lab access needed.
+# Writes a session, text/HTML inspection reports, and two byte-compared replays.
+# Synthetic poses do not measure terrain or count as live-take evidence.
+# Usage: scripts/try-auga.sh [OUT_DIR] [SECONDS] (default: temp dir, 30 s; 1–3600)
+# CARGO_TARGET_DIR defaults to /tmp/auga-try-target.
 set -euo pipefail
 
 root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -44,11 +36,11 @@ for f in demo.toml demo.augases demo.html replay1.augaexp replay2.augaexp loopba
   fi
 done
 
-echo "== building (release) into $CARGO_TARGET_DIR"
+echo "Building demo"
 (cd "$root" && cargo build --release -q -p auga_cli --bin auga --example loopback_motive)
 bin="$CARGO_TARGET_DIR/release"
 
-echo "== starting the synthetic Motive (loopback 127.0.0.2)"
+echo "Starting synthetic Motive on 127.0.0.2"
 "$bin/examples/loopback_motive" --config-out "$out/demo.toml" --seconds "$seconds" >"$out/loopback_motive.log" 2>&1 &
 sim=$!
 # The start time (field 22 of /proc/<pid>/stat, clock ticks since boot) of
@@ -166,7 +158,7 @@ for _ in $(seq 1 100); do
 done
 [ -s "$out/demo.toml" ] || { echo "try-auga: simulator wrote no config" >&2; exit 1; }
 
-echo "== recording ${seconds} s with auga run"
+echo "Recording ${seconds} s"
 set +e
 "$bin/auga" run --config "$out/demo.toml" --output "$out/demo.augases"
 run_status=$?
@@ -195,10 +187,10 @@ if [ ! -f "$out/demo.augases" ]; then
   exit 1
 fi
 
-echo "== inspecting"
+echo "Inspecting"
 "$bin/auga" inspect --session "$out/demo.augases" --html "$out/demo.html"
 
-echo "== replaying twice"
+echo "Comparing two replays"
 "$bin/auga" replay --session "$out/demo.augases" --output "$out/replay1.augaexp" >/dev/null
 "$bin/auga" replay --session "$out/demo.augases" --output "$out/replay2.augaexp" >/dev/null
 if cmp -s "$out/replay1.augaexp" "$out/replay2.augaexp"; then
@@ -209,6 +201,6 @@ else
 fi
 
 echo
-echo "Done (synthetic loopback, not Motive). auga run exited $run_status."
-echo "Open the report:  xdg-open $out/demo.html"
+echo "Synthetic run exited $run_status."
+echo "Report: $out/demo.html"
 exit "$run_status"
