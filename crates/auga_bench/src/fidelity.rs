@@ -1,21 +1,17 @@
-//! Both experiments use the same machinery: observations are built as
-//! [`GeometryEvidence::DepthMap`] with the identical `truth()` uncertainty
-//! model, fused by [`integrate_session`] with the neutral response triad
-//! (`w_max = 64`, `w_provider = 1`, `carve = false`), the DEM extracted by
-//! [`extract_dem`] and scored by [`evaluate_dem`] over `Observed` cells with
-//! the same gap counts and fractions. Their session geometry differs: this
-//! fixture uses 160×160 rendered frames at 880 px focal length. The analytic
-//! accuracy matrix uses 416×416 views at 1100 px. The scored regions differ too:
-//! this fixture evaluates the central `[-0.12, 0.12]²` m square, the analytic accuracy
-//! matrix `[-0.30, 0.30]²` m. Both use the exact nadir orientation quaternion
-//! `(0,1,0,0)`. Their camera positions differ.
+//! # Comparison with analytic accuracy
+//!
+//! Both use `GeometryEvidence::DepthMap`, the `truth()` uncertainty model,
+//! `integrate_session` with `w_max = 64`, `w_provider = 1`, `carve = false`,
+//! then `extract_dem` and `evaluate_dem` on `Observed` cells. This fixture uses
+//! 160×160 frames at 880 px focal length and scores `[-0.12, 0.12]²` m.
+//! Analytic accuracy uses 416×416 views at 1100 px and scores `[-0.30, 0.30]²` m.
+//! Both use nadir quaternion `(0,1,0,0)`; camera positions differ.
 //!
 //! # Scope
 //!
-//! This measures the pipeline's noise floor on synthetic geometry. It is not a
-//! real-world accuracy claim, and the fixture has no sensor-noise model. The
-//! measured RMS is reported as measured. A systematic bias is reported as a twin defect; the bound is not widened to
-//! force a pass.
+//! This measures synthetic pipeline noise, not real-world accuracy; the
+//! fixture has no sensor-noise model. Keep the RMS limit unchanged and treat
+//! systematic bias as a twin defect.
 
 use std::path::{Path, PathBuf};
 
@@ -37,9 +33,7 @@ use crate::synthetic::{
     read_fixture_text, reserve_frame_line, validity_flags,
 };
 
-/// One rendered nadir frame: the pinhole camera plus its planar metric depth
-/// and per-pixel validity (the lean committed pass set — no RGB, normals or
-/// Position needed for the fidelity measurement).
+/// Rendered nadir frame with pinhole camera, planar metric depth and validity.
 #[derive(Debug, Clone)]
 pub struct FidelityFrame {
     /// Frame index within the session.
@@ -205,14 +199,11 @@ impl FidelitySession {
     }
 }
 
-/// The committed analytic DEM ([`Dem`]) exposed as an [`AnalyticScene`] so the
-/// accuracy evaluator can score against it.
+/// The committed analytic [`Dem`] exposed as an [`AnalyticScene`] for accuracy scoring.
 ///
-/// [`AnalyticScene::dem_height`] samples the exact heightfield used to displace
-/// the bed (`heightfield.dem_from_heightmap`), bilinearly within the bed
-/// footprint. [`evaluate_dem`] does not call the other trait methods; depth
-/// evidence comes from the renderer. The other methods return `z - height`,
-/// an upward normal, and no raycast.
+/// [`AnalyticScene::dem_height`] bilinearly samples the bed's exact source
+/// heightfield (`heightfield.dem_from_heightmap`) within its footprint.
+/// [`evaluate_dem`] uses this method; rendered depth supplies the evidence.
 #[derive(Debug, Clone)]
 pub struct DemScene {
     dem: Dem,
@@ -244,8 +235,8 @@ impl DemScene {
     /// input; so does any point [`Dem::height_at`] still refuses after the
     /// clamp, such as an infinite coordinate on the infinite footprint
     /// [`Dem::load`] admits. A fabricated `0.0` would score as a real truth
-    /// height; `NaN` makes any RMS it reaches non-finite, so a
-    /// gate fails rather than passes on it.
+    /// height; `NaN` makes any RMS it reaches non-finite, so
+    /// the check fails.
     fn height_clamped(&self, x: f64, y: f64) -> f64 {
         let (hx, hy) = self.dem.footprint();
         self.dem
@@ -254,19 +245,10 @@ impl DemScene {
     }
 }
 
-/// Clamps `v` into `[-half + ε, half - ε]` (`ε = 1e-9` m), nudged inside
-/// [`Dem::height_at`]'s closed footprint so rounding in its grid mapping
-/// cannot carry an edge coordinate past the last row or column. Where `half`
-/// is so large that subtracting `ε` rounds back to `half`, the bound is the
-/// edge itself, which `height_at` still accepts.
-///
-/// A half-extent at or below `ε` (a full width at or below `2ε`;
-/// [`Dem::load`] accepts any positive extent) leaves no such interval, so
-/// every non-`NaN` coordinate maps to the footprint centre instead of handing
-/// `f64::clamp` reversed bounds (a panic). The centre height comes from the
-/// DEM's stored samples (bilinearly interpolated where the centre falls
-/// between them), though the centre is not the nearest point to a far
-/// query. `NaN` stays `NaN`.
+/// Clamps `v` to the closed DEM footprint, inset by `ε = 1e-9` m where
+/// representable, to avoid grid-rounding past its last row or column. If a
+/// half-extent is `<= ε` (full width `<= 2ε`), non-`NaN` inputs map to the
+/// centre because no interior interval exists; `NaN` remains `NaN`.
 fn clamp_inside(v: f64, half: f64) -> f64 {
     const EPS: f64 = 1e-9;
     if v.is_nan() {
@@ -295,14 +277,12 @@ impl AnalyticScene for DemScene {
     }
 
     fn raycast(&self, _origin: [f64; 3], _dir: [f64; 3]) -> Option<f64> {
-        // The twin renders the depth; this scene is a DEM-height oracle only.
+        // The twin renders depth; this scene supplies only expected DEM heights.
         None
     }
 }
 
-/// The target the twin-fusion RMS must meet: the 1 mm RMS limit itself
-/// (≤ 1 mm RMS). Re-exported from the accuracy harness so the fidelity check
-/// asserts against the *same* number the accuracy test does.
+/// Maximum analytic accuracy twin-fusion RMS: 1 mm. Shared with the accuracy check.
 pub const A2A_GATE_RMS_M: f64 = A2A_TARGET_RMS_M;
 
 /// The structured result of one twin-fidelity scenario.
@@ -324,7 +304,7 @@ pub struct FidelityReport {
 }
 
 impl FidelityReport {
-    /// Whether the measured twin-fusion RMS meets the 1 mm RMS limit.
+    /// Whether the measured twin-fusion RMS is at most the analytic accuracy limit.
     #[must_use]
     pub fn meets_a2a(&self) -> bool {
         self.accuracy
@@ -351,7 +331,7 @@ impl core::fmt::Display for FidelityReport {
         match &self.accuracy.errors {
             Some(e) => writeln!(
                 f,
-                "  Analytic accuracy: measured RMS {:.4} mm (gate <= {:.0} mm) — {}",
+                "  Analytic accuracy: measured RMS {:.4} mm (maximum {:.0} mm) — {}",
                 e.rms_m * 1e3,
                 A2A_GATE_RMS_M * 1e3,
                 if self.meets_a2a() { "PASS" } else { "FAIL" },
@@ -392,8 +372,9 @@ pub struct FidelityScenario {
     pub eval_bounds: [f64; 4],
 }
 
-/// The committed fidelity matrix: the arena bed at the two analytic accuracy voxel sizes, one scene (the twin has one
-/// bed). The evaluated 0.24 m square sits inside the ~0.36 m nadir footprint.
+/// Fidelity scenarios for the arena bed at 10 mm and
+/// 5 mm voxels. The 0.24 m evaluation square lies within the ~0.36 m nadir
+/// footprint.
 #[must_use]
 pub fn fidelity_matrix() -> Vec<FidelityScenario> {
     let eval = [-0.12, 0.12, -0.12, 0.12];
@@ -415,19 +396,16 @@ pub fn fidelity_matrix() -> Vec<FidelityScenario> {
     ]
 }
 
-/// Runs one twin-fidelity scenario end to end: build rendered-depth
-/// observations, fuse through the real `CpuIntegrator`, extract the DEM, score
-/// it against the analytic DEM.
+/// Builds rendered-depth observations, fuses them through `CpuIntegrator`,
+/// extracts the DEM and scores it against analytic truth.
 ///
-/// `first_stamp_nanos`/`stamp_step_nanos` place the observations on a session
-/// timeline; `stale_after` classifies the DEM at the last stamp — all stated,
-/// none defaulted.
+/// `first_stamp_nanos` and `stamp_step_nanos` define the session timeline;
+/// `stale_after` classifies the DEM at the last stamp.
 ///
 /// # Errors
 ///
-/// [`SyntheticError`] if an observation cannot be built, or the propagated
-/// accuracy-harness error (map/integrator/DEM/region), wrapped as a parse
-/// error string so this crate keeps one fixture-error type on this path.
+/// [`SyntheticError`] if observation construction fails or map, integrator,
+/// DEM or region evaluation fails (evaluation failures are wrapped as `Parse`).
 #[allow(clippy::too_many_arguments)]
 pub fn run_fidelity(
     session: &FidelitySession,
@@ -487,7 +465,7 @@ pub fn run_fidelity(
 }
 
 fn harness_err(e: crate::accuracy::AccuracyError) -> SyntheticError {
-    SyntheticError::Parse(format!("accuracy harness: {e}"))
+    SyntheticError::Parse(format!("accuracy evaluation: {e}"))
 }
 
 struct FrameLine {
@@ -686,7 +664,7 @@ mod tests {
     fn dem_scene_height_matches_underlying_dem() {
         let dem = committed_analytic_dem().expect("dem loads");
         let scene = DemScene::new(dem.clone());
-        // Inside the footprint the oracle is exactly the bilinear DEM.
+        // Inside the footprint, expected heights come from the bilinear DEM.
         for (x, y) in [(0.0, 0.0), (0.1, -0.07), (-0.2, 0.15)] {
             assert_eq!(scene.dem_height(x, y), dem.height_at(x, y).unwrap());
         }

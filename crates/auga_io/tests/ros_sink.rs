@@ -1,7 +1,3 @@
-//! ROS sink tests use an in-process stalled queue and synthetic geometry.
-//!
-//! Run with `--nocapture` for the evidence lines.
-
 #![cfg(feature = "ros")]
 #![allow(
     clippy::unwrap_used,

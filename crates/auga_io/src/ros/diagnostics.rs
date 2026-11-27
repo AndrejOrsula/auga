@@ -1,10 +1,9 @@
 //! DEM and sink health encoded as `diagnostic_msgs/msg/DiagnosticArray`.
 //!
-//! DEM status includes a key-value note that per-cell provider provenance and
-//! unobserved reasons are absent from this compatibility message; both remain
-//! available through the canonical API. Sink status distinguishes reported
-//! drops and encoding or transport failures. A DEM with no measurements is
-//! not itself an error.
+//! DEM status notes that this compatibility message omits per-cell provider
+//! provenance and reasons for unobserved cells; the canonical API retains
+//! both. Sink status reports drops, encoding failures, and transport failures.
+//! A DEM with no measurements is valid.
 
 use auga_core::Rate;
 
@@ -29,9 +28,7 @@ pub const STATE_LEGEND_KEY: &str = "state_layer_codes";
 /// The `state` layer legend, so the topic decodes itself.
 pub const STATE_LEGEND: &str = "-1=not_extracted, 0=unobserved, 1=observed, 2=stale";
 
-/// A `DiagnosticStatus` for one sink: its rate, and every counter it keeps.
-///
-/// Each published status includes the sink's drop count.
+/// A `DiagnosticStatus` with one sink's rate and counters, including drops.
 #[must_use]
 pub fn sink_status(name: &str, stats: SinkStats, rate: Rate) -> DiagnosticStatus {
     let level = if stats.encoding_failures > 0 || stats.transport_failures > 0 {
@@ -43,7 +40,7 @@ pub fn sink_status(name: &str, stats: SinkStats, rate: Rate) -> DiagnosticStatus
     };
     let message = format!(
         "{} emitted, {} dropped under backpressure, {} encoding failure(s), \
-         {} transport failure(s), {} decimated by rate",
+         {} transport failure(s), {} skipped by the rate limit",
         stats.emitted,
         stats.dropped,
         stats.encoding_failures,

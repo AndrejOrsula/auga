@@ -1,4 +1,4 @@
-//! End-to-end input-bound checks for `natnet_capture`.
+//! Check `natnet_capture` input limits end to end.
 #![cfg(unix)]
 
 use std::path::{Path, PathBuf};
@@ -6,7 +6,7 @@ use std::process::Command;
 
 use auga_bench::capture::container::MAX_CONTAINER_BYTES;
 
-/// Removes the test directory even when an assertion fails.
+/// Remove the test directory on success or failure.
 struct Cleanup(PathBuf);
 
 impl Drop for Cleanup {

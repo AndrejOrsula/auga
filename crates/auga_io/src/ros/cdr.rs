@@ -28,9 +28,7 @@ pub const ENCAPSULATION_LEN: usize = 4;
 
 /// A refusal to serialise a message to CDR.
 ///
-/// Like [`RosEncodeError`](super::RosEncodeError), every variant is a
-/// refusal rather than a substitution: nothing here truncates, rounds or
-/// defaults its way to a byte buffer.
+/// Encoding refuses invalid input instead of truncating or substituting it.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum CdrError {
@@ -401,16 +399,13 @@ mod tests {
         }
     }
 
-    /// Compares `got` against a payload captured off the wire, allowing
-    /// disagreement **only** at `padding`.
+    /// Compares `got` with a captured payload, allowing differences only in
+    /// the listed padding bytes.
     ///
-    /// CDR does not constrain the value of a padding byte, and Fast-CDR (the
-    /// serialiser behind `rmw_zenoh_cpp`) leaves whatever was in its buffer
-    /// there — the captures below carry `6d 73 67` and `cf 6c 8b` in those
-    /// slots. So the assertion is: same length, same bytes everywhere else,
-    /// and `padding` is exactly the disagreeing set. The second half is what
-    /// stops the allowance from being a licence: a padding index that happens
-    /// to agree fails the test too.
+    /// CDR does not specify padding-byte values. Fast-CDR left `6d 73 67`
+    /// and `cf 6c 8b` in the captured padding. The test requires equal
+    /// lengths, equal non-padding bytes, and differences at exactly the
+    /// listed padding offsets.
     fn assert_matches_capture(got: &[u8], capture_hex: &str, padding: &[usize]) {
         let want: Vec<u8> = (0..capture_hex.len() / 2)
             .map(|i| u8::from_str_radix(&capture_hex[i * 2..i * 2 + 2], 16).unwrap())
@@ -420,10 +415,8 @@ mod tests {
         assert_eq!(differ, padding, "disagreeing byte offsets");
     }
 
-    // The oracle that is not this crate's own arithmetic: three payloads
-    // serialised by `rmw_zenoh_cpp` 0.2.0 on ROS 2 Jazzy, captured off a
-    // zenoh session. Each is a default-constructed message
-    // from `ros2 topic pub <type> "{}"`.
+    // Reference payloads captured from default messages published by
+    // `rmw_zenoh_cpp` 0.2.0 on ROS 2 Jazzy. The captured reference payloads are pinned below.
 
     const CAPTURE_DIAGNOSTIC_ARRAY: &str = "0001000000000000000000000100000000cf6c8b00000000";
 

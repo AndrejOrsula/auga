@@ -1,39 +1,11 @@
-//! Sanitation: extract a committed subset that **provably** resolves
-//! against the full capture by hash.
+//! Extract and verify a subset of a full raw capture by SHA-256.
 //!
-//! # Mechanism
-//!
-//! The full capture is not committed. The committed
-//! artifact is a *subset container* plus a text *manifest*:
-//!
-//! - every packet record has a canonical encoding
-//!   ([`PacketRecord::encode`]: timestamp + source + length + bytes) and
-//!   therefore a per-packet SHA-256;
-//! - the manifest records the SHA-256 of the **full** container image, the
-//!   SHA-256 of the **subset** container image, the selection rule, and —
-//!   per subset packet — its index in the full capture and its per-packet
-//!   record hash;
-//! - [`verify`] recomputes everything from the two container images:
-//!   container hashes must match the manifest; the entry list must cover
-//!   every subset record **exactly once** (`subset_index` values are
-//!   required to be exactly `0..n` in order — a bijection, so a repeated
-//!   index can never leave a record unverified) with `full_index` values
-//!   **strictly ascending** (the subsequence-in-capture-order property
-//!   [`select_subset`] actually produces — no duplicated or reordered
-//!   full-capture packets); and each subset record's hash must equal both
-//!   the manifest entry and the hash of the record at the claimed index of
-//!   the full capture. A reviewer holding the full capture (or only its
-//!   published hash plus the packet hashes) can therefore prove the
-//!   committed subset is drawn verbatim from it — metadata included —
-//!   without trusting the sanitiser. Finally the manifest's rule line must
-//!   be exactly a line [`SubsetRule::describe`] writes, and re-applying that
-//!   rule to the full capture must select exactly the listed packets, so
-//!   the rule is a checked claim rather than a free-text label.
-//!
-//! Selection ([`select_subset`]) uses only the 4-byte framing peek
-//! ([`crate::capture::frame`]): first N FrameOfData-shaped packets plus
-//! every SERVERINFO/RESPONSE/MODELDEF-shaped packet.
-
+//! Each packet has a canonical encoding. The manifest records full and subset
+//! indices plus packet hashes; the subset is a duplicate-free subsequence in
+//! receive order. Verification checks both container hashes, counts, a
+//! bijection over subset records, each record against its claimed full index,
+//! and that the parsed selection rule reproduces the index list. The raw
+//! capture stays local.
 use super::container::{PacketRecord, decode_container, encode_container};
 use super::frame::{self, MSG_FRAME_OF_DATA, MSG_MODELDEF, MSG_RESPONSE, MSG_SERVERINFO};
 use super::sha256::{hex, sha256};

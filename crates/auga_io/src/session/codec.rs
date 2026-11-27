@@ -1,11 +1,6 @@
-//! The byte layer of the `AUGASES\0` session container: the canonical
-//! encoding of one [`SessionEvent`], of one calibration record, and the
-//! primitive readers/writers both sides share.
-//!
-//! Every function here is a **pure function of its arguments**: no clock, no
-//! RNG, no `HashMap`, no `usize` in the byte image, no platform-dependent
-//! layout. See the [module documentation](super) for the architecture-
-//! independence argument this file implements.
+//! Argument-only codecs for [`SessionEvent`]s and calibration records in the
+//! `AUGASES\0` container. No clock, RNG, `HashMap`, `usize`, or platform layout
+//! affects the bytes; see [`super`] for portability guarantees.
 
 use auga_core::{
     Body, BodyId, BoundedText, Buf, CalibrationHash, ClockModel, Covariance6, DepthBuf, Duration,
@@ -41,11 +36,9 @@ pub(super) const MARKER_SAMPLE_LEN: usize = 3 * 8 + 1 + 4;
 /// One encoded depth sample, in bytes: an `f32` bit pattern.
 pub(super) const DEPTH_SAMPLE_LEN: usize = 4;
 
-/// Cumulative budget for heap-backed values decoded from a session image.
-///
-/// A refusal reports [`SessionFormatError::BudgetExceeded`] with `actual` =
-/// the cumulative bytes requested so far, the refused request included, and
-/// `limit` = the budget this was created with, both in bytes.
+/// Budget for heap bytes decoded from a session. On refusal,
+/// [`SessionFormatError::BudgetExceeded`] reports cumulative requested bytes
+/// in `actual` (including the refused request) and the byte cap in `limit`.
 pub(crate) struct DecodeBudget {
     remaining: usize,
     limit: usize,
@@ -122,9 +115,8 @@ pub(super) fn put_i64(out: &mut Vec<u8>, v: i64) {
     out.extend_from_slice(&v.to_le_bytes());
 }
 
-/// Writes an `f64` as its **IEEE-754 binary64 bit pattern**, little-endian.
-/// No decimal formatting, no rounding, no platform float layout assumed
-/// beyond binary64 itself (guaranteed by the Rust language definition).
+/// Writes the IEEE-754 binary64 bit pattern as little-endian bytes, without
+/// decimal formatting or rounding.
 pub(super) fn put_f64(out: &mut Vec<u8>, v: f64) {
     out.extend_from_slice(&v.to_bits().to_le_bytes());
 }
@@ -134,8 +126,8 @@ pub(super) fn put_f32(out: &mut Vec<u8>, v: f32) {
     out.extend_from_slice(&v.to_bits().to_le_bytes());
 }
 
-/// A `usize` count written as the format's `u32`, refusing rather than
-/// truncating. Nothing in the byte image is ever a `usize`.
+/// Writes a count as `u32`, returning an error if it does not fit. The format
+/// contains no `usize`.
 fn put_count(out: &mut Vec<u8>, what: &'static str, n: usize) -> Result<(), SessionFormatError> {
     let n = u32::try_from(n).map_err(|_| SessionFormatError::CountOverflow { what })?;
     put_u32(out, n);
@@ -303,57 +295,29 @@ fn candidates(q: [f64; 4], steps: i64) -> [Option<[f64; 4]>; 10] {
     ]
 }
 
-/// The canonical `(w, x, y, z)` quaternion bits recorded for `rotation`: a
-/// representative the reader reconstructs **exactly**, for *every* rotation.
+/// Quaternion bits that [`Rotation::from_quaternion`] reads back exactly.
 ///
-/// # The constraint
+/// The reader normalizes input, so replay-and-record preserves bytes only when
+/// stored `c` is a fixed point: `normalise(c) == c`.
 ///
-/// `auga_core` exposes only the *normalising*
-/// [`Rotation::from_quaternion`], so a reader necessarily applies
-/// `q ↦ q / ‖q‖` to whatever this writer stored. The container's byte image
-/// is therefore stable under replay-and-re-record — the property the pinned
-/// stream hash rests on — **iff** the stored components satisfy
-/// `normalise(c) == c`. Call such a `c` *canonical*.
+/// Repeated normalization may not converge. Floyd detection over
+/// 200,000 rotations per population found tails up to 83,486 passes; 0.10–0.19%
+/// needed more than 14, 4/200,000 `from_axis_angle` rotations had not arrived
+/// after 100,000, and 0.55–0.87% ended in 2- or 3-cycles. A bound can reject
+/// ordinary rotations; no bound permits five-figure loops that move
+/// values by tens of thousands of ulps.
 ///
-/// # Why iterating `q ← normalise(q)` is wrong, and cannot be repaired
+/// This writer searches nearby candidates in deterministic order and never
+/// refuses: 70.8% are already canonical, including every rotation decoded by
+/// this codec; one normalization pass handles another 26.5%; searching ten
+/// candidates per step handles 2.67% at one step and 0.004% at two.
 ///
-/// The obvious writer normalises repeatedly until it stops moving. It does
-/// not stop. Measured with Floyd cycle detection over 200 000
-/// rotations per population: the orbit of `normalise` reaches its terminal
-/// cycle only after a tail of up to **83 486** passes; **0.10 – 0.19 %** of
-/// rotations need more than 14; 4 of 200 000 `from_axis_angle` rotations had
-/// not arrived after 100 000; and **0.55 – 0.87 %** never reach a fixed point
-/// at all, ending in a 2- or 3-cycle. Raising a pass bound cannot repair
-/// that: bounded, it refuses
-/// ordinary rotations; unbounded, it is a
-/// live-path loop with a five-figure worst case that also *moves* the
-/// recorded value by tens of thousands of ulps.
+/// The search terminates because each step moves outward and every ray leaves
+/// finite `f64`.
 ///
-/// # What this does instead
-///
-/// It **searches** for a canonical representative near the rotation, in a
-/// deterministic order, and never refuses:
-///
-/// 1. if the rotation's own components are canonical, they are recorded
-///    verbatim (**70.8 %** of rotations, and *every* rotation that this
-///    codec itself decoded — so a replayed session is a fixed point of the
-///    whole pipeline, not merely of the codec);
-/// 2. otherwise one normalising pass is tried (a further **26.5 %**);
-/// 3. otherwise the search widens by one representable step at a time over
-///    the ten [`candidates`] per distance (**2.67 %** settle at one step,
-///    **0.004 %** at two).
-///
-/// **Termination.** Each widening consults candidates strictly further from
-/// the rotation, and every ray leaves the finite `f64` range after finitely
-/// many steps, at which point the loop stops: there is no bound to fall off
-/// and no input on which this diverges.
-///
-/// **Fidelity.** The representative differs from the rotation the caller
-/// supplied by at most a few units in the last place of one component — a
-/// relative perturbation below `2⁻⁵⁰`, far under any σ this system quotes —
-/// and it is recorded *as* the session's value, so what a replay reads back
-/// is exactly what the container says. Nothing is silently renormalised on
-/// the read side.
+/// The representative moves at most a few ulps in one component (relative
+/// perturbation below `2⁻⁵⁰`, less than any quoted σ). It is recorded verbatim,
+/// so replay returns the same value without read-side normalization.
 pub(super) fn canonical_quaternion(rotation: &Rotation) -> [f64; 4] {
     let q = rotation.quaternion();
     if is_canonical(q) {
@@ -502,11 +466,8 @@ fn read_bounded_text(
 
 /// The ordering key of an encoded record: `(stamp, source_id, seq, kind)`.
 ///
-/// The first three components are the replay order fixes. `kind` is
-/// consulted **only** when all three tie, so it refines the stated rule
-/// without ever contradicting it; a clock-model update (`kind` 0) then
-/// precedes an observation (`kind` 1) at the same instant, which is the order
-/// the model must be in place for the observation to be interpreted.
+/// Replay orders by the first three fields; `kind` breaks ties.
+/// Clock updates (`kind` 0) precede observations (`kind` 1) at the same instant.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub(super) struct RecordKey {
     pub(super) stamp_ns: i64,
@@ -532,11 +493,9 @@ impl RecordKey {
     }
 }
 
-/// The canonical byte encoding of one [`SessionEvent`].
-///
-/// Layout — `kind · stamp_ns · source · seq · payload_len · payload`, with the
-/// [`RECORD_PREFIX_LEN`]-byte prefix carrying the ordering key so a reader can
-/// verify canonical order without decoding payloads:
+/// Encodes one [`SessionEvent`] as `kind · stamp_ns · source · seq · payload_len · payload`.
+/// The [`RECORD_PREFIX_LEN`]-byte prefix lets readers check order before
+/// decoding the payload.
 ///
 /// | Offset | Bytes | Content |
 /// |---|---|---|
@@ -1326,9 +1285,7 @@ mod tests {
         assert_eq!(record.len(), RECORD_PREFIX_LEN + 1);
     }
 
-    /// The per-element encoded lengths that the reader's count checks and
-    /// the decode-budget derivation rely on are the lengths the encoder
-    /// actually writes. Expected values are counted field by field, by hand.
+    /// Check encoded-length constants against field sizes and encoder output.
     #[test]
     fn element_length_constants_match_the_encoder() {
         // body u32 + stamp i64 + translation 3 × f64 + rotation 4 × f64 +
@@ -1404,16 +1361,13 @@ mod tests {
         assert_eq!(out.len(), CALIBRATION_V2_PREFIX_LEN + 1 + 2 + 4 + 2 + 1);
     }
 
-    /// Rotations whose own components **and** one normalising pass are both
-    /// non-canonical, so [`canonical_quaternion`] has to search; one for each
-    /// of the ten positions in the documented one-step candidate order (index
-    /// 0 is the joint nudge towards zero, 1 the joint nudge away from zero,
-    /// then component 0 down and up, component 1 down and up, and so on).
+    /// Fixtures require a search: neither the original components nor one
+    /// normalization pass is canonical. They cover all ten one-step candidates
+    /// in documented order: joint nudges toward/away from zero, then each
+    /// component toward/away from zero.
     ///
-    /// Found by a seeded scan (the [`Lcg`] above, seed `0x2026_1021_0001`,
-    /// four raw components in `[-1, 1)` per draw) and stored as bit patterns,
-    /// so each input is reproduced exactly. The expected representative is
-    /// not stored: the test below derives it independently.
+    /// A seeded scan (`0x2026_1021_0001`, four values in `[-1, 1)`) found these
+    /// exact bit patterns. The test derives each expected representative.
     const SEARCHED_ROTATIONS: [(usize, [u64; 4]); 10] = [
         (
             0,

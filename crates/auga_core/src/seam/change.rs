@@ -5,8 +5,8 @@ use crate::seam::ingest::Observation;
 
 /// What a change detector reports for one observation.
 ///
-/// A change detector may use this mask to gate expensive providers, inform
-/// a vision-motion dynamics policy or adjust staleness. It never writes
+/// A change detector may use this mask to skip expensive providers, inform
+/// a vision-motion dynamics policy, or adjust staleness. It never writes
 /// geometry by itself. There is no `Default`; use [`ChangeMask::All`]
 /// when the detector cannot determine what changed. `#[non_exhaustive]`:
 /// image-space regions can be represented without changing downstream matches.
@@ -27,7 +27,7 @@ pub enum ChangeMask {
 
 /// The change seam.
 ///
-/// The detector gates expensive work and informs the vision-motion
+/// The detector can skip expensive work and inform the vision-motion
 /// dynamics policy. Its result is only a hint: it cannot create a surface,
 /// claim free space or write a fused value. Real measurements perform that
 /// work.

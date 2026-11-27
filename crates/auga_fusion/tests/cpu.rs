@@ -104,58 +104,14 @@ fn points_obs(
     }
 }
 
-// Fixed-point update: the hand-computed bit-exact fixed-point update.
-
-/// Expected values are derived by hand, independently of the code under test.
-///
-/// Setup: truncation = 0.1 m, `w_max = 64`, empty voxel, provider bit for
-/// id 3 = `0b1000`.
-///
-/// Encode facts: the f32 values
-/// 0.05, 0.025 and 0.1 share the mantissa-ratio property (0.05 = 0.1/2 and
-/// 0.025 = 0.1/4 exactly in binary — same mantissa, shifted exponent), so
-/// the f64 divisions are EXACT:
-///   q(0.05) = round( 0.5 · 32767) = round( 16383.5 ) = +16384
-///                                       (ties away from zero)
-///   q(−0.025)= round(−0.25 · 32767) = round(−8191.75) = −8192
-///   q(0.1) = round( 1.0 · 32767) = +32767
-///
-/// Update 1 — d = 0.05 m, w = 1, on the empty voxel (0, 0, 0, 0):
-///   mean : (0·0 + 1·16384) / (0 + 1) = 16384        → sdf  = 16384
-///   W    : min(0 + 1, 64)                           → W    = 1
-///   m2   : r0 = 16384 − 0 = 16384; r1 = 16384 − 16384 = 0
-///          inc = rnd(1·16384·0·256 / 32767²) = 0    → m2   = 0
-///   src  : 0 | 0b1000                               → 0b1000
-///
-/// Update 2 — d = −0.025 m, w = 1:
-///   mean : (1·16384 + 1·(−8192)) / 2 = 8192/2 = 4096 exactly
-///                                                   → sdf  = 4096
-///   W    : min(1 + 1, 64)                           → W    = 2
-///   m2   : r0 = −8192 − 16384 = −24576
-///          r1 = −8192 − 4096  = −12288
-///          num = 1 · (−24576)·(−12288) · 256
-///              = 301 989 888 · 256 = 77 309 411 328
-///          den = 32767² = 1 073 676 289
-///          77 309 411 328 / 1 073 676 289 = 72 rem 4 718 520
-///          (72 · 1 073 676 289 = 77 304 692 808); the remainder is
-///          below den/2 = 536 838 144.5, so rnd → 72
-///                                                   → m2   = 72
-///          [sanity: (−0.75)·(−0.375)·256 = 72.0 in exact real
-///           arithmetic — the fixed-point path lands on the same value]
-///
-/// Update 3 — d = 0.1 m (the band edge), w = 3 (exercises w > 1 and a
-/// non-trivial rounding):
-///   mean : (2·4096 + 3·32767) / (2 + 3) = (8192 + 98301)/5
-///        = 106493/5 = 21298.6 → rnd (0.6 above half) → sdf  = 21299
-///   W    : min(2 + 3, 64)                            → W    = 5
-///   m2   : r0 = 32767 − 4096  = 28671
-///          r1 = 32767 − 21299 = 11468
-///          num = 3 · 28671 · 11468 · 256
-///              = 3 · 328 799 028 · 256 = 252 517 653 504
-///          252 517 653 504 / 1 073 676 289 = 235 rem 203 725 589
-///          (235 · 1 073 676 289 = 252 313 927 915); remainder below
-///          den/2, rnd → 235
-///          m2 = 72 + 235                             → m2   = 307
+/// Hand-derived fixed-point updates, with truncation 0.1 m,
+/// `w_max = 64`, and provider bit `0b1000`. Half-away rounding encodes
+/// `0.05`, `-0.025`, and `0.1` as `16384`, `-8192`, and `32767`.
+/// Starting from an empty voxel, weights 1, 1, 3 produce
+/// `(sdf, weight, m2, sources)` values `(16384, 1, 0, 0b1000)`,
+/// `(4096, 2, 72, 0b1000)`, and `(21299, 5, 307, 0b1000)`. For the last
+/// mean, `(2·4096 + 3·32767)/5 = 21298.6`, rounded to 21299; its m2
+/// increment is 235, added to the prior 72.
 #[test]
 fn hand_computed_update_matches_to_the_last_bit() {
     let trunc = 0.1_f32;
@@ -224,32 +180,12 @@ fn mean_rounding_ties_away_from_zero() {
     assert_eq!(neg.sdf, -2);
 }
 
-// Weighted variance: weighted Welford vs an independent two-pass variance.
-
-/// Feeds a fixed sequence of unit-weight distances through `fuse_voxel`
-/// and compares the accumulated m2 against a naive TWO-PASS sum of
-/// squared deviations computed here in the test — an independent
-/// computation sharing no code with the integrator.
-///
-/// Inputs to the two-pass reference are the QUANTISED normalised values
-/// `d̂ᵢ = q(dᵢ)/32767`: the encode step is pinned separately (the
-/// bit-exact test above and `sdf_to_fixed`'s own doctests), so this test
-/// isolates the Welford recurrence itself.
-///
-/// Tolerance derivation (the documented fixed-point quantisation bounds):
-/// with exact arithmetic, sequential Welford over n unit-weight samples
-/// is IDENTICAL to the two-pass sum Σ(d̂ᵢ − mean)². The fixed-point path
-/// deviates only by
-///   (a) m2 increment rounding: ≤ 0.5 lsb = 0.5/256 band² per step;
-///   (b) the stored running mean is rounded to the 1/32767 lattice each
-///       step (≤ 0.5 lsb); it enters each increment through two residuals
-///       of magnitude ≤ 2, and the per-step mean perturbations can
-///       accumulate across steps, so the m2 effect is bounded by
-///       n · (2·2·(n·0.5/32767)) = 2n²/32767.
-/// Total: n·0.5/256 + 2n²/32767; for n = 12 that is 0.0234 + 0.0088 ≈
-/// 0.033 band². The asserted bound 0.05 band² adds slack for the (tiny)
-/// f64 rounding in the reference itself; the signal (M2 ≈ 2 band²) is
-/// ~60× larger, so the check is far from vacuous.
+/// Compare `fuse_voxel`'s unit-weight Welford m2 with an independent two-pass
+/// sum over quantised normalized inputs `d̂ᵢ = q(dᵢ)/32767`. For n samples,
+/// increment rounding contributes at most `n·0.5/256` band²; rounded means
+/// add at most `2n²/32767`. At n = 12 the bound is about 0.033 band². The
+/// asserted 0.05 allows for f64 reference rounding; the test variance is
+/// about 2 band².
 #[test]
 fn welford_m2_matches_independent_two_pass_variance() {
     let trunc = 0.1_f32;

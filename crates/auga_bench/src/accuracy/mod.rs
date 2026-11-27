@@ -32,13 +32,13 @@ use crate::analytic::AnalyticError;
 use auga_fusion::cpu::IntegrateError;
 use auga_fusion::dem::DemError;
 
-/// A failure constructing or running the accuracy harness.
+/// An error while building or running the accuracy evaluation.
 ///
-/// Explicit failures returned by the harness. Library paths do not panic.
+/// Errors returned by the evaluation. Library code does not panic.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub enum AccuracyError {
-    /// A harness parameter failed validation.
+    /// An evaluation parameter failed validation.
     InvalidParams {
         /// What was wrong.
         what: &'static str,
@@ -65,12 +65,11 @@ pub enum AccuracyError {
     Pose(auga_core::PoseBuildError),
     /// A map-model error (construction/allocation).
     Map(auga_core::MapError),
-    /// A ground-truth point cannot be scored, named by its index in the
-    /// artifact. The whole evaluation is refused — a partially
-    /// scored artifact would report a figure over a population nobody
-    /// chose.
+    /// A ground-truth point cannot be scored, identified by its index in the
+    /// file. Refuse the full evaluation; partial scoring would report
+    /// a result for an unapproved subset of points.
     UnscorablePoint {
-        /// The point's index in the artifact's `points`.
+        /// The point index in the file's `points` list.
         index: usize,
         /// What was wrong with it.
         what: &'static str,
@@ -80,7 +79,7 @@ pub enum AccuracyError {
 impl core::fmt::Display for AccuracyError {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {
-            Self::InvalidParams { what } => write!(f, "invalid harness parameter: {what}"),
+            Self::InvalidParams { what } => write!(f, "invalid evaluation parameter: {what}"),
             Self::VoxelSizeMismatch { requested, view } => write!(
                 f,
                 "ground-truth voxel size mismatch: requested {requested:?}, DEM view {view:?}"

@@ -27,7 +27,7 @@ fn session(label: &str) -> SessionIdentity {
     session_with_config(label, "config")
 }
 
-/// The stream `label` under the config `config`: one stream, another header.
+/// Build stream `label` with config `config` and a distinct header.
 fn session_with_config(label: &str, config: &str) -> SessionIdentity {
     SessionIdentity {
         config_hash: hash(config),

@@ -1012,7 +1012,7 @@ mod underflow_allowance_tests {
     #[test]
     fn subnormal_bounds_keep_an_absolute_rounding_allowance() {
         // PoseBuffer has micrometre sigma floors. Use the existing placement
-        // seam directly to exercise genuinely subnormal inflated geometry.
+        // low-level function directly to exercise subnormal inflated geometry.
         let body = BodyId::new(92);
         let hull = Hull::new(
             body,

@@ -154,9 +154,7 @@ mod tests {
 
     #[test]
     fn projection_uses_the_caller_supplied_area() {
-        // Two blocks contain 10,240 logical bytes. At 10 mm with 100
-        // observed cells, the covered area is 0.01 m², so the 2 m² projection is
-        // 2,048,000 B.
+        // 10,240 B / 0.01 m² × 2 m² = 2,048,000 B.
         let report = MemoryReport::measure(&map_with_blocks(2), 100);
         assert_eq!(report.projected_bytes_for_area(0.0), None);
         assert_eq!(report.projected_bytes_for_area(-1.0), None);

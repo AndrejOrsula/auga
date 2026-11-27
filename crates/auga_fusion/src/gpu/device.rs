@@ -1,21 +1,12 @@
-//! Compiled only with the `gpu` feature.
+//! Compiled with the
+//! `gpu` feature. The integer update matches [`crate::cpu::fuse_voxel`] in
+//! `i64`; geometry uses `f32`; threads own separate voxel quads and process
+//! observations and elements in order. Block marking runs on the device,
+//! then [`BlockAllocator::mark_ids`] and compaction run on the host.
 //!
-//! Everything numerical here implements the contract stated in the
-//! [`gpu` module docs](super): the integer fusion law is the verbatim
-//! `i64` arithmetic of [`crate::cpu::fuse_voxel`] (bit-exact by
-//! construction, `SHADER_INT64` required); geometry runs in `f32` with the
-//! Class-A/Class-B parity consequences derived there; iteration is
-//! parallel over voxels (one thread per voxel quad, exclusive word
-//! ownership, no atomics anywhere) and sequential over observations and
-//! over elements within a voxel; block allocation is host-side two-phase
-//! through [`BlockAllocator`] via the documented `mark_ids` seam.
-//!
-//! Safety: this crate keeps `#![forbid(unsafe_code)]`. Launch arguments
-//! are built through cubecl 0.10's safe surface —
-//! [`TensorBinding`] has public fields and
-//! a safe `into_array_arg` — with the length invariant discharged by
-//! construction: every binding's length is the element count of the very
-//! buffer uploaded two lines above it.
+//! Launch arguments use cubecl 0.10's safe API: `TensorBinding` has public
+//! fields and `into_array_arg` is safe. Each binding length comes from the
+//! buffer uploaded two lines earlier.
 
 use core::marker::PhantomData;
 
@@ -1073,7 +1064,7 @@ fn update_depth_kernel(
     }
 }
 
-/// The i64 op-set conformance kernel (gated test `device_i64_conformance`
+/// The i64 op-set conformance kernel (GPU test `device_i64_conformance`
 /// pins it against a CPU mirror): exercises exactly the operations the
 /// fuse law relies on — mul/add/sub, branchless round-half-away division
 /// (shift/xor), clamp, mask, power-of-two pack/unpack — on mixed-sign
@@ -1096,7 +1087,7 @@ fn i64_conformance_kernel(io: &mut Array<u32>, n: u32) {
 }
 
 /// The CPU mirror of the private `i64_conformance_kernel` (same ops through
-/// `std` i64 arithmetic) — the gated test asserts bit equality per lane.
+/// `std` i64 arithmetic); the device conformance test checks each input.
 #[must_use]
 pub fn i64_conformance_reference(lane: u32) -> u32 {
     let a = i64::from(lane) - 512;
@@ -1145,11 +1136,11 @@ impl Default for TestFaults {
     }
 }
 
-/// The GPU integrator: the tier-2 backend implementing the exact
-/// [`crate::cpu`] observation contract (same errors, same counters, same
-/// allocator seam) with the kernels above.
+/// GPU backend implementing the same observation contract as [`crate::cpu`]:
+/// same errors and counters, with block allocation handled by
+/// [`BlockAllocator`] and fusion handled by the kernels above.
 ///
-/// One instance owns the map side of the seam exactly like
+/// One instance owns the map, as in
 /// [`CpuIntegrator`](crate::cpu::CpuIntegrator): sequential observations,
 /// deterministic candidate order, no atomics, no wall-clock.
 pub struct GpuIntegrator {
@@ -1247,11 +1238,10 @@ impl GpuIntegrator {
         self.ctx.adapter()
     }
 
-    /// Integrates one observation — the GPU implementation of the exact
-    /// [`CpuIntegrator::integrate`](crate::cpu::CpuIntegrator::integrate)
-    /// contract (same validation, same counters, same allocator seam,
-    /// same traversal semantics; parity bounds in the
-    /// [`gpu` module docs](crate::gpu)).
+    /// Integrates one observation using the same validation, counters, block
+    /// allocation, and traversal order as
+    /// [`CpuIntegrator::integrate`](crate::cpu::CpuIntegrator::integrate).
+    /// See the [`gpu` module docs](crate::gpu) for parity bounds.
     ///
     /// # Errors
     ///
@@ -1268,8 +1258,7 @@ impl GpuIntegrator {
         self.integrate_masked(map, obs, &HullMask::empty())
     }
 
-    /// Integrates with the CPU's two dynamics gates: measured elements in
-    /// both passes, and Q0.16 weights at voxel centres.
+    /// Applies CPU dynamics checks to measured elements and Q0.16 voxel weights.
     ///
     /// # Errors
     ///
@@ -1332,11 +1321,10 @@ impl GpuIntegrator {
 
     // -- mark-phase host side -----------------------------------------------
 
-    /// Consumes the readback of a mark kernel (8 f32 per element),
-    /// counting flags and enumerating marked blocks exactly like the CPU
-    /// mark pass, then feeds the ids through the documented
-    /// [`BlockAllocator::mark_ids`] GPU seam and compacts. On return
-    /// `self.candidates` is the sorted-unique candidate snapshot.
+    /// Reads eight f32 bounds per element, counts flags, and enumerates blocks
+    /// with the CPU mark rules. It passes the ids to
+    /// [`BlockAllocator::mark_ids`] and compacts them into the sorted unique
+    /// candidate snapshot in `self.candidates`.
     fn marks_from_aabbs(
         &mut self,
         map: &mut Map,
@@ -1865,7 +1853,7 @@ impl GpuIntegrator {
     }
 
     /// Runs the i64 conformance kernel on `lanes` lanes and returns the
-    /// device output (the gated test compares it against
+    /// device output (the GPU test compares it with
     /// [`i64_conformance_reference`]).
     ///
     /// # Errors
@@ -1897,8 +1885,7 @@ fn require_world_frame(frame: &FrameRef) -> Result<(), IntegrateError> {
         Ok(())
     } else {
         Err(IntegrateError::UnsupportedEvidence {
-            what: "evidence frame is not World; frame resolution through the pose seam \
-                   is unsupported",
+            what: "expected World coordinates at the observation timestamp",
         })
     }
 }
@@ -1958,7 +1945,7 @@ fn validate_readback_sizes(
 /// [`MARK_LATTICE_HALF_BLOCKS`] mark lattice, [`MAX_MARK_SPAN_BLOCKS`] per
 /// axis and in total). Returns `false` when the AABB is
 /// degenerate (caller counts it). Bounds are NOT checked here — compact
-/// rejects and counts out-of-bounds ids, exactly the documented seam.
+/// rejects and counts out-of-bounds ids, as the block allocator specifies.
 fn enumerate_aabb_blocks(
     map: &Map,
     lo: [f64; 3],
@@ -2109,7 +2096,7 @@ mod tests {
         StageUpdate,
     }
 
-    /// Exercises the public dispatch and actual mark/assemble/stage wiring.
+    /// Exercises the public `integrate` call and the mark, assemble, and stage steps.
     /// The pure helper tests below remain independent boundary evidence.
     fn assert_driver_failure_is_atomic(driver: Driver, fault: DriverFault) {
         let ctx = match GpuContext::new() {

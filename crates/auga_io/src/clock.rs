@@ -23,6 +23,10 @@ pub mod fiducial;
 pub use fiducial::{AlignmentFailure, FiducialAligner, FiducialEstimate, FiducialObservation};
 
 /// Default bounded-window length, in delay samples.
+///
+/// The 512-sample default covers about 5.1 s at a 100 Hz sample rate.
+/// This resolves ppm drift against microsecond-scale envelope noise
+/// while tracking rate changes. Adjust the window with [`ClockEstimator::with_window`].
 pub const DEFAULT_WINDOW: usize = 512;
 
 /// Minimum number of delay samples required for an envelope fit.
@@ -120,13 +124,11 @@ impl ClockTier {
 /// tier.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct StampEvidence {
-    /// A hardware-synchronised timeline has been explicitly mapped to the
-    /// session. A populated protocol field is not enough: the source origin
-    /// and session origin must be known to the caller.
+    /// Hardware time is mapped to the session timeline. A protocol field alone
+    /// is insufficient; the caller must know both clock origins.
     pub hardware_sync: bool,
-    /// Finite positive tick period of an independent source clock, seconds,
-    /// when the stream carries one. `None` or an unusable value = arrival time
-    /// only.
+    /// Finite positive period, in seconds, of an independent clock; absent or
+    /// invalid periods mean arrival time only.
     pub source_clock_period_secs: Option<f64>,
 }
 
@@ -152,15 +154,12 @@ impl StampEvidence {
 /// arrival-only estimate. The estimator cannot measure them.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ClockDeclaration {
-    /// 1-σ of the hardware/PTP synchronisation, seconds. Used only when the
-    /// source is classified [`ClockTier::HardwareSync`]. Tier 1 is nominally
-    /// exact, but a σ of literally zero would be an optimistic default, so
-    /// tier 1 reports the declared bound instead.
+    /// Declared hardware/PTP synchronization σ, seconds, used for
+    /// [`ClockTier::HardwareSync`]. Tier 1 is nominally exact, but
+    /// zero uncertainty is never claimed, so the declared bound is reported.
     pub sync_sigma_secs: PositiveFinite<f64>,
-    /// Upper bound on one-way transport latency, seconds — the width of the
-    /// interval an arrival-only stamp is known to lie in. This is the only
-    /// input to the inflated σ of the no-usable-stamp path; declare it from
-    /// the deployment's measured or specified worst case, not from taste.
+    /// Deployment-measured or specified upper bound on one-way latency, seconds.
+    /// It bounds arrival-only stamps and determines their inflated σ.
     pub latency_bound_secs: PositiveFinite<f64>,
 }
 
@@ -232,11 +231,10 @@ pub struct EnvelopeFit {
     /// support pair. Everything else in the window lies on or above the line
     /// through these two.
     pub support: [usize; 2],
-    /// Leave-one-out sensitivity of `min_delay_secs` to its own support pair,
-    /// seconds: the largest change in the fitted offset when either support
-    /// point is removed and the envelope refitted. A well-supported envelope
-    /// barely moves; a fit resting on one lucky sample moves a lot. This is a
-    /// **measured** quantity and it is what tier 2's σ is built from.
+    /// Largest fitted-offset change, seconds, when either support point is
+    /// removed and the envelope refit. Small changes mean a well-supported
+    /// fit; large changes expose reliance on one sample. This measured value
+    /// feeds tier 2 σ.
     pub support_sensitivity_secs: f64,
     /// Span of the window on the source clock, seconds — the lever arm the
     /// drift estimate rests on.
@@ -348,29 +346,19 @@ impl SourceClockReport {
         }
     }
 
-    /// The session instant of an observation stamped `source_secs` on the
-    /// source clock:
+    /// Maps `source_secs` to a session instant:
     ///
     /// ```text
     /// t_session = source + offset + drift_ppm·1e−6 · source
     /// ```
     ///
-    /// [`ClockModel::offset`] is the affine intercept from source time to
-    /// session time. For an envelope fit `d(x) = a + b(x − x_ref)`, the model
-    /// stores `offset = a − b·x_ref` and `drift_ppm = b·1e6`. The source stamp
-    /// used by each tier is:
-    ///
-    /// - **tier 1** — already synchronised; the affine model is the identity;
-    /// - **tier 2** — the camera mid-exposure source stamp, mapped to session
-    ///   time by the fitted affine model;
-    /// - **tier 3, aligned** — the arrival stamp, corrected by
-    ///   `−`[`FiducialEstimate::offset_secs`];
-    /// - **tier 3, unestimated** — the arrival stamp, uncorrected. The
-    ///   mapping is the identity; its uncertainty is in
-    ///   [`stamp_std_dev`](Self::stamp_std_dev).
-    ///
-    /// Callers must provide finite values and a representable result.
-    /// Operational receive paths use [`Self::try_session_stamp`] to check this.
+    /// For `d(x) = a + b(x − x_ref)`, [`ClockModel::offset`] is `a − b·x_ref`
+    /// and `drift_ppm = b·1e6`. Tier 1 is identity; tier 2 maps camera
+    /// mid-exposure time; aligned tier 3 subtracts
+    /// [`FiducialEstimate::offset_secs`] from arrival time; unestimated tier 3
+    /// leaves arrival time unchanged and reports uncertainty via
+    /// [`stamp_std_dev`](Self::stamp_std_dev). Inputs and result must be finite
+    /// and representable; receive paths use [`Self::try_session_stamp`].
     #[must_use]
     pub fn session_stamp(&self, source_secs: f64) -> Timestamp {
         timestamp_from_secs(affine_secs(source_secs, &self.model))
@@ -408,48 +396,34 @@ impl SourceClockReport {
 
 // The estimator
 
-/// Per-source clock estimator: a bounded window of delay samples, the
-/// min-delay envelope fitted over it, and the tier classification.
+/// Fits a bounded window of source-to-receive delays and classifies the clock.
 ///
-/// # Why the min-delay envelope is robust
+/// <a id="why-the-min-delay-envelope-is-robust"></a>
 ///
-/// One-way delay is **one-sided noise**: scheduling, queueing, encode and
-/// retransmission can only ever make an observation *later* than the true
-/// minimum path, never earlier. A fit anchored on the lower envelope of the
-/// scatter is therefore unaffected by contamination of that kind, however
-/// large and however frequent: adding upward outliers cannot move a line that
-/// already lies below every point, so the estimator's breakdown point against
-/// positive contamination is 100 %. A least-squares fit through the same
-/// scatter tracks the *mean* delay and moves with every jitter spike; a
-/// median tracks the median and moves with half of them.
+/// # Min-delay envelope
 ///
-/// A spuriously late stamp, such as one written after the fact or after a
-/// source clock steps backwards, creates an unusually small delay and moves
-/// the envelope by the size of the excursion. This source fault increases
-/// [`EnvelopeFit::support_sensitivity_secs`] and therefore σ; the estimator
-/// does not silently reject it.
+/// Scheduling, queues, encoding and retransmission only add delay, so positive
+/// outliers cannot move the envelope (100% breakdown against positive
+/// contamination). Least squares follows the mean; the median breaks at 50%.
+/// A late stamp or backward source-clock step can create a small delay and move
+/// the fit; [`EnvelopeFit::support_sensitivity_secs`] raises σ instead of
+/// silently dropping that sample.
 ///
-/// # The fit
+/// <a id="the-fit"></a>
 ///
-/// Over the window, with `x` the source abscissa and `y` the delay, the
-/// estimate is the line minimising `Σ(yᵢ − a − b·xᵢ)` subject to
-/// `a + b·xᵢ ≤ yᵢ` for every `i` — the highest line lying below the whole
-/// scatter, in the least-total-residual sense. Centring `x` on the window
-/// mean makes the objective `Σyᵢ − n·a`, so the problem is exactly
-/// "maximise the line's value at the centroid abscissa subject to staying
-/// below every point", whose answer is the **lower convex hull** of the
-/// scatter evaluated at that abscissa. So the fit is computed, not iterated:
-/// a source-abscissa sort (`O(n log n)`), then a monotone-chain lower hull and
-/// one edge lookup (`O(n)`). The receive-order window may be source-reordered,
-/// so the sort is part of the bounded fit. Deterministic, allocation-bounded,
-/// no tolerance to tune.
+/// For source time `x` and delay `y`, minimize
+/// `Σ(yᵢ − a − b·xᵢ)` subject to `a + b·xᵢ ≤ yᵢ`. Centering `x` on its mean
+/// turns this into maximizing the line at the centroid under every point; the
+/// solution is the lower-convex-hull edge there. Sorting costs `O(n log n)`
+/// because receive order may differ from source-clock order; hull construction
+/// and edge lookup cost `O(n)`. The fit is deterministic, allocation-bounded
+/// and has no tolerance to tune.
 ///
-/// # Degeneracy
+/// <a id="degeneracy"></a>
 ///
-/// Degenerate fits are reported through [`Unestimable`]. These
-/// include too few samples, zero source-time span, non-finite stamps, and a
-/// delay scatter below [`DEGENERATE_DELAY_SECS`]. The last case is classified
-/// as [`ClockTier::ArrivalOnly`].
+/// [`Unestimable`] covers too few samples, zero time span, non-finite
+/// stamps, or all delays below [`DEGENERATE_DELAY_SECS`] (classified as
+/// [`ClockTier::ArrivalOnly`]).
 #[derive(Debug, Clone)]
 pub struct ClockEstimator {
     source: SourceId,
@@ -551,12 +525,11 @@ impl ClockEstimator {
     /// a usable camera stamp. Returns the sample that was fed, or `None` when
     /// the frame has no source stamp (which is itself the tier-3 evidence).
     ///
-    /// `local_receive` is the session instant auga took delivery of the
-    /// datagram; `high_res_clock_frequency` is the SERVERINFO camera-clock
-    /// rate in ticks per second. The estimator rebases the source stamp to
-    /// its first camera tick before conversion, retaining nanosecond spacing
-    /// at large absolute counter values. The report restores that origin in
-    /// its serialized affine offset.
+    /// `local_receive` is the session delivery instant;
+    /// `high_res_clock_frequency` is SERVERINFO's camera-clock rate in ticks/s.
+    /// Conversion is relative to the first camera tick to preserve nanosecond
+    /// spacing at large counters; the report restores that origin in its
+    /// serialized affine offset.
     pub fn observe_natnet(
         &mut self,
         frame: &FrameOfData,
@@ -704,10 +677,8 @@ impl ClockEstimator {
     ///
     /// [`Unestimable`] for every degenerate case; see the type docs.
     ///
-    /// The window is copied into a contiguous buffer for the fit. That
-    /// allocation is on the *reporting* path, never on
-    /// [`observe`](Self::observe), which is the per-observation hot path and
-    /// is allocation-free.
+    /// The fit copies the window on the reporting path;
+    /// [`observe`](Self::observe) remains allocation-free.
     pub fn fit(&self) -> Result<EnvelopeFit, Unestimable> {
         let window: Vec<DelaySample> = self.samples.iter().copied().collect();
         fit_min_delay_envelope(&window)
@@ -817,11 +788,9 @@ impl ClockEstimator {
 
     /// The σ reported when no usable source stamp is available.
     ///
-    /// The source instant lies in `[t_arrival − D, t_arrival]`, where `D` is
-    /// the declared latency bound. The mapping remains the identity, so the
-    /// unknown latency is its error. Assuming latency is uniform on `[0, D]`,
-    /// its RMS about zero is `D/√3`, which is reported as 1-σ. No `D/2` offset
-    /// is applied because it is not an estimate.
+    /// With arrival-only identity mapping, the source instant is in
+    /// `[t_arrival − D, t_arrival]`. Uniform latency on `[0, D]` has RMS
+    /// `D/√3`, reported as 1-σ. No `D/2` offset is applied: it is not estimated.
     fn arrival_sigma(&self) -> f64 {
         self.declaration.latency_bound_secs.get() / 3.0_f64.sqrt()
     }
@@ -849,17 +818,12 @@ pub fn confidence_from_sigma(sigma_secs: f64) -> Probability {
 
 // NatNet glue
 
-/// Stamp evidence from a decoded NatNet frame.
-///
-/// NatNet ≥ 4.1 precision fields remain available on the frame, but do not
-/// establish the source-to-session origin mapping required for tier 1. The
-/// caller must set `hardware_sync` after supplying that mapping.
-///
-/// A non-zero SERVERINFO camera-clock frequency gives tier 2. Tick count zero
-/// is valid at session start and does not change the tier. If the server never
-/// populates the clock field, repeated source abscissae produce
-/// [`Unestimable::ZeroSourceSpan`] during fitting. A zero frequency gives tier
-/// 3.
+/// Classifies timestamps in a decoded NatNet frame. NatNet ≥4.1 precision
+/// fields do not map the source origin to the session; set `hardware_sync`
+/// only after the caller supplies that mapping. A nonzero SERVERINFO camera
+/// frequency gives tier 2; zero frequency gives tier 3. Tick zero is valid.
+/// If the clock field stays empty, repeated ticks yield
+/// [`Unestimable::ZeroSourceSpan`].
 #[must_use]
 pub fn natnet_stamp_evidence(_frame: &FrameOfData, high_res_clock_frequency: u64) -> StampEvidence {
     let period = (high_res_clock_frequency > 0).then(|| 1.0 / (high_res_clock_frequency as f64));
@@ -869,19 +833,11 @@ pub fn natnet_stamp_evidence(_frame: &FrameOfData, high_res_clock_frequency: u64
     }
 }
 
-/// The `(t_local_receive, t_source_stamp)` pair of one decoded NatNet frame,
-/// or `None` when the server publishes no camera clock at all
-/// (`high_res_clock_frequency == 0`).
-///
-/// The **source stamp** is the camera mid-exposure tick count divided by the
-/// SERVERINFO high-resolution clock frequency — the camera's own clock, which
-/// is independent of Motive's software timestamp. `local_receive` is the
-/// session instant auga took delivery; it is a caller argument because this
-/// module reads no clock.
-///
-/// A tick count of zero is passed through as a sample. Pre-filtering it would
-/// drop a legitimate first frame and hide a never-populated field, which the
-/// fit reports as [`Unestimable::ZeroSourceSpan`].
+/// Returns `(t_local_receive, t_source_stamp)` for a decoded frame, or `None`
+/// when `high_res_clock_frequency == 0`. The source stamp is camera mid-exposure
+/// ticks divided by SERVERINFO frequency; `local_receive` is the caller-supplied
+/// session instant. Tick zero is retained as a valid first sample; an empty
+/// clock field is reported during fitting as [`Unestimable::ZeroSourceSpan`].
 #[must_use]
 pub fn natnet_delay_sample(
     frame: &FrameOfData,
@@ -1318,10 +1274,7 @@ mod tests {
 
     #[test]
     fn envelope_ignores_arbitrary_upward_contamination() {
-        // Truth: a constant 10 ms delay. Then 3 of every 4 samples are
-        // delayed by a further 5 s — contamination far larger than the signal
-        // and covering most of the window, the regime a mean or a median
-        // both fail in.
+        // Constant 10 ms delay; 3/4 of samples get an extra 5 s.
         let mut samples = constant_delay(64, 10e-3, 10e-3);
         for (i, s) in samples.iter_mut().enumerate() {
             if i % 4 != 0 {
@@ -1335,8 +1288,7 @@ mod tests {
             fit.min_delay_secs
         );
         assert!(fit.drift.abs() < 1e-9, "spurious drift {}", fit.drift);
-        // The comparison that makes this non-vacuous: the mean is nowhere
-        // near, so an estimator that averaged would fail the assertion above.
+        // The mean is far from 10 ms, so averaging would fail above.
         let mean = samples.iter().map(DelaySample::delay_secs).sum::<f64>() / 64.0;
         assert!(mean > 3.0, "mean delay is {mean} s");
     }
@@ -1972,11 +1924,9 @@ mod tests {
 
     #[test]
     fn natnet_tick_origin_is_restored_to_the_nearest_nanosecond() {
-        // A 3 MHz camera clock whose first frame is at tick 2, i.e. 666.67 ns
-        // after the source zero, received 25.000667 ms after the session
-        // origin, then one frame per millisecond (3000 ticks) with the same
-        // delay. Source zero therefore maps to 25_000_667 - 666.67 =
-        // 25_000_000.33 ns, i.e. an offset of 25_000_000 ns.
+        // At 3 MHz, tick 2 is 666.67 ns after source zero. A frame received
+        // at 25.000667 ms with 1 ms cadence maps source zero to
+        // 25_000_667 − 666.67 = 25_000_000.33 ns (25 ms offset).
         const FREQUENCY: u64 = 3_000_000;
         let server = natnet::SyntheticServer::new(natnet::Version::V4_1, FREQUENCY);
         let mut frame = server.frame(1, 0.0, &[]);

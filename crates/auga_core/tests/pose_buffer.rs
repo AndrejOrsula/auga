@@ -1,9 +1,3 @@
-//! Ground truth is closed-form (a straight constant-velocity path and an
-//! exact circle), so interpolation error is known to the arithmetic. The
-//! σ-bounds-error test quotes the measured curvature error against the
-//! reported σ; the mount test hand-works the composition and the uncertainty
-//! quadrature.
-
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -161,8 +155,6 @@ fn timestamp_spans_beyond_i64_are_not_saturated_for_gap_or_reach_checks() {
         )
     );
 }
-
-// --- Interpolation recovers a closed-form path ---
 
 #[test]
 fn interpolation_recovers_linear_path_and_constant_rate_slerp() {
@@ -365,8 +357,6 @@ fn out_of_order_samples_are_sorted_before_interpolation() {
     );
 }
 
-// --- Extrapolation past the bound returns Err ---
-
 #[test]
 fn extrapolation_past_the_bound_is_refused() {
     let mut buf = PoseBuffer::new().with_max_extrapolation(Duration::from_millis(20));
@@ -406,8 +396,6 @@ fn unknown_body_is_reported_not_guessed() {
         PoseError::UnknownBody(other),
     );
 }
-
-// --- Reported σ bounds the actual interpolation error ---
 
 #[test]
 fn reported_sigma_bounds_the_curvature_interpolation_error() {
@@ -472,8 +460,6 @@ fn reported_sigma_bounds_the_curvature_interpolation_error() {
         reported_sigma * 1e3,
     );
 }
-
-// --- σ bounds the error at every inter-sample displacement ---
 
 /// The sweep of inter-sample angular displacements, radians. Everything past
 /// `π` is the grossly under-sampled regime where the *folded* displacement
@@ -547,17 +533,9 @@ fn sweep_buffer(dtheta: f64, rotating: bool, envelope_margin: f64) -> PoseBuffer
 /// **The killing test.** The reported σ must bound the *true* interpolation
 /// error at every inter-sample displacement — not just the small ones.
 ///
-/// A curvature estimate taken from the samples themselves aliases in lockstep
-/// with the lerp: on a uniformly sampled circle it made the reported σ_t
-/// exactly `R·sin²(Δθ/2)` against a true miss of `R·(1 − cos(Δθ/2))`, i.e. a
-/// margin of `1 + cos(Δθ/2)` that reaches 1.0 at Δθ = π and goes **below 1
-/// (optimistic) past it** — 0.20 at Δθ = 5 rad. Nothing refused that regime,
-/// because `max_extrapolation` bounds *time*, not displacement.
-///
-/// This sweeps Δθ across that regime on an exact circular arc with a closed
-/// form for the truth, and asserts `σ ≥ error` at three interior fractions of
-/// every bracket, for translation **and** rotation, both with the body yawing
-/// along the arc and with it held still (translational curvature alone).
+/// A closed-form circular-arc sweep checks `σ ≥ error` at three interior
+/// fractions per bracket, across angular displacements through and beyond π.
+/// It covers translation and rotation, with yawing and stationary orientation.
 #[test]
 fn reported_sigma_bounds_the_error_at_every_inter_sample_displacement() {
     for rotating in [true, false] {
@@ -647,16 +625,8 @@ fn reported_sigma_bounds_the_error_at_every_inter_sample_displacement() {
     }
 }
 
-/// Falsification, one limit at a time. σ is conditional on the *declared*
-/// envelope, so every limit the data can contradict must be checked — and a
-/// contradiction must be a refusal, never an answer computed against an
-/// assumption the samples have already disproved.
-///
-/// Four cases, one per declared limit, each with a matching control that
-/// differs only in staying inside it. All four report [`PoseError::Gap`]:
-/// the same cause (this stretch of history is not one continuous track
-/// inside the declaration) reported with one meaning, on the interpolation
-/// **and** the extrapolation path alike.
+/// Each declared motion limit has a violating case and a matching control.
+/// Violations return [`PoseError::Gap`] on interpolation and extrapolation.
 #[test]
 fn a_bracket_that_falsifies_a_declared_limit_is_refused_not_guessed() {
     // Four samples 20 ms apart of a motion that violates exactly one declared
@@ -795,11 +765,9 @@ fn a_gap_straddling_triple_neither_refuses_nor_understates() {
     }
 }
 
-/// Why the envelope has to be *declared* rather than inferred: a body going
-/// `2π − 0.1` rad per sample and one going `0.1` rad per sample the other way
-/// deposit the **same samples**, while their true mid-bracket misses differ by
-/// three orders of magnitude. No σ computed from the samples alone can bound
-/// both, so the buffer states the assumption instead of hiding it.
+/// A `2π − 0.1` rad/sample rotation and a `0.1` rad/sample rotation in the
+/// opposite direction produce identical samples but mid-bracket errors that
+/// differ by three orders of magnitude. The motion envelope must be declared.
 #[test]
 fn a_wrapped_arc_is_indistinguishable_from_a_slow_one_in_the_samples() {
     let fast = sweep_buffer(core::f64::consts::TAU - 0.1, true, 1.05);
@@ -858,8 +826,6 @@ fn query_inside_a_dropout_is_a_gap_never_a_lerp() {
     // A normal 10 ms interval inside a contiguous run still interpolates.
     assert!(buf.at(body(), t_ms(5.0)).unwrap().interpolated);
 }
-
-// --- Mount composition and uncertainty quadrature ---
 
 fn cov6_diag(d: [f64; 6]) -> Covariance6 {
     let mut m = [0.0; 36];
@@ -1473,10 +1439,9 @@ fn interval_endpoints_are_included() {
     );
 }
 
-/// Only positive-length overlap inherits a dropout. A stationary outside
-/// neighbour 10–50 ms meets [0,10] and the point [10,10] only at 10 ms;
-/// its 40 ms span cannot impeach that sample. Moving its far endpoint 5 m
-/// instead implies 125 m/s against 5 m/s and does impeach the sample.
+/// A 10–50 ms stationary neighbour only touches [0,10] at one endpoint, so
+/// it does not inherit the 40 ms dropout. Moving its far endpoint 5 m instead
+/// implies 125 m/s against the 5 m/s limit and falsifies the sample.
 #[test]
 fn outside_endpoint_neighbours_contribute_only_falsification() {
     let stationary = translating(5.0, &[(0, 0.0), (10 * MS, 0.0), (50 * MS, 0.0)]);

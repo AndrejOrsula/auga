@@ -1,15 +1,13 @@
 //! Session time.
 //!
-//! All instants live on the session's monotonic timeline as signed
-//! nanoseconds. Nothing in this module — or this crate — reads a clock;
-//! mapping source clocks onto the session timeline is `auga_io`'s job.
+//! Instants are signed nanoseconds on the session timeline. This crate reads no
+//! clock; `auga_io` maps source clocks onto that timeline.
 
 /// A signed span of session time in nanoseconds.
 ///
-/// Signed because clock-model corrections and inter-source offsets are
-/// legitimately negative. Operators saturate at the `i64` range instead of
-/// panicking; use the `checked_*` methods where overflow must
-/// be observed.
+/// Clock corrections and inter-source offsets can be negative. Operators
+/// saturate at the `i64` limits; use `checked_*` to detect
+/// overflow.
 ///
 /// ```
 /// use auga_core::Duration;
@@ -111,13 +109,9 @@ impl core::ops::Neg for Duration {
 
 /// An instant on the session's monotonic timeline, in nanoseconds.
 ///
-/// Never wall-clock: no constructor reads a clock, and the origin is defined
-/// by the session (replay and live runs share the same timeline semantics).
-/// Values may legitimately be negative — e.g. an observation clock-corrected
-/// to before the chosen origin.
-///
-/// Operators saturate at the `i64` range instead of panicking; use the
-/// `checked_*` methods where overflow must be observed.
+/// The session defines the origin; constructors read no wall clock. Values can
+/// be negative when clock correction places an observation before the origin.
+/// Operators saturate at the `i64` limits; use `checked_*` to detect overflow.
 ///
 /// ```
 /// use auga_core::{Duration, Timestamp};

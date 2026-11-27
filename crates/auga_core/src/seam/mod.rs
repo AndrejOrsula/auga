@@ -11,12 +11,11 @@
 //!
 //! [`dem`] defines [`DemCell`](dem::DemCell), [`SurfaceEstimate`](dem::SurfaceEstimate),
 //! and [`DemProduct`](dem::DemProduct), carried by fusion and output APIs.
+//! Persistence is also a concrete API: [`Map::save`](crate::map::Map::save) and
+//! [`Map::load`](crate::map::Map::load) are in [`crate::map::persist`].
 //!
 //! `auga_core` supplies no async runtime; implementations own I/O and concurrency.
-//!
-//! ```text
-//! rg -n '^\s*impl.*\b(StreamSource|PoseSource|GeometryProvider|DynamicsPolicy|DerivedView|Sink|Recorder|Replayer|ChangeDetector)\s+for\b' crates/
-//! ```
+
 pub mod change;
 pub mod dem;
 pub mod derived;

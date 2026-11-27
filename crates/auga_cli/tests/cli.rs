@@ -1,3 +1,6 @@
+//! Process tests for `auga`: config schema, wand-pivot outcomes, pivot output,
+//! and ground-truth capture with σ_gt points. Failures report their reason on
+//! stderr and exit nonzero.
 #![allow(clippy::unwrap_used, reason = "tests may panic on a failed contract")]
 
 use std::net::{Ipv4Addr, SocketAddrV4, UdpSocket};
@@ -84,9 +87,8 @@ fn unknown_subcommand_fails_with_nonzero_exit() {
     assert!(!output.stderr.is_empty());
 }
 
-/// A complete corrected-stamp session for the compiled replay/export
-/// process checks. The body moves and one empty pose frame records a gap;
-/// no terrain product is fabricated.
+/// Corrected-stamp replay/export fixture with a moving body and one empty
+/// pose frame. The gap produces no terrain.
 fn write_pipeline_session(name: &str) -> PathBuf {
     write_pipeline_session_with(name, |_| {})
 }
@@ -192,8 +194,9 @@ fn pose_gap_windows(records: &[u8]) -> Vec<(i64, i64, u8)> {
     gaps
 }
 
-/// Independent pipeline oracle: box half extents [0.25,0.15,0.10], identity
-/// rotation, reach sqrt(0.095), sigma_t=0.001 m, sigma_r=1e-6 rad.
+/// Independent reference calculation for a box with half extents
+/// [0.25,0.15,0.10] and identity rotation, reach sqrt(0.095), sigma_t=0.001 m,
+/// sigma_r=1e-6 rad.
 /// Inflation=.02+.01+3*(.001+1e-6*sqrt(.095)); bridge=
 /// (20+20*sqrt(.095))*.01/2. The endpoint x coordinates are 0 and .01 m.
 /// These six face bits are the resulting bounds rounded outward to f32.
@@ -467,7 +470,7 @@ fn compiled_run_uses_loopback_serverinfo_modeldef_and_data_peer() {
         server_version: Version::new(3, 1, 2, 1),
         protocol_version: Version::V4_1,
         // The loopback server intentionally has no usable source clock. The
-        // run path must therefore use the measured monotonic receive seam;
+        // run path must therefore use the measured monotonic receive time;
         // nominal_rate_hz below remains provenance only.
         high_res_clock_frequency: 0,
         connection: ConnectionInfo {
@@ -1845,6 +1848,8 @@ fn write_capture_session(name: &str, targets: &[[f64; 3]]) -> PathBuf {
     path
 }
 
+/// For accepted fits, `--output` writes the pivot artifact; stdout adds one
+/// line with its path.
 #[test]
 fn wand_pivot_output_writes_the_artifact_on_acceptance() {
     let session = write_session("pivot_artifact_good", &pivot_poses(60, 0.0, false));
@@ -1913,6 +1918,7 @@ fn wand_pivot_refuses_existing_output_and_session_alias() {
     assert_eq!(std::fs::read(&session).unwrap(), session_bytes);
 }
 
+/// Without `--output`, the command writes no file or artifact line.
 #[test]
 fn wand_pivot_without_output_writes_nothing_and_says_nothing() {
     let session = write_session("pivot_artifact_none", &pivot_poses(60, 0.0, false));
@@ -1929,8 +1935,8 @@ fn wand_pivot_without_output_writes_nothing_and_says_nothing() {
     assert!(!stdout.contains("artifact"), "{stdout}");
 }
 
-/// A rejected or refused fit writes **no** artifact: the file's existence
-/// must imply an accepted fit.
+/// Rejected and refused fits write no artifact; its presence implies an
+/// accepted fit.
 #[test]
 fn refused_and_rejected_fits_write_no_artifact() {
     let cases = [
@@ -1965,9 +1971,8 @@ fn refused_and_rejected_fits_write_no_artifact() {
     }
 }
 
-/// The full chain: a real artifact from `calibrate wand-pivot --output`,
-/// a recorded capture session and a config produce ground-truth points
-/// that all carry σ_gt, with coverage against the plan.
+/// A pivot fit, capture session, and config produce σ_gt points with plan
+/// coverage.
 #[test]
 fn capture_ground_truth_runs_the_full_chain() {
     let pivot_session = write_session("chain_pivot", &pivot_poses(60, 0.0, false));
@@ -2037,6 +2042,9 @@ fn capture_ground_truth_runs_the_full_chain() {
     let points = text.matches("[[points]]").count();
     assert_eq!(points, 3, "{text}");
     assert_eq!(text.matches("sigma_gt_m").count(), 3, "{text}");
+    // Rotation spread copies unchanged from the pivot file to ground
+    // truth.
+
     let artifact_text = std::fs::read_to_string(&artifact).unwrap();
     let spread = artifact_text
         .lines()

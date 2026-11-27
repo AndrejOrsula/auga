@@ -1,9 +1,7 @@
-//! These structs represent message fields and order; they are not a wire
-//! format. [`cdr`](super::cdr) serializes them, while the encoders build DEM
-//! and diagnostic messages. The 15 mirrored types were compared manually with
-//! the six installed Jazzy message packages; this is not an
-//! automated drift check. [`PointCloud2`] contains its self-describing data
-//! buffer as defined by the standard message.
+//! ROS message types in wire-field order. [`cdr`](super::cdr) encodes them.
+//! [`PointCloud2`] carries its point layout alongside the data.
+//! The 15 mirrored types were checked manually against six ROS 2 Jazzy packages.
+//! No automated message-definition drift check is included.
 
 use std::vec::Vec;
 
@@ -24,7 +22,7 @@ pub struct Time {
 /// `std_msgs/msg/Header`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Header {
-    /// The product's **session** timestamp.
+    /// The product's session timestamp. Sinks do not read a clock.
     pub stamp: Time,
     /// The TF frame the payload's coordinates are expressed in.
     pub frame_id: String,

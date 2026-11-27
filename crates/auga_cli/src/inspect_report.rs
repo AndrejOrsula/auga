@@ -1,7 +1,9 @@
-//! The HTML is self-contained: inline styles, SVG figures and a time scrubber;
-//! session strings are escaped. Figures show the body's path and tracking
-//! state, never terrain. The ROS window says `Unobserved` only when no
-//! terrain-capable payload exists; image/depth payloads are `not evaluated`.
+//! Terminal and self-contained HTML reports for `auga inspect`.
+//!
+//! HTML escapes session text and uses SVG tracking figures with a time
+//! scrubber. Figures show body paths, not terrain. The ROS window says
+//! `Unobserved` only without terrain-capable payloads. Image/depth payloads are
+//! not evaluated.
 
 use std::fmt::Write as _;
 
@@ -15,11 +17,11 @@ use auga_io::mocap::health::{MarkerCount, Residual, SourceMocapHealth, TrackingV
 const TEXT_GAP_ROWS: usize = 20;
 /// Gap rows listed in the HTML report.
 const HTML_GAP_ROWS: usize = 200;
-/// Most samples drawn per HTML series; every tracked/untracked boundary is
-/// kept on top of this, so thinning never bridges a gap.
+/// Sample budget per HTML series. Both sides of each tracking boundary are
+/// retained so thinning never bridges a gap.
 const HTML_SAMPLE_BUDGET: usize = 20_000;
 
-/// The last recorded clock model, or `none recorded`.
+/// Last recorded clock model, or `none recorded`.
 fn latest_clock(model: Option<&auga_core::ClockModel>) -> String {
     model.map_or_else(
         || "none recorded".to_owned(),
@@ -43,7 +45,7 @@ fn num(value: f64, decimals: usize) -> String {
     }
 }
 
-/// Decimals that keep six time ticks over `span` seconds distinct.
+/// Decimal places needed to distinguish six ticks across `span` seconds.
 fn tick_decimals(span: f64) -> usize {
     let step = span / 6.0;
     if !step.is_finite() || step <= 0.0 {
@@ -79,7 +81,7 @@ fn pct(value: Option<f64>) -> String {
     value.map_or_else(|| "–".to_owned(), |v| format!("{} %", num(v * 100.0, 1)))
 }
 
-/// Seconds since the track origin, the first recorded pose frame.
+/// Seconds since the track origin (the first recorded pose frame).
 fn relative_secs(stamp: auga_core::Timestamp, origin: Option<auga_core::Timestamp>) -> f64 {
     let origin = origin.map_or(0, |o| o.as_nanos());
     (i128::from(stamp.as_nanos()) - i128::from(origin)) as f64 * 1.0e-9
@@ -157,7 +159,7 @@ fn loopback(config: &DeploymentConfig) -> bool {
 
 // Text
 
-/// The terminal report for `inspection` of the file named `name`.
+/// Terminal report for `inspection` of `name`.
 pub fn render_text(inspection: &SessionInspection, name: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "auga inspect: {}", field(name));
@@ -310,7 +312,7 @@ fn text_config(out: &mut String, config: &DeploymentConfig) {
     );
 }
 
-/// Track caveats: truncated lists and unusable positions.
+/// Notes for truncated lists and unusable positions.
 fn track_notes(track: &BodyTrack) -> Vec<String> {
     let mut notes = Vec::new();
     if track.series_truncated {
@@ -463,13 +465,10 @@ fn text_health(out: &mut String, health: &SourceMocapHealth, origin: Option<auga
     );
 }
 
-/// The rendered report `text` safe to write to a terminal: control and
-/// format characters are rendered visibly, except the line feeds that
-/// separate report lines. A combining mark at the start of the text or a
-/// report line is also rendered visibly so it cannot attach to the label
-/// before it. Session strings are already escaped by [`field`] as the report
-/// interpolates them, line feeds included, so a crafted string cannot fake a
-/// report line; this pass is the backstop for terminal controls.
+/// Escapes terminal controls and format characters in `text`, preserving
+/// report line feeds. It also escapes leading combining marks so they cannot
+/// alter the preceding label. [`field`] already escapes interpolated session
+/// strings; this pass protects the complete report.
 pub fn terminal_safe(text: &str) -> String {
     let mut line_start = true;
     escape_unsafe(text, |c, first| {
@@ -479,9 +478,8 @@ pub fn terminal_safe(text: &str) -> String {
     })
 }
 
-/// A session or command-line string as one report field: every control and
-/// format character, line feeds included, and a leading combining mark are
-/// rendered visibly.
+/// Escapes controls, format characters, line feeds, and a leading combining
+/// mark in a session or command-line string.
 pub fn field(text: &str) -> String {
     escape_unsafe(text, |c, first| {
         unsafe_terminal_char(c) || (first && is_combining_mark(c))
@@ -506,8 +504,8 @@ fn unsafe_terminal_char(c: char) -> bool {
 
 // HTML
 
-/// Escapes text for HTML element content and quoted attribute values,
-/// including a leading combining mark.
+/// Escapes text for HTML content and quoted attributes, including leading
+/// combining marks.
 pub fn esc(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for (index, ch) in text.chars().enumerate() {
@@ -526,8 +524,8 @@ pub fn esc(text: &str) -> String {
     out
 }
 
-/// The frames drawn: every `stride`-th frame plus both sides of every
-/// tracked/untracked boundary, so a thinned series never bridges a gap.
+/// Every `stride`-th frame plus both sides of tracking boundaries, so a
+/// thinned series never bridges a gap.
 fn drawn_frames(frames: &[FrameSample]) -> Vec<&FrameSample> {
     let stride = frames.len().div_ceil(HTML_SAMPLE_BUDGET).max(1);
     let mut previous_tracked = None;
@@ -946,7 +944,7 @@ fn row(key: &str, value: &str) -> String {
     format!("<tr><th>{}</th><td>{}</td></tr>", esc(key), esc(value))
 }
 
-/// The self-contained HTML report for `inspection` of the file named `name`.
+/// Self-contained HTML report for `inspection` of `name`.
 #[allow(clippy::too_many_lines)]
 pub fn render_html(inspection: &SessionInspection, name: &str) -> String {
     let drawn: Vec<&FrameSample> = inspection
@@ -1055,7 +1053,7 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
     if let Some(track) = &inspection.track {
         let notes = track_notes(track);
         if !notes.is_empty() {
-            html.push_str(r#"<div class="card warn-card"><h2>Caveats</h2><ul>"#);
+            html.push_str(r#"<div class="card warn-card"><h2>Tracking notes</h2><ul>"#);
             for note in notes {
                 let _ = write!(html, "<li>{}</li>", esc(&note));
             }
@@ -1277,7 +1275,7 @@ svg .gap {{ stroke: #ffb74d; stroke-width: 1.5; stroke-dasharray: 4 4; }} svg .s
     };
     let _ = write!(
         html,
-        r#"<div class="card note"><p>{terrain}</p><p>The badge shows whether <code>auga replay</code> accepts this session. Times are corrected seconds from the first recorded pose frame.</p></div>"#
+        r#"<div class="card note"><p>{terrain}</p><p>Times are corrected seconds since the first recorded pose frame.</p></div>"#
     );
 
     // Scrubber data: numbers only, so no session string reaches the script.

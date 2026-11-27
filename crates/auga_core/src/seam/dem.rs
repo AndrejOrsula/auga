@@ -170,9 +170,8 @@ pub enum UnobservedReason {
 
 /// One DEM cell — the contract the case study depends on.
 ///
-/// The three variants are load-bearing: an estimate exists **only** on the
-/// measured arms, so a consumer must pattern-match before reading a height,
-/// and `Stale` is never silently promoted to `Observed`.
+/// `Observed` and `Stale` cells carry estimates. Consumers must match the
+/// variant before reading a height; `Stale` never becomes `Observed` silently.
 ///
 /// ```
 /// use auga_core::{DemCell, UnobservedReason};

@@ -535,10 +535,8 @@ mod tests {
         }
     }
 
-    /// The probe answers, restated where a reader of the test suite will look
-    /// for them. Every assertion is a `const` block, so it is checked when
-    /// this file is **compiled**: breaking the boundary does not produce a
-    /// failing test, it produces a failing build.
+    /// Compile-time assertions keep marker data from counting as surface
+    /// evidence while allowing calibrated contacts to count.
     #[test]
     fn the_probe_separates_markers_from_contacts() {
         const {

@@ -2,16 +2,24 @@ name: CI
 
 on:
   push:
-    branches: [main, dev]
+    branches: [main]
   pull_request:
+  release:
+    types: [published]
   workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish to crates.io"
+        required: true
+        default: false
+        type: boolean
 
 permissions:
   contents: read
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.event_name != 'release' && !inputs.publish }}
 
 env:
   CARGO_INCREMENTAL: "0"
@@ -117,3 +125,27 @@ jobs:
       - *checkout
       - *rust
       - run: cargo test -p auga_bench --features golden --locked
+
+  publish:
+    name: Publish to crates.io
+    if: ${{ (github.event_name == 'release' && github.event.action == 'published') || (github.event_name == 'workflow_dispatch' && inputs.publish) }}
+    needs: [checks, release_gate, msrv, policy, golden]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    environment: crates-io
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - *checkout
+      - *rust
+      # Trusted publishing needs each crate to exist on crates.io; the first
+      # release falls back to the environment's CARGO_REGISTRY_TOKEN.
+      - name: Authenticate with crates.io (OIDC)
+        id: auth
+        uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1.0.6
+        continue-on-error: true
+      - name: Publish crates in dependency order
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token || secrets.CARGO_REGISTRY_TOKEN }}
+        run: cargo publish --workspace --locked

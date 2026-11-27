@@ -171,7 +171,7 @@ impl PlacedPart {
 ///
 /// # A hull is not terrain
 ///
-/// A placed hull cannot be converted into geometry observations or DEM cells.
+/// A placed hull has no conversion into geometry observations or DEM cells.
 ///
 /// ```
 /// use auga_core::hull::{
@@ -210,6 +210,7 @@ impl PlacedPart {
 /// # Ok(())
 /// # }
 /// ```
+///
 /// ```compile_fail,E0277
 /// use auga_core::hull::{
 ///     GeometryProvenance, Hull, HullPart, InflationPolicy, Primitive, SphereShape,
@@ -313,12 +314,10 @@ impl PlacedHull {
         &self.label
     }
 
-    /// The placed parts in [`Hull::parts`](crate::hull::Hull::parts)
-    /// declaration order. The example uses an unsorted list with its largest
-    /// part in the middle, then checks the order and that
-    /// [`max_inflation`](Self::max_inflation) returns the largest part's value
-    /// rather than `parts()[0]`. It cannot distinguish sorting by label from
-    /// sorting by size.
+    /// Parts in [`Hull::parts`](crate::hull::Hull::parts) declaration order.
+    /// The example checks that order and that [`max_inflation`](Self::max_inflation)
+    /// finds the largest part when it is not first. It cannot distinguish
+    /// sorting by label from sorting by size.
     ///
     /// ```
     /// use auga_core::hull::{
@@ -450,13 +449,8 @@ impl PlacedHull {
 
     /// The axis-aligned bound as an [`Aabb`], rounded **outward** into `f32`.
     ///
-    /// [`Aabb`] is `f32`; a plain `as f32` cast rounds to nearest, which for
-    /// roughly half of all values would move a face *inward* by up to one
-    /// `f32` ulp and shave a sliver off the hull. Under-exclusion cannot be
-    /// recovered later, so each face is nudged to the
-    /// neighbouring `f32` when the cast landed on the wrong side
-    /// (`f32::next_down` for a minimum, `f32::next_up` for a maximum). The
-    /// result is at most one ulp larger than the `f64` box and never smaller.
+    /// [`Aabb`] uses `f32`, whose nearest-value cast can move a face inward by
+    /// one ulp. The result is at most one ulp larger than the `f64` bound, never smaller.
     ///
     /// # Errors
     ///

@@ -4,7 +4,7 @@
 //!
 //! # Scope
 //!
-//! This module only loads and parses artifacts. It does not calculate RMS,
+//! This module only loads and parses files. It does not calculate RMS,
 //! MAE, p95, bias, cell-state breakdowns, or observability fractions. Those
 //! metrics belong to the accuracy evaluator, which reports observability and
 //! σ_gt with headline scores.
@@ -15,9 +15,9 @@ use std::path::Path;
 
 use auga_core::ground_truth::{GroundTruthError, GroundTruthFile};
 
-/// Why a ground-truth artifact could not be loaded from a path.
+/// Why a ground-truth file could not be loaded.
 ///
-/// Both arms name the path: a harness pointed at the wrong file must say
+/// Both variants include the path, so a caller using the wrong file can see
 /// which file, not only that something was wrong.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
@@ -29,7 +29,7 @@ pub enum LoadError {
         /// The underlying I/O error.
         message: String,
     },
-    /// The bytes were read but are not a ground-truth artifact this build
+    /// The file was read, but does not use a ground-truth format this build
     /// reads.
     Format {
         /// The path that failed.
@@ -39,17 +39,17 @@ pub enum LoadError {
     },
 }
 
-/// Largest ground-truth artifact read from disk (64 MiB).
+/// Largest ground-truth file read from disk (64 MiB).
 const MAX_GROUND_TRUTH_BYTES: u64 = 64 * 1024 * 1024;
 
 impl fmt::Display for LoadError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Read { path, message } => {
-                write!(f, "cannot read ground-truth artifact {path}: {message}")
+                write!(f, "cannot read ground-truth file {path}: {message}")
             }
             Self::Format { path, source } => {
-                write!(f, "ground-truth artifact {path}: {source}")
+                write!(f, "ground-truth file {path}: {source}")
             }
         }
     }
@@ -64,7 +64,7 @@ impl std::error::Error for LoadError {
     }
 }
 
-/// Loads a ground-truth artifact from `path`.
+/// Loads a ground-truth file from `path`.
 ///
 /// Reads at most 64 MiB plus one byte as UTF-8 text and parses it with
 /// [`GroundTruthFile::parse`] — so an oversized, truncated, foreign or
@@ -74,7 +74,7 @@ impl std::error::Error for LoadError {
 ///
 /// [`LoadError::Read`] if the file cannot be read (absent, unreadable, not
 /// UTF-8) or exceeds 64 MiB; [`LoadError::Format`] if its contents are not
-/// a ground-truth artifact of the version this build reads.
+/// a ground-truth file in a format this build reads.
 pub fn load(path: &Path) -> Result<GroundTruthFile, LoadError> {
     let path_string = path.display().to_string();
     let mut text = String::new();
@@ -92,7 +92,7 @@ pub fn load(path: &Path) -> Result<GroundTruthFile, LoadError> {
     if text.len() > MAX_GROUND_TRUTH_BYTES as usize {
         return Err(LoadError::Read {
             path: path_string,
-            message: format!("artifact exceeds the {MAX_GROUND_TRUTH_BYTES}-byte limit"),
+            message: format!("file exceeds the {MAX_GROUND_TRUTH_BYTES}-byte limit"),
         });
     }
     GroundTruthFile::parse(&text).map_err(|source| LoadError::Format {
@@ -148,7 +148,7 @@ mod tests {
         let file = TempFile::create();
         std::fs::remove_file(file.path()).expect("remove reserved test file");
 
-        let error = load(file.path()).expect_err("absent artifact must fail to read");
+        let error = load(file.path()).expect_err("absent file must fail to read");
         assert!(matches!(
             error,
             LoadError::Read { path, .. } if path == file.path().display().to_string()
@@ -159,9 +159,9 @@ mod tests {
     fn load_format_error_names_path() {
         let file = TempFile::create();
         std::fs::write(file.path(), "not a ground-truth artifact")
-            .expect("write invalid ground-truth artifact");
+            .expect("write invalid ground-truth file");
 
-        let error = load(file.path()).expect_err("invalid artifact must fail to parse");
+        let error = load(file.path()).expect_err("invalid file must fail to parse");
         assert!(matches!(
             error,
             LoadError::Format { path, .. } if path == file.path().display().to_string()
@@ -172,9 +172,9 @@ mod tests {
     fn load_rejects_artifacts_over_the_bounded_read_limit() {
         let file = TempFile::create();
         std::fs::write(file.path(), vec![b' '; MAX_GROUND_TRUTH_BYTES as usize + 1])
-            .expect("write oversized ground-truth artifact");
+            .expect("write oversized ground-truth file");
 
-        let error = load(file.path()).expect_err("oversized artifact must be refused");
+        let error = load(file.path()).expect_err("oversized file must be refused");
         match error {
             LoadError::Read { message, .. } => {
                 assert!(

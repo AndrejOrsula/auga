@@ -49,9 +49,9 @@ def configure_exact_render(scene, res_x, res_y):
     scene.render.resolution_percentage = 100
     scene.render.pixel_aspect_x = 1.0
     scene.render.pixel_aspect_y = 1.0
-    # Sample each pixel at its centre without area blur.
+    # Sample pixel centres without area blur.
     scene.render.filter_size = 0.01
-    # Depth of field off (exact pinhole).
+    # Disable depth of field for pinhole projection.
     if scene.camera and scene.camera.data:
         scene.camera.data.dof.use_dof = False
 
@@ -78,7 +78,7 @@ def setup_compositor(scene, out_dir):
     fo = ng.nodes.new("CompositorNodeOutputFile")
     fo.directory = out_dir
     fo.file_name = ""
-    # Blender 5.x writes linked File Output items as layers in one full-float EXR.
+    # Blender 5.x writes linked File Output items as full-float EXR layers.
     fo.format.color_depth = "32"
     fo.format.exr_codec = "NONE"
     items = fo.file_output_items
@@ -193,7 +193,7 @@ def camera_path(cam_obj, n_frames):
     base = np.array(cam_obj.location, dtype=np.float64)
     poses = []
     for i in range(n_frames):
-        # Apply fixed lateral and height offsets in metres.
+        # Apply fixed lateral and height offsets (metres).
         loc = base + np.array([0.6 * i, 0.25 * i, -0.15 * i])
         d = np.array([0.0, 0.0, 0.0]) - loc
         d = d / np.linalg.norm(d)
@@ -219,7 +219,7 @@ def main():
     os.makedirs(exr_dir, exist_ok=True)
     fo = setup_compositor(scene, exr_dir)
 
-    # Save the analytic heightfield DEM once for all frames.
+    # Save one analytic heightfield DEM for all frames.
     hm = hf.heightmap("undisturbed")
     dem = hf.dem_from_heightmap(hm)  # (BED_RES_Y, BED_RES_X) f64, metres
     dem_path = os.path.join(opts["fixture"], "dem.f64")
@@ -245,9 +245,9 @@ def main():
         intr = camera_intrinsics(scene, cam_obj, res_x, res_y)
         extr = camera_extrinsics(cam_obj)
 
-        # Blender appends the frame number to each output slot name.
+        # Blender appends frame numbers to output slots.
         scene.frame_set(fi)
-        # Keep each frame's pass files in a separate directory.
+        # Store each frame's passes separately.
         frame_dir = os.path.join(exr_dir, f"frame_{fi}")
         os.makedirs(frame_dir, exist_ok=True)
         fo.directory = frame_dir
@@ -263,18 +263,17 @@ def main():
         depth = passes["depth"][:, :, 0]
         position = passes["position"][:, :, :3]
 
-        # Cycles writes a large Z (~1e10) for background pixels; exclude them.
+        # Exclude background pixels (Z ≈ 1e10).
         valid = np.isfinite(depth) & (depth > 0.0) & (depth < 1.0e6)
 
-        # Z is planar optical depth, verified against Position to float precision.
+        # Z is planar optical depth; Position verifies it to float precision.
         # Store metres as f32; validity marks filler.
         depth_out = np.where(valid, depth, 0.0).astype("<f4")
         pos_out = position.astype("<f4")
         rgb_out = srgb_u8(rgb)
         valid_out = valid.astype(np.uint8)
 
-        # Keep Normal in the EXR; the fixture loader reads RGB, depth, Position
-        # and validity only.
+        # Keep Normal in the EXR; the fixture loader reads RGB, depth, Position and validity.
         write_bin(os.path.join(opts["fixture"], f"frame_{fi}.rgb_u8"), rgb_out)
         write_bin(os.path.join(opts["fixture"], f"frame_{fi}.depth_f32"), depth_out)
         write_bin(os.path.join(opts["fixture"], f"frame_{fi}.position_f32"), pos_out)
@@ -295,8 +294,8 @@ def main():
 
     with open(os.path.join(opts["fixture"], "session.manifest"), "w") as f:
         f.write("\n".join(manifest) + "\n")
-    print(f"[render] wrote fixture -> {opts['fixture']}")
-    print(f"[render] large EXRs -> {exr_dir}")
+    print(f"[render] fixture written: {opts['fixture']}")
+    print(f"[render] EXR files: {exr_dir}")
 
 
 if __name__ == "__main__":

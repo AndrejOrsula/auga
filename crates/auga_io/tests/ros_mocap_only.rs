@@ -1,9 +1,10 @@
-//! Tests use closed-form analytic geometry and a synthetic pose buffer.
+//! Asked-about columns match the blocks from
+//! the exclusion-disabled control. The setup is repeated because Rust cannot
+//! import helpers from another test binary; these assertions check ROS
+//! encoding.
 //!
-//! Run with `--nocapture` for the evidence lines.
-//!
-//! The fixture helpers live in another test binary, which Rust cannot import across
-//! crates, so they are restated here rather than referenced.
+//! The repeated map-state hash is the empty-map hash;
+//! it confirms that nothing was written, but does not verify fixture geometry.
 
 #![cfg(feature = "ros")]
 #![allow(

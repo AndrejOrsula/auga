@@ -311,7 +311,7 @@ pub enum HealthState {
 /// Synchronous, non-blocking source contract.
 ///
 /// Sources stamp observations at mid-exposure using the adapter's clock
-/// model. [`descriptor`](Self::descriptor) declares capabilities for dispatch;
+/// model. [`descriptor`](Self::descriptor) declares capabilities for routing;
 /// dropped observations appear as `seq` gaps and source-health changes.
 ///
 /// The trait is runtime-agnostic. `auga_io` owns transport threads and sockets;

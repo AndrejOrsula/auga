@@ -449,10 +449,8 @@ mod tests {
         assert!(matches!(result, Err(SourceError::Decode(_))));
     }
 
-    /// Hand-worked right-handedness proof: convert the three Motive
-    /// basis vectors and verify the converted triple is still a
-    /// right-handed orthonormal frame — cross product and determinant carry
-    /// hand-computed expected values.
+    /// Convert Motive's three basis vectors and check their cross product
+    /// and determinant for right-handed orthonormality.
     #[test]
     fn conversion_preserves_right_handedness() {
         // Motive basis vectors (right-handed: ex × ey = ez).
@@ -460,7 +458,7 @@ mod tests {
         let ey = world_point_from_motive([0.0, 1.0, 0.0]);
         let ez = world_point_from_motive([0.0, 0.0, 1.0]);
 
-        // Hand-computed images of the basis under (x, y, z) -> (x, -z, y):
+        // Basis images under (x, y, z) -> (x, -z, y):
         //   ex' = (1, 0, 0)
         //   ey' = (0, 0, 1)
         //   ez' = (0, -1, 0)

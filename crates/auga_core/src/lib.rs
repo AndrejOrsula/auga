@@ -1,52 +1,51 @@
-//! Core domain types for `auga`: identifiers, errors, session time and
-//! typed SE(3) frames.
+//! Domain types and contracts shared by ingest, fusion and output. No GPU,
+//! transport, machine-learning, async runtime or wall-clock access. The
+//! optional `persist` feature uses caller-provided [`std::io::Read`] and
+//! [`std::io::Write`] values.
 //!
-//! This crate carries no GPU, no I/O, no ML and no async runtime, reads no clock, and compiles for `wasm32-unknown-unknown`. SI
-//! units throughout: metres, seconds (nanosecond-resolution timestamps),
-//! radians; right-handed frames.
+//! Values use SI units: metres, seconds, nanosecond-resolution timestamps and
+//! radians. Right-handed frame tags in [`Pose<From, To>`] reject invalid
+//! compositions at compile time.
 //!
-//! The map struct itself stays at
-//!   [`map::Map`] because `auga_core::Map` is the map *frame* marker.
+//! # Find an API by task
 //!
-//! The extraction that produces the DEM heights is `auga_fusion::dem`.
-//!
-//! The pose buffer uses
-//!   translational lerp + quaternion SLERP between
-//!   bracketing samples, `max_extrapolation`-bounded extrapolation and
-//!   dropout ([`PoseError::Gap`]) refusal, with the interpolation miss folded
-//!   into [`PoseSample`]'s `sigma_t`/`sigma_r` as an upper bound on the true
-//!   error that holds for **every twice-differentiable trajectory obeying the
-//!   caller-declared motion envelope** (speed, angular rate, acceleration and
-//!   angular acceleration) — conditional on that declaration and on nothing
-//!   else, assuming in particular nothing about the path's shape or about how
-//!   it is traversed in time, and derived from the declaration rather than
-//!   from the samples the interpolation is checked against. It also implements
-//!   [`PoseSource`] (timestamp-ordered history with duplicate-timestamp
-//!   replacement, never a cached pose).
-//! - [`SensorMount`] + [`sensor_pose_at`] — the one model-neutral mount
-//!   contract and acquisition-time resolver composing
-//!   `T_world←sensor(t) = T_world←body(t) · T_body←sensor`, propagating pose,
-//!   mount/calibration and clock uncertainty into a
-//!   [`FrameTransformUncertainty`] (reused, not redefined).
-//!
-//!   A hull is geometry attached to a tracked entity and nothing else: no
-//!   path here produces a terrain surface, free space, a DEM height or a
-//!   [`GeometryObs`].
-//!
-//! The capture and evaluation tools share the [`ground_truth`] record format.
+//! - **Name frames and transform poses:** [`Frame`], [`FrameInstance`],
+//!   [`Pose`], [`World`], [`Body`], [`Sensor`], and [`Map`] (the frame marker).
+//! - **Track and query a body:** [`PoseBuffer`], [`PoseSource`],
+//!   [`PoseBuffer::at`], [`SensorMount`] and [`sensor_pose_at`]. Query at the
+//!   acquisition time; do not cache a "current pose". Interpolation bounds
+//!   depend on the motion envelope declared by the caller; see [`PoseBuffer`].
+//! - **Describe a source or its data:** [`SourceDescriptor`], [`Capability`],
+//!   [`DeviceProvenance`], [`StreamSource`], [`Observation`] and [`Payload`].
+//!   Capabilities determine routing; vendor and model names are provenance.
+//! - **Provide geometry or update products:** [`GeometryProvider`],
+//!   [`GeometryObs`], [`GeometryEvidence`], [`Demand`], [`DynamicsPolicy`],
+//!   [`ChangeDetector`], [`DerivedView`], [`DemCell`], [`DemProduct`] and
+//!   [`Sink`]. Geometry needs measured evidence. DEM cells retain
+//!   `Observed`, `Stale` or `Unobserved`; an `Unobserved` cell has no height,
+//!   uncertainty or source mask ([`UnobservedReason`]).
+//! - **Work with a map:** [`map::Map`], [`VoxelBlock`], [`BlockId`],
+//!   [`MapStateHash`], and [`Map::save`](map::Map::save) / [`Map::load`](map::Map::load)
+//!   when `persist` is enabled. The root [`Map`] name is reserved for the
+//!   frame marker; the map data type is [`map::Map`]. Loaded maps are priors
+//!   with explicit weight attenuation, not new measurements.
+//! - **Configure, seed or record evaluation data:** [`ConfigSchema`],
+//!   [`ConfigHash`], [`seed_for`], and (with `serde`)
+//!   [`GroundTruthFile`](ground_truth::GroundTruthFile).
 //!
 //! # Features
 //!
-//! - `serde` (default): `serde` derives on the plain-data types
-//!   (identifiers, time, [`FrameInstance`]) and the [`ground_truth`] format
-//!   types.
-//! - `config` (default, implies `serde`): the [`config`] module and its
-//!   `auga_derive`/`toml` dependencies, and the TOML reader
-//!   [`GroundTruthFile::parse`](ground_truth::GroundTruthFile::parse).
-//!   Feature-gated so the
-//!   `--no-default-features`/wasm32 builds keep proving the minimal core
-//!   carries no `std::io` surface at all; adds no
-//!   dependencies.
+//! All three features are enabled by default. `serde` adds serialization for
+//! supported plain-data types, including identifiers, time, [`FrameInstance`]
+//! and ground-truth records; [`Pose`] and [`Rotation`] are not serialized.
+//! `config` implies `serde` and adds schema validation, canonical TOML and
+//! configuration hashing through [`ConfigSchema`]. `persist` implies `config`
+//! and adds map save/load over `Read` and `Write`; it adds no filesystem,
+//! network, async or clock access.
+//!
+//! With `--no-default-features`, the core still provides its frame, pose, map,
+//! source and seam types. Configuration, persistence and serde support are
+//! disabled.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

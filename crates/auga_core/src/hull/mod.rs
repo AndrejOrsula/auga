@@ -82,7 +82,7 @@ pub enum HullError {
 
     /// The configuration failed its own schema validation. Carries the
     /// rendered [`ConfigError`](crate::config::ConfigError) so this
-    /// (ungated) error type does not depend on the `config` feature.
+    /// error type is always available, independent of the `config` feature.
     #[error("invalid hull config: {0}")]
     Config(String),
 

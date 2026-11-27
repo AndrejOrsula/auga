@@ -1,20 +1,9 @@
-//! Development-only benchmarks and fixtures. This crate is never published.
+//! Development-only benchmarks and fixtures; not published.
 //!
-//! - [`analytic`] generates seeded, closed-form geometry and pose evidence.
-//! - [`accuracy`] evaluates the CPU fusion path against analytic truth.
-//! - [`synthetic`] replays the committed Blender render fixture in pure Rust.
-//! - [`fidelity`] checks that rendered fixture through the real integrator.
-//! - [`capture`] records bounded NatNet raw bytes; it does not control Motive.
-//! - [`ground_truth`] loads the artifact format; [`accuracy::gt_points`]
-//!   scores captured points against a DEM.
-//! - [`golden`] provides deterministic comparison scaffolding; no golden data
-//!   is committed.
-//!
-//! Synthetic truth does not establish real-world accuracy. Point-based scores
-//! evaluate captured points; analytic scores evaluate DEM cells. The TSDF
-//! signed-distance comparison is unavailable because the workspace
-//! has no interpolated query. Nearest-voxel values are not interpolated.
-
+//! [`analytic`] generates seeded geometry and pose evidence; [`accuracy`]
+//! evaluates CPU fusion; [`capture`] handles synthetic or recorded packet
+//! fixtures; [`fidelity`] scores reconstruction; [`ground_truth`] builds
+//! contact observations; [`holdout`] checks evaluation separation.
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 

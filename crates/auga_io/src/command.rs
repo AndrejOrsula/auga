@@ -1,9 +1,8 @@
-//! Plans Motive property writes at the `auga` boundary. Tier-1
-//! camera `Enabled`, `Video Mode` and streaming asset writes use
-//! [`Tier1Write`], which requires a canary and re-read. Tier-2 properties,
-//! including transmission settings, Live/Edit, recording, calibration and
-//! asset definitions, require an explicit [`Tier2Grant`]. `auga` does not
-//! issue grants. This module owns no socket and sends no commands.
+//! Plans Motive property writes without sending them. Tier-1
+//! camera and streaming-asset writes use [`Tier1Write`] with a canary and
+//! re-read. Tier-2 transmission, Live/Edit, recording, calibration and asset
+//! definitions require an explicit [`Tier2Grant`]; `auga` issues none. This
+//! module owns no socket.
 
 pub use natnet::command::{
     CanaryStep, CommandError, CommandResponse, ProgressLog, ProgressPhase, ProgressRecord,

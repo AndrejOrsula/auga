@@ -1,8 +1,8 @@
 //! Command-line interface for `auga`.
 //!
-//! Record, inspect, replay, and publish auga sessions. Ground-truth capture
-//! supports evaluation and never feeds the map. Failures print to stderr and
-//! exit nonzero. Clap usage errors exit 2.
+//! Record, inspect, replay, publish, and evaluate auga sessions. Ground-truth
+//! capture never feeds the map. Failures print to stderr and exit nonzero.
+//! Usage errors exit 2.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
@@ -77,8 +77,8 @@ enum Command {
     },
     /// Record receive-only NatNet data.
     ///
-    /// An existing output path prevents connection. After the first frame,
-    /// receive, health, or recorder failures still save accepted events.
+    /// Refuses an existing output path before connecting. After the first
+    /// frame, receive, health, or recorder failures preserve accepted events.
     Run {
         /// Deployment configuration TOML.
         #[arg(long)]
@@ -86,44 +86,43 @@ enum Command {
         /// New AUGASES session path.
         #[arg(long)]
         output: PathBuf,
-        /// Frame limit; overrides `limits.max_frames`.
+        /// Frame limit. Overrides `limits.max_frames`.
         #[arg(long)]
         max_frames: Option<usize>,
-        /// Print progress lines instead of the panel; automatic off-terminal.
-        /// Use on terminals under 80 columns or with double-width ambiguous glyphs.
+        /// Print progress lines. Automatic outside a terminal. Use below 80
+        /// columns or when ambiguous glyphs are double-width.
         #[arg(long)]
         plain: bool,
     },
     /// Inspect session tracking and health.
     ///
-    /// Shows identity, path, gaps, and replay verdict. Exit 0 only confirms
-    /// the container opened; use the verdict to validate the session.
+    /// Shows identity, path, tracking gaps, and replay verdict. Exit 0 only
+    /// confirms the file opened.
     Inspect {
         /// Input AUGASES session.
         #[arg(long)]
         session: PathBuf,
-        /// Write an offline report with a top view and tracking timeline.
+        /// Write an offline top view and tracking timeline.
         #[arg(long)]
         html: Option<PathBuf>,
     },
-    /// Replay an AUGASES session and write deterministic AUGAEXP/1 bytes.
+    /// Replay an AUGASES session to deterministic AUGAEXP/1 bytes.
     Replay {
         /// Input AUGASES session.
         #[arg(long)]
         session: PathBuf,
-        /// Output export path (must not already exist).
+        /// New export path. Must not exist.
         #[arg(long)]
         output: PathBuf,
     },
     /// Publish a recorded session to ROS 2.
     ///
-    /// Set ZENOH_CONFIG to a Zenoh config file (.json, .json5, .yaml, .yml).
-    /// Validates first, then publishes to /auga/dem, /auga/cloud, and
-    /// /auga/health on domain 0.
+    /// Reads ZENOH_CONFIG (.json, .json5, .yaml, or .yml), validates first,
+    /// then publishes to /auga/dem, /auga/cloud, and /auga/health on domain 0.
     PublishReplay {
         /// Input AUGASES session.
         session: PathBuf,
-        /// ROS node: 1–255 ASCII letters, digits, or _; starts with a letter or _.
+        /// ROS node name. Use 1–255 ASCII letters, digits or _. Start with a letter or _.
         #[arg(long, default_value = "auga_replay")]
         node_name: Box<str>,
         /// Omit ROS graph liveliness tokens.
@@ -135,21 +134,22 @@ enum Command {
         /// Input AUGASES session.
         #[arg(long)]
         session: PathBuf,
-        /// Output export path (must not already exist).
+        /// New export path. Must not exist.
         #[arg(long)]
         output: PathBuf,
     },
     /// Publish a live elevation map from external depth.
     ///
-    /// Integrates auga.ext.depth/1 frames and publishes measured cells as
+    /// Integrates auga.ext.depth/1 and publishes measured cells as
     /// sensor_msgs/msg/PointCloud2. Depth and change inputs share a session.
-    /// Publishes after both queues settle or accepted input stamps advance by
-    /// --period-ms. Cloud timestamps and stale ages use depth stamps only.
-    /// Change hints mark heights Stale until a strictly later depth pixel
-    /// observes the column. Without explicit endpoints, reads ZENOH_CONFIG.
-    /// Demonstrator variances omit range, pose, and calibration uncertainty.
+    /// The first cloud waits for a depth timeout with no change activity or normal
+    /// exit. After that, --period-ms schedules clouds during continuous input.
+    /// Cloud times and stale ages use depth timestamps only.
+    /// A change hint marks a column Stale until depth measures that column at a
+    /// strictly later timestamp. Without explicit endpoints, reads ZENOH_CONFIG.
+    /// Demo variances omit range, pose, and calibration uncertainty.
     DemLive {
-        /// ROS node: 1–255 ASCII letters, digits, or _; starts with a letter or _.
+        /// ROS node name. Use 1–255 ASCII letters, digits or _. Start with a letter or _.
         #[arg(long, default_value = "auga_dem_live")]
         node_name: Box<str>,
         /// Omit ROS graph liveliness tokens.
@@ -178,10 +178,10 @@ enum Command {
         /// continuous traffic (ms).
         #[arg(long, default_value_t = 1000, value_parser = clap::value_parser!(u64).range(1..))]
         period_ms: u64,
-        /// Queue silence that completes a batch and triggers publication (ms).
+        /// How long to wait for depth input (ms) before checking pending changes.
         #[arg(long, default_value_t = 250, value_parser = clap::value_parser!(u64).range(1..))]
         settle_ms: u64,
-        /// Mark measured cells Stale at this age from the newest depth stamp.
+        /// Mark measured cells Stale when their age exceeds this limit (ms) at the newest depth stamp.
         #[arg(long)]
         stale_after_ms: Option<u64>,
         /// ROS point-cloud topic.
@@ -202,7 +202,7 @@ enum Command {
         /// Ignore external change reports.
         #[arg(long)]
         no_change: bool,
-        /// Zenoh mode for explicit endpoints: `peer` or `client`.
+        /// Zenoh mode for explicit endpoints (`peer` or `client`).
         #[arg(long, default_value = "peer")]
         mode: String,
         /// Connect endpoint (repeatable), e.g. `tcp/127.0.0.1:7447`.
@@ -211,21 +211,19 @@ enum Command {
         /// Listen endpoint (repeatable).
         #[arg(long)]
         listen: Vec<String>,
-        /// Receive-queue capacity; drops oldest when full (max 4096). Payloads
-        /// are limited to about 64 MiB by protocol or by a tighter ZENOH_CONFIG
-        /// max_message_size.
+        /// Queue capacity (max 4096); drops oldest when full. Payloads are
+        /// capped at 64 MiB or ZENOH_CONFIG's smaller max_message_size.
         #[arg(long, default_value_t = 64, value_parser = clap::value_parser!(u16).range(1..=DEM_LIVE_MAX_QUEUE))]
         queue: u16,
         /// Stop after this many accepted frames.
         #[arg(long)]
         max_frames: Option<u64>,
-        /// Stop after this many clouds offered to the publisher. Empty or
-        /// dropped clouds do not count.
+        /// Stop after this many clouds are offered for publication. Excludes empty or dropped clouds.
         #[arg(long)]
         max_clouds: Option<u64>,
         /// Stop after this many seconds without accepted depth or change input.
-        /// Counts --settle-ms receive timeouts; refused traffic does not reset
-        /// it; continuous refused traffic delays exit. Use a signal to stop.
+        /// Counts --settle-ms timeouts. Refused traffic does not reset it and
+        /// can delay exit. Use a signal to stop.
         #[arg(long)]
         idle_exit_s: Option<u64>,
     },
@@ -242,16 +240,16 @@ enum CaptureCommand {
     /// Paths are resolved relative to the capture config's directory. Contacts
     /// never feed the map.
     GroundTruth {
-        /// Path to the recorded `AUGASES` capture session.
+        /// Recorded AUGASES session.
         #[arg(long)]
         session: PathBuf,
-        /// Path to the pivot artifact (from `calibrate wand-pivot --output`).
+        /// Accepted calibration from `calibrate wand-pivot --output`.
         #[arg(long)]
         pivot: PathBuf,
-        /// Path to the capture config (TOML: `[dwell]`, `[material]`, `[plan]`).
+        /// Capture TOML with `[dwell]`, `[material]`, and `[plan]`.
         #[arg(long)]
         config: PathBuf,
-        /// Path for new ground-truth TOML output (must not already exist).
+        /// New ground-truth TOML path. Must not exist.
         #[arg(long)]
         output: PathBuf,
     },
@@ -262,8 +260,8 @@ enum CaptureCommand {
 enum CalibrateCommand {
     /// Fit the wand-tip offset from a recorded pivot.
     ///
-    /// Requires RMS residual ≤ 0.5 mm and multi-axis rotation. Too few samples
-    /// or single-axis motion is rejected with an explanation on stderr.
+    /// Requires RMS ≤ 0.5 mm and multi-axis rotation; otherwise exits with
+    /// an explanation.
     WandPivot {
         /// Recorded AUGASES session.
         #[arg(long)]
@@ -271,7 +269,7 @@ enum CalibrateCommand {
         /// Wand rigid-body ID in the session.
         #[arg(long)]
         body: u32,
-        /// Write a new pivot artifact on acceptance; refuses existing paths.
+        /// Save an accepted calibration to a new path.
         #[arg(long)]
         output: Option<PathBuf>,
     },
@@ -295,8 +293,7 @@ fn main() -> ExitCode {
     }
 }
 
-/// Dispatches a parsed invocation; every failure comes back as the message
-/// for stderr.
+/// Runs a parsed command; each failure returns a message for stderr.
 fn run(cli: &Cli) -> Result<(), String> {
     match &cli.command {
         Command::Config {

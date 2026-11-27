@@ -17,8 +17,8 @@ fn test_env() -> EnvLabel {
     EnvLabel::host("CPU reference (hand-written CpuIntegrator)")
 }
 
-/// Keep an independent numeric oracle for the plane used by the analytic accuracy matrix.
-/// The unequal x/y coordinates and slopes make an axis swap change this value.
+/// Independent plane calculation for the analytic accuracy matrix. Unequal coordinates and
+/// slopes make an axis swap change the result.
 #[test]
 fn a2a_plane_height_matches_asymmetric_closed_form() {
     let scene = InclinedPlane::new(0.12, -0.07, 0.30).expect("non-vacuous");
@@ -30,9 +30,8 @@ fn a2a_plane_height_matches_asymmetric_closed_form() {
     );
 }
 
-/// THE 1 mm RMS LIMIT: every committed scenario (2 scenes × 2 voxel sizes,
-/// 10 mm + 5 mm) measures ≤ 1 mm RMS over `Observed` cells. The measured
-/// value is printed (run with `--nocapture` for the full evidence lines).
+/// Require RMS ≤ 1 mm over `Observed` cells in all four scenarios: two scenes
+/// at 10 mm and 5 mm voxels. `--nocapture` prints the measurements.
 #[test]
 fn a2a_rms_is_at_most_one_millimetre_per_scene_and_voxel_size() {
     let matrix = a2a_matrix();
@@ -87,8 +86,7 @@ fn a2a_rms_is_at_most_one_millimetre_per_scene_and_voxel_size() {
             errors.rms_m * 1e3,
             A2A_TARGET_RMS_M * 1e3,
         );
-        // The evaluated square must be genuinely covered, not passed on
-        // a sliver of observed cells.
+        // Require broad coverage of the evaluated square.
         assert!(
             report
                 .accuracy
@@ -125,8 +123,7 @@ fn a2a_rms_is_at_most_one_millimetre_per_scene_and_voxel_size() {
     }
 }
 
-/// A region wider than the evidence coverage reports its gaps as
-/// `Unobserved` — never silently excluded, never scored.
+/// Cells outside the evidence coverage count as `Unobserved` and are not scored.
 #[test]
 fn uncovered_cells_are_reported_as_unobserved_fractions() {
     let scene = InclinedPlane::new(0.12, -0.07, 0.30).expect("non-vacuous");
@@ -155,7 +152,7 @@ fn uncovered_cells_are_reported_as_unobserved_fractions() {
         Duration::from_secs(60),
     )
     .expect("session runs");
-    // The 64-px view spans ~0.7 m; evaluate 2 m — most cells are gaps.
+    // The 64-pixel view spans about 0.7 m; this evaluates a 2 m square.
     let region = EvalRegion::from_metres(-1.0, 1.0, -1.0, 1.0, 0.01).expect("valid");
     let accuracy = evaluate_dem(&view, &scene, &region, 0.01).expect("evaluation succeeds");
     assert!(accuracy.observed > 0, "the covered middle is observed");
@@ -177,6 +174,8 @@ fn uncovered_cells_are_reported_as_unobserved_fractions() {
     assert!(accuracy.to_string().contains("Unobserved"));
 }
 
+/// Exercise carving end to end. A carving session runs and fuses to an
+/// accurate plane DEM. The committed analytic scenarios use `carve: false`.
 #[test]
 fn carving_session_runs_and_fuses() {
     let scene = InclinedPlane::new(0.12, -0.07, 0.30).expect("non-vacuous");
@@ -218,9 +217,9 @@ fn carving_session_runs_and_fuses() {
     );
 }
 
-/// A temporary occluder leaves a stale surface above the ground. The later
-/// ground view sees free space through that old silhouette; carving must
-/// remove its phantom DEM crossing, while band-only fusion keeps it.
+/// A temporary occluder leaves a stale surface above the ground. A later
+/// ground view sees free space through it: carving removes the phantom DEM
+/// crossing, while band-only fusion keeps it.
 #[test]
 fn carving_removes_a_temporary_occluder_from_the_ground_dem() {
     let occluder = SphereOnPlane::new(0.30, 0.20, -0.10, 0.12).expect("off-diagonal sphere");
@@ -305,9 +304,9 @@ fn carving_removes_a_temporary_occluder_from_the_ground_dem() {
     );
 }
 
-/// Advancing the caller-supplied session time past `stale_after` turns
-/// measured cells `Stale`: they leave the scored set but stay counted —
-/// and with zero `Observed` cells no error statistic is fabricated.
+/// Advancing session time past `stale_after` marks measured cells `Stale`.
+/// They remain counted but leave the scored set; with no `Observed` cells,
+/// the report has no error statistic.
 #[test]
 fn stale_cells_are_counted_but_never_scored() {
     let scene = InclinedPlane::new(0.12, -0.07, 0.30).expect("non-vacuous");

@@ -1,6 +1,5 @@
-//! Process-level tests write a ground-truth artifact, load it from disk through
-//! [`auga_bench::ground_truth::load`], and check its contents. They do not
-//! evaluate accuracy.
+//! Process tests write a ground-truth file, load it with
+//! [`auga_bench::ground_truth::load`], and check its contents.
 
 #![allow(
     clippy::unwrap_used,
@@ -12,10 +11,9 @@ use std::path::PathBuf;
 use auga_bench::ground_truth::{LoadError, load};
 use auga_core::ground_truth::{GroundTruthError, OUTPUT_FORMAT_VERSION};
 
-/// A complete, minimal ground-truth artifact: one contact point in one grid
-/// stratum, with its σ_gt and its component breakdown, and the coverage row
-/// for that stratum. Written in the `auga capture ground-truth` output
-/// shape — scalars before sub-tables, flat `stratum` label.
+/// Minimal complete ground-truth file: one contact point, its stratum, σ_gt,
+/// component breakdown and coverage row. Uses the `auga capture ground-truth`
+/// output layout.
 const ARTIFACT: &str = r#"format_version = 2
 unplanned_points = 2
 
@@ -190,8 +188,7 @@ fn a_ground_truth_artifact_on_disk_is_readable_from_auga_bench() {
     assert_eq!(file.coverage[0].captured, 1);
 }
 
-/// A path that is not there is refused with the path in the message — a
-/// harness pointed at the wrong file must say which file.
+/// A missing file must be rejected with its path in the error.
 #[test]
 fn an_absent_file_is_refused_with_its_path_named() {
     let path = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("gt_absent.toml");
@@ -229,8 +226,7 @@ fn invalid_utf8_in_a_valid_artifact_is_refused_as_a_read_error() {
     }
 }
 
-/// A file that is not this format is refused rather than half-read, and the
-/// refusal carries the format error underneath it.
+/// Reject files in another format and retain the format error as the cause.
 #[test]
 fn a_file_that_is_not_a_ground_truth_artifact_is_refused() {
     let path = write_file("gt_not_an_artifact.toml", "hello = \"world\"\n");
@@ -244,8 +240,7 @@ fn a_file_that_is_not_a_ground_truth_artifact_is_refused() {
     }
 }
 
-/// A future format version is refused by name, not read on the assumption
-/// that the fields it does understand still mean the same thing.
+/// Reject a future format version by name; its fields may have changed meaning.
 #[test]
 fn a_format_version_this_build_does_not_read_is_refused() {
     let path = write_file(

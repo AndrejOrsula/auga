@@ -1,6 +1,5 @@
-//! Deterministic seed derivation from a 32-byte BLAKE3 hash and stream name.
-//! Each input is folded with FNV-1a, then combined with the SplitMix64
-//! finalizer. Identical inputs always produce the same seed.
+//! Derives deterministic seeds from a 32-byte BLAKE3 hash and stream name.
+//! FNV-1a folds each input; the SplitMix64 finalizer mixes the results.
 //!
 //! ```
 //! use auga_core::seed::seed_for;
@@ -81,7 +80,7 @@ const fn fnv1a(bytes: &[u8]) -> u64 {
 ///
 /// # Stability
 ///
-/// The output values are frozen and golden-tested by value; see the
+/// The output values are fixed by regression tests; see the
 /// [module documentation](self).
 #[must_use]
 pub const fn seed_for(hash: &[u8; 32], stream: &str) -> u64 {
@@ -93,12 +92,9 @@ pub const fn seed_for(hash: &[u8; 32], stream: &str) -> u64 {
 mod tests {
     use super::seed_for;
 
-    /// GOLDEN VALUES — DO NOT EDIT TO MAKE A CHANGED IMPLEMENTATION PASS.
+    /// Fixed reference values for the seed algorithm.
     ///
-    /// These bits are a public stability commitment. If a change makes
-    /// this fail, it is a breaking change: every replay would draw
-    /// different randomness. Update these constants only when intentionally
-    /// changing the seed algorithm.
+    /// These values pin the output for representative hashes and stream names.
     #[test]
     fn seed_for_golden_values() {
         let zero = [0_u8; 32];

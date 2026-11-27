@@ -1,25 +1,20 @@
-//! CPU-only logical map model: a sparse block-hashed TSDF. It
-//! provides block/voxel indexing, voxel layout, the sparse block table, a
-//! pre-sized slab pool and mapping bounds. It has no device, I/O or clock;
-//! `auga_fusion` mirrors the bytes on-device and owns residency and kernels.
+//! CPU-only sparse block-hashed TSDF model: indexing, voxel layout,
+//! block table, pre-sized slab pool and bounds. `auga_fusion` mirrors its
+//! layout and owns device residency and kernels; this module has no I/O or clock.
 //!
-//! [`Map`] is the sparse map type; [`crate::Map`] names the coordinate
-//! frame. The map lattice is anchored at the frame's
-//! origin. [`Map::locate`] therefore uses World points directly: block
-//! `(0, 0, 0)` starts at the World origin, with lattice axes aligned to
-//! World. A non-identity offset requires an end-to-end change to configuration hashes,
-//! fusion transforms, persisted provenance, export frames and goldens.
+//! [`Map`] is the sparse map type; [`crate::Map`] is the frame marker. The
+//! lattice shares [`World`](crate::World)'s origin and orientation, so
+//! [`Map::locate`] uses world points directly and block `(0, 0, 0)` starts at
+//! the World origin. [`MapParams`] has no frame offset; adding one
+//! affects config hashes, fusion, persistence, exports and reference outputs.
 //!
 //! Traversal APIs sort by [`BlockId`]; hash iteration is never exposed. The caller supplies session time to [`BlockMeta::last_update`];
 //! no clock is read.
 //!
-//! With the default-on `persist` feature, [`persist`] provides
-//! [`Map::save`] and [`Map::load`] over `std::io` traits. It uses no paths,
-//! async operations or clock. [`MapProvenance`] includes explicit weight attenuation
-//! ([`AttenuationFactor`]); a loaded map is a prior, not an assertion.
-//! Format 2 requires [`MapSourceProvenance`]—sessions,
-//! calibrations and session-time spans—which load checks.
-
+//! The default-on `persist` feature adds [`Map::save`] and [`Map::load`] over
+//! `std::io` traits. Loaded maps
+//! are attenuated priors. Format 2 records and validates session,
+//! calibration and session-time provenance.
 mod block;
 mod bounds;
 mod hash;

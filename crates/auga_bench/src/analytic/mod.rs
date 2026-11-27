@@ -64,7 +64,7 @@ pub enum AnalyticError {
     Pose(auga_core::PoseBuildError),
     /// A map-type validation failed (AABB construction).
     Map(auga_core::MapError),
-    /// The requested scene parameters would create a vacuous oracle; the
+    /// The requested scene parameters would produce a trivial reference; the
     /// payload names the symmetry that would go unseen.
     Vacuous(&'static str),
     /// A free-space ray origin lies on or inside the surface.

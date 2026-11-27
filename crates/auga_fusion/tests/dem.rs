@@ -1,3 +1,6 @@
+//! Tests `DemView` interpolation, uncertainty, freshness, gap handling,
+//! incremental updates, and determinism.
+
 #![allow(
     clippy::unwrap_used,
     reason = "tests may panic on violated preconditions"
@@ -754,6 +757,8 @@ fn extraction_is_deterministic_to_the_byte() {
     // Sorted, duplicate-free column order.
     assert!(pa.cells().windows(2).all(|w| w[0].0 < w[1].0));
 }
+
+// Public accessor and representability edge cases
 
 /// The stated age rate reads back exactly as stated. Classification reads
 /// the field directly, so nothing else observes this accessor.

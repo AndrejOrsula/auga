@@ -1,12 +1,15 @@
 //! DEM observability from resolved scene-camera samples.
 //!
-//! This module computes the observability map; it does not provide health products or sinks.
+//! The map reports which caller-qualified scene sources observe each
+//! measured DEM cell, their incidence, and the fraction of supplied samples
+//! in which each cell is visible. This module computes the observability map;
+//! health products and sinks require core `Product` variants not yet available.
 //!
 //! A sample is a source frame at its acquisition instant. Its
 //! [`ResolvedView`] already contains the sensor pose resolved at that instant
 //! by `sensor_pose_at`; this module never queries or caches a pose. A DEM
 //! surface comes only from `Observed` or `Stale` measurements. The
-//! camera convention is positive `z` forward, as in the geometry seam. A blocked ray takes precedence over an unknown ray. Exclusion
+//! camera convention is positive `z` forward, as in the geometry convention. A blocked ray takes precedence over an unknown ray. Exclusion
 //! volumes and uncovered body windows are the zero-length dynamics-policy
 //! result associated with that sample instant.
 //!

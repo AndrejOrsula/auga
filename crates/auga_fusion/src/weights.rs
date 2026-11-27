@@ -19,8 +19,8 @@
 //! confidence outside `[0, 1]` or non-finite) to zero, the conservative
 //! direction. This
 //! module is CPU-only: incidence is defined here, but the current evidence
-//! seam does not provide both a normal and a view direction at the update
-//! site, so the CPU integrator leaves that factor neutral.
+//! evidence does not provide both a normal and view direction where the
+//! update runs, so the CPU integrator leaves that factor neutral.
 
 use core::num::NonZeroU8;
 

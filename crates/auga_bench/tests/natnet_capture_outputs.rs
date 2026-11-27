@@ -19,7 +19,7 @@ fn fresh_dir() -> PathBuf {
     path
 }
 
-/// Returns false only when `mkfifo` is unavailable; other failures fail the test.
+/// Return false if `mkfifo` is unavailable; fail on other errors.
 fn make_fifo(path: &Path) -> bool {
     match Command::new("mkfifo").arg(path).status() {
         Ok(status) => {
@@ -42,9 +42,8 @@ fn run_promptly(args: &[&str]) -> std::process::Output {
         .stderr(Stdio::piped())
         .spawn()
         .expect("spawn natnet_capture");
-    // A bounded number of 10 ms polls, at least 3 s in all, rather than a
-    // clock deadline: scripts/check_no_wallclock.sh admits no clock read
-    // here, and sleeping reads none.
+    // Poll at most a fixed number of times, for at least 3 s. The no-wallclock
+    // check forbids reading a clock here; sleeping does not read one.
     for _ in 0..300 {
         if child.try_wait().expect("poll natnet_capture").is_some() {
             return child

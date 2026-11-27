@@ -602,7 +602,7 @@ impl ProviderManifest {
 /// Which observations a provider wants, and at what cadence.
 ///
 /// **Stub:** demand currently names only sources and cadence. It cannot
-/// express regions, change gating or batching windows. The analytic
+/// request specific regions, updates on change, or batching windows. The analytic
 /// implementor `auga_bench::analytic::AnalyticDepthProvider` uses
 /// `Demand::new(vec![source], None)`. `auga_fusion::rgbd::RgbdProvider` also
 /// implements this type; its positive-geometry evidence is so far

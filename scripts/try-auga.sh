@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Record synthetic motion on loopback, inspect it and compare two replays.
-# Poses supply no terrain measurements or live-take evidence.
+# Run, inspect and compare two local synthetic replays.
+# The poses do not measure terrain or provide live evidence.
 # Usage: scripts/try-auga.sh [OUT_DIR] [SECONDS] (default: temp dir, 30 s; 1–3600)
 # CARGO_TARGET_DIR defaults to /tmp/auga-try-target.
 set -euo pipefail
@@ -9,7 +9,7 @@ root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 out="${1:-$(mktemp -d /tmp/auga-try.XXXXXX)}"
 seconds="${2:-30}"
 export CARGO_TARGET_DIR="${CARGO_TARGET_DIR:-/tmp/auga-try-target}"
-# Resolve the caller's build path before changing directories.
+# Resolve relative build paths before changing directories.
 case "$CARGO_TARGET_DIR" in
   /*) ;;
   *) CARGO_TARGET_DIR="$PWD/$CARGO_TARGET_DIR" ;;
@@ -41,7 +41,7 @@ bin="$CARGO_TARGET_DIR/release"
 echo "Starting simulator"
 "$bin/examples/loopback_motive" --config-out "$out/demo.toml" --seconds "$seconds" >"$out/loopback_motive.log" 2>&1 &
 sim=$!
-# Field 22 is the start time. Skip the command name, which can contain spaces or parentheses.
+# Field 22 is process start time; skip the command name, which may contain spaces or parentheses.
 proc_start_time() {
   local stat
   local -a fields
@@ -53,7 +53,7 @@ proc_start_time() {
   esac
   printf '%s\n' "${fields[19]}"
 }
-# A PID can be reused. Verify process identity before each signal.
+# Verify process identity before signaling in case the PID was reused.
 sim_start="$(proc_start_time "$sim")" || sim_start=
 sim_is_ours() {
   local now
@@ -63,7 +63,7 @@ sim_is_ours() {
       return
     fi
   fi
-  # Fall back to the shell's current child-job table when /proc is unreadable.
+# If /proc is unreadable, check current child jobs.
   local job
   while IFS= read -r job; do
     [ "$job" = "$1" ] && return 0
@@ -81,7 +81,7 @@ poll_sim_exit() {
   done
   sim_exited "$pid"
 }
-# loopback_motive streams two more seconds. Allow two extra seconds under load.
+# Allow two extra seconds for simulator shutdown under load.
 sim_tail_polls=40
 sim_signalled=
 signal_sim() {
@@ -117,7 +117,7 @@ finish_simulator() {
   else
     wait_status=$?
   fi
-  # Accept 143 only for our own TERM. Keep external signals and KILL as failures.
+# Accept 143 only after our TERM; external signals and KILL remain failures.
   if [ "$wait_status" -eq 143 ] && [ "$sim_signalled" = TERM ]; then
     echo "try-auga: stopped the streaming simulator with TERM"
     wait_status=0

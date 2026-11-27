@@ -21,8 +21,8 @@ fn fixture_config(rate_hz: f64) -> DeploymentConfig {
     let mut config = DeploymentConfig::example();
     config.body.id = BODY;
     config.ros.rate_hz = rate_hz;
-    // These fixtures exercise timestamp scheduling across sparse input
-    // groups; keep the pose seam's interpolation bound above those gaps.
+    // These fixtures schedule timestamps across sparse input groups. Keep
+    // PoseBuffer's interpolation bound above those gaps.
     config.pose.max_extrapolation_ms = 3_000;
     config.health.max_frame_interval_ms = 5_000;
     config.health.down_after_ms = 10_000;

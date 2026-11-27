@@ -24,24 +24,22 @@ pub const CLOUD_FIELDS: [(&str, u32); 5] = [
     ("state", 16),
 ];
 
-/// Encodes the **measured** cells of a window as `sensor_msgs/msg/PointCloud2`
-/// (module docs).
+/// Encodes measured cells in a window as `sensor_msgs/msg/PointCloud2`.
 ///
 /// # Errors
 ///
-/// [`RosEncodeError::NonFiniteMeasurement`] when a measured cell carries a
-/// non-finite height or σ. The cloud declares `is_dense = true`, so the
-/// encoder refuses such a cell instead of writing a NaN point under that
-/// declaration. [`RosEncodeError::WindowTooLarge`] when the measured points'
-/// `row_step` bytes do not fit `u32`.
+/// [`RosEncodeError::NonFiniteMeasurement`] if a measured cell has a
+/// non-finite height or σ. Because the cloud sets `is_dense = true`, it
+/// cannot contain NaN points. [`RosEncodeError::WindowTooLarge`] if the
+/// measured points' `row_step` does not fit `u32`.
 pub fn point_cloud2(
     window: &DemWindow,
     cells: &[(DemColumn, DemCell)],
     header: Header,
 ) -> Result<PointCloud2, RosEncodeError> {
     let (placed, _) = window.place(cells);
-    // Refuse an unrepresentable row before building any point data: every
-    // placed cell with an estimate becomes one point below.
+    // Check the row size before writing points. Each placed cell with an
+    // estimate becomes one point.
     let measured = placed
         .iter()
         .filter(|cell| cell.and_then(|c| c.estimate()).is_some())
@@ -62,8 +60,7 @@ pub fn point_cloud2(
                 continue; // unreachable: the loop bounds are the window
             };
             let state = CellState::of(placed[index]);
-            // `estimate()` IS the pattern match: an unobserved cell
-            // has nothing to read, so it never reaches the writer below.
+            // `estimate()` returns no value for unobserved cells, so they are omitted.
             let Some(estimate) = placed[index].and_then(|c| c.estimate()) else {
                 continue;
             };

@@ -1,13 +1,7 @@
-//! `auga_fusion`'s error enums derive `thiserror::Error`
-//! without changing a single `Display` byte, variant or `source()` chain.
-//!
-//! Every expected string below was written by hand from the manual
-//! `Display` impls these enums carried before the migration,
-//! not captured from the code under test, and this table
-//! passed against those manual impls before they were removed. The strings
-//! are a public contract in practice: callers print these errors verbatim.
-//! `RgbdCalibrationError` reaches them directly from `RgbdCalibration::new`;
-//! `rgbd.rs` does not format it into `ProviderError::Failed`.
+//! Deriving `thiserror::Error` must preserve each error variant, `Display`
+//! string, and `source()` chain; callers may print these strings verbatim.
+//! `RgbdCalibrationError` comes directly from `RgbdCalibration::new`, not
+//! wrapped in `ProviderError::Failed` by `rgbd.rs`.
 //!
 //! `RegionError` is `pub(super)` and is checked by a unit test in
 //! `src/change/regions.rs`. `GpuError` compiles only with the `gpu`

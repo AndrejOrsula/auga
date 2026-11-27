@@ -36,10 +36,8 @@ pub use transport::{
 
 use auga_core::Timestamp;
 
-/// A refusal to encode a compatibility message.
-///
-/// The encoder returns an error instead of substituting a plausible value.
-/// Invalid input therefore cannot fabricate a measurement or cause a panic.
+/// An error encoding a compatibility message. Invalid input is rejected
+/// instead of being replaced with a plausible value.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum RosEncodeError {
@@ -54,8 +52,7 @@ pub enum RosEncodeError {
     /// positive.
     #[error("invalid grid resolution: must be finite and > 0")]
     InvalidResolution,
-    /// `frame_id` was empty. A frame-less header is not a usable TF frame,
-    /// and guessing one would be fabrication.
+    /// `frame_id` was empty; the header needs a TF frame name.
     #[error("empty frame_id: a compatibility topic must name its TF frame")]
     EmptyFrameId,
     /// `frame_id` contains a NUL byte, which cannot be represented in CDR.

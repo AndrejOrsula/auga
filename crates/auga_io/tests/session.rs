@@ -1065,19 +1065,13 @@ fn derived_products_are_recomputed_not_recorded() {
 
 /// Rebuilds a [`PoseBuffer`] from an event stream and answers `at(query)`.
 ///
-/// - `max_speed = 2.0 m/s` — 4× the fixture's actual speed;
-/// - `max_angular_rate = 3.0 rad/s` (≈ 0.5 rev/s) — the fixture rotates not
-///   at all, and half a revolution per second bounds a slewing or
-///   hand-carried body;
-/// - `max_acceleration = 5.0 m/s²` (≈ 0.5 g) — the fixture accelerates not at
-///   all; 0.5 g is several times what a tracked lab platform puts down
-///   through its contact patch;
-/// - `max_angular_acceleration = 10.0 rad/s²` — reaches the declared angular
-///   rate in 0.3 s.
+/// The fixture translates at 0.5 m/s with constant orientation. The envelope is
+/// `max_speed = 2.0 m/s`, `max_angular_rate = 3.0 rad/s`,
+/// `max_acceleration = 5.0 m/s²`, and `max_angular_acceleration = 10.0 rad/s²`.
 ///
-/// σ is monotone non-decreasing in all four, so over-declaring is the safe
-/// direction (`PoseBuffer::with_motion_envelope`); every value here
-/// over-declares against the fixture's own closed-form motion.
+/// σ is monotone non-decreasing in all four limits. Each bound over-declares
+/// against the closed-form motion, so the envelope only increases uncertainty
+/// (`PoseBuffer::with_motion_envelope`).
 fn pose_at(events: &[SessionEvent], query: Timestamp) -> Result<auga_core::PoseSample, PoseError> {
     let positive = |v: f64| PositiveFinite::new(v).expect("positive and finite");
     let mut buffer = PoseBuffer::new().with_motion_envelope(

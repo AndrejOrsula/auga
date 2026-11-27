@@ -1,6 +1,6 @@
-//! Replay `AUGASES` sessions into deterministic `AUGAEXP/1` products using
-//! recorded corrected timestamps and raw observations. Replay does not rerun
-//! clock estimation or use derived results stored in the input.
+//! Rebuilds deterministic `AUGAEXP/1` products from corrected timestamps and
+//! raw observations in `AUGASES`. Replay neither reruns clock estimation nor
+//! trusts derived input results.
 
 use std::{collections::BTreeMap, fmt, num::NonZeroUsize};
 
@@ -32,8 +32,8 @@ use auga_io::ros::{
     sink::RosMessage,
 };
 
-/// Replay or product generation failed. Replay requires valid provenance and
-/// positive-oracle products with records; it does not invent defaults.
+/// Replay or product generation failed. Replay requires valid provenance
+/// and product records; it does not supply missing results.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum ExportError {
@@ -68,7 +68,7 @@ pub enum ExportError {
     },
 }
 
-/// One deterministic family of materialized records.
+/// One deterministic encoded record family.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProductFamily {
     /// Family tag in `AUGAEXP/1`.
@@ -198,9 +198,9 @@ fn validate_canonical_f32(
 
 /// Validates a ROS CDR float while preserving the producer's wire bits.
 ///
-/// The generic ROS writer emits finite signed zero unchanged.  Facade scalar
-/// families use `validate_canonical_*`; embedded ROS families must accept the
-/// producer's valid `-0.0` bits while retaining the non-finite restrictions.
+/// The ROS writer preserves finite signed zero. `AUGAEXP/1` scalar records
+/// use `validate_canonical_*`; embedded ROS records accept valid producer
+/// `-0.0` bits but still reject non-finite values.
 fn validate_ros_f64(value: f64, field: &str, allow_nan: bool) -> Result<(), ExportError> {
     if value.is_nan() {
         if allow_nan && value.to_bits() == f64::NAN.to_bits() {
@@ -1311,8 +1311,8 @@ fn validate_product_family(
     }
 }
 
-/// Facade-owned ROS artifacts. The typed messages remain available for tests;
-/// the export hashes and writes the existing CDR envelopes.
+/// Typed ROS messages and their CDR envelopes, which the export hashes and
+/// writes.
 #[cfg(feature = "ros")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct RosProducts {
@@ -1326,7 +1326,7 @@ pub struct RosProducts {
     pub serialized: Vec<Vec<u8>>,
 }
 
-/// One corrected observation stamp and its prefix-local ROS products.
+/// ROS products at one corrected observation stamp.
 #[cfg(feature = "ros")]
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplaySnapshot {
@@ -1353,7 +1353,7 @@ pub struct ReplayTimeline {
     pub gap_observations: usize,
 }
 
-/// All recomputed replay products and their deterministic export image.
+/// Replay products and their deterministic export.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ReplayProducts {
     /// Recorded config hash.
@@ -1366,19 +1366,19 @@ pub struct ReplayProducts {
     pub exclusions: ProductFamily,
     /// Materialized health report records.
     pub health: ProductFamily,
-    /// Facade-owned clock tier/basis/uncertainty evidence carried in the
-    /// health family. This avoids extending AUGASES v1 events.
+    /// Clock tier, correction basis, and uncertainty stored in the health
+    /// family. This keeps the AUGASES v1 event format unchanged.
     pub clock: ClockEvidence,
     /// Materialized ROS envelope records.
     pub ros: ProductFamily,
     /// Export package bytes.
     pub export: ExportBundle,
-    /// Typed ROS outputs for oracle checks.
+    /// Typed ROS outputs used to check the export.
     #[cfg(feature = "ros")]
     pub ros_products: RosProducts,
 }
 
-/// Clock fallback/uncertainty evidence materialized by the facade.
+/// Clock fallback and uncertainty in the export.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClockEvidence {
     /// Observed tier number.
@@ -1399,7 +1399,7 @@ impl ClockEvidence {
     }
 }
 
-/// Identity fields copied into the deterministic export header.
+/// Identity fields in the export header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportIdentity {
     /// Recorded source id.
@@ -1438,8 +1438,8 @@ impl ExportIdentity {
     }
 }
 
-/// Deterministic `AUGAEXP/1` package. The package contains identity and all
-/// four materialized families, never a fabricated terrain surface.
+/// Deterministic `AUGAEXP/1` package with identity and four product families.
+/// It contains no fabricated terrain surface.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExportBundle {
     /// Export magic/version prefix.
@@ -1629,7 +1629,7 @@ pub(crate) fn replay_health_monitor(
     MocapHealthMonitor::new(&descriptor, policy).map_err(|e| ExportError::Pipeline(e.to_string()))
 }
 
-/// Replays a complete `AUGASES` byte image and recomputes all products.
+/// Replays an `AUGASES` byte image and rebuilds its products.
 #[cfg(feature = "ros")]
 pub fn replay_session(bytes: &[u8]) -> Result<ReplayProducts, ExportError> {
     replay_fold(bytes, None)
@@ -1642,7 +1642,7 @@ pub fn replay_session(bytes: &[u8]) -> Result<ReplayProducts, ExportError> {
 }
 
 #[cfg(feature = "ros")]
-/// Replays a session and selects its deterministic ROS publication timeline.
+/// Replays a session and selects its ROS publication timeline.
 pub fn replay_timeline(bytes: &[u8]) -> Result<ReplayTimeline, ExportError> {
     let mut timeline = ReplayTimelineBuilder::new();
     let final_products = replay_fold(bytes, Some(&mut timeline))?;
@@ -1831,15 +1831,6 @@ impl CadenceRate {
     }
 }
 
-/// The pose-retention bound under which replay keeps every pose
-/// sample of `body` that the session carries.
-///
-/// Replay plans exclusions across the full session, so the live buffer's
-/// 10-second, 65,536-sample defaults could evict poses the export needs. Size
-/// the bound from this body's first and last pose stamps and its sample count.
-/// The window is inclusive. Repeated stamps can make the count larger than
-/// the stored sample count, which only loosens the bound. A missing body gets
-/// the tightest legal bound and is refused later for having no valid pose.
 fn replay_pose_retention(events: &[SessionEvent], body: BodyId) -> (Duration, NonZeroUsize) {
     let mut span: Option<(Timestamp, Timestamp)> = None;
     let mut count = 0_usize;
@@ -2224,13 +2215,11 @@ fn finish_replay(
     })
 }
 
-/// Upper-bound the three fixed ROS products before allocating their messages.
-/// `GridMap` contains exactly four float32 arrays, so its variable data is
-/// 16 bytes per cell. The frame string occurs in each of the three headers;
-/// the remaining 1600 bytes cover all fixed CDR fields, string metadata and
-/// terminators, alignment, diagnostic counters (up to `usize::MAX`), and the
-/// three record type/length prefixes. For every legal ROS window the measured
-/// slack is at most 256 bytes; keep that limit exercised by the size test.
+/// Bounds all three ROS products before allocation. `GridMap` has four f32
+/// arrays (16 bytes per cell); each header carries the frame string. Another
+/// 1600 bytes cover fixed CDR fields, strings, alignment, counters up to
+/// `usize::MAX`, and record prefixes. Across legal windows, measured slack is
+/// at most 256 bytes; the size test checks this bound.
 #[cfg(feature = "ros")]
 fn estimate_ros_records_size(config: &DeploymentConfig) -> Result<usize, ExportError> {
     let cells = config
@@ -2328,10 +2317,9 @@ fn encode_pose_records(
     out
 }
 
-/// Whether a plan produced any record of the exclusions family. Volumes and
-/// reported uncovered windows are both time-indexed records: a window whose
-/// motion falsified its declaration exports as reported coverage loss, not
-/// as a refusal, while a plan with neither kind of record refuses the export.
+/// Whether the exclusion family has records. Volumes and uncovered windows
+/// both count: motion that falsifies a declaration is reported as coverage
+/// loss. A plan with neither record type refuses export.
 fn has_exclusion_records(mask: &HullMask) -> bool {
     !mask.exclusions().is_empty() || !mask.uncovered().is_empty()
 }
@@ -2381,8 +2369,8 @@ fn encode_health_records(
     report: &SourceMocapHealth,
 ) -> Result<Vec<u8>, ExportError> {
     let mut out = Vec::new();
-    // Facade-owned clock evidence. `SessionEvent::Clock` stays AUGASES v1;
-    // this materialized record preserves the tier, fallback basis and σ.
+    // Keep clock tier, fallback basis, and σ in the export.
+    // `SessionEvent::Clock` remains unchanged in AUGASES v1.
     out.extend_from_slice(b"CLK1");
     out.push(clock.tier);
     let basis_len = u32::try_from(clock.basis.len())
@@ -2994,8 +2982,7 @@ mod tests {
         bytes
     }
 
-    // The affine no-double-mapping sentinel is intentionally ROS-scoped: it
-    // inspects exported pose bytes, which do not exist in the no-ROS facade.
+    // This sentinel checks exported pose bytes, available only with ROS.
     #[cfg(feature = "ros")]
     fn affine_sentinel_fixture() -> Vec<u8> {
         let mut config = fixture_config();

@@ -1,13 +1,8 @@
-//! [`inspect_session`] reports an `AUGASES` session's container and config
-//! identity, event counts, selected-body track and gaps, motion statistics,
-//! source health, terrain-capable payload counts, and replay verdict. It prints
-//! nothing; `auga inspect` renders the report.
-//!
-//! The result includes parse and replay failures after the container opens.
-//! See [`SessionInspection::replay`]. Only [`ReplayVerdict::Accepted`] means
-//! operational replay accepts the session. Body motion does not measure
-//! terrain. Without image or depth observations, terrain remains unmeasured
-//! and map cells stay `Unobserved`.
+//! [`inspect_session`] reports `AUGASES` contents and replay acceptance.
+//! [`ReplayVerdict::Accepted`] means replay accepted the session; parse and
+//! replay failures appear in [`SessionInspection::replay`]. Body motion alone
+//! does not measure terrain, so cells without image or depth observations stay
+//! `Unobserved`.
 
 use auga_core::{ClockModel, Payload, SessionEvent, SourceId, Timestamp};
 use auga_io::mocap::health::SourceMocapHealth;
@@ -16,16 +11,15 @@ use auga_io::session::{SessionReplayer, stream_hash};
 use crate::config::DeploymentConfig;
 use crate::pipeline::{replay_health_monitor, replay_session};
 
-/// Maximum stored per-frame samples in [`BodyTrack::frames`]. Counts and
-/// gaps still cover every frame; [`BodyTrack::series_truncated`] signals a
-/// truncated series.
+/// Maximum stored samples in [`BodyTrack::frames`]. Counts and gaps cover all
+/// frames; [`BodyTrack::series_truncated`] signals truncation.
 pub const MAX_SERIES_FRAMES: usize = 1_000_000;
 
 /// Maximum stored gaps in [`BodyTrack::gaps`]. Counts and longest-gap data
-/// cover all gaps; [`BodyTrack::gaps_truncated`] signals a truncated list.
+/// cover all gaps; [`BodyTrack::gaps_truncated`] signals truncation.
 pub const MAX_LISTED_GAPS: usize = 10_000;
 
-/// Why a session could not be inspected at all.
+/// Why [`inspect_session`] could not open the session.
 #[derive(Debug, thiserror::Error)]
 #[non_exhaustive]
 pub enum InspectError {
@@ -35,7 +29,7 @@ pub enum InspectError {
     Open(String),
 }
 
-/// Everything [`inspect_session`] found in one session image.
+/// Results from inspecting one `AUGASES` session.
 #[derive(Debug, Clone)]
 pub struct SessionInspection {
     /// `AUGASES` container format version.
@@ -52,18 +46,13 @@ pub struct SessionInspection {
     pub config: Result<DeploymentConfig, String>,
     /// Counts by event kind.
     pub events: EventCounts,
-    /// The last clock-model snapshot in stream order for the recorded
-    /// source (for any source when the config does not parse); `None` when
-    /// the session records none. The header's clock fields describe the
-    /// first frame's report only, so a take whose estimator converged
-    /// later shows it here, not there.
+    /// Last clock model for the configured source (any source if config fails).
+    /// The header stores only the first frame's model; this may be newer.
     pub latest_clock: Option<ClockModel>,
-    /// The configured body's track; `None` when the config does not parse
-    /// (there is no body to select).
+    /// Configured body's track; `None` if config parsing fails.
     pub track: Option<BodyTrack>,
-    /// Source health folded with the recorded policy, as replay folds it;
-    /// `None` when the config does not parse, `Err` when the fold refused an
-    /// observation.
+    /// Recorded-policy source health; absent if config fails, `Err` if folding
+    /// refuses an observation.
     pub health: Option<Result<SourceMocapHealth, String>>,
     /// Whether replay accepts the session.
     pub replay: ReplayVerdict,
@@ -170,15 +159,13 @@ pub struct BodyTrack {
     pub gap_count: u64,
     /// Whether [`gaps`](Self::gaps) stopped at [`MAX_LISTED_GAPS`].
     pub gaps_truncated: bool,
-    /// When [`gaps`](Self::gaps) is truncated, the time up to which the
-    /// listed gaps are every gap: the last tracked frame before the first
-    /// unlisted gap. `None` when every gap is listed.
+    /// Last tracked time before the first unlisted gap; listed gaps are complete
+    /// through this time. Absent when all gaps are listed.
     pub gaps_listed_until_secs: Option<f64>,
     /// Time of the first tracked frame; `None` when the body was never seen.
     pub first_seen_secs: Option<f64>,
-    /// Defensive count of frames whose body sample has a non-finite position.
-    /// Such frames count as untracked in the fold. The loader refuses these
-    /// samples, so this stays zero for [`inspect_session`] results.
+    /// Non-finite-position frames, counted untracked by the fold. The loader
+    /// refuses them, so [`inspect_session`] reports zero.
     pub nonfinite_frames: u64,
     /// Longest gap, in frames.
     pub longest_gap_frames: u64,
@@ -253,8 +240,8 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Inspects one `AUGASES` image. Fails only when the container cannot be
-/// opened; every later problem is reported inside the result.
+/// Inspects one `AUGASES` session. Returns an error if it cannot open the
+/// container; reports later failures in the result.
 pub fn inspect_session(bytes: &[u8]) -> Result<SessionInspection, InspectError> {
     let replayer = SessionReplayer::open(bytes).map_err(|e| InspectError::Open(e.to_string()))?;
     let header = replayer.header();

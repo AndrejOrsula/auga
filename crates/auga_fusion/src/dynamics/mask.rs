@@ -23,7 +23,7 @@ use crate::response::{RESP_ONE, apply_factor_q16};
 pub struct HullExclusion {
     /// The tracked body whose hull produced it.
     pub body: BodyId,
-    /// The time-indexed volume, in the frozen seam currency.
+    /// Time-indexed exclusion volume for the tracked body.
     pub volume: ExclusionVolume,
     /// The sub-step bridging dilation, metres:
     /// `(v_max + ω_max·max_reach)·h/2` for a sub-step of length `h`
@@ -53,7 +53,7 @@ pub enum UncoveredReason {
     PoseExtrapolation,
     /// [`PoseError::UnknownBody`] — this buffer has never seen the body.
     UnknownBody,
-    /// Any other pose-seam or hull failure (a frame-instance mismatch, a
+    /// Any other pose or hull failure (a frame-instance mismatch, a
     /// core error). Kept distinct so the documented refusals stay
     /// individually visible.
     PoseOther,
@@ -116,8 +116,8 @@ pub struct UncoveredWindow {
 pub struct HullRender {
     /// The tracked body.
     pub body: BodyId,
-    /// The instant the hull was placed at — the instant the pose seam was
-    /// queried, never a nearby frame time.
+    /// The instant the pose buffer was queried to place the hull, never a
+    /// nearby frame time.
     pub stamp: Timestamp,
     /// The placed hull: inflated primitives, world poses, per-part
     /// provenance, and the σ of `stamp`.
@@ -156,8 +156,8 @@ impl HullRender {
     /// nearest that render's `stamp`, under the same condition.
     ///
     /// Renders remain available for answered boundaries even when the
-    /// interval gate refuses a bound. Over a reported [`HullMask::uncovered`]
-    /// window their union claims no coverage. For example, the 0/10/20 ms
+    /// interval assessment rejects the motion bound. Over a reported
+    /// [`HullMask::uncovered`] window their union claims no coverage. For example, the 0/10/20 ms
     /// 5 m excursion fixture has two renders but now reports falsification
     /// instead of emitting an unreported bound. An empty report establishes
     /// sampled consistency and successful placement, not continuous motion.
@@ -169,9 +169,8 @@ impl HullRender {
 
 /// The full result of one policy evaluation.
 ///
-/// [`HullMask::to_dynamics_mask`] projects it onto the frozen
-/// [`DynamicsMask`] currency; everything else here is the richer report the
-/// seam has no room for.
+/// [`HullMask::to_dynamics_mask`] converts it to [`DynamicsMask`]. This type
+/// also carries the richer report that `DynamicsMask` omits.
 #[derive(Debug, Clone, PartialEq)]
 #[non_exhaustive]
 pub struct HullMask {
@@ -263,7 +262,7 @@ impl HullMask {
     /// assessed and placed; sampled consistency is not proof of continuous
     /// motion. The CPU masked integrator and the GPU integrator's suppression
     /// preflight suppress whole observations stamped in these windows; the
-    /// frozen seam projection does not. This over-excludes all evidence at that instant because a window has no
+    /// `DynamicsMask` projection does not. This over-excludes all evidence at that instant because a window has no
     /// spatial region.
     #[must_use]
     pub fn uncovered(&self) -> &[UncoveredWindow] {
@@ -282,11 +281,11 @@ impl HullMask {
         self.occupied_weight_q16
     }
 
-    /// The frozen-seam projection: the exclusion volumes and this mask's
+    /// The `DynamicsMask` representation: the exclusion volumes and this mask's
     /// [`occupied_weight_q16`](Self::occupied_weight_q16), which
     /// [`DynamicsMask::occupied_weight_q16`] carries unchanged.
     ///
-    /// The seam has no room for [`uncovered`](Self::uncovered) or
+    /// `DynamicsMask` does not carry [`uncovered`](Self::uncovered) or
     /// [`renders`](Self::renders); a consumer that needs the reported
     /// coverage loss reads this mask, not the projection.
     #[must_use]

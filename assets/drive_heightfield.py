@@ -1,7 +1,7 @@
-"""Drive the bed with a generated or external heightmap.
+"""Set the bed from a generated or external heightmap.
 
-Updates the packed `arena_heightfield` in memory, with optional rendering and
-exact metric DEM export. The committed `.blend` is unchanged. External arrays
+Updates packed `arena_heightfield` in memory, with optional rendering and
+metric DEM export. Does not change the committed `.blend`. External arrays
 are nearest-resampled to bed resolution and clipped to [0, 1].
 
 Usage (headless)::
@@ -46,7 +46,7 @@ def load_heightmap(opts) -> np.ndarray:
     """Resolve the external drive input into a [0,1] heightmap array."""
     if opts["heightmap"]:
         hm = np.load(opts["heightmap"]).astype(np.float64)
-        # Resample to bed resolution if needed (nearest, keeps it dependency-free).
+        # Nearest-resample to bed resolution without extra dependencies.
         if hm.shape != (hf.BED_RES_Y, hf.BED_RES_X):
             yi = np.linspace(0, hm.shape[0] - 1, hf.BED_RES_Y).round().astype(int)
             xi = np.linspace(0, hm.shape[1] - 1, hf.BED_RES_X).round().astype(int)
@@ -67,9 +67,7 @@ def apply_heightmap(hm: np.ndarray):
     img.pixels.foreach_set(rgba.ravel())
     img.update()
     img.pack()
-    # Force the DISPLACE modifier to re-sample the new image pixels: tag the
-    # bed and flush the dependency graph (without this the evaluated geometry
-    # keeps the previously cached texture).
+    # Refresh DISPLACE's image and dependency graph to avoid cached geometry.
     bpy.data.objects[hf.BED_OBJECT_NAME].update_tag()
     bpy.context.view_layer.update()
 

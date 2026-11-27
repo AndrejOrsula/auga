@@ -1,5 +1,5 @@
-//! Record corrected NatNet observations and clock snapshots in an `AUGASES`
-//! session. Network and protocol handling is provided by `auga_io`.
+//! Records corrected NatNet observations and clock snapshots in `AUGASES`;
+//! `auga_io` handles transport and protocol.
 
 use std::fs::{self, OpenOptions};
 use std::io::{self, BufWriter, Read, Write};
@@ -82,8 +82,7 @@ pub struct RunProgress {
     pub health_queried_at: Option<Timestamp>,
 }
 
-/// Summary returned after writing a complete `AUGASES` image, including the
-/// source-health report evaluated when receiving stopped.
+/// Summary of a completed `AUGASES` session and final source-health report.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RunSummary {
     /// Frames whose pose observation the recorder accepted; earlier refusals
@@ -126,17 +125,14 @@ pub struct RunSummary {
     pub stop: RunStop,
 }
 
-/// Record a bounded, read-only NatNet run to a new session file.
+/// Records a bounded, read-only NatNet run to a new session file. Refuses
+/// existing paths before connecting. Once the first frame establishes the
+/// header, receive, health, or recorder errors stop the run but keep accepted
+/// events; the last frame may be partial. A run with no valid poses is written
+/// but should be treated as failed.
 ///
-/// An output path that already exists is refused before connecting. Once a
-/// first frame establishes the session header, a receive, health, or recorder
-/// failure stops the loop and writes all events accepted so far. The last
-/// frame may be partially recorded if a recorder refusal follows an earlier
-/// accepted event from that frame. A zero-valid-pose take is still written;
-/// callers must treat it as a failed run.
-///
-/// The session streams into the new output file and is synced to storage
-/// before this returns `Ok`.
+/// Streams and syncs before `Ok`; write or sync errors name the path and leave
+/// its contents in place. Remove a partial file before retrying.
 pub fn run_session(
     config_path: &Path,
     output_path: &Path,
@@ -145,11 +141,9 @@ pub fn run_session(
     run_session_with_progress(config_path, output_path, frame_limit, |_| {})
 }
 
-/// Run [`run_session`] and report connection, count, and health updates.
-/// The first callback reports the resolved body name and NatNet id, with zero
-/// counts and no health monitor. Later callbacks occur about once per second
-/// of nominal stream time (measured in received frames); health is queried at
-/// session time. The callback runs on the receive thread and should be quick.
+/// Reports connection, count, and health updates from [`run_session`].
+/// The first callback has zero counts and no health; later callbacks run about
+/// once per second of received-frame time. Callbacks run on the receive thread.
 pub fn run_session_with_progress<F>(
     config_path: &Path,
     output_path: &Path,
@@ -250,9 +244,8 @@ where
         health: None,
         health_queried_at: None,
     });
-    // Consume one frame before writing the header. This lets the recorded
-    // facade config carry the actual fallback/uncertainty report instead of
-    // silently dropping `DecodedNatNetFrame::clock_report`.
+    // Read one frame before writing the header so the recorded config includes
+    // its clock fallback and uncertainty report.
     let first = session
         .recv()
         .map_err(|e| RunError::Transport(e.to_string()))?;
@@ -390,11 +383,9 @@ where
     })
 }
 
-/// Reads deployment TOML while enforcing the facade's config byte limit.
-///
-/// Reads at most one byte beyond the limit, so oversized input is rejected
-/// without materializing the complete file. Returns the same config error as
-/// [`run_session`].
+/// Reads deployment TOML up to the config byte limit, then returns the same
+/// config error as [`run_session`] if it is oversized. Reads at most one byte
+/// past the limit.
 pub fn read_bounded_config(mut input: impl Read) -> Result<String, RunError> {
     let mut contents = String::new();
     input
@@ -412,16 +403,14 @@ pub fn read_bounded_config(mut input: impl Read) -> Result<String, RunError> {
     Ok(contents)
 }
 
-/// Returns the bytes written, which
-/// equal the length of [`SessionRecorder::finish`]'s image.
+/// Success
+/// means the bytes reached storage; returns the byte count from
+/// [`SessionRecorder::finish`].
 ///
-/// A failed write, flush or sync leaves whatever is at `path` in place:
-/// removing it by path could remove a file another process put there since,
-/// and no platform-neutral identity check closes that window. The
-/// [`RunError::Output`] names the path and says what it holds after the
-/// failure ([`leftover_clause`], given `created`, the id of the file this run
-/// created). A format failure is a [`RunError::Record`]; the file exists by
-/// then, so that error names it too.
+/// Partial output may remain after a write, flush, or sync failure.
+/// Cleanup by path could delete another process's replacement file. [`RunError::Output`]
+/// names the path and describes its contents using [`leftover_clause`] and
+/// the open file's `created` id. [`RunError::Record`] also names the path.
 fn write_session<W: Write>(
     recorder: SessionRecorder,
     output: W,
@@ -497,11 +486,10 @@ fn open_file_id(file: &fs::File) -> Option<FileId> {
     }
 }
 
-/// `created` is
-/// the id of the file this run created, read from the handle it still holds
-/// open, so no other file can have taken that id since. Only the file this
-/// run wrote is called partial and to be removed before retrying (a retry
-/// refuses an existing output); the error never asks to remove anything else.
+/// Describes what remains at `path` after failure. When available,
+/// `created` identifies the file held open by this run. Errors call only that
+/// file partial and never ask users to remove a replacement. Retries refuse
+/// existing paths.
 fn leftover_clause(path: &Path, created: Option<FileId>) -> String {
     #[cfg(not(unix))]
     let _ = created;
@@ -526,8 +514,7 @@ fn leftover_clause(path: &Path, created: Option<FileId>) -> String {
     }
 }
 
-/// Counts the bytes `inner` accepted, so the summary reports the session size
-/// without holding the image.
+/// Counts bytes accepted by `inner` without holding the full image.
 struct CountingWriter<W> {
     inner: W,
     bytes: usize,
@@ -545,8 +532,7 @@ impl<W: Write> Write for CountingWriter<W> {
     }
 }
 
-/// Counts of what the recorder accepted, so every reported number matches the
-/// written session even when a refusal leaves a frame partially recorded.
+/// Counts only accepted events, matching the written session if a frame is partial.
 #[derive(Debug, Default)]
 struct RunCounts {
     frames: usize,
@@ -679,8 +665,7 @@ mod tests {
         progress_due, read_bounded_config, write_session,
     };
 
-    /// A recorder holding `events` clock snapshots. Every call with the same
-    /// count builds the same recorder, so two calls finish to the same bytes.
+    /// Builds a recorder with `events` clock snapshots.
     fn recorder(events: usize) -> SessionRecorder {
         let header = SessionHeader::new(ConfigHash::from_bytes([7; 32]), String::new());
         let mut recorder = SessionRecorder::new(header).expect("recorder");
@@ -794,8 +779,6 @@ mod tests {
             .expect("create scratch output")
     }
 
-    /// Off Unix the run
-    /// cannot tell, so it says the output may be partial.
     fn partial_clause(path: &Path) -> String {
         if cfg!(unix) {
             format!(
@@ -943,8 +926,7 @@ mod tests {
         );
     }
 
-    /// A failed sync is an output error handled as a failed write — the
-    /// file stays and the error names it.
+    /// A failed sync leaves the file and reports an output error.
     #[test]
     fn a_failed_sync_is_an_output_error_that_leaves_the_file() {
         let path = scratch("sync");
@@ -972,7 +954,6 @@ mod tests {
         fs::remove_file(&path).expect("remove test output");
     }
 
-    /// Records every write call the session makes.
     #[derive(Default)]
     struct RecordingWriter {
         bytes: Vec<u8>,

@@ -34,33 +34,19 @@ fn shuffle<T>(items: &mut [T], mut seed: u64) {
     }
 }
 
-/// Sizing: hand-worked worst-case block count from bounds + voxel size.
-///
-/// Bounds `[-1, -1, 0] .. [1, 1, 0.5]` m, voxel 0.05 m, so the block edge
-/// is `s = 8 · 0.05 = 0.4` m. A block `b` is allocatable iff its closed
-/// span `[b·s, b·s + s]` intersects the closed bounds (Map::block_in_bounds
-/// — touching faces count), i.e. `b ∈ [⌈min/s − 1⌉, ⌊max/s⌋]` per axis:
-///
-/// - x (and y): min/s = −1/0.4 = −2.5, max/s = 2.5
-///   → b ∈ [⌈−3.5⌉, ⌊2.5⌋] = [−3, 2] → 6 blocks.
-///   Check the edges: block −3 spans [−1.2, −0.8], and −0.8 ≥ −1 so it can
-///   hold the boundary point x = −1; block −4 spans [−1.6, −1.2], entirely
-///   outside. Block 2 spans [0.8, 1.2] ∋ 1.0; block 3 starts at 1.2 > 1.
-/// - z: min/s = 0, max/s = 0.5/0.4 = 1.25
-///   → b ∈ [⌈−1⌉, ⌊1.25⌋] = [−1, 1] → 3 blocks.
-///   Block −1 spans [−0.4, 0.0] and touches the z = 0 face; block 1 spans
-///   [0.4, 0.8] ∋ 0.5.
-///
-/// Total: 6 · 6 · 3 = 108 blocks.
+/// Bounds `[-1, -1, 0] .. [1, 1, 0.5]` with 0.05 m voxels give 0.4 m
+/// blocks. A block is in bounds when its closed span intersects the closed
+/// AABB, including face contact: `b ∈ [⌈min/s − 1⌉, ⌊max/s⌋]` per axis.
+/// This gives 6 blocks on x and y (`b = -3..=2`), 3 on z (`b = -1..=1`),
+/// or 108 total. The negative and positive edge blocks touch the bounds;
+/// their outside neighbours do not.
 #[test]
 fn worst_case_block_count_hand_worked_example() {
     assert_eq!(bounds().worst_case_block_count(VOXEL), Some(108));
 }
 
-/// The sizing formula agrees exactly with the map's acceptance rule: the
-/// count equals a brute-force enumeration of `Map::block_in_bounds` over a
-/// superset lattice range, for several bounds/voxel combinations including
-/// face-exact and awkward non-representable edges.
+/// Compare the formula with `Map::block_in_bounds` enumeration, including
+/// face-exact and non-representable bounds.
 #[test]
 fn worst_case_block_count_matches_map_acceptance() {
     let cases: [(Aabb, f32); 4] = [
@@ -82,8 +68,7 @@ fn worst_case_block_count_matches_map_acceptance() {
         let counted = aabb
             .worst_case_block_count(voxel)
             .expect("worst case fits usize");
-        // A map with these bounds and any capacity gives access to the
-        // acceptance rule; capacity is irrelevant to `block_in_bounds`.
+        // Capacity does not affect `block_in_bounds`.
         let map = Map::new(MapParams {
             voxel_size: voxel,
             truncation_voxels: 4.0,
@@ -105,9 +90,6 @@ fn worst_case_block_count_matches_map_acceptance() {
     }
 }
 
-/// Determinism: scrambled mark input produces identical
-/// slot assignments and an identical map state hash, including across
-/// multi-batch histories where the pool's prior state matters.
 #[test]
 fn scrambled_marks_give_identical_slots_and_state_hash() {
     // Two batches of world points; batch 2 overlaps batch 1's blocks.
@@ -156,9 +138,8 @@ fn scrambled_marks_give_identical_slots_and_state_hash() {
     }
 }
 
-/// No steady-state hot-loop allocation for a bounded map: with the pool
-/// sized from bounds and the mark buffer pre-sized, repeated workloads
-/// leave pool capacity and mark-buffer capacity constant.
+/// Repeated bounded-map workloads leave pool and mark-buffer capacities
+/// unchanged when both are pre-sized.
 #[test]
 fn steady_state_workload_never_grows_pool_or_mark_buffer() {
     let mut map = bounded_map();
@@ -189,9 +170,8 @@ fn steady_state_workload_never_grows_pool_or_mark_buffer() {
     assert!(!map.is_empty(), "the sweep allocated blocks");
 }
 
-/// Out-of-bounds observations are rejected AND counted, on both mark
-/// paths: world points at mark time, raw block ids (the GPU seam) at
-/// compact time. Nothing out of bounds ever reaches the map.
+/// Both mark paths reject and count out-of-bounds input: points at mark time
+/// and raw block ids at compaction. No rejected block reaches the map.
 #[test]
 fn out_of_bounds_marks_are_rejected_and_counted() {
     let mut map = bounded_map();
@@ -231,8 +211,6 @@ fn out_of_bounds_marks_are_rejected_and_counted() {
     assert!(map.handle(BlockId::new(100, 0, 0)).is_none());
 }
 
-/// Compaction records the caller-supplied session time on freshly allocated
-/// blocks instead of silently substituting the origin timestamp.
 #[test]
 fn fresh_block_metadata_uses_compaction_timestamp() {
     let mut map = bounded_map();
@@ -251,9 +229,6 @@ fn fresh_block_metadata_uses_compaction_timestamp() {
     assert_eq!(meta.obs_count, 0);
 }
 
-/// `mark_capacity` reports the real mark-buffer capacity: at least the
-/// requested pre-size, and at least the number of marks it holds (a
-/// `Vec` never holds more elements than its capacity).
 #[test]
 fn mark_capacity_reports_the_reserved_buffer() {
     let mut alloc = BlockAllocator::with_mark_capacity(64).expect("reserve marks");

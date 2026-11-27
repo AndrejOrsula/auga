@@ -47,11 +47,12 @@ pub const DEFAULT_MAX_SIGMA_SECS: f64 = 5e-3;
 
 /// Maximum reduced χ² accepted at the fitted minimum.
 ///
-/// A sharp minimum can still have a poor fit. Residuals are scaled by the
-/// quadrature sum of reference and source uncertainties; reduced χ² above 1
-/// means the poses disagree beyond those declared uncertainties, so the
-/// estimate is refused. For example, a 300 ms latency searched within ±100 ms
-/// produced a minimum at 95.9 ms with reduced χ² of 2.6·10⁶.
+/// Translation and angle residuals are divided by their respective combined
+/// reference and source σ; reduced χ² is their mean square. The cutoff of 1
+/// requires an RMS normalized residual no greater than 1. Larger residuals
+/// mean the poses disagree beyond their declared uncertainties, so the
+/// estimate is refused. A 300 ms latency searched within ±100 ms produced a
+/// minimum at 95.9 ms with reduced χ² of 2.6·10⁶.
 pub const DEFAULT_MAX_REDUCED_CHI_SQUARED: f64 = 1.0;
 
 /// Largest supported number of coarse-grid intervals. This bounds the
@@ -276,7 +277,7 @@ impl FiducialAligner {
         self
     }
 
-    /// The same aligner with a different goodness-of-fit gate.
+    /// The same aligner with a different reduced-χ² cutoff.
     #[must_use]
     pub const fn with_max_reduced_chi_squared(mut self, limit: f64) -> Self {
         if limit.is_finite() && limit > 0.0 {
@@ -285,7 +286,7 @@ impl FiducialAligner {
         self
     }
 
-    /// The goodness-of-fit gate.
+    /// Maximum reduced χ² accepted at the fitted minimum.
     #[must_use]
     pub const fn max_reduced_chi_squared(&self) -> f64 {
         self.max_reduced_chi_squared
@@ -671,7 +672,7 @@ mod tests {
         for (lo, hi, earliest) in [(5.1e-9, 8.9e-9, 5e-9), (-8.9e-9, -5.1e-9, -9e-9)] {
             assert_eq!(aligner.refine(lo, hi, &|_| Some(1.0)).unwrap(), earliest);
         }
-        // Golden probes remain answerable; only the final lattice evaluation
+        // Golden-section search succeeds; only the final lattice evaluation
         // at the first cell fails, and must retain the loop's error mapping.
         assert_eq!(
             aligner.refine(5.1e-9, 8.9e-9, &|tau| {
@@ -800,8 +801,8 @@ mod tests {
             est.offset_secs
         );
         assert!(est.sigma_secs < 5e-3, "σ {} s", est.sigma_secs);
-        // The goodness of fit at the recovered offset: comfortably inside the
-        // gate that refuses the out-of-bracket case above.
+        // The recovered offset fits comfortably within the limit that rejects the
+        // out-of-bracket case above.
         assert!(
             est.reduced_chi_squared < 1.0,
             "reduced χ² {}",
@@ -1115,11 +1116,9 @@ mod tests {
         .expect("finite pose")
     }
 
-    /// χ²(τ) written out from its definition, independently of
-    /// `chi_squared`, as its (translational, rotational) parts: Euclidean
-    /// translation residual and the angle of the relative rotation (composed
-    /// with `Rotation::then`, read off as `2·atan2(|v|, |w|)`), each over the
-    /// `hypot` of the reference's and the observer's σ.
+    /// Independent χ² calculation: Euclidean translation error and relative
+    /// angle from `Rotation::then` (`2·atan2(|v|, |w|)`), each divided by the
+    /// `hypot` of reference and observer σ.
     fn oracle_chi_squared_parts(
         observations: &[FiducialObservation],
         buf: &PoseBuffer,
@@ -1173,9 +1172,8 @@ mod tests {
             })
             .expect("valid pose sample");
         }
-        // Off-grid 30.4 ms latency, and an observer whose attitude is tilted
-        // 10 µrad about its own x axis, so χ² keeps a rotational residual at
-        // its minimum.
+        // Off-grid 30.4 ms latency; 10 µrad observer tilt keeps a rotational
+        // residual at the minimum.
         let sigma = PositiveFinite::new(2e-5).expect("positive");
         let observations: Vec<FiducialObservation> = (40..320)
             .map(|i| {
@@ -1207,8 +1205,8 @@ mod tests {
         let tau = est.offset_secs;
 
         assert_eq!(est.observations, 280);
-        // The injected latency, to the refinement's sub-nanosecond bracket,
-        // and a minimum of the independent objective.
+        // Recover the injected latency within the refinement bracket and
+        // verify the independent objective's minimum.
         assert!((tau - 0.0304).abs() < 1e-8, "offset {tau}");
         let at_minimum = chi2(tau);
         for probe in [-1e-5, -1e-6, 1e-6, 1e-5] {
@@ -1219,8 +1217,8 @@ mod tests {
             );
         }
 
-        // Reduced χ²: χ²(τ*) over 2 residuals per observation. The tilt
-        // keeps the rotational part non-zero (it dominates).
+        // Reduced χ² divides χ²(τ*) by two residuals per observation. The
+        // tilt makes the rotational term nonzero and dominant.
         let (_, rotational) = oracle_chi_squared_parts(&observations, &buf, body, tau);
         assert!(rotational > 0.5 * at_minimum, "rotational χ² {rotational}");
         assert!(
@@ -1230,9 +1228,8 @@ mod tests {
             at_minimum / 560.0
         );
 
-        // Curvature: central second difference with the documented probe of
-        // one eighth of the 1 ms coarse step. The objective is neither
-        // quadratic (the probe width matters) nor symmetric about τ*.
+        // Use the documented step/8 central difference: χ² is non-quadratic
+        // and asymmetric around τ*, so probe width matters.
         let step = 2.0 * DEFAULT_SEARCH_BOUND_SECS / DEFAULT_COARSE_STEPS as f64;
         let second_difference =
             |h: f64| (chi2(tau - h) - 2.0 * at_minimum + chi2(tau + h)) / (h * h);
@@ -1253,7 +1250,7 @@ mod tests {
             (2.0 / curvature).sqrt()
         );
 
-        // The σ and reduced-χ² gates are inclusive limits.
+        // The σ and reduced-χ² limits include equality.
         assert_eq!(
             aligner
                 .with_max_sigma_secs(est.sigma_secs)
@@ -1279,11 +1276,10 @@ mod tests {
 
     #[test]
     fn a_tied_coarse_minimum_takes_the_earliest_grid_point() {
-        // At rest at the origin with identity attitude until sample 120, then
-        // accelerating along x at 1 m/s². Observations at rest, stamped on
-        // the reference timeline, up to sample 114: χ² is exactly zero for
-        // every τ ≥ (114 − 120) · DT ≈ −50 ms, i.e. on a plateau of tied
-        // grid points running to the bracket's upper edge.
+        // The body rests through sample 120, then accelerates at 1 m/s².
+        // Rest observations through sample 114 give χ² = 0 for
+        // τ ≥ (114 − 120) · DT ≈ −50 ms, tying grid points through the
+        // bracket's upper edge.
         let body = BodyId::new(5);
         let mut buf = PoseBuffer::new().with_motion_envelope(
             PositiveFinite::new(1.0).expect("positive"),
@@ -1314,9 +1310,8 @@ mod tests {
         let observations: Vec<FiducialObservation> = (20..=114)
             .map(|i| observation(Timestamp::from_nanos(i * DT_NS), rest))
             .collect();
-        // The earliest tied grid point is interior, so the search refines
-        // into the plateau and finds it flat. Taking the last tied point
-        // would instead land on the bracket edge.
+        // The earliest tie is interior, so refinement finds a flat plateau;
+        // the latest tie would land on the bracket edge.
         assert_eq!(
             FiducialAligner::new().align(&observations, &buf, body),
             Err(AlignmentFailure::ObjectiveFlat)
@@ -1325,9 +1320,8 @@ mod tests {
 
     #[test]
     fn geodesic_angle_agrees_with_the_dot_product_form_off_axis() {
-        // Oblique, non-commuting rotations whose pairwise angles keep `acos`
-        // well-conditioned (no pair is near-identical), so the naive form is
-        // an adequate oracle.
+        // These oblique, non-commuting rotations stay far from identical, so
+        // the dot-product/`acos` form is a valid comparison here.
         let rotations = [
             Rotation::from_axis_angle([0.3, -0.5, 0.8], 1.1).expect("valid axis"),
             Rotation::from_axis_angle([-0.7, 0.2, 0.4], 2.3).expect("valid axis"),

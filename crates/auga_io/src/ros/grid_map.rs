@@ -6,7 +6,8 @@
 //! `state` codes. Nothing is interpolated or filled with a default height.
 //!
 //! The rectangle is column-major. Index `(0, 0)` is the maximum-x,
-//! maximum-y corner; rows advance toward lower x and columns toward lower y.
+//! maximum-y corner; rows move toward lower x, columns toward lower y.
+//! Orientation against the `grid_map` C++ library remains unchecked.
 
 use auga_core::{DemCell, DemColumn};
 
@@ -28,17 +29,14 @@ pub const LAYER_AGE: &str = "age";
 /// Maximum bytes in the four dense `f32` GridMap layers.
 pub const MAX_GRID_MAP_DATA_BYTES: usize = 16 * 1024 * 1024;
 
-/// Largest dense grid accepted by the ROS GridMap encoder.
-///
-/// Four `f32` layers use 16 MiB at this limit; temporary cell placement adds
-/// at most another 8 MiB on 64-bit targets. [`DemWindow::new`] checks this
-/// aggregate cell-count cap when constructing the window, before any
-/// input-sized allocation. ROS sink configuration validates its dimensions
-/// separately; those per-dimension checks do not replace this aggregate cap.
+/// Largest dense grid accepted by the ROS GridMap encoder. At this limit,
+/// four `f32` layers use 16 MiB; temporary placement uses up to 8 MiB on
+/// 64-bit targets. [`DemWindow::new`] checks the total cell count before
+/// allocating. ROS sink configuration also checks each dimension.
 pub const MAX_GRID_MAP_CELLS: usize = MAX_GRID_MAP_DATA_BYTES / (4 * std::mem::size_of::<f32>());
 
-/// Exactly these, no more: a fifth
-/// layer would be an `auga` extension a stock consumer has no contract for.
+/// Stock consumers expect these
+/// layers and have no contract for additional `auga` layers.
 pub const LAYERS: [&str; 4] = [LAYER_ELEVATION, LAYER_VARIANCE, LAYER_STATE, LAYER_AGE];
 
 /// What the mandatory `state` layer says about one cell.

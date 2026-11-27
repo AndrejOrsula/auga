@@ -1,12 +1,11 @@
-//! Configure a deployment, record a bounded NatNet session, replay and export
-//! sessions, inspect recordings, or build a live DEM from external depth frames.
+//! Facade for deployment config, NatNet recording/replay, inspection, and live
+//! depth DEMs.
 //!
-//! - [`config`] defines deployment TOML and its recorded identity.
-//! - [`run`] records live NatNet observations in an `AUGASES` session.
-//! - [`pipeline`] replays sessions into deterministic `AUGAEXP/1` products.
-//! - [`inspect`] reports session contents and replay acceptance without
-//!   validating or modifying the session.
-//! - [`dem_live`] integrates external depth frames into a DEM.
+//! - [`config`]: deployment settings and recorded identity.
+//! - [`run`]: records observations in an `AUGASES` session.
+//! - [`pipeline`]: replays sessions into `AUGAEXP/1` products.
+//! - [`inspect`]: reports session contents and replay acceptance.
+//! - [`dem_live`]: integrates external depth frames into a DEM.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

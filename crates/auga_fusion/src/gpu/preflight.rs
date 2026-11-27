@@ -86,7 +86,7 @@ fn require_world_frame(frame: &FrameRef) -> Result<(), IntegrateError> {
         Ok(())
     } else {
         Err(IntegrateError::UnsupportedEvidence {
-            what: "evidence frame is not World; frame resolution through the pose seam is unsupported",
+            what: "expected World coordinates at the observation timestamp",
         })
     }
 }

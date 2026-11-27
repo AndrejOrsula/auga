@@ -170,7 +170,7 @@ impl Capability {
 
 /// A set of [`Capability`] values.
 ///
-/// The set is what ingest dispatch reads ([`CapabilitySet::ingest_path`]);
+/// The ingest path reads this set ([`CapabilitySet::ingest_path`]);
 /// nothing in the core ever reads [`DeviceProvenance`] to make a routing
 /// decision.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -230,7 +230,7 @@ impl CapabilitySet {
         self.iter().any(Capability::tracking)
     }
 
-    /// The ingest path this capability set implies — the routing rule:
+    /// The ingest path implied by this capability set (the routing rule):
     /// routing reads *roles*, never vendor/model names.
     ///
     /// - any tracking role ⇒ [`IngestPath::MocapTracking`];
@@ -291,7 +291,8 @@ pub enum DescriptorError {
     NoUsableCapability,
 }
 
-/// Device identity as recorded *values* — never consulted for dispatch.
+/// Device identity is descriptive metadata; routing uses capabilities,
+/// not these values.
 ///
 /// Store deployment details such as a camera model, Motive version or rig
 /// label here. Unknown values are `None`; they are not inferred.
@@ -330,7 +331,7 @@ impl CalibrationRef {
 
 /// What a source is and what it may be used for.
 ///
-/// `capabilities` drives dispatch ([`SourceDescriptor::ingest_path`]);
+/// `capabilities` determines routing ([`SourceDescriptor::ingest_path`]);
 /// `provenance` records identity for session and health reports. Rate and
 /// calibration come from configuration and qualification, not measurement.
 /// Missing values remain unspecified.

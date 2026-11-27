@@ -489,8 +489,8 @@ fn the_entity_is_absent_from_the_static_map_with_exclusion_enabled() {
          observation — exclusion happens BEFORE the update, not after it"
     );
 
-    // The terrain half of the same call is untouched: the gate refuses what
-    // it should and passes what it should.
+    // Element exclusion leaves terrain untouched; it refuses only the hull's
+    // returns.
     assert_eq!(
         arm.terrain_stats.excluded_elements, 0,
         "no terrain element may be refused"
@@ -582,14 +582,10 @@ fn the_two_arms_differ_only_where_the_entity_is() {
     );
 }
 
-/// The entity comes back, and the resulting
-/// map is byte-identical to the no-mask arm.
-///
-/// This is what separates "the suppression currency removed the entity"
-/// from "having a mask at all removed the entity", and it is why arm two's
-/// result is attributable to the gate rather than to the fixture. It is
-/// The mask's configured strength controls suppression; the integrator does
-/// not override that setting.
+/// With the same volumes and intervals, `NO_ATTENUATION` preserves the entity
+/// and matches the no-mask map byte-for-byte. This control shows that the
+/// suppression in the other arm comes from mask strength, which the
+/// integrator honors unchanged.
 #[test]
 fn a_report_only_mask_is_byte_identical_to_no_mask_at_all() {
     let none = run_arm(&HullMask::empty());
@@ -643,7 +639,7 @@ fn a_report_only_mask_is_byte_identical_to_no_mask_at_all() {
 /// observation stamped outside every emitted `[from, until]` refuses
 /// nothing, however close in space the entity is.
 ///
-/// The second half of the element gate's non-vacuity: it must miss what it
+/// The second half of the element check's non-vacuity: it must miss what it
 /// should miss for the right reason, not because the geometry happens to
 /// disagree.
 #[test]
@@ -693,18 +689,12 @@ fn the_gate_is_time_indexed_not_merely_spatial() {
     );
 }
 
-/// The element test runs in the **update** pass too, and that copy is
-/// load-bearing — not defensive duplication.
-///
-/// Fixture: one admitted point at `x = 1.20` (outside the dilated volume)
-/// and one refused point at `x = 0.94` (inside it). The admitted point
-/// marks blocks that also hold voxels within one truncation distance of the
-/// refused point but **outside** the exclusion volume, so the per-voxel
-/// weight gate cannot reach them. The only thing that keeps the refused
-/// point out of those voxels is the update pass's own element test.
-///
-/// Measured as an identity, not as an argument: the two-point map with the
-/// mask must be byte-identical to the one-point map without it, while the
+/// Check the update-pass element test. The admitted point at `x = 1.20`
+/// marks blocks containing voxels within one truncation distance of the
+/// refused point at `x = 0.94`, including voxels outside the exclusion
+/// volume. The per-voxel weight check cannot cover those voxels, so the
+/// update-pass test must reject the point. The masked two-point map must
+/// match the unmasked one-point map byte-for-byte, while the
 /// two-point map *without* the mask differs.
 #[test]
 fn an_excluded_element_is_refused_again_in_the_update_pass() {
@@ -734,7 +724,7 @@ fn an_excluded_element_is_refused_again_in_the_update_pass() {
     );
     // The refused point's influence ball reaches beyond the volume, so
     // some of the voxels it would write are NOT covered by the per-voxel
-    // gate. Without that, this test would be measuring the voxel gate.
+    // exclusion check. Otherwise the test would measure the voxel check.
     let reach_beyond = f64::from(refused_p[0]) + TRUNC_M - f64::from(volume.max()[0]);
     assert!(
         reach_beyond > 0.05,
@@ -806,16 +796,10 @@ fn rays_obs(provider: u32, stamp: Timestamp, rays: Vec<auga_core::RaySegment>) -
     }
 }
 
-/// The **ray** path's update-pass element test, reached by the fixture that
-/// reaches for it — the same construction as
-/// [`an_excluded_element_is_refused_again_in_the_update_pass`], for the
-/// evidence kind whose measured location is its far end.
-///
-/// Two collinear rays down one voxel lane. The admitted one ends outside
-/// the exclusion volume and marks the block that also holds the refused
-/// one's band; part of that band lies **outside** the volume, so the
-/// per-voxel weight gate cannot reach it. Only the update pass's own
-/// element test keeps the refused ray out of those voxels.
+/// Exercise the ray update-pass test using two collinear rays. The admitted
+/// ray ends outside the exclusion volume but marks the block containing the
+/// refused ray's band. Part of that band is also outside the volume, beyond
+/// the per-voxel check; the element test must reject the ray there.
 #[test]
 fn an_excluded_ray_is_refused_again_in_the_update_pass() {
     use auga_core::RaySegment;
@@ -842,13 +826,13 @@ fn an_excluded_ray_is_refused_again_in_the_update_pass() {
     );
     // The refused ray's band (its last truncation distance) starts at
     // x = -0.10, which is beyond the volume's x face: those voxels are
-    // outside the per-voxel gate's reach.
+    // outside the per-voxel check's reach.
     let band_start = f64::from(refused.end()[0]) - TRUNC_M;
     let outside_by = f64::from(volume.min()[0]) - band_start;
     assert!(
         outside_by > 0.05,
-        "the refused ray's band must reach {outside_by:.4} m beyond the volume, \
-         or this measures the voxel gate instead"
+        "the refused ray's band extends {outside_by:.4} m beyond the volume; \
+         it must exceed 0.05 m to reach voxels outside the exclusion region"
     );
 
     let run = |segments: Vec<RaySegment>, m: &HullMask| {
@@ -887,18 +871,11 @@ fn an_excluded_ray_is_refused_again_in_the_update_pass() {
     );
 }
 
-/// **Rule 2, on its own path.** An element the mask *admits* — its measured
-/// location is outside every active volume — can still reach voxels that
-/// are inside one, because a surface sample influences everything within a
-/// truncation distance. Those voxels are masked by the per-voxel weight
-/// rule, and nothing else in this file reaches that rule: in the exclusion comparison
-/// every entity element is refused before a candidate block exists.
-///
-/// Three suppression strengths over one admitted point, and three distinct
-/// map-state hashes: `NO_ATTENUATION` (nothing masked), a half factor
-/// (weights halved inside the volume — so the rule is a *factor*, not a
-/// switch), and `SUPPRESS` (those voxels skipped entirely). The masked run
-/// writes no voxel whose centre is inside the volume; the open run does.
+/// An admitted point outside the volume can still influence voxels inside it
+/// within one truncation distance. This checks the per-voxel weight rule,
+/// which the element-refusal cases do not reach. `NO_ATTENUATION`, a half
+/// factor, and `SUPPRESS` must produce distinct map hashes: the half factor
+/// scales weights, while `SUPPRESS` skips voxels whose centres lie inside.
 #[test]
 fn an_admitted_element_is_still_masked_where_it_reaches_into_the_volume() {
     use auga_core::map::{VOXELS_PER_BLOCK, VoxelIndex, voxel_center};
@@ -1021,17 +998,11 @@ fn an_admitted_element_is_still_masked_where_it_reaches_into_the_volume() {
     );
 }
 
-/// The gate on the **`DepthMap`** path, where the element's measured
-/// location has to be reconstructed rather than read: the pixel-centre ray
-/// at the measured range, through the evidence's own view pose.
-///
-/// The camera sees far more than the entity, so the refusal is **partial** —
-/// which is what makes it a discriminating measurement rather than an
-/// on/off switch. The expected refusal count is computed here by an
-/// independent back-projection (the same closed form `auga_bench`'s
-/// `depth_map` uses to *render* the pixel, run backwards) and compared with
-/// the integrator's own counter, so the half-pixel convention is checked and
-/// not assumed.
+/// Check the `DepthMap` exclusion rule by reconstructing measured locations
+/// along pixel-centre rays using the observation's view pose. The camera also
+/// sees outside the entity, so the refusal is partial. An independent
+/// back-projection computes the expected count and checks the half-pixel
+/// convention against the integrator's counter.
 #[test]
 fn the_gate_refuses_exactly_the_depth_pixels_that_landed_on_the_entity() {
     let plane = entity_top();
@@ -1164,14 +1135,11 @@ fn the_gate_refuses_exactly_the_depth_pixels_that_landed_on_the_entity() {
 
 // The mocap-only fixture: never-measured terrain stays Unobserved
 
-/// A **mocap-only** run: the tracked body is present, its hull sweeps the
-/// region, a sensor even returns surface samples there — and every one of
-/// them is the entity's, so the terrain under it was **never measured**.
-///
-/// The dirty set is not chosen by hand: it is exactly the set of blocks the
-/// **same** observation allocated in the exclusion-disabled control, so the
-/// columns asked about are precisely the ones the entity would have
-/// created.
+/// Mocap tracks the body and a sensor returns only its surface, so the terrain
+/// under it remains unmeasured. Its DEM cells must be
+/// `Unobserved { NeverObserved }`. The dirty set comes from the same
+/// observation in the exclusion-disabled control, identifying the columns
+/// the entity would otherwise create.
 #[test]
 fn a_mocap_only_run_leaves_never_measured_terrain_unobserved() {
     // Control: the same evidence with no policy, to learn which blocks the
@@ -1205,7 +1173,7 @@ fn a_mocap_only_run_leaves_never_measured_terrain_unobserved() {
     assert!(
         control_observed > 0,
         "the control must report Observed cells over this footprint, or \
-         `Unobserved` below is a property of the dirty set, not of the gate"
+         exclusion does not explain `Unobserved` below"
     );
 
     // The mocap-only run: same evidence, same footprint, exclusion enabled.
@@ -1263,18 +1231,9 @@ fn a_mocap_only_run_leaves_never_measured_terrain_unobserved() {
 
 // Neither exclusion nor free-space evidence becomes a zero crossing
 
-/// Two claims, measured together on one fixture:
-///
-/// 1. **Exclusion writes nothing.** A run whose every element is refused
-///    leaves the map byte-identical to an untouched one — an excluded
-///    region receives no update, which is not the same as receiving a
-///    positive one.
-/// 2. **Free-space evidence cannot become an occupied zero crossing.**
-///    The same rays with exclusion disabled *do* fuse, and every voxel they
-///    write is on the free side (`sdf >= 0`), so no column reports a
-///    surface: `Unobserved { NoCrossing }` throughout.
-///
-/// Non-vacuity for claim 2: the identical geometry delivered as
+/// Check two rules together: excluding every ray leaves the map unchanged;
+/// without exclusion, the rays fuse only free-side voxels (`sdf >= 0`), so
+/// columns remain `Unobserved { NoCrossing }`. The same geometry as
 /// `OrientedSurfacePoints` **does** produce `Observed` columns there
 /// ([`the_entity_enters_the_static_map_with_exclusion_disabled`]), so the
 /// absence of a crossing is a property of the evidence kind, not of the
@@ -1375,14 +1334,10 @@ fn neither_exclusion_nor_free_space_evidence_creates_a_zero_crossing() {
 
 // Cell states: Observed | Stale | Unobserved, and age-driven σ
 
-/// The three-way transition on one column, and the age term's exact
-/// arithmetic.
-///
-/// The same stored column is `Observed` inside the caller's staleness
-/// threshold and `Stale` outside it — never promoted back — while a column
-/// in a dirtied footprint the map has no data for is
-/// `Unobserved { NeverObserved }`. σ grows with age by exactly the plumbed
-/// rate, in quadrature: `σ(age)² − σ(0)² = (rate·age)²`.
+/// Follow one column through `Observed`, then `Stale` as it passes the
+/// staleness threshold, and a data-free column as
+/// `Unobserved { NeverObserved }`. Age uncertainty follows
+/// `σ(age)² − σ(0)² = (rate·age)²`.
 #[test]
 fn cell_states_transition_and_sigma_inflates_with_age() {
     const AGE_RATE_M_PER_S: f64 = 0.004;
@@ -1802,7 +1757,7 @@ fn a_falsified_bracket_is_reported_and_its_observation_suppressed() {
     assert_eq!(stats.suppressed_observations, 1);
     assert_eq!(stats.suppression_reason, Some(window.reason));
 
-    // The conformant control: the identical hull, policy and gate on a
+    // The conformant control: the identical hull and policy on a
     // 2 m/s straight line refuses everything.
     let mut straight = envelope_buffer();
     for i in 0..3_i32 {
@@ -1821,7 +1776,7 @@ fn a_falsified_bracket_is_reported_and_its_observation_suppressed() {
     assert_eq!(
         control_stats.excluded_elements,
         element_count(&control_obs),
-        "on a conformant trajectory the same gate refuses every element"
+        "every entity return must lie inside a hull volume on this conformant trajectory"
     );
     assert_eq!(control_stats.fused_updates, 0);
 }
@@ -1884,7 +1839,7 @@ fn an_observation_inside_a_reported_gap_window_is_suppressed() {
         "10 ms substeps over the 40–100 ms tracking dropout emit these two windows"
     );
 
-    // The entity is still where it was; the gate admits its returns.
+    // The entity is still where it was; the check admits its returns.
     let placed = rover_truth_hull()
         .place_with(&PoseSample {
             pose: Pose::<Body, World>::from_parts(

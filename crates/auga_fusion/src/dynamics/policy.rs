@@ -12,14 +12,10 @@ use super::mask::{HullExclusion, HullMask, HullRender, UncoveredReason, Uncovere
 use super::substep::SubStepPlan;
 use super::{DynamicsError, narrow_down, narrow_up};
 
-/// Chooses how the policy handles a sub-step whose pose cannot be resolved.
-/// An unassessed interval cannot support a bound based on the declared motion
-/// envelope, so [`DropCoverage`](Self::DropCoverage) emits no volume
-/// and reports the uncovered window. The CPU masked integrator and GPU
-/// suppression preflight skip observations stamped in that window. Since the
-/// report has no spatial region, this can also discard unrelated evidence;
-/// the frozen dynamics seam does not apply that suppression. Select the policy
-/// explicitly with [`HullPolicyParams::new`].
+/// Selects how a sub-step with unresolved pose is handled. An unassessed
+/// interval cannot support the declared motion bound, so
+/// [`DropCoverage`](Self::DropCoverage) reports it without emitting a volume.
+/// Choose the policy with [`HullPolicyParams::new`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum GapPolicy {
@@ -28,12 +24,10 @@ pub enum GapPolicy {
     /// refusal reason. The policy does not reuse, interpolate, or invent a
     /// pose.
     ///
-    /// The entity remains physically present. The CPU masked integrator and
-    /// GPU suppression preflight skip all observations stamped in the window.
-    /// Because the window has no spatial region, unrelated evidence at that
-    /// instant can also be discarded. The frozen dynamics seam does not apply
-    /// this suppression, so reporting the gap alone does not close the
-    /// under-exclusion risk.
+    /// The entity remains physically present. CPU and GPU suppression skip
+    /// all observations stamped in the window, including unrelated evidence;
+    /// `DynamicsMask` does not apply this rule, so reporting a gap alone does
+    /// not close the under-exclusion risk.
     DropCoverage,
 }
 
@@ -132,7 +126,7 @@ impl HullPolicyParams {
         self.max_substeps
     }
 
-    /// What happens when the pose seam refuses.
+    /// What happens when the pose buffer cannot provide a pose.
     #[must_use]
     pub const fn gap(&self) -> GapPolicy {
         self.gap
@@ -397,7 +391,7 @@ mod tests {
 /// assert_eq!(mask.attenuate(64, inside, Timestamp::from_nanos(5_000_000)), 0);
 /// assert_eq!(mask.attenuate(64, inside, Timestamp::from_nanos(20_000_000)), 64);
 ///
-/// // The frozen seam sees the volumes and the per-mask factor, nothing else.
+/// // `DynamicsMask` carries the volumes and per-mask factor only.
 /// let seam = DynamicsPolicy::mask(&mut policy, &DynCtx::new(Timestamp::from_nanos(10_000_000)));
 /// assert_eq!(seam.exclusions().len(), 1); // first call: one instant, one sub-step
 /// assert_eq!(seam.occupied_weight_q16(), HullPolicyParams::SUPPRESS);
@@ -435,7 +429,7 @@ impl<'a> MocapHull<'a> {
     }
 
     /// The last instant [`mask`](DynamicsPolicy::mask) was called with —
-    /// the start of the next seam-driven window.
+    /// the start of the next interval evaluated by the policy.
     ///
     /// Advanced by [`mask_detailed`](Self::mask_detailed) and
     /// [`DynamicsPolicy::mask`] only. [`plan`](Self::plan) does **not**
@@ -461,7 +455,7 @@ impl<'a> MocapHull<'a> {
     /// the window it is given and moves no cursor. Only
     /// [`mask_detailed`](Self::mask_detailed) and
     /// [`DynamicsPolicy::mask`] advance it. A caller that mixes the two
-    /// APIs therefore gets a seam-driven window that re-covers time already
+    /// APIs therefore gets an interval that re-covers time already
     /// planned directly; pick one entry point per policy instance, or drive
     /// `plan` alone.
     pub fn plan(&mut self, from: Timestamp, until: Timestamp) -> HullMask {
@@ -642,7 +636,7 @@ impl<'a> MocapHull<'a> {
         )
     }
 
-    /// [`plan`](Self::plan) driven by the seam context: the window runs
+    /// [`plan`](Self::plan) driven by the policy context: the window runs
     /// from the previous evaluated instant to `ctx.stamp`.
     ///
     /// The first call has no previous instant, so its window is the single

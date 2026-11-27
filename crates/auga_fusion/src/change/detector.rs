@@ -22,8 +22,7 @@ pub struct ChangeConfig {
     /// Radius of the square averaging window, in pixels (`2` ⇒ 5 × 5), at
     /// most 16.
     /// Box-averaging residuals trades localisation for spatial smoothing: the
-    /// window must be much smaller than the smallest deformation worth gating
-    /// on.
+    /// window must be much smaller than the smallest deformation to detect.
     pub window_radius: u32,
     /// Residual threshold in **reference** grey levels. The effective
     /// threshold is `max(this, ½·(1 + 1/gain))`. The second term is the
@@ -429,7 +428,7 @@ impl ChangeDetector for RefDiffChangeDetector {
             Some(reference) => self.compare(reference, &current),
         };
 
-        // The reference always advances to the newest valid frame: the seam's
+        // The reference always advances to the newest valid frame: the detector's
         // contract is "what changed since the last integration".
         self.reference = Some(current);
 

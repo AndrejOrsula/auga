@@ -1,40 +1,13 @@
-//! The versioned TOML ground-truth artifact, written by
-//! `auga capture ground-truth` and read by the evaluation harness.
+//! Versioned ground-truth TOML shared by `auga capture ground-truth` and the
+//! evaluation tool. [`GroundTruthFile::parse`] reads caller-
+//! supplied text; callers own filesystem access. Types require `serde`, and
+//! parsing requires `config`; both are disabled without default features.
 //!
-//! This module defines the shared serialized types and [`GroundTruthFile::parse`]
-//! reader. `auga_cli::capture` records ground truth; `auga_bench` computes
-//! accuracy figures. Both tools use this schema.
-//!
-//! # Why the format lives here
-//!
-//! `auga_cli` is a binary with one `[[bin]]` target and no `lib` target, while
-//! `auga_bench` reads the artifact. Both can depend on `auga_core` and
-//! `auga_derive`; the latter is a proc-macro crate that exports macros only.
-//! Keeping the schema here gives the writer and reader one definition to share.
-//!
-//! The crate reserves seams for implementation plug points and requires
-//! a new format version when one is added. This module defines plain data and a reader
-//! outside [`crate::seam`], like persistence in [`crate::map::persist`], where
-//! `Map::save`, `Map::load` and `MapProvenance` define an on-disk contract.
-//!
-//! # What the core takes on
-//!
-//! The parser reads no clock or I/O. [`GroundTruthFile::parse`] accepts text
-//! held by its caller; filesystem access belongs to the consumer
-//! (`auga_bench`), just as [`crate::map::persist`] accepts `std::io` traits
-//! rather than a path. The types use the default-on `serde` feature, and the
-//! reader uses `config`, which already includes `toml`. Both are absent from
-//! `--no-default-features` and `wasm32` builds. This crate adds no dependency;
-//! `serde` and `toml` were already declared here.
-//!
-//! # The serialised form is the contract
-//!
-//! Field names, the flat `stratum` string, `#[serde(deny_unknown_fields)]`
-//! on every struct, `#[serde(default)]` on [`PlanEcho::cluster`] and the
-//! value of [`OUTPUT_FORMAT_VERSION`] are all things a reader of an
-//! already-written file depends on, so none of them may move without a
-//! format-version bump. Round-trip checks preserve compatibility with existing files, while
-//! dedicated checks cover unknown fields and omitted cluster data.
+//! Field names, flat `stratum`, scalar field order, `deny_unknown_fields` on
+//! every struct, the default for [`PlanEcho::cluster`] and
+//! [`OUTPUT_FORMAT_VERSION`] define the serialized contract. Changes require
+//! a format version. Scalar order affects TOML bytes; table fields precede
+//! subtables regardless of struct declaration order.
 
 use serde::{Deserialize, Serialize};
 

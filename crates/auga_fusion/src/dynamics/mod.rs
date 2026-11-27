@@ -71,7 +71,7 @@
 //! }
 //! ```
 //!
-//! # The seam, and why nothing in `auga_core` had to move
+//! # What the frozen `auga_core` interface carries
 //!
 //! [`DynamicsPolicy::mask`](auga_core::DynamicsPolicy::mask) reads `ctx.stamp`. [`MocapHull`] borrows its hull
 //! set and [`PoseBuffer`](auga_core::PoseBuffer) and stores only the last evaluated instant. The
@@ -80,7 +80,7 @@
 //! does not carry coverage status, gap reasons, or render geometry. Read those
 //! details through [`MocapHull::plan`] or [`MocapHull::mask_detailed`].
 //!
-//! # Sub-stepping
+//! # Sub-steps
 //!
 //! The policy divides `[from, until]` into [`SubStepPlan`] intervals no longer
 //! than [`HullPolicyParams::max_substep`]. It places each hull at every
@@ -137,7 +137,7 @@
 //! The CPU masked integrator and GPU suppression preflight skip whole
 //! observations stamped in a reported window. Because the window has no
 //! spatial region, they can also discard unrelated evidence at that instant.
-//! The frozen seam does not apply this suppression. The policy reports lost
+//! The `DynamicsMask` interface does not apply this suppression. The policy reports missing
 //! coverage; it cannot make a volume safe when the declared envelope was
 //! falsified or could not be assessed.
 //!
@@ -205,18 +205,19 @@ pub(crate) fn narrow_up(x: f64) -> f32 {
     if f64::from(v) < x { v.next_up() } else { v }
 }
 
-/// The seam projection: the exclusion volumes and the per-mask
+/// Projects the exclusion volumes and per-mask
 /// occupied-weight factor, and nothing else.
 ///
-/// Kept here rather than on [`HullMask`] so the frozen currency
-/// ([`DynamicsMask`], [`ExclusionVolume`]) appears in exactly one place.
+/// Kept here rather than on [`HullMask`] so the conversion to
+/// [`DynamicsMask`] and [`ExclusionVolume`] is defined in one place.
 ///
 /// `occupied_weight_q16` is at most [`RESP_ONE`](crate::response::RESP_ONE)
 /// = 65,536 by construction — [`HullPolicyParams::new`] rejects a larger
 /// factor and [`HullMask::empty`] uses `RESP_ONE` — and that bound is the
 /// only thing [`DynamicsMask::with_occupied_weight_q16`] checks, so its
-/// refusal cannot happen here. The arm for it is total rather than a panic: it returns the volumes at the seam's neutral factor,
-/// exactly the projection this function made before the factor existed.
+/// refusal cannot happen here. The fallback still handles that result
+/// without a panic, returning the volumes with the default
+/// factor.
 pub(crate) fn project(exclusions: &[HullExclusion], occupied_weight_q16: u32) -> DynamicsMask {
     let volumes = || {
         exclusions

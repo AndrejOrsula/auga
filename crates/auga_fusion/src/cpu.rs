@@ -1,302 +1,161 @@
-//! Deterministic CPU reference integrator for the fusion update. Its fixed-point rules and traversal order define the tier-1
-//! golden behavior used to compare the GPU backend.
+//! Deterministic CPU reference for fusion, used in GPU
+//! comparisons. Observations run in caller order, without clock reads.
+//! [`CpuIntegrator::integrate`] is unmasked;
+//! [`CpuIntegrator::integrate_masked`] applies a [`HullMask`].
+//! CPU weight curves
+//! default to identity and are not applied by the GPU backend.
 //!
-//! Integration is sequential Rust with no SIMD, worker pool, atomics, or
-//! wall-clock reads. CPU-only weight curves default to identity and are not applied
-//! by the GPU backend.
+//! # Masked integration
 //!
-//! [`CpuIntegrator::integrate_masked`] applies dynamic exclusions before
-//! fusion. [`CpuIntegrator::integrate`] uses an empty mask and preserves the
-//! unmasked result.
+//! Because fusion cannot undo stored values, masking rejects evidence before
+//! allocation or scales its weight. A zero factor at a point, depth hit, or
+//! ray end rejects that element before marking and increments
+//! [`IntegrateStats::excluded_elements`]; if all are rejected, the map hash
+//! is unchanged. At voxel centres, the factor scales block-gated weight at
+//! `obs.stamp`; a rounded zero skips the voxel and increments
+//! [`IntegrateStats::suppressed_voxels`]. The constructor requires factors
+//! at most [`RESP_ONE`](crate::response::RESP_ONE), so masks never amplify;
+//! the factor is identity outside the active `[from, until]` interval.
+//! Rejected evidence adds no distance, source bit, or block record, and is
+//! not free-space evidence.
 //!
-//! # Dynamic exclusion — where a tracked entity is stopped
+//! After evidence validation, a stamp in `mask.uncovered()` skips the whole
+//! observation before map mutation, including carving. Since the window has
+//! no spatial region, unrelated evidence at that instant is skipped too.
+//! GPU uses the same host preflight; `DynamicsMask` carries no uncovered
+//! report. `GapPolicy::DropCoverage` may report a window with no exclusion
+//! volumes, and still triggers this suppression. A falsified sub-step that
+//! the policy neither covers nor reports remains unmasked. See
+//! [`crate::dynamics`] and `tests/exclusion.rs`; error precedence is on
+//! [`CpuIntegrator::integrate_masked`].
 //!
-//! Dynamic entities must be excluded before they enter the static map.
-//! Fused values cannot be removed later because the fixed-point update has no
-//! inverse. [`CpuIntegrator::integrate_masked`] applies [`HullMask`] before
-//! [`fuse_voxel_response`] in three places:
+//! Masking uses measured locations, `obs.stamp`, and mask state only: no
+//! clock, `HashMap`, or RNG. `element_admitted` shares the element
+//! rule between marking and updating. Without gating volumes,
+//! `mask_is_gating` skips per-element back-projection and per-voxel fixed-
+//! point multiplication; the empty-mask check runs once per evidence handler.
+//! [`HullPolicyParams::NO_ATTENUATION`](crate::dynamics::HullPolicyParams::NO_ATTENUATION)
+//! is report-only; [`HullPolicyParams::SUPPRESS`](crate::dynamics::HullPolicyParams::SUPPRESS)
+//! excludes entity returns when coverage is valid. Monotone weight scaling
+//! uses [`apply_factor_q16`].
 //!
-//! 1. It checks each evidence element's measured location: the surface point
-//!    for `OrientedSurfacePoints`, the back-projected hit for `DepthMap`, or
-//!    the far endpoint for `FreeSpaceRays`. A zero mask factor rejects the
-//!    element before block marking. It allocates no block, contributes no
-//!    distance, and increments [`IntegrateStats::excluded_elements`]. When
-//!    every element is rejected, no block is allocated and the map-state
-//!    hash remains byte-identical.
-//! 2. It multiplies each candidate voxel's block-gated weight by the mask
-//!    factor at the voxel centre and `obs.stamp`, using the same
-//!    [`apply_factor_q16`] operation as recency and contradiction decay. A
-//!    resulting weight of `0` skips the voxel and increments
-//!    [`IntegrateStats::suppressed_voxels`]. No update runs with `w = 0`.
+//! # Fixed-point update
 //!
-//! The element and voxel rules depend only on the measured location,
-//! `obs.stamp`, and the mask. They use no clock, `HashMap`, or RNG.
-//! The shared `element_admitted` function handles marking and updating, so
-//! their acceptance rules stay aligned.
+//! For stored `(sdf,W,m2,sources)` and input `(d_fixed,w)`:
 //!
-//! 3. After evidence validation and before mutating the map,
-//!    `integrate_masked` checks whether `obs.stamp` falls inside a reported
-//!    `mask.uncovered()` window. If so,
-//!    it skips the whole observation: no blocks, metadata, or evidence are
-//!    written, including free-space carving. The window has no spatial
-//!    region, so this excludes every body and evidence element at that
-//!    instant. The GPU integrator applies the same rule in its suppression
-//!    preflight. The frozen `DynamicsMask` does not.
+//! - Encode distance `d` in `f64`, band-test there, cast to `f32`
+//!   (nearest), then call [`sdf_to_fixed`]:
+//!   `round(clamp(d/trunc,−1,1)·32767)`, ties away from zero and saturated
+//!   at ±[`SDF_FIXED_ONE`](auga_core::map::SDF_FIXED_ONE).
+//! - Mean: `sdf'=rnd((W·sdf+w·d_fixed)/(W+w))` in `i64`, with
+//!   half-away-from-zero rounding and the **unclamped** denominator `W+w`.
+//!   The rounded convex result is in range; saturation is defensive.
+//! - Weight: `W'=min(W+w,W_max)` in `u32`, stored as `u16`. `w=0`
+//!   returns the previous state; validation makes it unreachable through the
+//!   integrator.
+//! - Welford: `inc=rnd(w·(d_fixed−sdf)·(d_fixed−sdf')·256/32767²)` and
+//!   `m2'=clamp(m2+inc,0,65535)`. Residuals share a sign, so the increment
+//!   is non-negative; lower clamp is defensive, upper clamp is saturation.
+//! - Set `sources'=sources|(1<<provider_bit)`; `rgb` is untouched.
 //!
-//! An empty volume list does not mean suppression is unconfigured. A mask can
-//! carry [`SUPPRESS`](crate::dynamics::HullPolicyParams::SUPPRESS) with no
-//! volumes, as `GapPolicy::DropCoverage` does for a refused window. Its
-//! spatial gate admits every element. `integrate_masked` still applies the
-//! reported-window rule above.
+//! Range analysis prevents overflow; [`fuse_voxel`] documents each site.
+//! The update does not panic.
 //!
-//! The mask only removes input. Its factor is `≤ RESP_ONE`, as enforced by
-//! [`HullPolicyParams::new`](crate::dynamics::HullPolicyParams::new), and
-//! `apply_factor_q16` is monotone in that factor. Masked voxel weights are
-//! therefore no greater than unmasked weights, and rejected elements
-//! contribute nothing. Exclusion writes no signed distance, source bit, or
-//! block record. It is not free-space evidence. An excluded region receives
-//! no map update.
+//! # `m2` units and limits
 //!
-//! Suppression strength comes from the policy configuration. [`HullPolicyParams::SUPPRESS`](crate::dynamics::HullPolicyParams::SUPPRESS)
-//! is the configured stance for excluding entity returns from the static
-//! map when the policy has valid coverage.
+//! The shared `u16` convention is Q8.8 squared normalized-band units:
+//! `m2_norm=Σw·(d̂−ŝ)(d̂−ŝ')`, `d̂=d_fixed/32767`, and
+//! `stored=round(m2_norm·256)` ([`M2_FIXED_ONE`]=256), saturated at
+//! `u16::MAX`. Range is `0..=255.996` band². Each update adds at most
+//! `4w`; with consistent weights and `W_max≤64`, `W·var≤256` fits.
+//! Saturation starts above 256 band²: at `w=1`, after 64 maximally
+//! contradictory updates (residual product 4), or ≈25,600 at residual
+//! 0.1 band. Variance is then understated at `255.996/W` band². Raising
+//! `W_max>64` requires revisiting the scale. One lsb is `1/256` band²: with `w=1`, residual
+//! product below `1/512` band² (|residual| ≲0.0442 band, ≈4.4% of truncation)
+//! rounds to zero; larger `w` lowers this floor as `1/√w`.
 //!
-//! The mask also depends on the policy that produced it. Reported `Gap` and
-//! falsified interval windows suppress whole observations. A falsified
-//! bracket inside a sub-step that the policy neither covers nor reports
-//! remains unmasked, so entity returns can still enter as terrain. See
-//! [`crate::dynamics`] and `tests/exclusion.rs`.
+//! # Evidence geometry and block marking
 //!
-//! # The fusion update, exactly (fixed-point spec)
+//! Eligibility and distance are voxel-centric, functions of centre `c`
+//! ([`voxel_center`]) and one observation. A voxel updates only if its
+//! block is marked and its evidence rule passes: work can parallelize over
+//! voxels while observations stay sequential.
 //!
-//! Per accepted voxel update with stored state `(sdf, W, m2, sources)` and
-//! inputs `(d_fixed, w)`:
+//! - **DepthMap:** Transform voxel centre `c` to sensor coordinates in `f64`; require `z_s>0`;
+//!   project with `u_f=fx·x_s/z_s+cx`, `v_f=fy·y_s/z_s+cy` and use
+//!   `(⌊u_f⌋,⌊v_f⌋)`. Out-of-image, invalid, non-finite, or non-positive
+//!   depth leaves the voxel untouched. Let `d=depth[u,v]−z_s`; ignore
+//!   `d<−trunc`. Without carving, update only `|d|≤trunc`. With
+//!   [`ResponseParams::carve`], clamp `d>trunc` to `+trunc`
+//!   (`d_fixed=+32767`), pushing sight-line voxels toward free space
+//!   without creating a crossing. Each voxel projects to at most one pixel.
+//! - **OrientedSurfacePoints:** for unit free-side normal `n`, update when
+//!   `‖c−p‖≤trunc`, with `d=n·(c−p)` and `|d|≤‖c−p‖` for unit `n`.
+//!   Multiple points apply in buffer order.
+//! - **FreeSpaceRays:** For `origin→end`, let `L=‖end−origin‖`,
+//!   `dir=(end−origin)/L`, `s=(c−origin)·dir`, and
+//!   `r=‖(c−origin)−s·dir‖`. Update if `s_near≤s≤L` and
+//!   `r≤voxel_size/2`, where `s_near=max(0,L−trunc)` without carving
+//!   and `0` with carving. Set `d=L−s≥0`, clamped to `+trunc`; rays
+//!   cannot create a crossing, and `s>L` stays untouched. Rays apply
+//!   in buffer order.
 //!
-//! 1. **Encode.** The per-voxel signed distance `d` (metres, positive on
-//!    the free side) is computed in `f64` by the evidence rule (below),
-//!    band-tested in `f64` against the truncation distance, cast to `f32`
-//!    (round to nearest), and encoded by [`sdf_to_fixed`]:
-//!    `d_fixed = round(clamp(d/trunc, −1, +1) · 32767)`, ties away from
-//!    zero, saturating at ±[`SDF_FIXED_ONE`](auga_core::map::SDF_FIXED_ONE). All later arithmetic is pure
-//!    integer arithmetic on `d_fixed` — nothing below this line depends on
-//!    floating point.
-//! 2. **Mean** ( `sdf' = (W·sdf + w·d)/(W + w)`):
-//!    `sdf' = rnd((W·sdf + w·d_fixed) / (W + w))` computed in `i64`, where
-//!    `rnd` is **round half away from zero** —
-//!    `(2n + sign(n)·D) / (2D)` with truncating integer division
-//!    (`div_round_half_away` in this module). The
-//!    denominator is the *unclamped* `W + w`, exactly as the spec writes
-//!    it. `|sdf'| ≤ 32767` holds mathematically (a rounded convex
-//!    combination of two in-range lattice points); the saturating clamp is
-//!    kept as explicit defence.
-//! 3. **Weight** ( `W' = min(W + w, W_max)`): computed in `u32`,
-//!    stored back as `u16`. `w = 0` is a documented no-op (the whole
-//!    update returns the previous state unchanged; [`IntegratorParams`]
-//!    validation keeps it unreachable from [`CpuIntegrator`]).
-//! 4. **Welford m2** ( `m2' = m2 + w·(d − sdf)·(d − sdf')`):
-//!    `inc = rnd(w·(d_fixed − sdf)·(d_fixed − sdf') · 256 / 32767²)`, then
-//!    `m2' = clamp(m2 + inc, 0, 65535)`. The increment is mathematically
-//!    non-negative: `sdf'` is a monotone rounding of a value between `sdf`
-//!    and `d_fixed`, both integer lattice points, so both residuals share
-//!    a sign — the lower clamp is explicit defence, the **upper clamp is
-//!    the real saturation edge** (see the m2 convention below).
-//! 5. **Sources**: `sources' = sources | (1 << provider_bit)` — see
-//!    "Sources bitmask" below.
+//! Conservative mark AABBs go through [`BlockAllocator`]: depth pixels use
+//! the 8 corners through `(u,v)`, `(u+1,v)`, `(u,v+1)`, `(u+1,v+1)` at
+//! `z=max(depth−trunc,0)` and `depth+trunc` (carving extends to `z=0`);
+//! points use `[p−trunc,p+trunc]³`; rays use the update segment inflated by
+//! `voxel_size/2`. Blocks use `edge=8·voxel_size` and
+//! `⌊lo/edge⌋..=⌊hi/edge⌋`. Non-finite bounds, marks outside
+//! [`MARK_LATTICE_HALF_BLOCKS`] (`−2¹⁹..2¹⁹` blocks, where normal-f32 voxel
+//! centres stay inside their voxels; subnormal voxel sizes have no such
+//! guarantee), or spans exceeding
+//! [`MAX_MARK_SPAN_BLOCKS`] on any axis or in total are counted degenerate.
+//! Long thin sight-lines can have AABBs spanning thousands of blocks, so
+//! carved ones are split into equal pieces along their longest axis; every piece
+//! must meet those limits and together mark at most [`MAX_CARVED_MARKS`]
+//! blocks (up to 16 times a whole-AABB limit). Each equal piece's corner
+//! AABB covers its convex segment and meets both per-axis and total limits;
+//! ordinary band footprints span only a handful of blocks. Band-only marking
+//! is unchanged and matches GPU host enumeration. Bounds follow
+//! [`Map::allocate`] at block granularity: straddling blocks are accepted;
+//! fully outside blocks rejected and counted; voxels are not clipped.
 //!
-//! Overflow is impossible by range analysis, documented at each site in
-//! [`fuse_voxel`]; nothing here can panic.
+//! # Order, weights, and metadata
 //!
-//! # Scaling `m2`
+//! Observations run in caller order (replay sorts `(stamp,source_id,seq)`).
+//! Elements mark in buffer order; block IDs sort and deduplicate before
+//! compaction; voxels update x-fastest (`x+8·y+64·z`), with per-voxel
+//! elements in buffer order. No hash order, atomics, or clock reads.
 //!
-//! All backends use this `u16` packing for `m2`:
+//! Weight model: `w=w_provider·g(σ_geom)·h(incidence)·k(r)·m(σ_pose)·r(age)`. CPU applies provider weight, recency,
+//! geometry/pose/range curves, normal-angle, and ray-confidence factors;
+//! see [`crate::weights`] and [`crate::response`]. Curves default to
+//! `1.0`. Timestamp uncertainty enters pose σ only with a speed bound:
+//! `σ_eff=sqrt(σ_pose²+(v·stamp_std_dev)²)`. Buffers are length-checked only
+//! when their curves are active. Incidence is neutral without both normal
+//! and view direction; `Normals` evidence has no range.
 //!
-//! - **Unit**: `m2` is accumulated in *normalised band units squared* —
-//!   distances divided by the truncation distance, exactly the unit the
-//!   stored `sdf` uses. `m2_norm = Σ w·(d̂ − ŝ)(d̂ − ŝ')` with
-//!   `d̂ = d_fixed/32767`.
-//! - **Scale**: **Q8.8** — `stored = round(m2_norm · 256)`
-//!   ([`M2_FIXED_ONE`]` = 256`), saturating at `u16::MAX`.
-//! - **Range**: `0..= 255.996` band². Because `|d̂|, |ŝ| ≤ 1`, one
-//!   update contributes at most `4·w`, and `m2 ≤ W·4` when weights are
-//!   consistent — so for `W_max ≤ 64` the reachable set `W·var ≤ 256` is
-//!   covered to the last bit.
-//! - **Saturation horizon**: the accumulator saturates
-//!   once `Σ w·residual²` exceeds 256 band². With `w = 1` that is **64
-//!   maximally contradictory updates** (residual = full band, product 4)
-//!   or ≈ 25 600 updates at residual 0.1 band; past it, per-voxel
-//!   variance is *understated* and stuck at 255.996/W band². For
-//!   `W_max > 64` the ceiling is reachable by ordinary contradiction, so
-//!   a deployment raising `W_max` must revisit this scale.
-//! - **Resolution floor**: one lsb is 1/256 band² and
-//!   rounding is to nearest, so a single `w = 1` update with residual
-//!   product below 1/512 band² (|residual| ≲ 0.0442 band ≈ 4.4 % of the
-//!   truncation distance) contributes **zero** — small-noise variance is
-//!   under-reported. Larger `w` lowers the floor as `1/√w`.
+//! Recency is block-level: `age=block.last_update−obs.stamp`, using caller
+//! times. If age exceeds [`ResponseParams::horizon`], the block is rejected
+//! and counted. Otherwise `w_eff=rnd(w_provider·r/65536)` where `r` is
+//! [`recency_q16`](age, τ). `age≤0` is
+//! identity; rounded zero skips/counts the block. New blocks start at the
+//! observation stamp. Contradiction decay precedes averaging on strict `sdf·d<0`, only
+//! when `w_eff` exceeds [`ResponseParams::contradict_w_min`] and `W` exceeds
+//! [`ResponseParams::contradict_weight_min`]:
+//! `W←rnd(W·λ_q16/65536)`. At `λ_q16=65536` it is identity, and neutral
+//! [`ResponseParams`] makes [`fuse_voxel_response`] bit-identical to
+//! [`fuse_voxel`]; decay uses [`decay_weight`].
 //!
-//! # Truncation-band traversal rules (the spec the GPU kernel matches)
-//!
-//! All rules are **voxel-centric**: for a voxel with centre `c` (metres,
-//! [`voxel_center`]) and one observation, whether the voxel updates — and
-//! with which `d` — is a pure function of `(c, observation)`. That is what
-//! makes the kernel expressible as *parallel over voxels, sequential over
-//! observations* with no write collisions. A voxel is
-//! updated iff **its block is in the observation's marked set** (mark
-//! rules below) **and** the per-voxel rule passes.
-//!
-//! **DepthMap** (projective, nvblox-style): transform `c` into the sensor
-//! frame (`view⁻¹`, `f64`). Require `z_s > 0`. Project:
-//! `u_f = fx·x_s/z_s + cx`, `v_f = fy·y_s/z_s + cy`; the voxel's pixel is
-//! `(⌊u_f⌋, ⌊v_f⌋)` — outside the image, or a validity-masked / non-finite
-//! / non-positive depth pixel, means untouched. The signed distance is the
-//! **projective z-difference** `d = depth[u, v] − z_s` (positive between
-//! sensor and surface = free side). The occluded side (`d < −trunc`) is
-//! always untouched. The near free side depends on
-//! [`ResponseParams::carve`]:
-//!
-//! - `carve = true`: `d > +trunc` — a voxel on the observed sight-line
-//!   between sensor and measured surface — **is updated**, with the
-//!   encode's own clamp saturating `d` at `+trunc` (`d_fixed = +32767`):
-//!   scooped-away material along the sight-line is pushed toward free
-//!   rather than lingering. Positive-only push — depth carving can never
-//!   create a surface or a zero crossing.
-//!
-//! Each voxel projects to at most one pixel, so update order within a
-//! depth observation cannot matter.
-//!
-//! **OrientedSurfacePoints**: for point `p` with unit free-side normal
-//! `n`, a voxel updates iff `‖c − p‖ ≤ trunc` (Euclidean influence ball),
-//! with `d = n·(c − p)` — the signed distance to the local tangent plane,
-//! positive on the free side; `|d| ≤ ‖c − p‖ ≤ trunc` follows for unit
-//! `n`, and encoding clamps regardless. One voxel may lie in several
-//! points' balls: points apply **sequentially in buffer index order**
-//! (the GPU thread that owns a voxel walks the same point order).
-//!
-//! **FreeSpaceRays**: for a segment `origin → end` with length
-//! `L = ‖end − origin‖` and direction `dir = (end − origin)/L`, let
-//! `s = (c − origin)·dir` (arclength of the projection of `c` onto the
-//! ray) and `r = ‖(c − origin) − s·dir‖` (perpendicular distance). In both modes the update is
-//! confined to voxels whose centre lies within half a voxel edge of the
-//! ray line, and `d = L − s ≥ 0` — never negative (the encode clamps
-//! `d > trunc` to `+trunc`), so a free-space ray pushes toward `+trunc`
-//! (free) and can never create a surface or a zero crossing.
-//! `s > L` (behind the far end) is untouched in both modes: the segment
-//! observed nothing there. Rays apply sequentially in buffer index order.
-//!
-//! - *DepthMap*: per valid pixel, the world AABB of the 8 corners of the
-//!   pixel frustum slab — rays through the four pixel corners
-//!   `(u, v), (u+1, v), (u, v+1), (u+1, v+1)` at `z = max(depth − trunc, 0)`
-//!   and `z = depth + trunc`; with `carve = true` the near plane drops to
-//!   the apex (`z = 0`) so the slab covers the whole sight-line. The slab
-//!   is convex, so the corner AABB contains every voxel centre that can
-//!   pass the projective rule for that pixel.
-//! - *OrientedSurfacePoints*: per valid point, the AABB
-//!   `[p − trunc, p + trunc]³` of the influence ball.
-//! - *FreeSpaceRays*: per valid ray, the AABB of the updatable sub-segment
-//!   (`s` from `s_near` to `L` — band-only or full-length per `carve`)
-//!   inflated by `voxel_size/2` per axis — containing every centre with
-//!   `r ≤ voxel_size/2`.
-//!
-//! Carving widens footprints (a whole sight-line instead of a band), so
-//! long observations spend more marks; [`MAX_MARK_SPAN_BLOCKS`] still
-//! bounds a single element's span and rejects corrupt geometry.
-//!
-//! Marked AABBs enumerate whole blocks (`⌊lo/edge⌋..= ⌊hi/edge⌋` per
-//! axis, `edge = 8·voxel_size`). An element whose AABB is non-finite,
-//! leaves the mark lattice ([`MARK_LATTICE_HALF_BLOCKS`]: blocks `−2¹⁹..<
-//! 2¹⁹` per axis, where `f32` voxel centres stay inside their voxels), or
-//! spans more than
-//! [`MAX_MARK_SPAN_BLOCKS`] blocks along any axis or in total is rejected as
-//! degenerate and counted ([`IntegrateStats::skipped_degenerate`]) — a
-//! legitimate band footprint is a handful of blocks. A carved sight-line
-//! slab or ray is long and thin, so off-axis its AABB's block total can run
-//! into the thousands although it touches few blocks. Such a carved element
-//! (still within the per-axis bound) is split along its length into as many
-//! equal pieces as its AABB spans blocks on its longest axis; each piece's
-//! corner AABB contains that section of the convex element and must pass
-//! both bounds, and the pieces together may mark at most
-//! [`MAX_CARVED_MARKS`] blocks — about the element's length times its
-//! cross-section, at most 16 times what one whole AABB may mark. Elements
-//! within the total are marked whole, so the band-only path is unchanged
-//! and matches the GPU host enumeration. Bounds are enforced
-//! at **block granularity** by [`BlockAllocator::compact`] with exactly
-//! [`Map::allocate`]'s acceptance rule: a block straddling the boundary is
-//! allocatable and all its voxels are updatable; a fully-outside block is
-//! rejected and counted.
-//!
-//! # Iteration order
-//!
-//! Sequential over observations (caller order; replay order is
-//! `(stamp, source_id, seq)`). Within one observation: mark all elements
-//! in buffer index order → snapshot the marked block set, **sorted by
-//! [`BlockId`] and deduplicated** → [`BlockAllocator::compact`] → update
-//! pass visiting exactly that sorted snapshot, voxels in **x-fastest
-//! linear order** (`linear = x + 8·y + 64·z`), and — where an element
-//! loop exists per voxel — elements in buffer index order. No `HashMap`
-//! order, no atomics, no clock reads anywhere.
-//!
-//! Depth, oriented points and rays use the pose curve with
-//! `σ_eff = sqrt(σ_pose² + (v · stamp_std_dev)²)` when `stamp_speed` declares a
-//! speed bound; without that bound the timestamp term is absent. Normal-angle
-//! and confidence buffers are length-checked only when their curves are active.
-//! Incidence `h`
-//! remains neutral because this CPU update path lacks both normal and view
-//! direction together. `Normals` evidence remains unsupported because it
-//! provides no range. Curves default to exactly 1.0, preserving existing
-//! fusion bytes.
-//!
-//! **Recency `r(age)` — block-granular, never optional.** The age of
-//! an observation is measured against the map state it would modify:
-//! `age = block.last_update − obs.stamp` (caller-supplied session
-//! timestamps only — [`Map::record_observation`] keeps `last_update` per
-//! block). Per `(observation, block)` pair, before the voxel loop:
-//!
-//! - `age > `[`ResponseParams::horizon`] ⇒ the block update is **rejected
-//!   and counted** ([`IntegrateStats::rejected_stale_blocks`]); no voxel
-//!   of that block is touched by this observation.
-//! - otherwise `w_eff = rnd(w_provider · r / 65536)` with
-//!   `r = `[`recency_q16`]`(age, τ)` — the exact integer arithmetic is
-//!   specified in [`crate::response`]. - `w_eff = 0` (fully faded) ⇒ the block update is skipped and counted
-//!   separately ([`IntegrateStats::faded_out_blocks`]) — an attenuated
-//!   no-op is not silent.
-//!
-//! A block first allocated by the current observation has
-//! `last_update = obs.stamp`, so `age = 0` and `r = 1` — new space is
-//! never stale.
-//!
-//! With neutral `λ_q16 = 65536` the decay is the
-//! exact identity, so [`fuse_voxel_response`] with
-//! [`ResponseParams::NEUTRAL`] equals [`fuse_voxel`] bit for bit on every
-//! input.
-//!
-//! # Sources bitmask
-//!
-//! The per-voxel `sources` byte records which providers contributed:
-//! provider bit = [`ProviderId::get`], valid for raw ids
-//! `0 ..= `[`MAX_PROVIDER_BIT`]` = 7` — an id above 7 is rejected with
-//! [`IntegrateError::ProviderUnrepresentable`] before anything is
-//! touched. Widening the mask changes the map layout and every golden; provider bits
-//! cannot be silently remapped.
-//!
-//! # Block metadata
-//!
-//! Every block that receives at least one voxel update records the
-//! observation's **stamp** as `last_update` and one saturating
-//! `obs_count` increment ([`Map::record_observation`]) — per observation,
-//! not per voxel.
-//!
-//! # Rejected evidence
-//!
-//! Evidence whose [`FrameRef`] is not `World` is likewise rejected:
-//! frame resolution through the pose seam is pipeline work, and
-//! silently treating another frame's coordinates as `World` would corrupt
-//! the map.
-//!
-//! [`voxel_center`]: auga_core::map::voxel_center
-//! [`SDF_FIXED_ONE`]: auga_core::map::SDF_FIXED_ONE
-//! [`Map::allocate`]: auga_core::map::Map::allocate
-//! [`Map::record_observation`]: auga_core::map::Map::record_observation
-//! [`FrameRef`]: auga_core::FrameRef
-//! [`GeometryEvidence::Normals`]: auga_core::GeometryEvidence::Normals
+//! Provider bits use raw [`ProviderId::get`] values `0..=7`; larger IDs
+//! fail with [`IntegrateError::ProviderUnrepresentable`] before mutation.
+//! Widening the bitmask changes map layout and saved CPU results; never
+//! remap it silently.
+//! Each updated block records `obs.stamp` and one saturating `obs_count`
+//! increment ([`Map::record_observation`]). `GeometryEvidence::Normals`
+//! fails with [`IntegrateError::UnsupportedEvidence`]; [`FrameRef`] must
+//! be `World`, since another frame needs a pose query at `obs.stamp`.
 
 use auga_core::config::FusionResponseConfig;
 use auga_core::map::{
@@ -597,7 +456,7 @@ pub enum IntegrateError {
         what: &'static str,
     },
     /// A supplied normal is not finite and unit length within the geometry
-    /// seam's f32 tolerance.
+    /// geometry code's f32 tolerance.
     #[error("invalid normal at evidence index {index}: expected unit length")]
     InvalidNormal {
         /// Index of the invalid normal in the evidence buffer.
@@ -615,7 +474,7 @@ pub enum IntegrateError {
     Response(#[from] ResponseError),
 }
 
-/// The tier-1 golden backend: hand-written, sequential, deterministic. One instance is owned by the map's single owner
+/// The fixed CPU reference backend: hand-written, sequential, deterministic. One instance is owned by the map's single owner
 /// and reused across observations.
 ///
 /// See the [module docs](self) for the complete update-law, traversal and
@@ -998,7 +857,7 @@ impl CpuIntegrator {
         }
     }
 
-    /// Resolves the gate for one candidate block, counting rejections into
+    /// Applies the recency limit to one candidate block and counts rejections in
     /// `stats`; `None` means "skip this block".
     fn gated_weight(
         &self,
@@ -1754,16 +1613,13 @@ pub(crate) fn validate_normals(
     Ok(())
 }
 
-/// Rejects evidence whose coordinates are not already `World`-frame:
-/// frame resolution through the pose seam is pipeline work (module docs,
-/// "Rejected evidence").
+/// Observations must already be in the `World` frame.
 fn require_world_frame(frame: &FrameRef) -> Result<(), IntegrateError> {
     if frame.instance == FrameInstance::World {
         Ok(())
     } else {
         Err(IntegrateError::UnsupportedEvidence {
-            what: "evidence frame is not World; frame resolution through the pose seam \
-                   is unsupported",
+            what: "expected World coordinates at the observation timestamp",
         })
     }
 }
@@ -1798,7 +1654,7 @@ fn depth_hit_world(
     let x = (uf - intrinsics.cx()) / intrinsics.fx() * depth;
     let y = (vf - intrinsics.cy()) / intrinsics.fy() * depth;
     let p = view.transform_point([x, y, depth]);
-    #[allow(clippy::cast_possible_truncation)] // the gate is an f32 containment test
+    #[allow(clippy::cast_possible_truncation)] // this is an f32 containment test
     [p[0] as f32, p[1] as f32, p[2] as f32]
 }
 
@@ -1853,14 +1709,13 @@ fn normal_projected_sigma(covariance: &Covariance3, normal: [f64; 3]) -> f64 {
 /// [`RESP_ONE`](crate::response::RESP_ONE) everywhere and
 /// `apply_factor_q16(w, RESP_ONE) == w` exactly. Hoisting that one test out
 /// of the per-element and per-voxel loops therefore changes no result; it
-/// keeps the no-dynamics-policy path (and the tier-1 goldens that run on
-/// it) from paying for a back-projection and a fixed-point multiply per
-/// pixel and per voxel to reach an identity.
+/// avoids a back-projection per pixel and a fixed-point multiply per voxel
+/// when dynamics are disabled. The CPU reference tests use this path.
 ///
 /// **The short-circuit is not "no suppression configured".** A mask can
 /// carry [`HullPolicyParams::SUPPRESS`](crate::dynamics::HullPolicyParams::SUPPRESS)
 /// and *no* volumes — that is exactly what `GapPolicy::DropCoverage` emits
-/// over a refused window — and such a mask's spatial gate admits every
+/// over a refused window — and such a mask's spatial check admits every
 /// element. `integrate_masked` separately suppresses the whole observation
 /// by its reported window. `tests/exclusion.rs` covers both rules.
 fn mask_is_gating(mask: &HullMask) -> bool {
@@ -1922,8 +1777,8 @@ fn ray_geometry(seg: &RaySegment) -> Option<([f64; 3], [f64; 3], f64)> {
 }
 
 /// Encodes `d` (metres, `f64` → `f32` → fixed) and applies
-/// [`fuse_voxel_response`] at `(id, vi)` — `w` is the block-gated
-/// effective weight, `response` supplies the contradiction-decay rule
+/// [`fuse_voxel_response`] at `(id, vi)` — `w` is the effective
+/// weight after applying the block response, `response` supplies the contradiction-decay rule
 /// (bit-identical to plain [`fuse_voxel`] under
 /// [`ResponseParams::NEUTRAL`]). Returns `false` when the block is not
 /// allocated (its mark was rejected out of bounds — the voxel is

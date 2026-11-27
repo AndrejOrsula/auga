@@ -1,98 +1,49 @@
-//! Ground-truth capture turns recorded wand poses into uncertainty-bearing
-//! contact observations through a calibrated probe, never marker-centroid
-//! observations. It reads an `AUGASES` session, a
-//! verified pivot artifact and a validated capture config. Output is for
-//! evaluation only; it never feeds the map or fusion pipeline.
+//! Capture uncertain contacts from recorded wand poses, a verified pivot
+//! artifact, and validated config. Output supports evaluation; it never feeds
+//! mapping or fusion.
 //!
 //! ## Dwell rule
 //!
-//! The calibrated tip position is `R·p + t`; invalid pose frames remain
-//! gaps. A candidate starts at an anchor and extends while every sample stays
-//! within `dwell.radius_m` of that anchor and every time gap is at most
-//! `dwell.max_gap_s`. A longer gap closes it; samples after the gap start a
-//! new candidate. A closed candidate emits its centroid only when duration is
-//! at least `dwell.min_duration_s`, it has at least `dwell.min_samples`, and
-//! anchor-to-last-sample displacement is at most half the radius. Otherwise
-//! scanning re-anchors at the next sample. Radius, displacement and scatter
-//! use all three coordinates. The displacement bound is a fixed half-radius,
-//! not a configurable fifth threshold.
+//! The tip is `R·p + t`. Invalid poses create gaps. A candidate grows while
+//! samples remain within `dwell.radius_m` of its anchor and gaps are at most
+//! `dwell.max_gap_s`; a longer gap starts another candidate. Emit its centroid
+//! only when duration and sample count meet their minima and net displacement
+//! is at most half the radius. Radius, displacement, and scatter are 3-D.
 //!
-//! Time thresholds convert once at config validation to integer nanoseconds
-//! using `round(seconds × 10⁹)`. Values outside 1 ns–2⁵³ ns are refused, not
-//! clamped. The conversion is exact below 2⁵¹ ns (about 26 days); between
-//! 2⁵¹ and the accepted 2⁵³ ns cap it can differ from the decimal's exact
-//! nanosecond count by 1 ns. For example, `4194305.572173 s` is an exact
-//! half-nanosecond tie and rounds up. On ties, `max_gap_s` rounds down and
-//! `min_duration_s` rounds up, so both comparisons resolve toward refusing a
-//! point. A gap exactly at `max_gap_s` is kept; duration exactly at
-//! `min_duration_s` is accepted. `the_rounding_survey_reproduces_over_a_stated_population`
-//! pins
-//! the tie and conversion cases.
+//! Thresholds round once to integer ns and must be 1 ns–2⁵³ ns. Conversion is
+//! exact below 2⁵¹ ns (~26 days), then may differ by 1 ns. Half-ns ties round
+//! `max_gap_s` down and `min_duration_s` up. Maximum gaps and minimum durations
+//! are inclusive.
 //!
-//! ## Close contacts and sweeps
+//! ## Contact limits
 //!
-//! `radius_m` sets the resolution limit as well as stationarity: nearby
-//! contacts with no intervening transit sample or overlong gap can enter one
-//! candidate. At `radius_m = 5 mm`, `min_duration_s = 0.5 s`,
-//! `min_samples = 5`, `max_gap_s = 50 ms`, and 100 Hz, a 4 mm-separated pair
-//! of 60-sample contacts behaves differently as four-phase ±jitter changes:
-//! up to 0.5 mm, one point is emitted at the second contact and the first is
-//! silently dropped; at 0.7 mm two points contain 58 and 60 samples; at
-//! 1.0 mm they contain 59 and 60. At 3 mm separation, 0.6–2.4 mm jitter
-//! instead merges both contacts into a 120-sample midpoint phantom; at
-//! 2.55 mm neither publishes. Thus midpoint phantoms are reduced in some
-//! cases, not eliminated. These are measured fixture outcomes, not a general
-//! jitter rule; `two_contacts_inside_the_radius_are_recovered_only_when_jitter_crosses_the_radius`
-//! and `the_pair_outcome_map_is_measured_not_derived` pin the examples.
+//! `radius_m` sets both stationarity and contact resolution: nearby contacts
+//! may merge without a transit sample or long gap. With 5 mm radius, jitter
+//! sometimes separates 4 mm contacts; 3 mm contacts can merge into midpoint
+//! phantoms or disappear. These outcomes depend on the fixture. The half-radius
+//! net-displacement bound does not limit path length, so a returning tip may
+//! publish an untouched centroid. Inspect `scatter_m` per point.
 //!
-//! Every emitted window is bounded by half a radius in **net displacement**;
-//! the gate does not bound path length. A returning path can still yield a
-//! centroid the tip never touched, with `scatter_m` as the warning. At a
-//! 5 mm radius, a 300-sample 2 mm-radius circle reaches 4 mm from its anchor
-//! yet publishes because its net displacement passes. Its centroid is
-//! 1.817–1.994 mm from the nearest sample and scatter is 1.992–2.000 mm in the
-//! tested speed cases. Read `scatter_m` per point, not `σ_gt` alone.
-//! Choose `radius_m` above genuine-dwell jitter and below intended target
-//! spacing. Near the half-radius limit, jitter tends to truncate a dwell and
-//! shift its centroid before it causes refusal.
+//! Occlusion or session end can close a window and publish a traverse that a
+//! radius closure would reject. At 100 Hz, the shipped 5 mm / 0.5 s / 5-sample /
+//! 50 ms config emitted ten through-points from a 4 mm/s drag with 60 ms
+//! occlusions. Dropouts at most `max_gap_s` do not split a run.
 //!
-//! A window closed by occlusion or end-of-session can publish even when a
-//! radius-closed traverse would fail. With the shipped 5 mm / 0.5 s / 5
-//! samples / 50 ms config at 100 Hz, dragging at 4 mm/s with a 60 ms
-//! occlusion after each 60 samples emits ten points at positions the tip only
-//! passed through. Dropouts at or below `max_gap_s` do not split the run.
-//! Screen captures through occlusion for near-collinear point rows.
-//! `a_traverse_publishes_only_where_its_window_does_not_close_on_the_radius`
-//! pins this distinction. The gate measures displacement, not travel;
-//! `the_sweep_gate_is_on_displacement_not_travel` covers returning paths.
+//! ## Uncertainty and assignment
 //!
-//! ## Uncertainty and output
+//! Tracking σ combines undivided dwell scatter and mean marker residual.
+//! Residual is only a proxy for tip σ and misses lever-arm orientation error;
+//! one fit had 5.3e-16 m RMS but 10.0 mm offset error. Pivot RMS is a floor,
+//! not an offset-error bound. Inspect `rotation_spread` with `σ_gt`.
 //!
-//! Tracking σ combines dwell scatter and mean marker residual in quadrature;
-//! scatter is not divided by √n. Marker residual is a proxy, not tip σ, and
-//! does not model orientation error amplified by the tip's lever arm. A
-//! reviewed accepted fit had 5.3e-16 m RMS residual yet a 10.0 mm offset
-//! error. Pivot RMS is a floor on pivot uncertainty, not a bound on
-//! tip-offset error; near-degenerate fits can hide large errors. Read
-//! `rotation_spread` with σ_gt. Penetration σ comes from the validated
-//! characterisation selected by `[material].material_id`.
-//!
-//! The composition `σ_gt = √(tracking² + pivot² + penetration²)` assumes
-//! independent components; this is a model, not an established fact. Because
-//! marker residual is only a proxy and pivot RMS is only a floor, treat σ_gt
-//! as a lower bound on true ground-truth uncertainty, not a complete estimate.
-//!
-//! Output is versioned TOML with non-optional `sigma_gt_m`, named uncertainty
-//! components, pivot and capture-session identities, the validated config
-//! echoed verbatim as structured TOML, penetration σ and tool version.
-//! Plan assignment uses `(x, y)`: clusters are checked in declaration order,
-//! then grid cells. Cell `k` is `[b(k), b(k+1))`, except the last includes
-//! its upper edge. Boundaries use `b(k) = min + (max − min) * k / count`
-//! with overflow-safe `f64` evaluation. An exact computed boundary belongs
-//! to the upper cell. Points outside the configured plan are reported as
-//! unplanned, never dropped; coverage reports them but never filters or
-//! rejects capture points.
-
+//! `σ_gt = √(tracking² + pivot² + penetration²)` assumes independence and is
+//! a lower bound. Versioned TOML records its components, pivot/session
+//! identities, config, penetration σ, and tool version. Plan assignment uses
+//! `(x, y)`: clusters follow declaration order, then grid cells use
+//! `[b(k), b(k+1))`, with the final upper edge included. Boundaries are
+//! `b(k) = min + (max − min) * k / count` with overflow-safe evaluation; an
+//! exact boundary belongs to the upper cell. Outside points remain unplanned
+//! and in output; coverage never filters points.
 use std::io::{self, Read, Write};
 use std::path::Path;
 
@@ -108,42 +59,25 @@ use serde::{Deserialize, Serialize};
 use crate::calibrate::{bodies_present, body_samples};
 use crate::pivot_artifact::{ArtifactError, PivotArtifact, session_identity};
 
-/// Maximum planned grid cells. The shipped plans found in assets, docs,
-/// examples and tests are at most 2×2; 10,000 cells leaves room for finer
-/// plans while bounding the coverage vector and its per-point label lookup.
+/// Maximum planned grid cells: 10,000 bounds coverage storage and lookup.
 const MAX_GRID_CELLS: u32 = 10_000;
 
 /// Largest capture config [`CaptureConfig::load`] reads, bytes.
 pub const MAX_CAPTURE_CONFIG_BYTES: usize = 1024 * 1024;
 
-/// The fraction of `dwell.radius_m` a candidate's **net displacement** —
-/// anchor position to last-sample position — may reach and still be
-/// accepted as a contact.
-///
-/// Derived rather than configured, deliberately: it refines the meaning of
-/// `radius_m` rather than adding an independent knob, and a knob is
-/// something a capture could be widened until the sweep behaviour came
-/// back. Two properties follow directly from the value being `0.5`, and
-/// both are stated in the module docs and pinned by tests:
-///
-/// - any trajectory confined to a ball of radius `radius_m / 4` is accepted
-///   by this gate, whatever path it takes inside that ball, because its
-///   net displacement cannot exceed the ball's diameter;
-/// - a uniformly-sampled straight traverse is refused for every candidate
-///   window of three or more samples **that closed because the tip left the
-///   anchor's ball**. That premise is load-bearing and is not a formality: a
-///   window closed by an occlusion gap, or by the trajectory ending, is
-///   outside it and can publish. The module docs measure a dragged wand
-///   chopped by ordinary occlusions publishing ten points.
+/// Maximum allowed net displacement as a fraction of `dwell.radius_m`.
+/// A trajectory inside a ball of radius `radius_m / 4` always passes this
+/// displacement check. A straight traverse with at least three samples is
+/// refused only when the window closes after leaving the anchor's ball;
+/// windows closed by an occlusion or end of session can still publish. The
+/// module docs report ten published points from an occluded traverse.
 pub const MAX_NET_DISPLACEMENT_FRACTION: f64 = 0.5;
 
 /// The largest threshold, in nanoseconds, [`CaptureConfig::parse`] will
 /// accept for `min_duration_s` or `max_gap_s`.
 ///
-/// `2⁵³` ns ≈ 104 days. Above it `i64 as f64` is itself lossy —
-/// [`auga_core::Duration::as_secs_f64`] documents exactly that — so a
-/// threshold there could not be reproduced from the value echoed into the
-/// output header. Refused by name rather than clamped.
+/// `2⁵³` ns ≈ 104 days. Above it, `i64 as f64` loses precision, so the
+/// echoed header value could not reproduce the threshold.
 const MAX_THRESHOLD_NS: f64 = 9_007_199_254_740_992.0;
 
 // Errors
@@ -318,8 +252,10 @@ struct RawPlanConfig {
     cluster: Vec<ClusterPlan>,
 }
 
-//The output header echoes authored dwell values; derived nanosecond
-//thresholds are not serialized.
+/// The validated capture config.
+///
+/// Serialization is for consistency with other config types. The output uses
+/// [`ConfigEcho`], which records authored `[dwell]` values, not resolved ns.
 #[derive(Debug, Clone, PartialEq)]
 pub struct CaptureConfig {
     /// The dwell definition.
@@ -709,40 +645,13 @@ pub struct TipSample {
     pub mean_marker_error: f64,
 }
 
-/// Extracts the wand tip trajectory from a replayed session: for every
-/// [`RigidBodySample`] of `body`, the tip position `R·p + t` with `p` =
-/// `tip_offset_m` (body frame). Samples arrive in the container's canonical
-/// (time-sorted) order.
-///
-/// # What this refuses, and why it is refused *here*
-///
-/// The container orders and re-verifies records by
-/// `(record stamp, source_id, seq)`, but the value read out of each payload
-/// is [`RigidBodySample::stamp`] — a separate, clock-corrected per-sample
-/// field. No code in the container, codec, recorder or replayer compares
-/// the two, so the sequence this function returns is **not** guaranteed
-/// monotone by anything upstream. [`detect_dwells`] requires it to be, and
-/// cannot detect a violation from inside its own scan. Its gap comparison is
-/// **one-sided** — `gap.as_nanos() > config.max_gap_ns` — so an inversion is
-/// computed and compared like any other gap and simply *passes*: a backwards
-/// step presents as a negative `gap`, and a negative number is not greater
-/// than a positive threshold. Measured on the displaced-last-sample fixture
-/// below, the loop computes `gap(58 → 59) = −1 000 000 ns` and admits it, and
-/// the displaced stamp then reaches the window's statistics and puts a wrong
-/// `t_end_ns` into the output file. Adding a negative-gap break inside the
-/// loop would only **truncate** the window; it would not report that the
-/// session's stamps are out of order, which is the thing a caller needs to
-/// know.
-///
-/// So the check is here, beside the finiteness check, on the whole
-/// trajectory: **a stamp strictly below its predecessor's is refused by
-/// name** ([`CaptureError::NonMonotonicTrajectory`]), whatever produced it
-/// — one displaced sample, a whole run displaced by a clock correction, or
-/// two sources of the same body interleaving into an order neither source
-/// had. Equal stamps are permitted; only a strict inversion is refused.
-/// A caller whose data is legitimately out of order must sort by `stamp`
-/// before capturing; interleaving two sources is a way to lose the order,
-/// not a way to keep it.
+/// Extracts the body's tip positions `R·p + t` from a replayed session.
+/// Container records sort by `(record stamp, source_id, seq)`, but
+/// [`RigidBodySample::stamp`] is a separate corrected stamp and is not checked
+/// against that order. Because [`detect_dwells`] assumes ordered input and
+/// treats negative gaps as within its upper bound, this function rejects
+/// strict inversions before scanning. Equal stamps are allowed. Callers with
+/// reordered data must sort by sample stamp before capture.
 ///
 /// # Errors
 ///
@@ -838,58 +747,19 @@ pub struct Dwell {
     pub mean_marker_error_m: f64,
 }
 
-/// Detects dwells over a time-ordered tip trajectory (module docs for the
-/// exact anchor/gap/acceptance rule). Pure and deterministic.
+/// Detect dwells in a non-decreasing tip trajectory.
 ///
-/// # Preconditions
+/// `samples` must be ordered by stamp and `config` must come from
+/// [`DwellConfig::resolve`], which rounds thresholds once. The capture path
+/// enforces both; direct callers must uphold them.
 ///
-/// `samples` must be **non-decreasing in `stamp`**, and `config` must have
-/// come from [`DwellConfig::resolve`] so its `_ns` thresholds agree with its
-/// `_s` ones.
+/// An unrepresentable `i64` time span closes the candidate and cannot satisfy
+/// minimum duration. The scan re-anchors; a 1,101-sample fixture spaced
+/// 9×10¹⁵ ns apart yields a representable 1,025-sample window. Non-finite
+/// centroid, residual, or scatter rejects only that dwell.
 ///
-/// **On the capture path both are contracts, not hazards.**
-/// [`tip_trajectory`] is the only producer of a trajectory here and it
-/// refuses a stamp inversion by name
-/// ([`CaptureError::NonMonotonicTrajectory`]) — one displaced sample, a
-/// displaced run, or two interleaved sources alike — and
-/// [`CaptureConfig::parse`] is the only producer of a config. This function
-/// is `pub`, so a direct caller can still hand it either; it does not
-/// re-check, and what it does with an unordered trajectory is **not
-/// characterised**. Sort by `stamp` first.
-///
-/// ## What an unrepresentable span does
-///
-/// [`Timestamp::checked_duration_since`] is a `checked_sub` on `i64`
-/// nanoseconds. A backwards step inside `i64` yields `Some(negative)`; a
-/// span too large for `i64` yields `None`. **`None` fails both gates**: the
-/// gap gate closes the candidate, and the duration gate refuses it. An
-/// unrepresentable span is not a measurement and cannot produce a point with
-/// `duration_s = inf`.
-///
-/// Refusing is not dropping. The scan re-anchors as it does after any
-/// refusal, so a run whose *whole* extent overflows still publishes the
-/// longest sub-window that does not: measured on 1101 samples 9 × 10¹⁵ ns
-/// apart, spanning 9.9 × 10¹⁸ ns, the published point has **1025** samples
-/// and a finite `duration_ns` of 9.216 × 10¹⁸ instead of 1101 samples and
-/// `inf`. Since [`CaptureConfig::parse`] caps both thresholds at `2⁵³` ns,
-/// reaching the overflow at all needs more than 1024 samples at near-maximal
-/// spacing; a two-sample window can never do it.
-///
-/// An accepted window whose centroid, mean marker residual or scatter is not
-/// finite has no representable statistics: it publishes no dwell, and the
-/// scan continues after it as it does after a published one.
-///
-/// # Complexity
-///
-/// O(n²) worst case: a failed candidate re-anchors at the next sample, so a
-/// dwell behind a moving lead-in can still be found. A long run with no
-/// accepted candidate rescans from each sample. Runtime depends on the host
-/// and build profile; this offline CLI path is not real-time.
-///
-/// # Errors
-///
-/// [`CaptureError::AllocationFailed`] when the allocator cannot hold the
-/// detected dwells.
+/// Worst-case time is O(n²): failed candidates re-anchor and may rescan a
+/// moving lead-in. This offline CLI path is not real-time.
 pub fn detect_dwells(
     samples: &[TipSample],
     config: &DwellConfig,
@@ -920,7 +790,7 @@ pub fn detect_dwells(
         // last-sample position. Distinct from the scatter, which measures
         // spread about the centroid and is blind to a systematic traverse.
         let net_displacement_m = distance(samples[end].position_m, samples[anchor].position_m);
-        // `None` — an unrepresentable span — fails the duration gate rather
+        // `None` — an unrepresentable span — fails the minimum-duration check rather
         // than passing it, so no dwell is ever built from one.
         let accepted = samples[end]
             .stamp
@@ -1125,6 +995,9 @@ impl Stratum {
     }
 }
 
+/// Assigns by `(x, y)`: clusters in declaration order, then grid cells.
+/// Interior boundaries enter the upper cell. The bed's max edge is closed.
+/// Outside points are unplanned.
 #[must_use]
 pub fn assign_stratum(plan: &PlanConfig, x: f64, y: f64) -> Stratum {
     for cluster in &plan.cluster {
@@ -1649,13 +1522,8 @@ target = 20
 
     /// A validated [`DwellConfig`] from a `[dwell]` section written as TOML.
     ///
-    /// **Every dwell test in this module goes through this helper**, so
-    /// every threshold reaches the detector the way a config author's
-    /// decimal does — parsed from text and converted once by the code under
-    /// test — and never as a value the test round-tripped through that same
-    /// conversion. Where a boundary is asserted below, the *span* is written as
-    /// an integer nanosecond literal, so the two sides of the comparison
-    /// have no arithmetic in common.
+    /// Parses threshold text through the config path under test. Boundary
+    /// spans are integer nanoseconds, independent of threshold conversion.
     fn dwell_from_toml(dwell_section: &str) -> DwellConfig {
         let material_config = material_config_toml();
         CaptureConfig::parse(
@@ -1767,9 +1635,8 @@ target = 20
         assert_eq!(dwells[1].t_end.as_nanos(), 1490 * 1_000_000);
     }
 
-    /// An occlusion gap longer than the configured bound always splits: two
-    /// halves that each pass the gates become two points at the same
-    /// location…
+    /// A gap over the configured maximum splits two otherwise accepted
+    /// halves into separate points at the same location.
     #[test]
     fn occlusion_gap_splits_a_dwell_into_two_points() {
         let c = [1.0, 1.0, 0.0];
@@ -1788,9 +1655,8 @@ target = 20
         assert_eq!(merged[0].samples, 120);
     }
 
-    /// …and two halves that each fail the duration gate emit **nothing**,
-    /// even though the bridged window would have passed — the gap is never
-    /// silently bridged.
+    /// Two halves below the minimum duration emit nothing, even if their
+    /// combined duration would pass; the gap is never bridged.
     #[test]
     fn occlusion_gap_is_never_bridged_into_an_accepted_dwell() {
         let c = [1.0, 1.0, 0.0];
@@ -1801,15 +1667,14 @@ target = 20
         assert_eq!(detect_dwells(&samples, &dwell_config()), vec![]);
     }
 
-    /// An accepted window consumes every sample once and the next scan starts after it.
-    /// The departure sample belongs to the first contact; reusing it would change the
-    /// second centroid and make the point windows overlap. The control removes that
-    /// sample, and a second fixture checks the same rule on z at 200 Hz.
+    /// Accepted windows do not reuse samples. The departing sample belongs
+    /// to the first contact; a second fixture checks the same rule on z at
+    /// 200 Hz.
     #[test]
     fn an_accepted_window_consumes_its_samples_and_the_next_anchors_past_it() {
         let config = dwell_config();
         // The fixture anchors at the origin, so each coordinate *is* the
-        // distance from the first anchor and every gate can be read off it.
+        // distance from the anchor; radius and displacement checks are direct.
         let at = |ms: i64, x_mm: f64| sample(ms, [x_mm * 1e-3, 0.0, 0.0], 1.0e-4);
         let contact = |start_ms: i64, x_mm: f64| -> Vec<TipSample> {
             (0..60).map(|i| at(start_ms + 10 * i, x_mm)).collect()
@@ -2297,6 +2162,10 @@ maturity = \"provisional\"\n",
         }
     }
 
+    /// A point between boundaries belongs to the lower cell, not the nearest
+    /// centre: `x = 0.6` in a 2-column grid over `0…2` distinguishes them.
+    /// This origin-aligned fixture does not pin interior-boundary behavior.
+    /// see [`the_interior_boundary_is_the_upper_cell_on_a_bed_off_the_origin`].
     #[test]
     fn grid_cell_index_takes_the_lower_cell_rather_than_the_nearest() {
         let plan = plan_with(Vec::new());
@@ -2455,7 +2324,7 @@ maturity = \"provisional\"\n",
         assert_eq!(dwells[0].samples, 61);
 
         // One ULP beyond: every candidate collapses to a single sample, so
-        // nothing survives the duration gate.
+        // nothing survives the minimum-duration check.
         let beyond = at(f64::from_bits(config.radius_m.to_bits() + 1));
         assert!(distance(beyond[1].position_m, beyond[0].position_m) > config.radius_m);
         assert_eq!(detect_dwells(&beyond, &config), vec![]);
@@ -2518,7 +2387,7 @@ max_gap_s = {literal}"
             let joined = detect_dwells(&run(gap_ns), &config);
             assert_eq!(joined.len(), 1, "{literal}: {joined:?}");
             assert_eq!(joined[0].samples, 60, "{literal}");
-            // NULL control — the mechanism removed by one nanosecond: two
+            // Control — the mechanism removed by one nanosecond: two
             // dwells, each half on its own.
             let split = detect_dwells(&run(gap_ns + 1), &config);
             assert_eq!(split.len(), 2, "{literal}: {split:?}");
@@ -2569,7 +2438,7 @@ max_gap_s = 5.0"
             assert_eq!(dwells.len(), 1, "{literal}: {dwells:?}");
             assert_eq!(dwells[0].samples, 6, "{literal}");
             assert_eq!(dwells[0].duration_ns, span_ns, "{literal}");
-            // NULL control: one nanosecond short of the threshold, nothing.
+            // Control: one nanosecond short of the threshold, nothing.
             assert_eq!(
                 detect_dwells(&run(span_ns - 1), &config),
                 vec![],
@@ -2760,7 +2629,7 @@ max_gap_s = 1e-6",
             },
         ];
         assert_eq!(detect_dwells(&one_ns_apart, &duration), vec![]);
-        // NULL control: two nanoseconds clears the same gate.
+        // Control: two nanoseconds clears the duration bound.
         let admitted = detect_dwells(&two_ns_apart, &duration);
         assert_eq!(admitted.len(), 1, "{admitted:?}");
         assert_eq!(admitted[0].duration_ns, 2);
@@ -3278,9 +3147,9 @@ scatter_m = 0.001
             .sum()
     }
 
-    /// Returning circles and straight controls have matched speed, sample count, and
-    /// travelled distance. The assertions compare their outcomes and retain the
-    /// documented travel, excursion, scatter, and nearest-sample values.
+    /// A returning circle and straight traverse with matched speed, sample
+    /// count and travel show that acceptance depends on net displacement.
+    /// The test also checks travel, excursion, scatter and nearest-sample values.
     #[test]
     fn the_sweep_gate_is_on_displacement_not_travel() {
         let config = dwell_config();
@@ -3349,8 +3218,8 @@ scatter_m = 0.001
         }
     }
 
-    /// Four measured speed, interval, and sample-count combinations now reject a
-    /// traverse. Stationary controls with matching settings still publish one dwell.
+    /// Four speed, sample-interval and minimum-count combinations reject a
+    /// traverse; stationary controls with the same settings publish one dwell.
     #[test]
     fn a_traverse_publishes_nothing() {
         #[allow(
@@ -3384,7 +3253,7 @@ scatter_m = 0.001
                 "{speed_m_s} m/s, {dt_ms} ms, min_samples {min_samples}"
             );
         }
-        // NULL control: the same fixtures at zero speed publish.
+        // Control: the same fixtures at zero speed publish.
         for (dt_ms, min_samples) in [(10i64, 5usize), (30, 5), (10, 60)] {
             let dwells = run(0.0, dt_ms, min_samples);
             assert_eq!(dwells.len(), 1, "{dt_ms} ms, min_samples {min_samples}");
@@ -3392,9 +3261,9 @@ scatter_m = 0.001
         }
     }
 
-    /// Check the terminal-window case and gap-closed drag separately. The drag keeps
-    /// the 60 ms occlusion, ten distinct outputs, zero-speed control, interval
-    /// boundary, duration boundary, and per-window displacement bound.
+    /// Check a terminal window and an occlusion-closed drag. The drag produces
+    /// ten distinct outputs with 60 ms gaps; controls cover zero speed and the
+    /// interval, duration and displacement limits.
     #[test]
     fn a_traverse_publishes_only_where_its_window_does_not_close_on_the_radius() {
         #[allow(clippy::cast_precision_loss, reason = "300 sample indices")]
@@ -3411,9 +3280,7 @@ scatter_m = 0.001
             distance(samples[299].position_m, samples[274].position_m)
                 <= short.radius_m * MAX_NET_DISPLACEMENT_FRACTION
         );
-        // NULL control: the same traverse under the 0.5 s gate publishes
-        // nothing, so the row above is the duration gate letting it through,
-        // not the displacement gate failing.
+        // At the default 0.5 s minimum duration, this traverse publishes nothing.
         assert_eq!(detect_dwells(&samples, &dwell_config()), vec![]);
 
         // -- the gapped drag, at the shipped config ------------------------
@@ -3456,7 +3323,7 @@ scatter_m = 0.001
             (points[9].centroid_m[0] - 1.02278).abs() < 1.0e-5,
             "{points:?}"
         );
-        // NULL control: the same 600 samples and the same gap pattern at zero
+        // Control: the same 600 samples and the same gap pattern at zero
         // speed — ten points, every one at the same place.
         let still = detect_dwells(&dragged(0.0, 60), &config);
         assert_eq!(still.len(), 10, "{still:?}");
@@ -3511,14 +3378,13 @@ scatter_m = 0.001
         }
     }
 
-    /// Sweep jitter, separation, and the re-merge region for a two-contact fixture.
-    /// Cases retain the lost-contact outcome, the midpoint phantom, the silent band,
-    /// and the non-monotone split/re-merge/split behavior.
+    /// Measure two-contact outcomes across jitter and separation, including
+    /// lost contacts, midpoint phantoms and re-merging.
     #[test]
     fn two_contacts_inside_the_radius_are_recovered_only_when_jitter_crosses_the_radius() {
         let config = dwell_config();
-        // A pair of 60-sample contacts `separation_m` apart with a
-        // four-phase ±`jitter_m` cycle applied to both.
+        // Two 60-sample contacts, separated by `separation_m`, share a
+        // four-phase ±`jitter_m` cycle.
         let pair = two_contact_pair;
 
         // The jitter sweep at the documented 4 mm separation.
@@ -3526,7 +3392,7 @@ scatter_m = 0.001
             let dwells = detect_dwells(&pair(0.004, jitter_m), &config);
             assert_eq!(dwells.len(), 1, "jitter {jitter_m}: {dwells:?}");
             assert_eq!(dwells[0].samples, 60, "jitter {jitter_m}");
-            // The *second* contact. The first is gone, with no trace.
+            // Only the second contact remains.
             assert!(
                 (dwells[0].centroid_m[0] - 1.004).abs() < 1.0e-12,
                 "jitter {jitter_m}: {dwells:?}"
@@ -3543,7 +3409,6 @@ scatter_m = 0.001
                 "{dwells:?}"
             );
         }
-        // No row, at any jitter, puts a point at the pair's midpoint.
         for jitter_m in [0.0, 0.0005, 0.001] {
             for dwell in detect_dwells(&pair(0.004, jitter_m), &config) {
                 assert!(
@@ -3553,7 +3418,8 @@ scatter_m = 0.001
             }
         }
 
-        // The zero-jitter merge limit is exactly `radius_m/2`, not `radius_m`.
+        // At zero jitter, merging ends at `radius_m/2`; two contacts split
+        // without jitter only beyond the full radius.
         for (separation_m, points, samples) in [
             (0.0024, 1usize, 120usize),
             (0.0025, 1, 120),
@@ -3564,21 +3430,20 @@ scatter_m = 0.001
             assert_eq!(dwells.len(), points, "sep {separation_m}: {dwells:?}");
             assert_eq!(dwells[0].samples, samples, "sep {separation_m}");
         }
-        // Only past a full radius, where the radius test itself splits, do
-        // two points appear without jitter.
         let split = detect_dwells(&pair(0.0051, 0.0), &config);
         assert_eq!(split.len(), 2, "{split:?}");
         assert_eq!(split[0].samples, 60);
         assert_eq!(split[1].samples, 60);
 
-        // NULL control: zero separation is one contact and one point, at
-        // every jitter amplitude in the sweep.
         for jitter_m in [0.0, 0.0005, 0.001] {
             let merged = detect_dwells(&pair(0.0, jitter_m), &config);
             assert_eq!(merged.len(), 1, "jitter {jitter_m}: {merged:?}");
             assert_eq!(merged[0].samples, 120, "jitter {jitter_m}");
         }
 
+        // At 3 mm separation, opposite endpoint jitter reduces net
+        // displacement to `√((separation − j)² + j²)`. Across 0.6–2.4 mm
+        // jitter, the 120-sample window merges at the midpoint, 1.0015 m.
         for jitter_m in [0.0006, 0.001, 0.0024] {
             let dwells = detect_dwells(&pair(0.003, jitter_m), &config);
             assert_eq!(dwells.len(), 1, "sep 3 mm, jitter {jitter_m}: {dwells:?}");
@@ -3588,11 +3453,9 @@ scatter_m = 0.001
                 "sep 3 mm, jitter {jitter_m}: {dwells:?}"
             );
         }
-        // NULL controls on both sides of that band, on the same 3 mm pair: at
-        // 0.5 mm the merged window's net displacement is 2.550 mm, outside the
-        // 2.5 mm bound, and only the second contact publishes; past 2.435 mm
-        // it is outside again and the pair splits. So the midpoint rows are
-        // the amplitude and not the fixture.
+        // On the same 3 mm pair, 0.5 mm jitter leaves 2.550 mm net
+        // displacement and only the second contact publishes; 2.44 mm
+        // splits the pair again.
         let below = detect_dwells(&pair(0.003, 0.0005), &config);
         assert_eq!(below.len(), 1, "{below:?}");
         assert_eq!(below[0].samples, 60);
@@ -3605,11 +3468,9 @@ scatter_m = 0.001
         assert!((above[0].centroid_m[0] - 1.0).abs() < 1.0e-5, "{above:?}");
         assert!((above[1].centroid_m[0] - 1.003).abs() < 1.0e-5, "{above:?}");
 
-        // …and the split band ends too. Above `radius_m/2` of jitter the
-        // four-phase cycle's own peak-to-peak excursion `2j` exceeds the
-        // radius, so no window survives at all and **both** contacts are lost.
-        // That edge does not depend on the separation: every one of these five
-        // publishes at 2.5 mm and is silent at 2.55 mm.
+        // Across these separations, 2.5 mm jitter still publishes; at
+        // 2.55 mm, the cycle's 5.1 mm peak-to-peak excursion exceeds the
+        // 5 mm radius and no window survives.
         for separation_m in [0.002, 0.003, 0.0035, 0.004, 0.0045] {
             assert!(
                 !detect_dwells(&pair(separation_m, 0.0025), &config).is_empty(),
@@ -3622,12 +3483,9 @@ scatter_m = 0.001
             );
         }
 
-        // **The re-merge band, which is the row a reader would not guess.**
-        // Between `radius_m(4 + √6)/10` = 3.225 mm and `radius_m/√2` =
-        // 3.536 mm of separation the pair splits, then **re-merges into the
-        // midpoint phantom**, then splits again. At 3.5 mm the closed form puts
-        // that band at `j−` = 1.5 mm to `j+` = 2.0 mm; these rows are on both
-        // sides of it and inside it.
+        // Between 3.225 mm and 3.536 mm separation, outcomes split,
+        // re-merge at the midpoint, then split again. At 3.5 mm, the
+        // re-merge band spans `j−` = 1.5 mm to `j+` = 2.0 mm.
         for (jitter_m, points, samples) in [
             (0.001, 2usize, 58usize),
             (0.0015, 1, 120),
@@ -3642,8 +3500,6 @@ scatter_m = 0.001
             );
             assert_eq!(dwells[0].samples, samples, "sep 3.5 mm, jitter {jitter_m}");
         }
-        // The two inside rows sit at the pair's own midpoint, 1.00175 m — the
-        // assertion that makes them the phantom rather than merely one point.
         for jitter_m in [0.0015, 0.0019] {
             let dwells = detect_dwells(&pair(0.0035, jitter_m), &config);
             assert!(
@@ -3658,17 +3514,11 @@ scatter_m = 0.001
     /// rests on: an exactly-antipodal pair in such a ball has a net
     /// displacement of exactly `radius_m/2`.
     ///
-    /// The fixture anchors at the origin so the distance is the coordinate
-    /// itself (`sqrt(fl(x·x)) = |x|` for binary IEEE-754 round-to-nearest), and
-    /// `radius_m * 0.5` is exact, so equality is exact by construction. The
-    /// assertion pins the inclusive comparison; strict `<` would fail at the
-    /// boundary, and the one-ULP control checks refusal beyond it.
-    ///
-    /// This fixture is derived from [`MAX_NET_DISPLACEMENT_FRACTION`], so it
-    /// checks inclusivity, not the constant's value. Other tests reject
-    /// 0.45, 0.499, 0.51, and 0.55; the next `f64` above 0.5 survives. The
-    /// tested range therefore lies inside `(0.499, 0.51)`, not at an exact
-    /// bit pattern.
+    /// At the origin, distance equals the coordinate
+    /// (`sqrt(fl(x·x)) = |x|` under IEEE-754 round-to-nearest), and
+    /// `radius_m * 0.5` is exact. Equality passes; the next `f64` fails.
+    /// This checks inclusivity, not the constant's value: other tests reject
+    /// 0.45, 0.499, 0.51 and 0.55 around the configured 0.5 fraction.
     #[test]
     fn the_net_displacement_bound_is_inclusive() {
         let config = dwell_config();
@@ -3692,7 +3542,7 @@ scatter_m = 0.001
         let dwells = detect_dwells(&exact, &config);
         assert_eq!(dwells.len(), 1, "{dwells:?}");
         assert_eq!(dwells[0].samples, 60);
-        // NULL control: one ULP beyond, and nothing else changed. The last
+        // Control: one ULP beyond, and nothing else changed. The last
         // sample is still well inside `radius_m` (2.5 mm against 5 mm), so
         // the radius test never closes the window early — every anchor's
         // window still reaches it, and every one is refused on displacement
@@ -3703,9 +3553,8 @@ scatter_m = 0.001
         assert_eq!(detect_dwells(&beyond, &config), vec![]);
     }
 
-    /// Measure the pair outcome map over the asserted separation and jitter cases.
-    /// The table distinguishes no output, partial output, a merged midpoint point,
-    /// and two contacts. The island guards and class-1 shape examples remain below.
+    /// Measure pair outcomes: no output, partial output, midpoint phantom or
+    /// two contacts.
     #[test]
     fn the_pair_outcome_map_is_measured_not_derived() {
         let config = dwell_config();
@@ -3719,15 +3568,14 @@ scatter_m = 0.001
                 _ => 3,
             }
         };
-        // The sweep every block below shares: 0 to 3 mm of amplitude, which
-        // reaches past the `radius_m/2` silence edge at 2.5 mm.
+        // Sweep jitter from 0 to 3 mm in 0.025 mm steps.
         let sweep = |s: f64| -> Vec<u8> {
             (0..=120)
                 .map(|k| outcome(s, f64::from(k) * 0.025e-3))
                 .collect()
         };
 
-        // Below about 1.83 mm the pair never splits, at any amplitude.
+        // Separations through 1.8 mm do not split in the 0–3 mm jitter sweep.
         for s_mm in [0.05, 0.5, 1.0, 1.5, 1.8] {
             let seen = sweep(s_mm * 1e-3);
             assert!(
@@ -3735,26 +3583,15 @@ scatter_m = 0.001
                 "sep {s_mm} mm must never split at any amplitude, got {seen:?}"
             );
         }
-        // …and at exactly `radius_m/2` it never splits either.
+        // Separation at `radius_m/2` also does not split.
         let at_half = sweep(config.radius_m / 2.0);
         assert!(
             !at_half.contains(&3),
             "sep radius_m/2 must never split, got {at_half:?}"
         );
-        // …which is an island: both neighbours do split. Without these two the
-        // row above would pass under a false "nothing splits near 2.5 mm".
-        //
-        // **The amplitudes here are taken from the measured band, not from the
-        // sweep grid.** At 2.45 and 2.55 mm the pair splits only for `j` in
-        // [2.49951, 2.50000] mm and [2.49949, 2.50000] mm — bands about
-        // **0.5 µm** wide whose upper end is exactly `radius_m/2`, measured by
-        // scanning the amplitude on a **10 nm** grid, which is the resolution
-        // those two endpoints are quoted to and the only thing a reader needs
-        // in order to reproduce them. The
-        // 121-point sweep lands inside them at exactly one amplitude, its
-        // last, so using the sweep here would make the guard depend on the
-        // grid step: 0.025 → 0.024 mm would fail both assertions with the
-        // behaviour unchanged. These two amplitudes sit inside both bands.
+        // Splits occur only in measured ~0.5 µm jitter bands: [2.49951, 2.50000]
+        // mm at 2.45 mm separation and [2.49949, 2.50000] mm at 2.55 mm.
+        // The 0.025 mm sweep misses these bands, so pin measured amplitudes.
         for s in [0.00245, 0.00255] {
             for j in [0.0024998, 0.0025] {
                 assert_eq!(
@@ -3763,16 +3600,13 @@ scatter_m = 0.001
                     "sep {s} must split at {j}, inside its measured band"
                 );
             }
-            // …and outside the band it does not, which is what makes those a
-            // band rather than "this separation always splits".
             assert_ne!(outcome(s, 0.00249), 3, "sep {s} at 2.49 mm");
             assert_ne!(outcome(s, 0.002505), 3, "sep {s} past radius_m/2");
         }
-        // The first separation that splits at all sits just above 1.83 mm.
+        // 1.8 mm does not split; 1.9 mm does.
         assert!(!sweep(0.0018).contains(&3));
         assert!(sweep(0.0019).contains(&3));
 
-        // All four outcome classes occur, so the classifier is not vacuous…
         for (class, s, j) in [
             (0u8, 0.004, 0.00255),
             (1, 0.004, 0.0),
@@ -3781,10 +3615,7 @@ scatter_m = 0.001
         ] {
             assert_eq!(outcome(s, j), class, "sep {s}, jitter {j}");
         }
-        // …and class 1 is *both* of its shapes, which is what its label used
-        // to get wrong. The 117-sample phantom sits near the pair's midpoint
-        // and is displaced further from it as the separation grows, so it
-        // cannot be recognised by testing for the exact midpoint.
+        // Class 1 includes 117-sample phantoms and partial 57- or 60-sample points.
         for (s, j, samples, centroid_x) in [
             (0.00005, 0.0018, 117usize, 1.000_025_641),
             (0.0005, 0.002, 117, 1.000_256_410),
@@ -3801,11 +3632,8 @@ scatter_m = 0.001
                 "sep {s}, jitter {j}: {d:?}"
             );
         }
-        // …and the 117-sample rows are *not* at the midpoint. The window is
-        // the full pair minus its first three samples, so its centroid is the
-        // weighted mean of 57 samples at one contact and 60 at the other and
-        // sits `s/78` past the midpoint — one line of arithmetic from the
-        // counts, asserted here rather than described.
+        // The 117-sample window contains 57 samples at one contact and 60
+        // at the other, placing its centroid `s/78` past the midpoint.
         for (s, j) in [
             (0.00005, 0.0018),
             (0.0005, 0.002),
@@ -3820,9 +3648,8 @@ scatter_m = 0.001
                 s / 78.0
             );
         }
-        // Below the split threshold the order as `j` grows is 2 → 1 → 0, and
-        // never 3: the midpoint phantom runs into silence without the pair
-        // ever being recovered.
+        // Below the split threshold, increasing jitter changes outcomes
+        // from 2 to 1 to 0; the pair never recovers as two points.
         for s_mm in [0.05, 1.0, 1.8] {
             let mut order: Vec<u8> = Vec::new();
             for k in 0..=120 {
@@ -3835,19 +3662,15 @@ scatter_m = 0.001
         }
     }
 
-    /// Locate every flip around the computed `j+` on the 3.5 mm pair. Nested windows,
-    /// a narrow-window control, shifted subsampling phases, and distant points check
-    /// the seven transitions and the bounded region. Four edge pairs remain controls.
+    /// Measure the seven transitions around `j+` for the 3.5 mm pair and
+    /// compare with narrower windows, shifted samples and four edge cases.
     #[test]
     fn the_re_merge_transition_is_a_bounded_alternating_region() {
         let config = dwell_config();
         let pair = two_contact_pair;
-        // **The origin, computed and not transcribed.** Every offset below is
-        // in `f64` steps from `j+` on the 3.5 mm pair, and `j+` is evaluated
-        // here from the module's own `radius_m` by the same expression the
-        // module docs give. It is *not* the literal `2.0e-3`: the discriminant
-        // `r²/2 − s²` rounds to `2.499999999999993e-7`, placing `j+` one ULP
-        // below `2.0e-3`. Use the computed value as the zero for each offset.
+        // Compute `j+` from `radius_m`; roundoff places it one ULP below
+        // `2.0e-3` (`r²/2 − s²` = `2.499999999999993e-7`). Measure offsets
+        // from this computed value, not the rounded literal.
         let separation_m = 0.0035_f64;
         let nominal = (separation_m
             + (config.radius_m * config.radius_m / 2.0 - separation_m * separation_m).sqrt())
@@ -3869,9 +3692,6 @@ scatter_m = 0.001
             d.len() == 1 && d[0].samples == 120
         };
 
-        // One exhaustive scan wide enough to contain the whole region; every
-        // window below is a sub-range of it, so no assertion depends on a
-        // window the others cannot see.
         let widest = 1200i64;
         let outcomes: Vec<bool> = (-widest..=widest).map(merged).collect();
         let flips_within = |half: i64| -> Vec<i64> {
@@ -3885,27 +3705,23 @@ scatter_m = 0.001
             at_ulp
         };
 
-        // The positions, named. These are the window-independent fact.
+        // Measured flip offsets in ULPs from computed `j+`:
         assert_eq!(
             flips_within(widest),
             vec![-890, -763, -378, -250, -123, 261, 389],
             "the seven flip positions, in f64 steps from the computed j+"
         );
-        // The count does not move with the window, over three nested windows
-        // that all contain the region.
         for half in [1000i64, 1100, 1200] {
             assert_eq!(flips_within(half).len(), 7, "half-window {half} ULP");
         }
-        // …and a window narrower than the region under-counts, which is the
-        // mechanism the artifact came from. Asserted, not just explained.
+        // A 500-ULP window misses two transitions.
         assert_eq!(
             flips_within(500).len(),
             5,
             "a too-narrow window under-counts"
         );
 
-        // The phase changes the count (5 versus 7), so subsampling does not
-        // measure a property of the full region.
+        // A 150-ULP stride finds 5 or 7 transitions depending on phase.
         let sampled_flips = |phase: i64, step: i64| -> usize {
             let mut count = 0usize;
             let mut previous = merged(-widest + phase);
@@ -3927,22 +3743,16 @@ scatter_m = 0.001
             "stride 150, phase shifted 25 ULP"
         );
 
-        // Bounded: constant on each side out to a million steps, which no
-        // single scan window could establish.
+        // Outcomes remain constant out to ±1,000,000 ULP.
         for ulp in [-1_000_000i64, -100_000, -10_000, -2_000, -1_000] {
             assert!(merged(ulp), "merged at {ulp} ULP");
         }
         for ulp in [1_000i64, 2_000, 10_000, 100_000, 1_000_000] {
             assert!(!merged(ulp), "split at {ulp} ULP");
         }
-        // NULL control: the same procedure on a transition that is an *edge*
-        // finds exactly one flip, so the machinery above is not reporting 7 for
-        // any transition it is pointed at. The 4 mm pair's split at
-        // `(r − s)/2` = 0.5 mm is that edge.
-        // **All four edge pairs, and a window chosen from the measured
-        // positions rather than assumed.** The single flip sits at a different
-        // offset on each pair (+5, −761, −512, and −832 ULP from `(r − s)/2`).
-        // A ±600 window contains no flip on two pairs.
+        // Edge controls have one transition at offsets +5, −761, −512 and
+        // −832 ULP from `(r − s)/2`; the 4 mm pair transitions at 0.5 mm.
+        // This distinguishes the seven-flip region from a single edge.
         for (separation, flip_at) in [
             (0.004_f64, 5i64),
             (0.0035, -761),
@@ -3972,15 +3782,13 @@ scatter_m = 0.001
                 vec![flip_at],
                 "sep {separation}: one flip, at a named offset from (r - s)/2"
             );
-            // …and that edge is bounded on the same terms as the region above,
-            // so "one flip" is not itself a statement about the window.
             assert!(!split_at(-1_000_000), "sep {separation}: unsplit far below");
             assert!(split_at(1_000_000), "sep {separation}: split far above");
         }
     }
 
-    /// Four proposed split thresholds are checked against concrete counterexamples.
-    /// Each prediction, measured outcome, and nearby control remains in the assertions.
+    /// Compare four proposed split thresholds with measured outcomes and
+    /// nearby controls.
     #[test]
     fn no_closed_form_predicts_where_the_pair_first_splits() {
         let config = dwell_config();
@@ -3990,35 +3798,28 @@ scatter_m = 0.001
         let j_plus = |s: f64| (s + (r * r / 2.0 - s * s).sqrt()) / 2.0;
         let j_reach = |s: f64| (-s + (2.0 * r * r - s * s).sqrt()) / 2.0;
 
-        // 1. `(r − s)/2` alone. At s = 3 mm it gives 1.0 mm; the pair does not
-        //    split there, nor at 2.4 mm of amplitude.
+        // `(r − s)/2` predicts 1 mm at 3 mm separation; neither 1 nor 2.4 mm jitter splits.
         assert!(!splits(0.003, (r - 0.003) / 2.0));
         assert!(!splits(0.003, 0.0024));
-        // 2. A rule whose small-separation branch is `j+`. At s = 2.5 mm that
-        //    predicts a split at j+ = 2.5 mm; the pair never splits at 2.5 mm
-        //    of separation, at that amplitude or any other.
+        // A `j+` branch predicts a split at 2.5 mm jitter for 2.5 mm
+        // separation; the pair does not split at that separation.
         assert!((j_plus(0.0025) - r / 2.0).abs() < 1.0e-9);
         assert!(!splits(0.0025, j_plus(0.0025)));
-        // 3. `max(j+, j_reach)`. At s = 3.5 mm it gives 2.0 mm, but the pair
-        //    has already split at 0.8 mm — far below the prediction.
+        // `max(j+, j_reach)` predicts 2 mm at 3.5 mm separation; a split
+        // already occurs at 0.8 mm.
         let predicted = j_plus(0.0035).max(j_reach(0.0035));
         assert!((predicted - 0.002).abs() < 1.0e-6);
         assert!(splits(0.0035, 0.0008), "split well below the prediction");
-        // 4. `j+`, else `min(j_reach, (r − s)/2)`. At s = 3.25 mm, where j+ is
-        //    real, it gives 2.32 mm; the pair splits at 0.88 mm.
+        // `j+`, else `min(j_reach, (r − s)/2)`, predicts 2.32 mm at
+        // 3.25 mm separation; a split occurs at 0.88 mm.
         assert!((j_plus(0.00325) - 0.00232).abs() < 1.0e-5);
         assert!(splits(0.00325, 0.00088), "split well below the prediction");
-        // NULL controls, each of which fails independently of the assertion it
-        // controls. The first two say the "does not split" rows publish
-        // *something* — the assertions above only say "not two points", which
-        // an empty result would also satisfy.
+        // These controls ensure the predicted non-splits still publish a
+        // point; "not two points" alone would also accept no output.
         assert!(!detect_dwells(&pair(0.003, 0.0024), &config).is_empty());
         assert!(!detect_dwells(&pair(0.0025, j_plus(0.0025)), &config).is_empty());
-        // The next two are the controls for the "splits far below the
-        // prediction" rows, and they move one variable: a slightly *smaller*
-        // amplitude does not split. Without them "splits at 0.8 mm" would be
-        // compatible with the pair splitting at every amplitude, which would
-        // make it no evidence about where the split begins.
+        // Slightly smaller jitter (0.7 and 0.87 mm) does not split, so the
+        // 0.8 and 0.88 mm results mark thresholds rather than always-split cases.
         assert!(
             !splits(0.0035, 0.0007),
             "3.5 mm pair does not split at 0.7 mm"
@@ -4090,7 +3891,7 @@ scatter_m = 0.001
         // -- 1. the radius test --------------------------------------------
         // 61 samples alternating between the origin and one point `d` along a
         // single axis. The count is odd, so the last sample is back at the
-        // anchor and the net-displacement gate cannot be what decides — the
+        // anchor and the net-displacement check cannot be what decides — the
         // shape `the_dwell_radius_boundary_is_inclusive` uses for the x axis.
         // Anchoring at the origin is what makes the boundary exact: the
         // distance is the coordinate itself.
@@ -4109,9 +3910,9 @@ scatter_m = 0.001
             let dwells = detect_dwells(&alternating(exact), &config);
             assert_eq!(dwells.len(), 1, "axis {axis}: {dwells:?}");
             assert_eq!(dwells[0].samples, 61, "axis {axis}");
-            // NULL control: one ULP beyond the radius on the same axis. Every
+            // Control: one ULP beyond the radius on the same axis. Every
             // candidate collapses to a single sample, so nothing clears the
-            // duration gate. An axis the radius test does not read would keep
+            // minimum-duration check. An axis the radius test does not read would keep
             // all 61 samples here and publish.
             let beyond = along(axis, f64::from_bits(config.radius_m.to_bits() + 1));
             assert!(norm(beyond) > config.radius_m, "axis {axis}");
@@ -4122,10 +3923,10 @@ scatter_m = 0.001
             );
         }
 
-        // -- 2. the net-displacement gate ----------------------------------
+        // -- 2. the net-displacement check ----------------------------------
         // 59 samples at the anchor and one displaced last sample. The
         // displacement is well inside `radius_m`, so the radius test never
-        // closes the window and this gate is the only thing that can refuse.
+        // closes the window; only the displacement check can refuse it.
         let from_origin = |v: [f64; 3]| -> Vec<TipSample> {
             let mut samples: Vec<TipSample> =
                 (0..59).map(|i| sample(10 * i, [0.0; 3], 1e-4)).collect();
@@ -4138,7 +3939,7 @@ scatter_m = 0.001
             let dwells = detect_dwells(&from_origin(at_bound), &config);
             assert_eq!(dwells.len(), 1, "axis {axis}: {dwells:?}");
             assert_eq!(dwells[0].samples, 60, "axis {axis}");
-            // NULL control: one ULP beyond the bound on the same axis.
+            // Control: one ULP beyond the bound on the same axis.
             let beyond = along(axis, f64::from_bits(bound.to_bits() + 1));
             assert!(
                 norm(beyond) > bound && norm(beyond) < config.radius_m,
@@ -4284,7 +4085,7 @@ scatter_m = 0.001
             "the centroid must be 2.5 mm from every sample: {} mm",
             nearest * 1e3
         );
-        // NULL control: the same ring flattened into the bed plane — the same
+        // Control: the same ring flattened into the bed plane — the same
         // 300 samples and the same x coordinates, with the height removed. It
         // is then a line segment swept back and forth, its samples reach only
         // 5 mm in x, and the published point sits *on* the path: the nearest
@@ -4395,7 +4196,7 @@ scatter_m = 0.001
         assert_eq!(captured("grid:r1:c1"), 0);
         assert_eq!(file.unplanned_points, 0);
 
-        // NULL control on the third axis: lift every contact by half a metre
+        // Control on the third axis: lift every contact by half a metre
         // and the strata must not move, because the plan is over `(x, y)`.
         let lifted = run(0.5);
         for (point, (_, stratum)) in lifted.points.iter().zip(expected) {
@@ -4507,7 +4308,7 @@ max_gap_s = 9.0e6",
                 .is_finite()
         );
 
-        // NULL control: the same 1101 samples with a step of 8e15 ns
+        // Control: the same 1101 samples with a step of 8e15 ns
         // instead — same shape, same count, every gap still inside the
         // bound, but the total span is representable.
         let representable = run(-4_400_000_000_000_000_000, 8_000_000_000_000_000);
@@ -4546,8 +4347,8 @@ max_gap_s = 9.0e6",
     }
 
     /// Four payload-stamp patterns with valid recorder order must fail by name and
-    /// index. The ordered control, one-nanosecond inversion, and equal-stamp case pin
-    /// the boundary of the non-decreasing rule.
+    /// index. The ordered control, one-nanosecond inversion and equal stamps
+    /// check the boundary of the non-decreasing rule.
     #[test]
     fn a_non_monotonic_trajectory_is_refused_by_name() {
         let pose = |x: f64| {
@@ -4597,7 +4398,7 @@ max_gap_s = 9.0e6",
                 "{name}: {message}"
             );
         }
-        // NULL control: the undisplaced trajectory of the same shape is
+        // Control: the undisplaced trajectory of the same shape is
         // accepted, so the refusal is the displacement and not the fixture.
         let ordered: Vec<_> = (0..60).map(|i| (10 * i, pose(1.0), 1.0e-4)).collect();
         let bytes = session_bytes_with_record_order(&ordered, 9);
@@ -4644,13 +4445,16 @@ max_gap_s = 9.0e6",
 
     // -- regression pins -------------------------------------------------------
 
-    /// A six-phase three-axis dwell checks raw scatter in σ_gt, the artifact body id,
-    /// and ordered window endpoints in the serialized capture.
+    /// Check three-axis scatter in σ_gt, the artifact body id and serialized
+    /// dwell endpoints.
     #[test]
     fn scatter_body_and_window_endpoints_are_pinned() {
         let wand = 214;
         let p = [0.05, -0.01, 0.2];
         let place = |t: [f64; 3]| [t[0] - p[0], t[1] - p[1], t[2] - p[2]];
+        // Six-phase ±1 mm jitter across x, y and z gives 1 mm scatter and a
+        // centered centroid. Including z checks that height contributes to
+        // `sigma_gt_m`; every sample remains exactly 1 mm from the centroid.
         let jitter = [
             [0.001, 0.0, 0.0],
             [0.0, 0.001, 0.0],

@@ -1,13 +1,8 @@
-//! The frozen output seam, driven end to end.
+//! End-to-end test of the output path.
 //!
-//! Until `auga_core::Product` gained its `Dem` variant, `Sink::emit` could
-//! be implemented but never *called*: the enum had no variants, so no
-//! caller anywhere could construct an argument for it. These tests are the
-//! evidence that this is over — a **real** DEM produced by the **real**
-//! `auga_fusion` extraction crosses the **real** trait and arrives at a
-//! sink, which can show what it received.
-//!
-//! Nothing here reaches a network.
+//! A DEM from `auga_fusion` extraction passes through the core `Sink` trait
+//! to a sink. The in-process [`BoundedQueuePublisher`] tests this path without
+//! a network, wire format, peer, or ROS 2 installation.
 
 #![cfg(feature = "ros")]
 
@@ -138,7 +133,7 @@ fn observed(height: f32) -> DemCell {
 fn a_measured_sigma_whose_variance_overflows_is_refused_by_the_ros_encoder() {
     let cells = fused_dem_cells();
     let mut s = sink(&cells, 1.0, 100);
-    // σ = f32::MAX is a valid estimate at the DEM seam, but σ² overflows the
+    // σ = f32::MAX is a valid DEM estimate, but σ² overflows the
     // f32 `variance` layer: the encoder refuses rather than write infinity
     // under a "measured" state.
     let huge = DemCell::Observed {
@@ -262,8 +257,7 @@ fn a_fused_dem_crosses_the_frozen_seam_and_arrives_at_the_publisher() {
     let product = product_of(cells.clone());
 
     {
-        // Through the trait object: this is the frozen seam, not the
-        // concrete type's mirror methods.
+        // Call through the trait object, not the concrete type's methods.
         let seam: &mut dyn Sink = &mut s;
         assert_eq!(seam.accepts(), ProductKind::Dem);
         assert_eq!(seam.rate().hz(), 1.0);
@@ -311,7 +305,7 @@ fn a_fused_dem_crosses_the_frozen_seam_and_arrives_at_the_publisher() {
     assert!(s.stats().accounts_for_every_offer());
 }
 
-// The seam reports what its contract says it must.
+// The core Sink interface reports the required outcomes.
 
 #[test]
 fn a_stalled_publisher_becomes_a_counted_drop_on_the_frozen_seam() {
@@ -360,8 +354,8 @@ fn one_product_fans_out_to_two_sinks_that_decimate_independently() {
     }
     assert_eq!(fast.stats().emitted, 11, "10 Hz sink takes every offer");
     assert_eq!(slow.stats().emitted, 2, "1 Hz sink takes t = 0 and t = 1 s");
-    // Fan-out is composition: neither sink can see or affect the
-    // other's gate, and both read the same immutable product.
+    // Neither sink can see or affect the other's rate limiter; both read the
+    // same immutable product.
     assert!(fast.stats().accounts_for_every_offer());
     assert!(slow.stats().accounts_for_every_offer());
 }
@@ -376,7 +370,7 @@ fn a_non_finite_measured_height_is_refused_at_the_dem_seam_and_nothing_is_publis
     // A *measured* cell whose height is not a number is rejected at product
     // construction, before any sink can encode or publish it.
     let err = DemProduct::new(vec![(OBSERVED, observed(f32::NAN))])
-        .expect_err("a non-finite measurement cannot enter the DEM seam");
+        .expect_err("DEM measurements must be finite");
     assert!(matches!(
         err,
         DemProductError::InvalidObservedCell {

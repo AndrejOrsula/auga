@@ -1,5 +1,4 @@
-//! Everything is deterministic: analytic geometry, caller-supplied
-//! stamps, seeded generators only.
+//! Synthetic response tests use analytic geometry and caller-supplied stamps.
 
 use auga_bench::analytic::{EvidenceCtx, InclinedPlane, SampleRegion, SigmaModel, generate};
 use auga_core::config::FusionResponseConfig;
@@ -297,10 +296,10 @@ fn lambda_curve_stronger_decay_forgets_faster() {
     );
 }
 
-/// Streams *stale* contradicting observations (each `age_behind` older
-/// than the block state, which a fresh clock-advancing observation
-/// elsewhere in the same block keeps moving forward) until the target
-/// voxel reads clearly free; returns the measured count.
+/// Feed stale contradictory observations until the voxel reads free. A fresh
+/// observation elsewhere in the block advances its timestamp while this
+/// provider re-emits acquisition-time geometry; stale evidence is
+/// weighted by `r = exp(−age/τ)`.
 fn observations_to_forget_stale(cpu: &mut CpuIntegrator, age_behind: Duration) -> usize {
     let mut map = test_map();
     let mut t = build_surface(&mut map, cpu, Timestamp::from_nanos(10_000_000_000));
@@ -932,6 +931,9 @@ fn baseline_stream(stamps: [i64; 5]) -> Vec<GeometryObs> {
     obs
 }
 
+/// They must produce identical state hashes and
+/// zero response interventions. The fixed-point law is independently pinned
+/// by the hand-computed tests in `tests/cpu.rs`.
 #[test]
 fn neutral_config_reproduces_baseline_bit_exactly() {
     let stamps = [1_000_000, 2_000_000, 3_000_000, 4_000_000, 5_000_000];
@@ -1038,7 +1040,10 @@ fn active_recency_config_diverges_on_the_stale_stream_control() {
         ..ResponseParams::NEUTRAL
     });
     assert_ne!(h_neutral, h_active, "active recency must change the state");
-    assert!(interventions > 0, "the stale stream must trigger the gate");
+    assert!(
+        interventions > 0,
+        "active recency settings must reject or fade stale blocks"
+    );
 }
 
 // Wiring: derivation reaches the integrator; invalid configs are refused.

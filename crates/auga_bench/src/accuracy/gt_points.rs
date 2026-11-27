@@ -1,31 +1,12 @@
-//! Scores a captured ground-truth artifact against the DEM column containing
-//! each point's `(x, y)` position.
+//! Score captured ground-truth points against their DEM columns.
 //!
-//! These statistics cover artifact points. [`DemAccuracy`](super::harness::DemAccuracy)
-//! instead scores DEM cells against analytic truth. Both use the same
-//! percentile and fraction conventions.
-//!
-//! The synthetic case in `tests/gt_accuracy.rs` places one point at each DEM
-//! column centre and compares it with the same closed-form truth. Its RMS is
-//! bit-identical to cell scoring and has the same `Observed` count. Moving the
-//! points 0.4 cell off centre raises RMS by about five times without changing
-//! noise. Because each DEM column is piecewise constant, the offset adds
-//! sub-cell bias (approximately `|∇h · offset|`). This is a point-versus-cell
-//! effect, not map error, and it is a synthetic result rather than a field
-//! measurement. Points in unextracted columns count outside the domain.
-//! Interpolating across columns could fill `Unobserved` gaps, so this scorer
-//! does not interpolate.
-//!
-//! The workspace has no interpolated TSDF query at arbitrary `(x, y, z)`, so
-//! the requested signed-distance comparison is unavailable. Nearest-voxel
-//! values cannot provide that query, and interpolation across unobserved
-//! voxels is forbidden.
-//!
-//! Statistics carry population size and `sigma_gt`; empty populations yield
-//! no statistic. [`GtPointAccuracy`] includes state accounting and capture
-//! coverage. [`GtPointErrorStats`] has no `Display`, preventing a headline
-//! score from omitting that context.
-
+//! Unlike [`DemAccuracy`](super::harness::DemAccuracy), this uses the captured
+//! point population. Both use nearest-rank percentiles and the same fractions.
+//! Columns are piecewise constant, so off-centre points can add sub-cell bias.
+//! Unextracted columns count outside the domain; no interpolation crosses
+//! columns or unobserved voxels. Arbitrary `(x, y, z)` TSDF scoring is
+//! unavailable. Results retain population size, `sigma_gt` accounting, and
+//! capture coverage; empty populations have no statistic.
 use auga_core::ground_truth::{GroundTruthFile, GtPoint};
 use auga_core::{DemCell, DemColumn};
 use auga_fusion::dem::DemView;
@@ -46,11 +27,10 @@ struct Scored {
     sigma_gt_m: f64,
 }
 
-/// The σ_gt of a population of ground-truth points, metres.
+/// Population summary of ground-truth uncertainty, in metres.
 ///
-/// `rms_m` is the term to compare an RMS error against; the min/median/max say whether that single number describes a
-/// tight population or a mixed one. The median uses the same nearest-rank
-/// convention as every percentile here.
+/// Compare `rms_m` with the error RMS. Min, median and max describe
+/// the spread; the median uses nearest rank.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct SigmaGtSummary {
     /// Number of points summarised (never zero — the summary of an empty
@@ -94,7 +74,7 @@ fn root_mean_square(values: &[f64]) -> f64 {
     if scale == 0.0 || !scale.is_finite() {
         return scale;
     }
-    #[allow(clippy::cast_precision_loss)] // artifact point counts ≪ 2^52
+    #[allow(clippy::cast_precision_loss)] // ground-truth point counts ≪ 2^52
     let n = values.len() as f64;
     let safe_square_limit = (f64::MAX / n).sqrt() * 0.5;
     if scale <= safe_square_limit {
@@ -125,19 +105,11 @@ impl core::fmt::Display for SigmaGtSummary {
     }
 }
 
-/// Error statistics over one **population of ground-truth points**, metres.
+/// Error statistics for one ground-truth point population, in metres.
+/// Percentiles use deterministic nearest rank on sorted `|error|`
+/// (`ceil(q·n) − 1`). Results include population size and [`sigma_gt`](Self::sigma_gt).
 ///
-/// Percentiles use the deterministic nearest-rank convention on sorted
-/// `|error|` (`index = ceil(q·n) − 1`) — literally `harness::nearest_rank`,
-/// the same function the cell-population harness calls.
-///
-/// `n` and [`sigma_gt`](Self::sigma_gt) are part of the statistic, not
-/// context around it: a figure from this type always arrives with the size
-/// of the population it came from and that population's ground-truth
-/// uncertainty.
-///
-/// This type has no `Display`; print through [`GtPointAccuracy`] to include
-/// observability fractions and σ_gt:
+/// There is no `Display`; use [`GtPointAccuracy`] to report observability and σ_gt:
 ///
 /// ```compile_fail,E0277
 /// # use auga_bench::accuracy::{GtPointErrorStats, SigmaGtSummary};
@@ -149,9 +121,7 @@ impl core::fmt::Display for SigmaGtSummary {
 /// println!("{}", stats); // headline figure with no observability fraction: refused by the compiler
 /// ```
 ///
-/// The control for that example, differing from it by the format string
-/// alone — `Debug` is available and names every field, so the refusal above
-/// is the missing `Display`, not a broken snippet:
+/// `Debug` prints every field:
 ///
 /// ```
 /// # use auga_bench::accuracy::{GtPointErrorStats, SigmaGtSummary};
@@ -228,7 +198,7 @@ impl GtPointErrorStats {
 /// One stratum that captured fewer points than its plan asked for.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoverageShortfall {
-    /// The stratum's label, as the artifact spells it.
+    /// The stratum label as written in the file.
     pub stratum: String,
     /// The plan's target count.
     pub target: u32,
@@ -236,8 +206,7 @@ pub struct CoverageShortfall {
     pub captured: u32,
 }
 
-/// Coverage of the capture plan, summarised from the artifact's own
-/// `coverage` rows — *"how few there were"*, at stratum granularity.
+/// Capture-plan coverage from the file's `coverage` rows, by stratum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CoverageSummary {
     /// Planned strata (coverage rows).
@@ -251,12 +220,12 @@ pub struct CoverageSummary {
     /// The largest shortfall, or `None` when every stratum met its target.
     /// Ties keep the first row in file order.
     pub worst_shortfall: Option<CoverageShortfall>,
-    /// Points matching no planned stratum, from the artifact.
+    /// Points matching no planned stratum.
     pub unplanned_points: u32,
 }
 
 impl CoverageSummary {
-    /// Summarises the artifact's coverage rows.
+    /// Summarises the file's coverage rows.
     fn of(file: &GroundTruthFile) -> Self {
         let mut target_total = 0_u64;
         let mut captured_total = 0_u64;
@@ -310,10 +279,8 @@ impl core::fmt::Display for CoverageSummary {
     }
 }
 
-/// The judgement of one ground-truth artifact against one DEM: error
-/// statistics **split by the cell state each point landed in**, with the
-/// point-state accounting, the σ_gt of every evaluated point and the
-/// coverage-against-plan line that no `Display` can drop.
+/// Results for one ground-truth file against one DEM, with errors split by
+/// cell state, state counts, σ_gt and capture-plan coverage.
 ///
 /// ```
 /// # use auga_bench::accuracy::{CoverageSummary, GtPointAccuracy, SigmaGtSummary};
@@ -368,9 +335,9 @@ pub struct GtPointAccuracy {
     /// Statistics over the `Stale` points; `None` iff `stale == 0`.
     pub stale_errors: Option<GtPointErrorStats>,
     /// σ_gt over **every** evaluated point, scored or not; `None` iff the
-    /// artifact carries no point at all.
+    /// file contains no points.
     pub sigma_gt: Option<SigmaGtSummary>,
-    /// The artifact header's material σ
+    /// Material σ from the file header
     /// (`header.material.penetration_sigma_m`) — the characterised σ term
     /// common to every point.
     pub penetration_sigma_m: f64,
@@ -379,7 +346,7 @@ pub struct GtPointAccuracy {
 }
 
 impl GtPointAccuracy {
-    /// Total evaluated points (every point in the artifact), or `None` if
+    /// Total evaluated points (every point in the file), or `None` if
     /// the public counters cannot be added without overflowing.
     #[must_use]
     pub const fn total(&self) -> Option<usize> {
@@ -447,12 +414,9 @@ fn write_population(
 }
 
 impl core::fmt::Display for GtPointAccuracy {
-    /// Prints, always and in this order: the `Observed` population's line,
-    /// the `Stale` population's line, the point-state accounting with its
-    /// fractions, the σ_gt of every evaluated point with the header's
-    /// penetration σ, and the coverage-against-plan line — followed by the
-    /// caveat when a reported RMS is below its own σ_gt. None of it
-    /// is conditional on the numbers being flattering.
+    /// Prints `Observed` then `Stale` statistics, state counts and fractions,
+    /// σ_gt for all points plus header penetration σ, and capture-plan
+    /// coverage. Adds the caveat when RMS is below σ_gt.
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         let total = self.total().ok_or(core::fmt::Error)?;
         let observed_fraction = self.observed_fraction().ok_or(core::fmt::Error)?;
@@ -484,7 +448,7 @@ impl core::fmt::Display for GtPointAccuracy {
             )?,
             None => writeln!(
                 f,
-                "σ_gt over all 0 evaluated points: none — the artifact carries no ground-truth \
+                "σ_gt over all 0 evaluated points: none — the file contains no ground-truth \
                  point; header penetration σ {:.4} mm",
                 self.penetration_sigma_m * 1e3,
             )?,
@@ -511,10 +475,9 @@ impl core::fmt::Display for GtPointAccuracy {
     }
 }
 
-/// The DEM column **containing** `(x, y)`: `⌊x/v⌋, ⌊y/v⌋`, the global-voxel
-/// mapping of [`auga_core::map::locate_point`]. `None` when a coordinate is
-/// not finite or its voxel coordinate lies outside this helper's inclusive
-/// `[-9e18, 9e18]` guard before conversion to `i64`.
+/// The DEM column containing `(x, y)`: `⌊x/v⌋, ⌊y/v⌋`, matching
+/// [`auga_core::map::locate_point`]. Returns `None` for non-finite coordinates
+/// or voxel coordinates outside the inclusive `[-9e18, 9e18]` conversion guard.
 fn column_containing(x: f64, y: f64, voxel_size: f64) -> Option<DemColumn> {
     let axis = |c: f64| -> Option<i64> {
         // Reject NaN and infinities before division and integer conversion.
@@ -531,25 +494,16 @@ fn column_containing(x: f64, y: f64, voxel_size: f64) -> Option<DemColumn> {
     Some(DemColumn::new(axis(x)?, axis(y)?))
 }
 
-/// Scores every ground-truth point of `file` against `view`'s DEM, at each
-/// point's own `(x, y)`, splitting the statistics by the cell
-/// state the point landed in.
-///
-/// The complete [`GroundTruthFile`] is taken so callers cannot separate its
-/// points from σ_gt, the header's penetration σ, or the coverage table when
-/// assembling a headline figure.
+/// Scores every point in `file` against the DEM column at its `(x, y)`, splitting errors by cell state. Taking the whole file keeps `sigma_gt`,
+/// header penetration σ and capture coverage with the score.
 ///
 /// # Errors
 ///
-/// [`AccuracyError::InvalidParams`] when `voxel_size` is not finite and
-/// positive; [`AccuracyError::VoxelSizeMismatch`] when the size is not
-/// bit-equal to the map recorded by `view`, or the view is unpopulated;
-/// [`AccuracyError::UnscorablePoint`] naming the point index when its
-/// position is not finite or outside the representable column range, or its
-/// `sigma_gt_m` is negative or non-finite. The same error covers a non-finite
-/// result from `error_of`; `DemView` currently prevents this by classifying
-/// unrepresentable heights as `Unobserved`. The evaluator never scores a
-/// partial artifact.
+/// [`AccuracyError::InvalidParams`] for non-positive or non-finite
+/// `voxel_size`; [`AccuracyError::VoxelSizeMismatch`] if it differs bitwise
+/// from the map's size or `view` is unpopulated; [`AccuracyError::UnscorablePoint`]
+/// with the point index for invalid/unrepresentable positions, invalid
+/// `sigma_gt_m`, or a non-finite error. No partial file is scored.
 pub fn evaluate_gt_points(
     file: &GroundTruthFile,
     view: &DemView,
@@ -938,9 +892,10 @@ mod tests {
         }
 
         // One point at the origin with finite truth z.
-        let file = GroundTruthFile::parse(ONE_POINT_AT_THE_ORIGIN).expect("valid artifact");
+        let file =
+            GroundTruthFile::parse(ONE_POINT_AT_THE_ORIGIN).expect("valid ground-truth file");
 
-        // The seam reports the crossing as unrepresentable.
+        // The conversion reports that this height cannot be represented.
         let view = crossing_view(1e38);
         let cell = view
             .cell(DemColumn::new(0, 0))
@@ -970,7 +925,7 @@ mod tests {
             "no Observed point, so no error statistic — never a zero-filled one"
         );
 
-        // Without the seam guard, this non-finite error would make each
+        // Without this check, the non-finite error would make each
         // aggregate statistic non-finite.
         let unguarded =
             GtPointErrorStats::over(&population(&[(f64::INFINITY, 0.0)])).expect("non-empty");
@@ -1045,8 +1000,8 @@ mod tests {
         assert_eq!(error_of(0, 2.5, 0.5), Ok(2.0));
     }
 
-    /// A minimal valid ground-truth artifact: one point at the origin with
-    /// 1 mm material σ_gt, no coverage plan. Used by the seam test above,
+    /// A minimal valid ground-truth file: one point at the origin with
+    /// 1 mm material σ_gt and no coverage plan. Used by the test above,
     /// where the only quantity that
     /// could have been non-finite is the DEM's own height.
     const ONE_POINT_AT_THE_ORIGIN: &str = r#"format_version = 2

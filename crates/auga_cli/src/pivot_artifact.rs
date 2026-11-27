@@ -1,33 +1,27 @@
-//! Versioned TOML written by `auga calibrate wand-pivot --output` and read
-//! by ground-truth capture. It stores the accepted fit, source-session
-//! identity, body id, tip offset and pivot residual.
+//! Versioned TOML written by `auga calibrate wand-pivot --output` and read by
+//! ground-truth capture. It stores the accepted fit and session identity.
+//! Loading rejects unknown versions or keys, invalid TOML, non-finite values,
+//! fewer than three samples, and fits outside RMS ≤ 0.5 mm / spread ≥ 0.02.
 //!
-//! An artifact is written only for a fit accepted at RMS ≤ 0.5 mm and
-//! rotation spread ≥ 0.02. Loading rejects unknown versions, malformed TOML,
-//! unknown keys, non-finite fit values, fewer than three samples, residuals
-//! outside the acceptance gate, and rotation spread outside 0.02–1.0.
-//!
-//! Loading checks field plausibility, not provenance: it does not recompute
-//! the fit or compare session hashes. Hashes are recorded as strings, not
-//! validated as digests. Check the named session and physical wand before
-//! relying on an artifact; a wrong wand with the same body id is not detected.
-//!
-//! The format carries tip offset and pivot coordinates in metres, RMS
-//! residual in metres, rotation spread, sample count, and source-session
-//! config, calibration and canonical `AUGASES` stream hashes.
+//! Loading checks plausibility, not provenance: it neither recomputes the fit
+//! nor validates hashes. Confirm the session and physical wand. A wrong wand
+//! with the same body id is undetected. Values use metres and include body ID,
+//! tip offset, pivot, RMS, rotation spread, sample count, and config,
+//! calibration, and canonical `AUGASES` stream hashes.
 
 use std::io::Read;
 use std::path::Path;
 
 use auga_core::BodyId;
+// Both pivot and ground-truth files use core's SessionIdentity. Re-export it
+// here for the existing API path `pivot_artifact::SessionIdentity`.
 pub use auga_core::ground_truth::SessionIdentity;
 use auga_io::session::SessionReplayer;
 use serde::{Deserialize, Serialize};
 
 use crate::calibrate::{MAX_RMS_M, MIN_ROTATION_SPREAD, MIN_SAMPLES, PivotFit};
 
-/// The pivot-artifact format version this build writes and the only one it
-/// reads. Loading refuses any other value by name.
+/// The only pivot-artifact format version this build reads and writes.
 pub const ARTIFACT_FORMAT_VERSION: u32 = 1;
 
 /// Largest pivot-artifact file accepted by the loader (1 MiB).
@@ -48,10 +42,8 @@ fn check_spread_ceiling(spread: f64, path: &str) -> Result<(), ArtifactError> {
     Ok(())
 }
 
-/// Every acceptance-implied invariant of a fit, shared by
-/// [`PivotArtifact::from_accepted`] and [`PivotArtifact::parse`] so the
-/// writer never builds an artifact the loader refuses. `path` names the
-/// artifact in the error (`"<accepted fit>"` when building).
+/// Checks fit invariants on both write and load paths. `path` appears in
+/// errors (`"<accepted fit>"` while building).
 fn verify_fit(fit: &ArtifactFit, path: &str) -> Result<(), ArtifactError> {
     if !fit.rms_m.is_finite() || fit.rms_m < 0.0 {
         return Err(ArtifactError::InvariantViolated {
@@ -106,14 +98,10 @@ fn verify_fit(fit: &ArtifactFit, path: &str) -> Result<(), ArtifactError> {
     Ok(())
 }
 
-/// A loaded-or-built pivot artifact. The production paths build one only
-/// from an accepted fit ([`Self::from_accepted`]) or a fully re-verified
-/// file ([`Self::load`] / [`Self::parse`]), so a value from those paths
-/// implies the acceptance gate passed. The type does not enforce
-/// that by itself: its fields are public inside this binary and it derives
-/// `Deserialize`, so a struct literal (the capture tests build fixtures that
-/// way) or a direct deserialisation skips every check. Code that needs the
-/// guarantee takes the value from one of those three functions.
+/// Pivot fit and session identity. Values from [`Self::from_accepted`],
+/// [`Self::load`], and [`Self::parse`] pass the checks. The type
+/// itself does not enforce this: its fields are public and `Deserialize`
+/// permits unchecked values. Use those functions when acceptance matters.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PivotArtifact {
@@ -145,22 +133,14 @@ pub struct ArtifactFit {
     pub sample_count: usize,
 }
 
-/// The identity of an opened session.
-///
-/// A free function rather than `SessionIdentity::of`, because
-/// [`SessionIdentity`] is defined in
-/// [`auga_core::ground_truth`](auga_core::ground_truth::SessionIdentity) —
-/// the ground-truth artifact's header records the same identity, and one
-/// on-disk shape must not have two definitions — and an inherent `impl` may
-/// only be written in the crate that owns the type. The *constructor* has to
-/// stay here: deriving the stream hash needs `auga_io`, which `auga_core`
-/// deliberately cannot reach.
+/// Builds the identity shared by pivot and ground-truth files. It cannot be
+/// an inherent method here: the type belongs to core, while stream hashing
+/// needs `auga_io`, which core cannot depend on.
 ///
 /// # Errors
 ///
-/// [`ArtifactError::SessionEncode`] if an event cannot be re-encoded
-/// for the stream hash (implies a container this format version cannot
-/// express — not reachable for a session the replayer itself opened).
+/// [`ArtifactError::SessionEncode`] if an event cannot be re-encoded for the
+/// stream hash. This cannot occur for a session opened by the replayer.
 pub fn session_identity(replayer: &SessionReplayer) -> Result<SessionIdentity, ArtifactError> {
     let stream = auga_io::session::stream_hash(replayer.events()).map_err(|e| {
         ArtifactError::SessionEncode {
@@ -174,14 +154,13 @@ pub fn session_identity(replayer: &SessionReplayer) -> Result<SessionIdentity, A
     })
 }
 
-/// Why a pivot artifact could not be built, written, or loaded. Every
-/// refusal is named; a tampered or unknown file is never partially trusted.
+/// Why a pivot artifact could not be built, written, or loaded. The loader
+/// rejects unsupported or malformed files.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum ArtifactError {
-    /// [`PivotArtifact::from_accepted`] was handed a fit that misses the
-    /// acceptance gate — an artifact's existence must imply an accepted
-    /// fit, so the constructor is a second gate, not a formality.
+    /// [`PivotArtifact::from_accepted`] received a fit above the accepted
+    /// residual limit. The constructor checks it before writing.
     #[error(
         "refusing to build a pivot artifact from a non-accepted fit: RMS \
          residual {rms_m:.6e} m exceeds the {MAX_RMS_M:.1e} m acceptance \
@@ -225,9 +204,8 @@ pub enum ArtifactError {
         /// The declared version.
         found: u32,
     },
-    /// The artifact's recorded residual misses the acceptance gate — an
-    /// accepted-fit artifact cannot legitimately carry one, so this is a
-    /// hand-edited or corrupted file.
+    /// The recorded residual exceeds the limit. An accepted-fit artifact
+    /// cannot contain this value; the file was edited or corrupted.
     #[error(
         "pivot artifact {path} records an RMS residual of {rms_m:.6e} m, \
          above the {MAX_RMS_M:.1e} m acceptance threshold — an artifact is \
@@ -260,11 +238,11 @@ impl PivotArtifact {
     ///
     /// # Errors
     ///
-    /// [`ArtifactError::NotAccepted`] if `fit` misses the acceptance gate —
-    /// the write-only-on-acceptance rule enforced at the type's boundary —
+    /// [`ArtifactError::NotAccepted`] if `fit` exceeds the accepted residual
+    /// limit,
     /// [`ArtifactError::ResidualAboveThreshold`] or
     /// [`ArtifactError::InvariantViolated`] (path `"<accepted fit>"`) if it
-    /// breaks any invariant [`Self::parse`] re-verifies on load, or
+    /// breaks a condition [`Self::parse`] checks on load, or
     /// [`ArtifactError::SessionEncode`] if the session stream cannot be
     /// hashed.
     pub fn from_accepted(
@@ -304,9 +282,7 @@ impl PivotArtifact {
         })
     }
 
-    /// Parses and **re-verifies** an artifact: format version, residual
-    /// gate, and every other acceptance-implied invariant the format
-    /// represents.
+    /// Parses an artifact and checks its format version and fit values.
     ///
     /// # Errors
     ///
@@ -329,7 +305,7 @@ impl PivotArtifact {
         Ok(artifact)
     }
 
-    /// Reads and re-verifies an artifact file ([`Self::parse`]).
+    /// Reads an artifact and checks it with [`Self::parse`].
     ///
     /// # Errors
     ///
@@ -405,7 +381,7 @@ mod tests {
         recorder.finish().unwrap()
     }
 
-    /// An accepted-looking fit (RMS well under the 0.5 mm gate).
+    /// An accepted-looking fit (RMS well under the 0.5 mm limit).
     fn accepted_fit() -> PivotFit {
         PivotFit {
             tip_offset_m: [0.123_4, -0.056_7, 0.210_0],
@@ -453,7 +429,7 @@ mod tests {
         assert_eq!(back, artifact);
     }
 
-    /// The constructor is a second acceptance gate: a fit above the 0.5 mm
+    /// The constructor checks acceptance again: a fit above the 0.5 mm
     /// threshold never becomes an artifact, so an artifact's existence
     /// implies an accepted fit.
     #[test]
@@ -490,7 +466,7 @@ mod tests {
         assert!(PivotArtifact::parse(&text, Path::new("maximum.toml")).is_ok());
     }
 
-    /// Every invariant the loader re-verifies also gates the build: an
+    /// The build checks every condition the loader checks: an
     /// accepted fit carrying a value `parse` refuses never becomes an
     /// artifact.
     #[test]
@@ -540,7 +516,7 @@ mod tests {
         }
     }
 
-    /// The residual gate is inclusive: a fit exactly at the limit is
+    /// The residual limit is inclusive: a fit exactly at the limit is
     /// accepted when the artifact is loaded.
     #[test]
     fn residual_at_acceptance_limit_is_accepted_on_load() {
@@ -555,7 +531,7 @@ mod tests {
         assert_eq!(loaded.fit.rms_m, MAX_RMS_M);
     }
 
-    /// The solver's minimum sample count itself satisfies the loader gate.
+    /// The solver's minimum sample count also passes the loader's checks.
     #[test]
     fn minimum_sample_count_is_accepted_on_load() {
         let bytes = session_bytes(20);
@@ -627,6 +603,7 @@ mod tests {
                 "pivot_world_m = [1.5, -2.25, nan]",
                 "non-finite component",
             ),
+            // Check every component. Earlier cases covered only slot 2.
             (
                 "tip_offset_m = [0.1234, -0.0567, 0.21]",
                 "tip_offset_m = [inf, -0.0567, 0.21]",
@@ -663,16 +640,8 @@ mod tests {
         }
     }
 
-    /// The rotation-spread refusal reports which of its two
-    /// reasons fired. A non-finite spread is not "below the floor" — the
-    /// floor does not apply to it — and used to render that text anyway.
-    ///
-    /// What this would fail on: a single combined `!(is_finite() && >= …)`
-    /// arm, which renders `rotation spread inf is below the 0.02 degeneracy
-    /// floor` and so fails the first row's `is not a finite number`
-    /// assertion while still refusing the value. The finite-but-degenerate
-    /// row is the NULL control: it must keep the floor wording, so the fix
-    /// cannot be "delete the floor message".
+    /// Non-finite spread reports a finiteness error. Finite spread below the
+    /// floor retains the degeneracy message. Both cases must remain distinct.
     #[test]
     fn the_rotation_spread_refusal_names_which_reason_fired() {
         let bytes = session_bytes(20);

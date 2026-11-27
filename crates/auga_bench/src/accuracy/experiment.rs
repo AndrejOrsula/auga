@@ -91,7 +91,7 @@ impl core::fmt::Display for SceneSpec {
     }
 }
 
-/// A constructed scene, dispatching the [`AnalyticScene`] contract.
+/// A constructed scene that implements [`AnalyticScene`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BuiltScene {
     /// An inclined plane.
@@ -326,7 +326,7 @@ impl core::fmt::Display for ScenarioReport {
 ///
 /// # Errors
 ///
-/// Any harness stage's error, propagated.
+/// Error returned by any evaluation stage.
 pub fn run_scenario(scenario: &Scenario, env: EnvLabel) -> Result<ScenarioReport, AccuracyError> {
     let scene = scenario.scene.build()?;
     let params = SessionParams {

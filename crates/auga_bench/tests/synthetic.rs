@@ -1,15 +1,11 @@
-//! Two load-bearing proofs, both **pure Rust** over the committed fixture (no
-//! Blender in the build):
+//! Reproject rendered depth through the camera intrinsics and extrinsics onto
+//! the rendered heightfield. Check depth-axis residual against `f32` precision
+//! and report the full 3D residual. Replay with the same seed and require the
+//! [`Observation`] stream bytes and SHA-256 hash to match the pinned value.
 //!
-//! 1. **Reprojection.** The rendered planar depth back-projects, through the
-//!    camera intrinsics + extrinsics, onto the exact rendered surface (the
-//!    Position pass — the heightfield as the renderer hit it). The
-//!    depth-convention (along optical axis) residual closes to `f32`
-//!    precision; the full-vector residual is reported with its cause.
-//!
-//! A further check compares the rendered surface with the **analytic** DEM at
-//! mesh-discretization scale. This is neither an `f32` nor a real-world
-//! accuracy claim.
+//! Also compare the rendered surface with the analytic DEM at mesh
+//! discretization scale. This is synthetic evidence, not an `f32` or
+//! real-world accuracy claim.
 
 #![allow(
     clippy::unwrap_used,
@@ -22,12 +18,11 @@ use auga_bench::synthetic::{
     SessionFixture, SessionParams, SyntheticError, SyntheticSource, hash_stream,
 };
 
-/// The run-identity seed the determinism golden derives from.
+/// Seed used to derive the pinned stream hash.
 const SEED: [u8; 32] = [0xA8; 32];
 
-/// GOLDEN VALUE — the synthetic session's canonical observation-stream hash
-/// (hex). DO NOT EDIT to make a changed source/fixture pass; a legitimate
-/// change re-pins with a change log entry.
+/// Pinned SHA-256 hash of the synthetic observation stream. Do not change it
+/// to accept a changed source or fixture; re-pin only after documenting the change.
 const PINNED_STREAM_HASH: &str = "6db69be32633ab82d6a3848f9f5ccfd5c52ed88f0927220375d062f39b71d2dd";
 
 /// Reproject `frame`'s depth at every valid pixel and return
@@ -70,20 +65,18 @@ fn dist(a: [f64; 3], b: [f64; 3]) -> f64 {
     (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt()
 }
 
-/// THE reprojection proof: rendered depth reprojects to
-/// the known heightfield within `f32` precision.
+/// Require rendered depth to reproject to the known heightfield within
+/// `f32` precision.
 #[test]
 fn rendered_depth_reprojects_to_heightfield_within_float_precision() {
     let fx = SessionFixture::load_committed().expect("committed fixture loads");
 
     // At ~12.6 m depth, one f32 ulp is 12.6 · 2⁻²³ ≈ 1.5e-6 m.
     const F32_DEPTH_BOUND_M: f64 = 5.0e-6;
-    // The full-vector residual carries, in addition, a fixed sub-pixel term:
-    // Cycles' data-pass primary-sample sits a constant ≈ 1.5e-3 px off the
-    // ideal pixel centre (verified identical for 1 vs 64 spp and identical
-    // whether reconstructed from our pinhole or Blender's own `view_frame`
-    // corners — a renderer sampling convention, not a model error). The
-    // measured session max is ≈ 1.38e-4 m; the bound keeps a small margin.
+    // The full-vector residual includes Cycles' fixed ≈ 1.5e-3 px primary-sample
+    // offset from the pixel centre. It is the same at 1 and 64 spp and when
+    // reconstructed from either pinhole or Blender `view_frame` corners. The
+    // session maximum is ≈ 1.38e-4 m; the bound leaves a small margin.
     const FULL_VECTOR_BOUND_M: f64 = 2.0e-4;
 
     let mut worst_axis = 0.0_f64;
@@ -106,8 +99,8 @@ fn rendered_depth_reprojects_to_heightfield_within_float_precision() {
         worst_axis, F32_DEPTH_BOUND_M, worst_full, worst_px, FULL_VECTOR_BOUND_M
     );
 
-    // The load-bearing claim: the depth convention + extrinsics reproject the
-    // surface to f32 precision (sub-pixel-independent, no free parameter).
+    // Depth convention and extrinsics must reproject the surface within `f32`
+    // precision, independent of sub-pixel sampling.
     assert!(
         worst_axis <= F32_DEPTH_BOUND_M,
         "depth-axis reprojection residual {worst_axis:.3e} m exceeds the f32 bound \
@@ -121,8 +114,8 @@ fn rendered_depth_reprojects_to_heightfield_within_float_precision() {
     );
 }
 
-/// One fully hand-worked pixel: every number in the
-/// back-projection is printed and checked against the Position pass.
+/// Print and check every back-projection value for one pixel against the
+/// Position pass.
 #[test]
 fn hand_worked_pixel_reprojection() {
     let fx = SessionFixture::load_committed().expect("load");
@@ -190,8 +183,7 @@ fn pixel_accessors_reject_invalid_and_out_of_range_pixels() {
     );
 }
 
-/// The determinism golden: the observation stream hashes to the pinned value,
-/// and two independent replays are byte-identical.
+/// Require two replays to produce identical stream bytes and the pinned hash.
 #[test]
 fn synthetic_observation_stream_is_deterministic_given_a_seed() {
     let fx = SessionFixture::load_committed().expect("load");
@@ -204,11 +196,11 @@ fn synthetic_observation_stream_is_deterministic_given_a_seed() {
     assert_eq!(
         hex(&ha),
         PINNED_STREAM_HASH,
-        "GOLDEN FAILURE (do not re-pin without a change log entry)"
+        "Observation stream hash differs from pinned value (do not re-pin without a change log entry)"
     );
 
-    // A different seed changes the derived source id / base stamp, hence the
-    // stream — determinism is a *function* of the seed, not a constant.
+    // A different seed changes the source id and base timestamp, so the stream
+    // changes too.
     let mut c = SyntheticSource::from_seed(fx, &[0x11; 32]).expect("valid seeded source");
     let hc = hash_stream(&mut c).expect("valid synthetic stream hashes");
     assert_ne!(ha, hc, "a different seed yields a different stream");
@@ -294,8 +286,8 @@ fn synthetic_source_rejects_timestamp_overflow() {
     ));
 }
 
-/// Compares rendered bed pixels with the analytic DEM at mesh-discretization
-/// scale. The result is synthetic evidence, not an f32 or real-world accuracy
+/// Compare rendered bed pixels with the analytic DEM at mesh-discretization
+/// scale. This is synthetic evidence, not an `f32` or real-world accuracy
 /// claim.
 #[test]
 fn rendered_surface_matches_analytic_dem_to_discretization() {
@@ -309,10 +301,8 @@ fn rendered_surface_matches_analytic_dem_to_discretization() {
                 continue;
             }
             let p = frame.position_at(u, v).expect("in-bounds position exists");
-            // Only the bed footprint carries a DEM; walls/floor/rover do not.
-            // Restrict to the interior so wall pixels are excluded, and keep
-            // near-horizontal surface (bed) by requiring the DEM sample to
-            // exist and the point to sit near bed elevation.
+            // Only the bed has DEM values. Keep interior pixels near bed elevation to
+            // exclude walls, floor and rover.
             if p[0].abs() > 5.0 || p[1].abs() > 3.0 {
                 continue;
             }

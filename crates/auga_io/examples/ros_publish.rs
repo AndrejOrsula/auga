@@ -1,32 +1,30 @@
-//! `ros2 topic echo` and `rclpy`/`rclcpp` nodes need only the upstream message
-//! packages; they do not need an `auga` message definition.
+//! `ros2 topic echo`, `rclpy`, and `rclcpp` need only upstream
+//! message packages; no `auga` message definition is required.
 //!
-//! This is an example because it opens a network session and requires a
-//! running `rmw_zenohd`. The workspace and crate ROS test commands compile it,
-//! but it runs only when explicitly invoked:
+//! This example opens a network session and requires a running `rmw_zenohd`.
+//! The workspace and crate ROS test commands compile it; run it separately:
 //! `cargo test --workspace --all-targets --all-features` and
 //! `cargo test -p auga_io --all-targets --features ros`.
 //!
 //! # Running it
 //!
 //! ```text
-//! # The GridMap mode publishes a hand-authored DEM fixture, not measured terrain.
-//! # one terminal: the router (no workspace files are written)
+//! # GridMap mode sends a hand-authored DEM fixture, not measured terrain.
+//! # Terminal 1: start the router.
 //! rmw_zenohd
 //!
-//! # another: a stock consumer, with the type named explicitly because this
-//! # example defaults to token-free publication (see `ros::transport`);
-//! # pass --node-name auga_probe to enable graph discovery
+//! # Terminal 2: name the message type because graph discovery is off by
+//! # default. Pass --node-name auga_probe to enable graph discovery.
 //! ros2 topic echo --no-daemon /auga/dem grid_map_msgs/msg/GridMap
 //!
-//! # another: this example
+//! # Terminal 3: publish the GridMap fixture.
 //! cargo run --example ros_publish --features ros -- --kind gridmap
 //! ```
 //!
 //! # Modes and measured consumer results
 //!
-//! The four controls each change one thing from `publish`. Results below were
-//! measured with `rmw_zenoh_cpp` 0.2.0 and
+//! Each control mode changes one thing from `publish`. Results were measured
+//! with `rmw_zenoh_cpp` 0.2.0 and
 //! `libzenohc` 1.2.1 for all three topics. That publisher used the historical
 //! 77-byte attachment. This example targets Jazzy `rmw_zenoh_cpp` 0.2.11 and
 //! uses the 33-byte format introduced in 0.2.4.
@@ -42,9 +40,9 @@
 //! # Publication paths
 //!
 //! `--kind gridmap --mode publish` builds a [`Product::Dem`](auga_core::Product)
-//! and sends it through [`Sink::emit`](auga_core::Sink::emit), a
-//! [`DemRosSink`](auga_io::ros::sink::DemRosSink), and the Zenoh publisher.
-//! The sink's rate gate and drop accounting run on this path.
+//! and sends it through [`Sink::emit`](auga_core::Sink::emit),
+//! [`DemRosSink`](auga_io::ros::sink::DemRosSink), then the Zenoh publisher.
+//! This path applies the sink's rate limit and drop accounting.
 //!
 //! `--kind health --mode publish` calls
 //! [`RosSink::emit_message`](auga_io::ros::sink::RosSink::emit_message) on the
@@ -58,9 +56,8 @@
 //! so no cloud product can pass through `emit`. Health counters on these paths
 //! come from the publish loop.
 //!
-//! The wire `rate_hz` is the sink's configured rate, set to ten times the
-//! offer rate so the rate gate does not determine the run. Check
-//! `skipped_by_rate` on the wire.
+//! The wire `rate_hz` is the sink's configured rate, ten times the offer rate.
+//! `skipped_by_rate` should therefore remain zero.
 
 #![forbid(unsafe_code)]
 
@@ -101,9 +98,12 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Hand-authored DEM fixture; its fixed values are illustrative, not terrain
-/// measurements. The four cells are in strictly ascending [`DemColumn`]
-/// order, which is what [`DemProduct::new`] requires.
+/// Hand-authored DEM fixture with illustrative values, not terrain
+/// measurements. Its four cells are in ascending [`DemColumn`] order, as
+/// required by [`DemProduct::new`].
+///
+/// Includes two `Observed` cells, one `Stale`, and one `Unobserved`. On the
+/// wire, an unobserved elevation is `NaN`. Zero is a valid height.
 fn cells() -> Vec<(DemColumn, DemCell)> {
     let sigma = PositiveFinite::new(0.05_f32).expect("0.05 is positive and finite");
     let sources = NonEmptySourceMask::new(0b1).expect("one source bit is non-empty");
@@ -158,12 +158,10 @@ fn window() -> DemWindow {
 /// Builds the health message with sink counters and the transport's drop
 /// reporting capability.
 ///
-/// `sink_status` reports refusals counted by the sink. A zero drop count means
-/// no refusal reached it; it does not prove that Zenoh lost nothing, because
-/// `ZenohRosPublisher` cannot report congestion drops. This function adds the
-/// publisher's `reports_congestion_drops` capability to the message. Adding
-/// this to generic `sink_status` would require changing the `RosPublisher`
-/// seam.
+/// `sink_status` reports refusals counted by the sink. A zero drop count does
+/// not rule out Zenoh losses because `ZenohRosPublisher` cannot report them.
+/// This function adds the publisher's `reports_congestion_drops` capability;
+/// adding it to generic `sink_status` would require changing `RosPublisher`.
 ///
 /// In `--kind health --mode publish`, the caller passes the live sink's own
 /// stats. Counters therefore rise with offers, and each record reports the
@@ -174,9 +172,8 @@ fn window() -> DemWindow {
 /// The default value in `Route::stats` also supplies fields that direct-route
 /// counters cannot change.
 ///
-/// `rate_hz` reports the sink's configured rate, which this example sets to
-/// ten times the offer rate. The wire's `skipped_by_rate` field checks that the
-/// gate did not determine the run.
+/// `rate_hz` reports the sink's configured rate, set to ten times the offer
+/// rate. The wire's `skipped_by_rate` field should stay zero.
 fn health(t: Timestamp, rate_hz: f64, stats: SinkStats, reports_drops: Option<bool>) -> RosMessage {
     let head = header(t, "map").expect("frame_id is not empty");
     let w = window();
@@ -191,9 +188,9 @@ fn health(t: Timestamp, rate_hz: f64, stats: SinkStats, reports_drops: Option<bo
     {
         sink.values.push(msg::KeyValue::new(
             "congestion_drops_uncounted",
-            // Pinned byte for byte by the stock-subscriber gate. "Congestion
-            // drop" here is zenoh's transport discard; hand-off refusals are
-            // counted as `dropped` under backpressure.
+            // The stock-subscriber test checks these exact bytes. "Congestion
+            // drop" means a Zenoh transport discard; handoff refusals count
+            // as `dropped` under backpressure.
             "true: this publisher cannot report a congestion drop, so `dropped` \
              and `accounting_closed` are silent about transport loss \
              (auga_io::ros::transport)",
@@ -225,17 +222,14 @@ fn message(
     }
 }
 
-/// Which of the three paths a sample takes, so that the one the frozen seam
-/// defines is exercised rather than only compiled against, and so that the
-/// counters a health message publishes come from a sink that ran.
+/// How a sample reaches the publisher. Health messages use counters from a
+/// sink that ran.
 enum Route {
     /// `auga_core::Sink::emit` -> `DemRosSink` -> `ZenohRosPublisher`.
     Seam(Box<DemRosSink<ZenohRosPublisher>>),
-    /// `RosSink::emit_message` -> `ZenohRosPublisher`, for the health leg:
-    /// the same rate gate and drop accounting as the seam route, over a
-    /// message kind `auga_core::Product` has no variant for. Its
-    /// `stats()` are what the published health message carries, so the
-    /// counters on the wire come from a sink that ran.
+    /// `RosSink::emit_message` -> `ZenohRosPublisher` for health messages.
+    /// It applies the same rate limit and drop accounting as the DEM path.
+    /// `Product` has no health variant, so its counters come from this sink.
     Counted(Box<RosSink<ZenohRosPublisher>>),
     /// `RosPublisher::try_publish` -> `ZenohRosPublisher`. Boxed only to
     /// keep the variants the same size.
@@ -243,12 +237,11 @@ enum Route {
 }
 
 impl Route {
-    /// The counters this route has actually accumulated.
+    /// Counters accumulated by this route.
     ///
-    /// For the two sink routes these are the sink's own; for the direct
-    /// route — the four control modes and the `cloud` positive — they are
-    /// the publish loop's running totals, since no sink is on that path.
-    /// Nothing here is a default except before the first offer.
+    /// Sink counters for sink routes; publish-loop counters for direct routes
+    /// (`cloud` and the four control modes). Before the first offer, counters
+    /// are zero.
     fn stats(&self, published: u64, errors: u64) -> SinkStats {
         match self {
             Self::Seam(sink) => sink.stats(),
@@ -424,15 +417,13 @@ fn main() {
         .wait()
         .expect("declare the control publisher");
 
-    // Ten times the offer rate, so a sink's own gate is not what decides this
-    // run: every offer is due, and the `skipped_by_rate` printed at the end
-    // (and published on the health topic) is the check on that.
+    // Set the sink rate to ten times the offer rate so every offer is due.
+    // The final and health-topic `skipped_by_rate` counts should be zero.
     let sink_rate_hz = opt.hz * 10.0;
     let sink_rate = Rate::from_hz(sink_rate_hz).expect("rate is positive and finite");
 
-    // The seam route, for the one product kind `Product` has today; the
-    // counted route for the health leg, so the counters it publishes come
-    // from a sink that ran rather than from a default.
+    // Use the core Sink path for DEM. Health messages use RosSink so their
+    // published counters come from a running sink.
     let mut route = if opt.kind == "gridmap" && opt.mode == "publish" {
         let sink = DemRosSink::new("auga_dem", sink_rate, window(), "map", publisher)
             .expect("frame_id is not empty");

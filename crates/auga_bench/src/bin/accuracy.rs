@@ -15,7 +15,7 @@ fn main() {
             }
         }
         Err(e) => {
-            eprintln!("accuracy harness error: {e}");
+            eprintln!("accuracy evaluation error: {e}");
             std::process::exit(2);
         }
     }
@@ -23,7 +23,7 @@ fn main() {
 
 fn run() -> Result<bool, auga_bench::accuracy::AccuracyError> {
     let env = EnvLabel::host("CPU reference (hand-written CpuIntegrator)");
-    println!("auga analytic accuracy harness — environment: {env}");
+    println!("Analytic accuracy — environment: {env}");
     println!(
         "Wall-clock timings below come from this benchmark run; library crates do not read a clock"
     );

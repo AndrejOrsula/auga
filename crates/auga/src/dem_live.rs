@@ -1,14 +1,8 @@
-//! Convert each [`ExtDepthFrame`] to a [`GeometryEvidence::DepthMap`] and
-//! integrate it into a sparse [`Map`]. [`DemLive::dem`] rebuilds the
-//! [`DemView`] at the newest integrated stamp; with the `ros` feature,
+//! Integrates [`ExtDepthFrame`]s as [`GeometryEvidence::DepthMap`] into a sparse
+//! [`Map`]. [`DemLive::dem`] builds a [`DemView`] at the newest integrated
+//! stamp; with `ros`,
 //! [`DemLive::point_cloud`] encodes measured cells as
 //! `sensor_msgs/msg/PointCloud2`.
-//!
-//! This demonstrator sets pose and calibration covariance to zero because
-//! the wire format carries only per-frame range σ. Its published variance
-//! therefore understates total uncertainty. Every frame uses
-//! [`DEM_LIVE_PROVIDER`], and the camera serial appears only in the sensor
-//! frame identity.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -27,9 +21,8 @@ use auga_io::ext_depth::ExtDepthFrame;
 /// Fixed maximum number of outstanding change-marked columns.
 pub const MAX_CHANGE_COLUMNS: usize = 1_048_576;
 
-/// Per-report work budget: column visits plus duplicate-membership checks.
-/// Prevents highly overlapping wire boxes from monopolising the live loop.
-/// Reports over this bound are refused before allocation or mark mutation.
+/// Per-report column-visit and duplicate-check budget. Over-budget reports
+/// are refused before allocation or mark mutation.
 pub const MAX_CHANGE_WORK: usize = 4 * MAX_CHANGE_COLUMNS;
 
 /// The provider id every external depth frame is integrated under.
@@ -50,9 +43,8 @@ pub struct DemLiveParams {
     /// Measured cells older than this, relative to the newest integrated
     /// stamp, are reported `Stale`. `None` never ages a cell.
     pub stale_after: Option<Duration>,
-    /// Contradiction decay `λ` in `[0, 1]`: on a strict sign flip the
-    /// stored voxel weight is multiplied by `λ` before averaging, so newer
-    /// evidence of a changed surface outweighs the older surface.
+    /// On a strict sign flip, multiply stored weight by `λ` in `[0, 1]`
+    /// before averaging.
     pub contradiction_lambda: f32,
     /// Whether later depth clears earlier voxels in marked columns; false only marks them stale.
     pub change_reset: bool,
@@ -242,18 +234,13 @@ impl DemLive {
         self.change_stale
     }
 
-    /// Marks column centres within Motive boxes, retaining the newest stamp.
-    ///
-    /// The store is bounded by [`MAX_CHANGE_COLUMNS`]. Each box extent and
-    /// the union with existing marks and the [`MAX_CHANGE_WORK`] budget
-    /// are checked before any allocation or
-    /// mutation; refusals increment [`Self::change_reports_refused`].
-    /// No age-derived observation clock is used: DEM ages refer to supporting
-    /// blocks. Only a strictly later accepted pixel in a column clears it.
-    ///
-    /// A delayed report, or a first observation after a report, can leave a
-    /// cell conservatively stale until the next later frame observes it.
-    /// Marks never create cells, and never alter Stale or Unobserved cells.
+    /// Marks Motive-box column centres with the newest report stamp. Preflight
+    /// checks extents and union against [`MAX_CHANGE_COLUMNS`], with work
+    /// bounded by [`MAX_CHANGE_WORK`], before allocation or mutation. Refusals
+    /// increment [`Self::change_reports_refused`]. DEM ages remain
+    /// block-based. Only a strictly later accepted pixel clears a mark. Delayed
+    /// reports or first observations can leave cells stale until re-observed.
+    /// Marks create no cells and do not change `Stale` or `Unobserved` cells.
     pub fn apply_change(&mut self, report: &ExtChangeReport) -> Result<(), DemLiveError> {
         let result = self.check_change(report);
         if result.is_err() {
@@ -563,12 +550,10 @@ fn column_range(
 /// A voxel `clear_columns` reset, with its previous state.
 type ClearedVoxel = (BlockId, VoxelIndex, Voxel);
 
-/// Clears every voxel of `columns` in every allocated block. Returns the
-/// previous state of each cleared voxel (for restoration) and the number of
-/// columns that held evidence.
-///
-/// Two passes: the snapshot is taken read-only, so an allocation failure
-/// returns before any voxel changes; the clearing pass cannot fail.
+/// Clears every voxel of `columns` in allocated blocks. Returns each prior
+/// voxel state for restoration and the count of columns with evidence.
+/// Snapshots first, so allocation failure leaves the map unchanged; clearing
+/// cannot fail.
 fn clear_columns(
     map: &mut Map,
     columns: &BTreeSet<DemColumn>,

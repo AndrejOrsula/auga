@@ -1,13 +1,9 @@
-//! Pivot calibration estimates a tracked wand's fixed tip offset `p` in its
-//! body frame and pivot point `c` in world coordinates from recorded poses:
-//! `R_i p + t_i ≈ c`. It reads one body's samples from an `AUGASES` session,
-//! solves the joint least-squares fit and reports its RMS residual.
+//! Fit one body's wand-tip offset `p` and world pivot `c` from recorded
+//! `AUGASES` poses: `R_i p + t_i ≈ c`. Report the RMS residual.
 //!
-//! Acceptance requires RMS ≤ 0.5 mm. Fits below three samples, with rotation
-//! spread below 0.02, or above the residual threshold are refused. Rotation
-//! about one axis leaves the offset along that axis unobservable; sweep the
-//! wand across multiple axes and re-record. A small residual alone does not
-//! make a degenerate fit safe.
+//! Acceptance requires RMS ≤ 0.5 mm, three samples, and rotation spread ≥
+//! 0.02. Single-axis rotation leaves one offset component unobservable, even
+//! when residual is small. Sweep multiple axes and record again.
 
 use std::io::{self, Write};
 use std::path::Path;
@@ -16,32 +12,28 @@ use auga_core::{Body, BodyId, Pose, RigidBodySample, SessionEvent, Timestamp, Wo
 use auga_io::session::SessionReplayer;
 use nalgebra::{Matrix3, SymmetricEigen, Vector3};
 
-/// Acceptance threshold on the RMS pivot residual, metres. A fit above it is rejected with a nonzero exit; no flag
-/// overrides it.
+/// Maximum accepted RMS pivot residual, in metres.
+/// Higher residuals exit nonzero; no flag overrides the limit.
 pub const MAX_RMS_M: f64 = 0.5e-3;
 
-/// Fewest samples a pivot solve accepts. Three is the count below which the
-/// 6-unknown problem cannot be determined even by generic rotations (two
-/// poses always share the relative-rotation axis); real degeneracy among
-/// `n ≥ 3` samples is caught by [`MIN_ROTATION_SPREAD`] instead.
+/// Minimum sample count. Two poses share a relative-rotation axis, so the
+/// six-unknown fit is undetermined; for `n ≥ 3`,
+/// [`MIN_ROTATION_SPREAD`] catches degenerate rotations.
 pub const MIN_SAMPLES: usize = 3;
 
-/// Floor on the rotation-spread measure `λ_min(I − S̄ᵀS̄)` below which the
-/// configuration is refused as degenerate (see the [module docs](self)).
+/// Minimum rotation spread `λ_min(I − S̄ᵀS̄)`; smaller values are rejected
+/// as degenerate (see the [module docs](self)).
 ///
-/// `0` exactly for a shared-axis pivot; `1` for rotations spread uniformly
-/// over SO(3). At this floor the worst-axis noise amplification into the
-/// tip offset is ≈ `1/√0.02` ≈ 7× the per-sample noise.
+/// `0` for a shared axis; `1` for uniform rotations over SO(3). At the floor,
+/// worst-axis noise in the tip offset is ≈ `1/√0.02` ≈ 7× per-sample noise.
 pub const MIN_ROTATION_SPREAD: f64 = 0.02;
 
-/// Iteration cap for the 3×3 symmetric eigendecomposition; far beyond what
-/// a 3×3 Jacobi/QL sweep needs, so hitting it is reported as a numerical
-/// failure rather than looping forever.
+/// Iteration cap for the 3×3 symmetric eigendecomposition. A Jacobi/QL sweep
+/// should finish well below it; reaching it returns a numerical failure.
 const EIGEN_MAX_ITER: usize = 256;
 
-/// An accepted-or-not pivot fit: the solution and its evidence. Acceptance
-/// itself is the caller's comparison of [`rms_m`](Self::rms_m) against
-/// [`MAX_RMS_M`] — the solve reports, the gate decides.
+/// Pivot fit results. [`accepted`](Self::accepted) checks `rms_m` against
+/// [`MAX_RMS_M`].
 #[derive(Debug, Clone, Copy)]
 pub struct PivotFit {
     /// Fitted tip offset `p` in the body frame, metres.
@@ -52,13 +44,13 @@ pub struct PivotFit {
     pub sample_count: usize,
     /// RMS of `‖R_i p + t_i − c‖` at the solution, metres.
     pub rms_m: f64,
-    /// The rotation-spread measure `λ_min(I − S̄ᵀS̄)` the solve was gated
-    /// on; reported so a near-floor calibration is visible as such.
+    /// The rotation-spread measure `λ_min(I − S̄ᵀS̄)` checked by the solve.
+    /// Reported so a near-floor calibration is visible.
     pub rotation_spread: f64,
 }
 
 impl PivotFit {
-    /// Whether the fit meets the acceptance gate
+    /// Whether the fit meets the acceptance limit
     /// ([`rms_m`](Self::rms_m) ≤ [`MAX_RMS_M`]).
     #[must_use]
     pub fn accepted(&self) -> bool {
@@ -66,11 +58,8 @@ impl PivotFit {
     }
 }
 
-/// Why a wand-pivot calibration produced no accepted tip offset.
-///
-/// Every refusal is named; a degenerate configuration is never folded into
-/// a small-residual success, and a failing residual is never folded into an
-/// accepted exit.
+/// Why wand-pivot calibration produced no accepted tip offset. Errors name
+/// refusal reasons such as degenerate rotation or excessive residual.
 #[derive(Debug, Clone, PartialEq, thiserror::Error)]
 #[non_exhaustive]
 pub enum CalibrateError {
@@ -127,8 +116,8 @@ pub enum CalibrateError {
         /// How many elements were requested.
         count: usize,
     },
-    /// The fit solved but misses the acceptance gate. The CLI reports and rejects it; it is
-    /// never accepted.
+    /// The fit solved, but its RMS residual exceeds the acceptance
+    /// limit. The CLI reports and rejects it.
     #[error(
         "tip calibration rejected: RMS pivot residual {:.4} mm exceeds the \
          {:.1} mm acceptance threshold ({samples} samples)",
@@ -159,20 +148,16 @@ pub enum CalibrateError {
     },
 }
 
-/// Solves the pivot least-squares problem over `poses` (see the
-/// [module docs](self) for the mathematics).
-///
-/// Pure and deterministic: no clock, no RNG, no I/O — the CLI seam calls
-/// it, tests attack it directly.
+/// Solves the pivot least-squares fit over `poses` (see the [module docs](self)).
+/// The function is pure and deterministic; the CLI and tests call it directly.
 ///
 /// # Errors
 ///
 /// [`CalibrateError::TooFewSamples`], [`CalibrateError::NonFiniteSample`],
 /// [`CalibrateError::DegenerateRotations`],
 /// [`CalibrateError::NumericalFailure`] or
-/// [`CalibrateError::AllocationFailed`]. The residual gate is deliberately
-/// **not** applied here — the solve reports the fit, the caller applies
-/// [`MAX_RMS_M`] — so a rejected fit can still be inspected.
+/// [`CalibrateError::AllocationFailed`]. The solve does not check
+/// [`MAX_RMS_M`], so callers can inspect rejected fits.
 pub fn solve_pivot(poses: &[Pose<Body, World>]) -> Result<PivotFit, CalibrateError> {
     let n = poses.len();
     if n < MIN_SAMPLES {
@@ -264,7 +249,7 @@ fn rotation_matrix(pose: &Pose<Body, World>) -> Matrix3<f64> {
 /// Collects the pose samples of `body` from a replayed session, in the
 /// container's canonical event order.
 ///
-/// Tracking-invalid frames are already absent by the seam contract, so every sample present
+/// Tracking-invalid frames are already absent by the session contract, so every sample present
 /// is a tracking-valid measurement.
 ///
 /// # Errors
@@ -352,9 +337,8 @@ pub(crate) fn bodies_present(replayer: &SessionReplayer) -> String {
     listed
 }
 
-/// Solves the wand pivot from raw session bytes and applies the acceptance
-/// gate: the composition the CLI runs, separated from `main` so tests can
-/// drive it without a process.
+/// Solves the wand pivot and checks its acceptance limit from session bytes.
+/// Tests call this function without starting a process.
 ///
 /// # Errors
 ///
@@ -405,7 +389,7 @@ pub fn run_wand_pivot(
         }
         .to_string()
     })?;
-    // The single acceptance path: `calibrate_wand_pivot` applies the gate;
+    // The single acceptance path: `calibrate_wand_pivot` checks the limit;
     // an `Ok` fit here is an accepted fit by construction.
     let fit = calibrate_wand_pivot(&bytes, session, body).map_err(|e| e.to_string())?;
     if let Some(path) = output {
@@ -620,7 +604,7 @@ mod tests {
         assert!(fit.accepted(), "{fit:?}");
         assert_eq!(fit.sample_count, 60);
         // The well-spread configuration sits far above the refusal floor —
-        // the degeneracy gate is not riding the edge on good data.
+        // the rotation-spread check is not near its limit on good data.
         assert!(fit.rotation_spread > 0.3, "{fit:?}");
     }
 
@@ -711,8 +695,8 @@ mod tests {
         assert!(large.rms_m > MAX_RMS_M);
     }
 
-    /// The rejection is a named error on the calibration path, not just
-    /// a bool: the documented error behaviour at the API seam.
+    /// 2b. The rejection is a named error on the calibration path, not just
+    ///     a bool: the CLI operation returns a named error for this case.
     #[test]
     fn above_threshold_fit_is_rejected_with_the_residual_named() {
         let bytes = session_bytes(&pivot_poses(P_TRUE, C_TRUE, 80, 5e-3));

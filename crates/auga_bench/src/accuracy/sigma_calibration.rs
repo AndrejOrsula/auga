@@ -1,7 +1,7 @@
 //! Samples preserve the complete provider provenance and Observed/Stale distinction.
 //! Unobserved and out-of-domain cells have no σ or provider identity and stay coverage
 //! counts. Bins are half-open; the calibration ratio band is fixed and inclusive. A declared scale
-//! factor is recorded as metadata and never applied by this harness.
+//! factor is recorded as metadata and never applied by this evaluation.
 //!
 //! Calibration groups cells into bins, so the ground-truth adapter scores each
 //! DEM cell once regardless of how many ground-truth points it holds

@@ -30,15 +30,8 @@ const H: f64 = 0.01;
 
 /// Declared motion envelope for a synthetic body, all four limits.
 ///
-/// **Justification, since under-declaring is out of contract.** The tracking
-/// volume is a room: `5 m/s` (18 km/h) is far above anything a segmented synthetic composite
-/// reaches indoors, and `5 rad/s` is a spin of 0.8 revolutions per second —
-/// a synthetic composite pirouetting on the spot. `5 m/s²` is half a *g* through a rubber
-/// contact patch on a smooth floor, and `5 rad/s²` reaches the declared yaw
-/// rate in one second. The stock `(20, 20, 20, 20)` would be honest too (σ is
-/// monotone in the declaration) but four times looser than the machine can be.
-/// Every synthetic trajectory below stays strictly inside these numbers, and
-/// the buffer refuses any bracket that contradicts them.
+/// Synthetic trajectories stay strictly within this envelope; brackets that
+/// contradict it must be refused.
 const MAX_SPEED: f64 = 5.0;
 const MAX_ANGULAR_RATE: f64 = 5.0;
 const MAX_ACCELERATION: f64 = 5.0;
@@ -200,7 +193,7 @@ fn sign_of(x: f64) -> f64 {
 /// This is deliberately a *different* derivation from
 /// [`Primitive::extent_along`], which returns the arg-max's *value*: this one
 /// names the point, that one names the number. Comparing them checks the
-/// support function against an independent oracle rather than against itself,
+/// support function against an independent implementation,
 /// and every point it returns is on the primitive's boundary, which is exactly
 /// where an axis-aligned bound is tight.
 fn support_point(prim: &Primitive, dir: [f64; 3]) -> [f64; 3] {
@@ -496,8 +489,6 @@ fn inflation_contains_the_minkowski_sum() {
     }
 }
 
-// --- The hull follows its body ---
-
 #[test]
 fn hull_follows_its_body_through_the_volume() {
     let buffer = synthetic_buffer(MARKER_ERROR_M);
@@ -509,17 +500,13 @@ fn hull_follows_its_body_through_the_volume() {
         let placed = hull.place_at(&buffer, t_at(t)).unwrap();
         let (expected_translation, expected_rotation) = true_pose(t);
 
-        // The part origin sits exactly on the tracked body origin: it moved
-        // with the body, and it is where the body is.
         let center = placed.parts()[0].center();
         assert!(
             dist(center, expected_translation) < 1.0e-9,
             "t={t}: hull centre {center:?} vs body {expected_translation:?}"
         );
-        // …and it turned with the body.
         assert!(rot_angle_between(&placed.parts()[0].rotation(), &expected_rotation) < 1.0e-9);
 
-        // Every body-fixed corner is inside the placed hull.
         let world_from_body =
             Pose::<Body, World>::from_parts(body(), (), expected_translation, expected_rotation)
                 .expect("finite pose");
@@ -773,13 +760,10 @@ fn a_rotated_part_follows_its_body_through_the_volume() {
     assert_eq!(moved, 20);
 }
 
-// --- Inflation grows with the reported σ ---
-
 #[test]
 fn inflation_grows_with_reported_sigma_and_with_reach() {
     let policy = InflationPolicy::new(0.02, 0.05, 3.0).unwrap();
 
-    // Monotone in σ_t, in σ_r, and in the lever arm.
     let base = policy.inflation_for(0.5, 1.0e-3, 1.0e-3);
     assert!(policy.inflation_for(0.5, 2.0e-3, 1.0e-3) > base);
     assert!(policy.inflation_for(0.5, 1.0e-3, 2.0e-3) > base);
@@ -788,7 +772,6 @@ fn inflation_grows_with_reported_sigma_and_with_reach() {
     // The arithmetic, spelled out: 0.02 + 0.05 + 3·(1e-3 + 1e-3·0.5).
     assert!((base - (0.07 + 3.0 * 0.0015)).abs() < 1.0e-15);
 
-    // And it reaches the placed hull.
     let hull = box_hull(0.02, 0.05, 3.0);
     let placed = |sigma_t: f64, sigma_r: f64| -> PlacedHull {
         hull.place_with(&PoseSample {
@@ -804,7 +787,6 @@ fn inflation_grows_with_reported_sigma_and_with_reach() {
     let loose = placed(1.0e-2, 1.0e-2);
     assert!(loose.max_inflation() > tight.max_inflation());
 
-    // The volume of the axis-aligned bound grows with it, strictly.
     let volume = |h: &PlacedHull| {
         let (min, max) = h.bounds_f64();
         (0..3).map(|a| max[a] - min[a]).product::<f64>()
@@ -849,8 +831,6 @@ fn measured_inflation_table() {
     );
     assert!(mid.max_inflation() > on_sample.max_inflation());
 }
-
-// --- Over-approximation ---
 
 /// **The hull provably contains the true body.**
 ///
@@ -1018,9 +998,7 @@ fn containment_holds_when_the_pose_error_saturates_the_inflation_budget() {
     let translation_dirs = unit_directions(3, 6); // 24
     let rotation_axes = unit_directions(3, 6); // 24
     let support_dirs = unit_directions(5, 12); // 72
-    // The three counts the comments above quote, held rather than described: the
-    // `probes` relation at the end of this test is self-referential on both sides
-    // and admits any of them.
+    // Pin the independently calculated probe counts.
     assert_eq!(
         translation_dirs.len(),
         24,
@@ -1081,8 +1059,6 @@ fn containment_holds_when_the_pose_error_saturates_the_inflation_budget() {
                         );
                         let delta = Rotation::from_axis_angle(*axis, k * SIGMA_R).unwrap();
                         let true_rotation = reported_pose.rotation().then(&delta);
-                        // The construction is the claim: check it, do not
-                        // assume it.
                         assert!(
                             (dist(true_translation, reported_pose.translation()) - k * SIGMA_T)
                                 .abs()

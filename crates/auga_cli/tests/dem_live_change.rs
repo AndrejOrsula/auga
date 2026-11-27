@@ -147,7 +147,7 @@ fn change_case(change_key: Option<&str>, no_change: bool) {
     };
     if no_change {
         // Both malformed and valid reports must count nowhere and alter no
-        // cloud bytes. The next depth cloud is compared with a no-report oracle.
+        // cloud bytes. Compare the next depth cloud against a run without a report.
         change.put(ext_change::encode(&report).unwrap()).unwrap();
         assert!(
             clouds

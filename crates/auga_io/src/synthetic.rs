@@ -1,4 +1,4 @@
-//! Deterministic, sans-I/O NatNet source for exercising the pose pipeline. It converts caller-supplied `World` poses to Motive wire values,
+//! Deterministic, no-I/O NatNet source for exercising the pose pipeline. It converts caller-supplied `World` poses to Motive wire values,
 //! serializes them with [`natnet::SyntheticServer`], then decodes through the
 //! negotiated path used for live ingest. Round trips retain `f32` wire
 //! precision. Scheduled dropouts decode as gaps, and clock-estimation tests

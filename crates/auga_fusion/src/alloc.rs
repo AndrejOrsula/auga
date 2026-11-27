@@ -1,41 +1,14 @@
-//! Deterministic two-phase block allocation.
+//! Allocate marked blocks in sorted [`BlockId`] order.
+//! [`BlockAllocator::compact`] sorts and deduplicates each batch before
+//! assigning slots, so results depend on the mark set and prior map state,
+//! not arrival order, thread count, or timing. Mark collection may be
+//! parallel; compaction stays on the host and uses no atomics, including for
+//! GPU-produced IDs passed through [`BlockAllocator::mark_ids`].
 //!
-//! An atomically-allocated block index would make every subsequent
-//! traversal order run-dependent, so allocation is split into two phases
-//! with **no atomics anywhere on the result path**:
-//!
-//! 1. **Mark** — collect the [`BlockId`] of every touched block into a
-//!    plain buffer. The mark *multiset* is order-independent: duplicates
-//!    and arrival order carry no information, so the phase is
-//!    parallelizable by construction. It is implemented sequentially here
-//!    (see *GPU seam* below).
-//! 2. **Compact** — sort the marks by `BlockId`, deduplicate, and assign
-//!    slab slots in that sorted order through [`Map::allocate`]. Slot
-//!    assignment therefore depends only on the mark *set* and the map's
-//!    prior state — never on mark order, thread count or timing.
-//!
-//! **GPU seam.** A future GPU mark pass writes touched `BlockId`s
-//! into a device buffer; after readback the host feeds that slice to
-//! [`BlockAllocator::mark_ids`] and runs the *same*
-//! [`BlockAllocator::compact`]. Compact itself stays sequential CPU code:
-//! it is O(n log n) in the number of *marks per batch* (not voxels), and
-//! keeping it on the host is what keeps slot assignment deterministic and
-//! atomics-free. Nothing in the compact contract assumes where the marks
-//! came from.
-//!
-//! **Sizing.** For a bounded map, size `MapParams::block_capacity` with
-//! [`Aabb::worst_case_block_count`](auga_core::map::Aabb::worst_case_block_count):
-//! the pool then covers every block the bounds can accept, compact's
-//! capacity pre-check can never fail, and the steady-state hot loop never
-//! allocates ([`SlabPool`](auga_core::map::SlabPool) is pre-sized; the mark
-//! buffer is pre-sized by the caller and reused).
-//!
-//! **Bounds.** Out-of-bounds observations are hard-rejected and **counted**
-//! ([`BlockAllocator::rejected_out_of_bounds`]): point marks at mark time
-//! (via [`Map::locate`]), raw block-id marks (the GPU-seam path, where no
-//! bounds check ran at mark time) at compact time via
-//! [`Map::block_in_bounds`] — the same acceptance rule `Map::allocate`
-//! applies, so nothing is rejected here that the map would accept.
+//! For bounded maps, [`Aabb::worst_case_block_count`](auga_core::map::Aabb::worst_case_block_count)
+//! sizes the block pool to avoid capacity failure. Out-of-bounds points are
+//! counted at mark time; raw IDs are checked and counted during compaction
+//! with the same rule as [`Map::allocate`].
 
 use auga_core::Timestamp;
 use auga_core::map::{BlockId, Map, MapError};
@@ -187,7 +160,7 @@ impl BlockAllocator {
     }
 
     /// Phase 1 for a batch of block ids, e.g. the readback of a device
-    /// mark buffer (the GPU-feed seam — see the module docs). Order and
+    /// mark buffer (the GPU path described in the module docs). Order and
     /// duplicates are irrelevant; compact sorts and dedups.
     pub fn mark_ids(&mut self, ids: &[BlockId]) -> Result<(), AllocError> {
         self.try_reserve_marks(ids.len())?;

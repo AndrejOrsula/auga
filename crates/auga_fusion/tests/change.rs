@@ -1,42 +1,30 @@
-//! synthetic fixture — measurements of the change detector.
-//!
-//! Every number below comes from running [`RefDiffChangeDetector`] over the
-//! committed `fixtures/change_scene` fixture, rendered offline by Blender
-//! 5.2.0 LTS from fixed nadir cameras over the generated scene arena bed
-//! (`assets/render_change_scene.py`; provenance in each group's
-//! `session.manifest`). There are **two groups**, and the difference between
-//! them is itself one of the measured results.
+//! Deterministic synthetic fixture outputs exercise [`RefDiffChangeDetector`] on committed scenes rendered
+//! offline with Blender 5.2.0 LTS from fixed nadir cameras over the generated scene.
+//! Render code: `assets/render_change_scene.py`; fixture provenance is in
+//! each `session.manifest`.
 //!
 //! # Group `bed` (`fixtures/change_scene/`) — 20 frames, bed-only framing
 //!
-//! Frames 0–3 cover the reference, deformation-only, illumination-only, and
-//! combined scenes; frame 4 is the degrade-safe
-//! camera-moved case; frames 5–19 are four sweeps whose job is to find where
-//! the detector **breaks**:
+//! Frames 0–3 are reference, deformation, illumination, and combined cases;
+//! frame 4 moves the camera. Frames 5–19 sweep:
 //!
 //! * A — deformation amplitude, 1 mm … 40 mm, at fixed light;
-//! * B — illumination *gain*, the 600 W spot dimmed to 90 / 75 / 50 / 25 /
+//! * B — illumination gain, the 600 W spot dimmed to 90 / 75 / 50 / 25 /
 //!   10 % at fixed geometry;
-//! * C — illumination *geometry*, the spot translated 0.05 … 1.80 m at fixed
-//!   terrain (this is the axis that breaks it);
-//! * D — how far the "fixed" camera must move before the detector notices.
+//! * C — spot translation, 0.05 … 1.80 m at fixed terrain;
+//! * D — camera movement before the detector reports a change.
 //!
 //! # Group `rover` (`fixtures/change_scene/rover/`) — 6 frames, rover in frame
 //!
-//! Sweep B again, byte-for-byte the same illumination states and optics, from
-//! a centred station so the metallic rover (`Rover_Proxy` and the four
-//! `Rover_Wheel_*` meshes, all carrying `Rover_Mat`) enters frame. Geometry is
-//! identical in every frame, so **every region reported over this group is a
-//! false positive**. Sweep B's zero is a property of a bed-only, clip-free
-//! frame — not of the affine model alone — and
-//! `specular_scene_content_breaks_the_gain_invariance` pins the non-zero
-//! numbers that prove it, together with **where** those false positives sit:
-//! entirely on the metal down to ×0.50, 31 % / 59 % of the flagged area off it
-//! (on bed) at ×0.25 / ×0.10.
+//! The rover group repeats sweep B with identical light states and optics from
+//! a centred camera station. It adds `Rover_Proxy` and four `Rover_Wheel_*`
+//! meshes with `Rover_Mat`; geometry is unchanged, so all reported regions are
+//! false positives. The bed-only zero therefore applies only to that
+//! clip-free scene. With the rover, false positives stay on metal through
+//! ×0.50; at ×0.25 / ×0.10, 31 % / 59 % of flagged area lies on the bed.
 //!
-//! Run with `--nocapture` to see the full tables; the assertions below encode
-//! the behavior, and `detector_output_is_bit_stable` /
-//! `rover_group_output_is_bit_stable` pin each sequence with a BLAKE3 digest.
+//! `--nocapture` prints the tables. The two bit-stability tests pin each
+//! sequence with a BLAKE3 digest.
 
 use std::collections::BTreeMap;
 use std::fs;
@@ -113,21 +101,17 @@ struct Fixture {
     width: u32,
     height: u32,
     frames: Vec<FrameSpec>,
-    /// The group's renderer-derived reference mask, row major.
+    /// Renderer reference mask, row-major.
     ///
-    /// * `bed` — `truth.mask_u8`, the crater disc, from the Cycles **Position**
-    ///   pass: the deformation that is to be localised, so coverage of it is
-    ///   **recall of a real change**.
-    /// * `rover` — `specular.mask_u8`, every pixel showing the metallic
-    ///   `Rover_Mat`, from the Cycles **Material Index** pass. That is a
-    ///   *material* criterion: it covers `Rover_Proxy` **and** the four
-    ///   `Rover_Wheel_*` meshes, whose lower halves an elevation criterion
-    ///   would miss. Nothing in that group changes, so this mask is not a truth
-    ///   region at all — it is the reference against which "how much of the
-    ///   flagged area is on the metal" is measured.
+    /// * `bed`: `truth.mask_u8`, the crater disc from Cycles Position. Its
+    ///   coverage measures recall of the known deformation.
+    /// * `rover`: `specular.mask_u8`, pixels with `Rover_Mat` from Cycles
+    ///   Material Index. The material mask includes the proxy and wheels,
+    ///   including their lower halves. Since the scene does not change, this
+    ///   mask measures how much flagged area falls on the metal.
     ///
-    /// Both come from a data pass of the group's reference frame; the detector
-    /// consumes only the `Mono8` plane, so neither is circular.
+    /// Both masks come from reference-frame data passes; the detector sees
+    /// only the `Mono8` image, so neither mask is detector output.
     mask: Vec<bool>,
     mask_pixels: u64,
     crater_x: f64,
@@ -341,15 +325,11 @@ struct Measurement {
     /// Pixels covered by the union of the reported boxes (the exact integer
     /// behind [`Self::boxed_fraction`]).
     boxed_pixels: u64,
-    /// `|boxes ∩ mask| / |mask|` — **how much of the group's mask the boxes
-    /// cover**.
-    ///
-    /// On `bed` the mask is the crater, so this is *recall of a real change*.
-    /// On `rover` there is no change to recall: it says how much of the metal
-    /// got flagged, and it **rises as the boxes spill off the metal**, because
-    /// a box that grows in every direction covers more of the body *and* more
-    /// of the bed. It is therefore **not** a localisation statistic — see
-    /// [`Self::flagged_on_mask`], which is.
+    /// `|boxes ∩ mask| / |mask|`: fraction of the mask covered. For `bed`
+    /// this is crater recall; for `rover` it is fraction of metal flagged.
+    /// It can rise as boxes spill onto the bed, so use
+    /// [`Self::flagged_on_mask`] to measure the fraction of flagged area on
+    /// the mask.
     mask_coverage: f64,
     /// `|boxes ∩ mask| / |boxes|` — **how much of the flagged area is on the
     /// group's mask**. `1 − flagged_on_mask` is the *spill* off it.
@@ -610,8 +590,6 @@ fn table(fx: &Fixture, config: ChangeConfig) -> Vec<Measurement> {
     rows
 }
 
-// Known deformation is localised
-
 /// The headline case: a 20 mm raised-cosine pit of radius 0.25 m at a known
 /// world position, same light as the reference.
 #[test]
@@ -714,19 +692,11 @@ fn deformation_amplitude_operating_envelope() {
     }
 }
 
-// Pure illumination change is not terrain change
-
-/// The headline illumination case: identical geometry, the 600 W spot dimmed
-/// to 50 % — a 25 % drop in mean image level (155.6 → 113.7 of 255).
-///
-/// **The zero asserted here is conditional on the frame.** It holds *on a
-/// bed-only, clip-free frame*: the `bed` group images terrain only, and no
-/// pixel of its reference is clipped. The identical dimming with the metallic
-/// rover in frame reports **1 region covering 1.497 % of the image**, and
-/// **every one of those 414 pixels is on the metal** — see
-/// `specular_scene_content_breaks_the_gain_invariance`, which pins both
-/// numbers. `regions.is_empty()` below is therefore a statement about this
-/// scene, not about the affine model.
+/// With identical geometry, dimming the 600 W spot to 50 % lowers mean image
+/// intensity from 155.6 to 113.7 of 255. The bed-only, clip-free frame reports
+/// no regions. The same light change with the rover reports 1 region covering
+/// 1.497 % of the image (414 pixels, all on metal); see
+/// `specular_scene_content_breaks_the_gain_invariance`.
 #[test]
 fn a_pure_illumination_change_reports_no_terrain_change() {
     let fx = load_fixture();
@@ -752,18 +722,11 @@ fn a_pure_illumination_change_reports_no_terrain_change() {
     );
 }
 
-/// Sweep B: the whole dimming range, 90 % down to 10 % of the authored 600 W.
-/// Zero false positives across a 10× gain range **on a bed-only, clip-free
-/// frame**.
-///
-/// The qualification is load-bearing and measured, not hedging: the affine
-/// model is exact for a global intensity transform *in the encoded domain*,
-/// and neither a specular body nor a clipped pixel obeys one.
-/// `specular_scene_content_breaks_the_gain_invariance` runs this same sweep
-/// with the metallic rover in frame and gets 0.000 / 0.825 / 1.497 / 5.046 /
-/// 8.749 % flagged, of which 100 / 100 / 68.6 / 41.1 % is on the metal at
-/// ×0.75 / ×0.50 / ×0.25 / ×0.10. Both results are true; only together are
-/// they the operating envelope.
+/// Sweep the 600 W spot from 90 % to 10 %. The bed-only, clip-free scene has
+/// no false positives. The rover scene reports 0.000 / 0.825 / 1.497 / 5.046 /
+/// 8.749 % flagged; at ×0.75 / ×0.50 / ×0.25 / ×0.10, 100 / 100 / 68.6 /
+/// 41.1 % of flagged area is on metal. A global intensity transform is affine
+/// in the encoded domain; specular shading and clipped pixels violate it.
 #[test]
 fn illumination_gain_sweep_has_zero_false_positives() {
     let fx = load_fixture();
@@ -789,29 +752,12 @@ fn illumination_gain_sweep_has_zero_false_positives() {
     }
 }
 
-// Scene content is a failure axis
-
-/// The rover-in-frame pure-gain sweep, pinned:
-/// `(frame, light scale, regions, pixels covered by the reported boxes, of
-/// those the pixels that are ON the metal)`.
-///
-/// These are **false positives**: the group's geometry is byte-identically the
-/// same in every frame (asserted in `load_rover_fixture`), so there is no
-/// change to find. The numbers are a measurement of the detector's scene-
-/// content sensitivity, not a target — if they move in **either** direction
-/// the envelope changed and must be re-reported.
-///
-/// The fifth column is the numerator of the **localisation** statistic. The
-/// two it produces answer different questions and move in opposite directions,
-/// so both are pinned and neither may stand in for the other:
-///
-/// * `on_mask / box_area` — **how much of the flagged area is on the metal.**
-///   This is the spill measurement; `1 −` it is the fraction that landed on
-///   bed. It *falls* as the false positives spread.
-/// * `on_mask / mask_area` — how much of the metal got flagged
-///   ([`Measurement::mask_coverage`]). It *rises* as they spread, because a
-///   box growing in every direction covers more metal *and* more bed, so it
-///   differs from the spill measure above.
+/// Pin each rover sweep row as `(frame, light scale, regions, box pixels,
+/// pixels on metal)`. Geometry is unchanged, so these are false positives and
+/// the values measure scene-content sensitivity. `on_mask / box_area` is the
+/// fraction of flagged pixels on metal; its complement is spill onto the bed.
+/// `on_mask / mask_area` is metal coverage (`mask_coverage`). As boxes spread,
+/// spill rises while metal coverage can also rise, so the measures are distinct.
 const ROVER_GAIN_SWEEP: [(&str, f64, usize, u64, u64); 5] = [
     ("gain_090", 0.90, 0, 0, 0),
     ("gain_075", 0.75, 1, 228, 228),
@@ -820,18 +766,12 @@ const ROVER_GAIN_SWEEP: [(&str, f64, usize, u64, u64); 5] = [
     ("gain_010", 0.10, 1, 2419, 995),
 ];
 
-/// **The scene-content axis of the operating envelope.**
-///
-/// The bed-only, clip-free sweep has zero false positives. This case changes
-/// only the camera station, keeping the optics, height, spp, seed, 600 W spot,
-/// and detector configuration fixed while adding the metallic rover
-/// (`Rover_Mat`). Specular shading violates the global affine intensity law and
-/// produces regions that grow as illumination drops.
-///
-/// Through ×0.50, every flagged pixel is on the metal. A known-rover mask
-/// would suppress those false positives. At ×0.25 and ×0.10, 31.4 % and 58.9 %
-/// of flagged area is bed (438 of 1395 and 1424 of 2419 pixels). Both regimes
-/// are asserted below.
+/// Add the metallic rover (`Rover_Mat`) by changing only camera station;
+/// optics, height, spp, seed, light, and detector settings remain fixed.
+/// Specular shading violates the global affine intensity model and creates
+/// more regions as light drops. Through ×0.50, flagged pixels lie on metal;
+/// at ×0.25 and ×0.10, 31.4 % and 58.9 % of flagged area is bed (438/1395
+/// and 1424/2419 pixels).
 #[test]
 fn specular_scene_content_breaks_the_gain_invariance() {
     let fx = load_rover_fixture();
@@ -1148,8 +1088,6 @@ fn a_deformation_is_still_localised_under_a_changed_light() {
     assert!(m.iou > 0.75, "IoU {}", m.iou);
 }
 
-// Safe degradation
-
 #[test]
 fn a_moved_camera_degrades_to_all() {
     let fx = load_fixture();
@@ -1296,8 +1234,6 @@ fn mismatches_preserve_or_recover_the_reference_for_the_next_valid_update() {
     );
 }
 
-// Determinism with a pinned hash
-
 /// Canonical, lossless serialisation of one run over a fixture group.
 fn digest_with(context: &[u8], rows: &[Measurement]) -> String {
     let mut hasher = blake3::Hasher::new();
@@ -1372,15 +1308,13 @@ fn rover_group_output_is_bit_stable() {
     );
 }
 
-/// A detector's answer must depend on its **reference frame only**, never on
-/// what it saw before that: one reused detector, re-primed on `reference`
-/// between rows and driven through the matrix backwards, must reproduce the
-/// fresh-detector-per-row answers exactly.
+/// Re-prime one reused detector for each reference and process rows backwards;
+/// results must match fresh-detector runs. `fit_is_order_independent` checks
+/// the integer histogram fit, and `component_representative_is_its_smallest_pixel`
+/// pins the union-find tie-break that fixes region order.
 ///
-/// Exact integer accumulation in the joint histogram and the union–find
-/// tie-break keep fit and region ordering deterministic. This test checks for
-/// state that survives `forget_reference()`, which clears both the reference
-/// and its report before the next row.
+/// This test checks for state that survives `forget_reference()`, which
+/// clears both the reference and its report before the next row.
 #[test]
 fn a_reused_detector_carries_no_state_between_rows() {
     let fx = load_fixture();

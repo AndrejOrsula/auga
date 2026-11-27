@@ -1,24 +1,23 @@
-//! Per-sink ROS rates, publisher seam, and loss accounting.
+//! Per-sink ROS rates and loss accounting.
 //!
-//! Each sink gates on caller-supplied session timestamps and makes at most one
-//! publisher call per due offer. Rate skips are not drops. `WouldBlock` is a
-//! due update refused at handoff and increments `dropped`; the gate records
-//! every due attempt, including a refusal. Before counter saturation:
+//! Session timestamps gate each sink; a due offer makes at most one publisher
+//! call. Rate skips are not drops. `WouldBlock` increments `dropped`, and all
+//! due attempts count, including refusals. Before counter saturation:
 //!
 //! ```text
 //! emitted + dropped + encoding_failures + transport_failures == due attempts
 //! offered == due attempts + skipped_by_rate + skipped_non_monotonic
 //! ```
 //!
-//! These counters cover losses reported by the publisher; a silent transport
-//! discard is not counted. Publishers must return promptly. The Zenoh
-//! publisher queues work for a dedicated thread, while
-//! [`BoundedQueuePublisher`] is an in-process test implementation.
+//! Counters include publisher-reported losses, not silent transport discards.
+//! Publishers must return promptly. Zenoh queues on a dedicated thread;
+//! [`BoundedQueuePublisher`] is the in-process test implementation.
 //!
-//! [`RosSink`] provides rate gating and accounting but is product-agnostic.
-//! [`DemRosSink`] carries the DEM window and frame needed to implement the core
-//! `Sink` seam. The dense conversion is bounded by the configured window but allocates five
-//! buffers per due offer on the caller's thread.
+//! [`RosSink`] handles any product kind. Conversion refusals increment `refused`
+//! without advancing rate or [`SinkStats`]; later wire-encoding failures
+//! increment `SinkStats::encoding_failures`. Stats cover offers reaching the
+//! wrapped sink. Dense conversion is window-bounded and allocates five buffers
+//! per due offer on the caller's thread.
 //!
 //! ## Matching a product downstream
 //!
@@ -60,7 +59,7 @@
 //! assert_eq!(kind_of(&dem), ProductKind::Dem);
 //! ```
 //!
-//! ## The seam, end to end, in one doctest
+//! ## Testing a DEM through `Sink`
 //!
 //! A DEM sink can inspect a real product through the core `Sink` trait.
 //!
@@ -108,7 +107,7 @@
 //!
 //! let mut probe = HeightProbe::default();
 //! {
-//!     // Driven through the trait object: the seam, not the concrete type.
+//!     // Call through the trait object, not the concrete sink type.
 //!     let sink: &mut dyn Sink = &mut probe;
 //!     assert_eq!(sink.accepts(), ProductKind::Dem);
 //!     sink.emit(&Product::Dem(dem), Timestamp::ORIGIN).unwrap();
@@ -177,8 +176,8 @@ pub enum PublishError {
     Failed(String),
 }
 
-/// Synchronous publisher seam. Implementations must return promptly; return
-/// [`PublishError::WouldBlock`] when immediate handoff is unavailable.
+/// Synchronous publisher interface. Implementations must return promptly and
+/// return [`PublishError::WouldBlock`] when immediate handoff is unavailable.
 ///
 /// The trait cannot enforce non-blocking behavior. [`BoundedQueuePublisher`]
 /// is the in-process implementation; [`ZenohRosPublisher`](crate::ros::transport::ZenohRosPublisher)
@@ -202,7 +201,7 @@ pub enum GateDecision {
     Due,
     /// Too soon at this sink's own rate.
     NotYet,
-    /// `t` precedes the last emission. The session timeline is monotone, so this is a caller inconsistency; the gate refuses
+    /// `t` precedes the last emission. The session timeline is monotone, so this is a caller inconsistency; the rate limiter refuses
     /// rather than publishing out of order or rewinding itself.
     NonMonotonic,
 }
@@ -233,7 +232,7 @@ pub struct RateGate {
 }
 
 impl RateGate {
-    /// A gate for `rate`. Nothing has been emitted yet, so the first offer
+    /// A rate limiter for `rate`. Nothing has been emitted yet, so the first offer
     /// at any instant is [`GateDecision::Due`].
     #[must_use]
     pub fn new(rate: Rate) -> Self {
@@ -249,7 +248,7 @@ impl RateGate {
         self.period
     }
 
-    /// The instant of the last **due attempt** this gate recorded.
+    /// The instant of the last due attempt recorded by this rate limiter.
     #[must_use]
     pub const fn last_attempt(&self) -> Option<Timestamp> {
         self.last
@@ -462,7 +461,7 @@ impl<P: RosPublisher> RosSink<P> {
         self.rate
     }
 
-    /// The rate gate (its period is the sink's emission period).
+    /// The rate limiter (its period is the sink's emission period).
     #[must_use]
     pub const fn gate(&self) -> &RateGate {
         &self.gate
@@ -503,7 +502,7 @@ impl<P: RosPublisher> RosSink<P> {
         self.publish_due(message, t)
     }
 
-    /// Returns a skipped outcome when the rate gate rejects this instant.
+    /// Returns a skipped outcome when the rate limiter rejects this instant.
     /// Skipped offers are counted here.
     fn prepare_offer(&mut self, t: Timestamp) -> Option<EmitOutcome> {
         match self.gate.decide(t) {
@@ -524,8 +523,8 @@ impl<P: RosPublisher> RosSink<P> {
 
     /// Publishes one offer already admitted by `prepare_offer`.
     fn publish_due(&mut self, message: &RosMessage, t: Timestamp) -> EmitOutcome {
-        // The single hand-off attempt. Whatever it returns, the gate records
-        // the due instant (module docs).
+        // The rate limiter records this due instant whether the publisher
+        // accepts or refuses the handoff.
         let result = self.publisher.try_publish(message);
         self.gate.record(t);
         match result {
@@ -548,8 +547,7 @@ impl<P: RosPublisher> RosSink<P> {
         }
     }
 
-    /// [`offer`](Self::offer) reported as the frozen seam's
-    /// [`SinkError`].
+    /// Result of [`offer`](Self::offer), reported through [`SinkError`].
     ///
     /// # Errors
     ///
@@ -559,9 +557,9 @@ impl<P: RosPublisher> RosSink<P> {
     /// example, CDR encoding), counted in
     /// [`SinkStats::encoding_failures`]; [`SinkError::Transport`] on a hard
     /// failure or when the message kind does not match this sink. Rate
-    /// decimation is **not** an error. A kind mismatch is rejected before
-    /// rate accounting and publication; `Transport` is used because the
-    /// frozen [`SinkError`] seam has no invalid-message variant, and its
+    /// limiting is not an error. A kind mismatch is rejected before rate
+    /// accounting and publication; `Transport` is used because [`SinkError`]
+    /// has no invalid-message variant, and its
     /// message identifies the mismatch and says nothing was published.
     pub fn emit_message(&mut self, message: &RosMessage, t: Timestamp) -> Result<(), SinkError> {
         match self.offer(message, t) {
@@ -683,7 +681,7 @@ impl RosPublisher for BoundedQueuePublisher {
     }
 }
 
-/// Adapts DEM products to GridMap messages through the core [`Sink`] seam.
+/// Adapts DEM products to GridMap messages through the core [`Sink`] trait.
 ///
 /// Unsupported kinds return an error without incrementing either counter.
 /// Publisher-side encoding
@@ -1011,8 +1009,8 @@ mod tests {
         assert_eq!(s.stats().emitted, 4);
     }
 
-    /// The gate reports the instant of the last **due attempt**, including
-    /// one the publisher refused, and nothing before the first.
+    /// The rate limiter records each due attempt, including one refused by
+    /// the publisher, and records nothing before the first attempt.
     #[test]
     fn the_gate_reports_the_last_due_attempt_even_when_it_was_dropped() {
         let mut gate = RateGate::new(Rate::from_hz(1.0).expect("positive"));
@@ -1025,7 +1023,7 @@ mod tests {
         let due = Timestamp::from_nanos(2_000_000_000);
         assert_eq!(s.offer(&msg(), due), EmitOutcome::Dropped);
         assert_eq!(s.gate().last_attempt(), Some(due));
-        // A decimated offer is not an attempt and does not move the gate.
+        // A rate-limited offer is not an attempt and does not move the limiter.
         assert_eq!(
             s.offer(&msg(), Timestamp::from_nanos(2_500_000_000)),
             EmitOutcome::SkippedByRate
@@ -1158,7 +1156,7 @@ mod tests {
         let last_valid = i64::from(i32::MAX) * 1_000_000_000 + 999_999_999;
         assert!(s.emit(&product, Timestamp::from_nanos(last_valid)).is_ok());
 
-        // This instant cannot be represented by ROS Time. The rate gate
+        // This instant cannot be represented by ROS Time. The rate limiter
         // skips it before header construction can refuse encoding.
         assert!(
             s.emit(&product, Timestamp::from_nanos(last_valid + 1))

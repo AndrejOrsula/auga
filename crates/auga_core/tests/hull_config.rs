@@ -42,8 +42,6 @@ fn parse(toml: &str) -> Result<HullSetConfig, ConfigError> {
     from_toml_str::<HullSetConfig>(toml)
 }
 
-// --- Configuration is schema-validated -------------------------------------
-
 #[test]
 fn the_minimal_document_parses_validates_and_builds() {
     let config = parse(MINIMAL).expect("minimal document is valid");

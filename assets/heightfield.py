@@ -44,13 +44,13 @@ def heightmap(mode: str = "undisturbed",
     uu, vv = _grid(res_x, res_y)
     rng = np.random.default_rng(20260807)
 
-    # Combine low-frequency undulation with seeded smooth value noise.
+    # Combine broad undulation with seeded smooth noise.
     field = (
         0.06 * np.sin(2.0 * np.pi * (1.5 * uu + 0.3))
         + 0.05 * np.sin(2.0 * np.pi * (2.1 * vv + 0.15))
         + 0.03 * np.sin(2.0 * np.pi * (3.3 * uu + 2.0 * vv))
     )
-    # Seeded smooth value noise (bilinear-upsampled coarse grid).
+    # Seeded smooth noise from a bilinearly upsampled coarse grid.
     coarse = rng.standard_normal((9, 13))
     yi = np.linspace(0, coarse.shape[0] - 1, res_y)
     xi = np.linspace(0, coarse.shape[1] - 1, res_x)
@@ -67,7 +67,7 @@ def heightmap(mode: str = "undisturbed",
     field = field + 0.04 * noise
 
     if mode == "trench":
-        # Cut at u=0.42, bounded along v, with berms on either side.
+        # Cut at u=0.42 within a bounded v range, with berms on both sides.
         cut_center = 0.42
         w = 0.06
         d = np.exp(-((uu - cut_center) ** 2) / (2 * w * w))
@@ -75,13 +75,13 @@ def heightmap(mode: str = "undisturbed",
             np.exp(-((uu - (cut_center - 2.2 * w)) ** 2) / (2 * w * w))
             + np.exp(-((uu - (cut_center + 2.2 * w)) ** 2) / (2 * w * w))
         )
-        # Only across the central band in v (a finite-length trench).
+        # Limit the trench to the central v band.
         band = np.clip(1.0 - np.abs(vv - 0.5) / 0.42, 0.0, 1.0)
         field = field - 0.85 * d * band + 0.45 * berm * band
     elif mode != "undisturbed":
         raise ValueError(f"unknown heightfield mode: {mode!r}")
 
-    # Map relief to [0, 1], with 0.5 representing flat ground.
+    # Map relief to [0, 1]; 0.5 is flat ground.
     return np.clip(0.5 + field, 0.0, 1.0)
 
 

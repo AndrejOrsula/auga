@@ -1,29 +1,25 @@
 //! Optional CubeCL backend for the CPU integrator's observation contract.
 //!
-//! `GpuIntegrator::integrate_masked` takes the richer [`crate::dynamics::HullMask`].
-//! An observation stamped inclusively in an uncovered window is suppressed
-//! on the host, with the first matching reason and the CPU neutral-response
-//! evidence-validation order, before any upload or launch. The frozen
-//! `DynamicsMask` cannot carry this report.
+//! `GpuIntegrator::integrate_masked` accepts [`crate::dynamics::HullMask`].
+//! Before upload or launch, it suppresses observations stamped inside an
+//! uncovered window, using the first matching reason and the CPU's evidence
+//! validation order. `DynamicsMask` cannot carry this report.
 //!
-//! In both mark and update passes, a zero mask factor rejects a depth
-//! pixel's measured **pixel-centre world hit**, a point's coordinate, or a
-//! ray's **far endpoint**. Admitted elements cannot update voxel centres
-//! whose attenuated weight rounds to zero. Other weights use the CPU's
-//! `(w * factor + 32768) / 65536` Q0.16 arithmetic, applied once over the
-//! union, even where boxes overlap. Counters use [`crate::cpu::IntegrateStats`].
-//! Active intervals are selected with exact host timestamps; the bounded,
-//! fallibly reserved upload and typed refusal are documented in [`layout::MaskUpload`].
+//! A zero factor rejects a depth pixel's pixel-centre world hit, a point's
+//! coordinate, or a ray's far endpoint. At voxel centres, the GPU applies the
+//! CPU's Q0.16 formula `(w * factor + 32768) / 65536` once over the union of
+//! boxes; a rounded weight of zero skips the voxel. Counters use
+//! [`crate::cpu::IntegrateStats`]. Exact host timestamps select active
+//! intervals. [`layout::MaskUpload`] documents the bounded, fallibly reserved
+//! upload and its typed refusal.
 //!
-//! Spatial faces are closed, without an epsilon or enlargement. CPU depth
-//! hits are computed in f64 then rounded to f32 for containment; GPU hits
-//! are computed in f32. At a face these may classify differently (Class B),
-//! as may voxel centres through the existing geometry chain. Points, ray
-//! endpoints and box coordinates upload their original f32 bits. Parity
-//! fixtures keep measured locations at least `1e-5` m from each face; this
-//! clearance guards the fixture, never changes containment or the existing
-//! sdf/m2 tolerances. A separate exact-face fixture requires zero tolerance
-//! for an exactly representable hit, plus its adjacent f32 values.
+//! Exclusion faces are closed, with no epsilon or enlargement. CPU depth hits
+//! are computed in f64 and rounded to f32; GPU hits use f32. Geometry near a
+//! face can therefore classify differently (Class B). Points, ray endpoints,
+//! and box coordinates upload their original f32 bits. Parity fixtures keep
+//! locations at least `1e-5` m from each face; this clearance protects only
+//! the fixture. A separate exact-face fixture requires zero tolerance for an
+//! exactly representable hit and its adjacent f32 values.
 //!
 //! # What is compiled when
 //!
@@ -36,72 +32,69 @@
 //!
 //! # Runtime choice
 //!
-//! `cubecl 0.10` with the **wgpu runtime** (WGSL, for example over
-//! Vulkan), preferred for portability; the
-//! cuda/hip stacks stay out of the resolve (`default-features = false`).
-//! A direct, version-matched `wgpu = "29"` dependency exists solely for
-//! the fallible device probe: cubecl-wgpu 0.10's own init path
-//! (`request_adapter_with_preference`, cubecl-wgpu-0.10.0
-//! `src/runtime.rs`) panics when no adapter exists, while
-//! `wgpu::Instance::request_adapter` is fallible — the probe must never
-//! panic because CPU-only CI reaches it.
+//! The backend uses cubecl 0.10 with wgpu (WGSL, for example over
+//! Vulkan). CUDA and HIP stay out of dependency resolution
+//! (`default-features = false`). A direct `wgpu = "29"` dependency provides a
+//! fallible device probe. CPU-only CI reaches the probe, so it must not panic.
 //!
 //! # SHADER_INT64
 //!
-//! This integrator requires native 64-bit integer support. Adapters without it cannot run this backend; supporting them requires a 32-bit limb implementation and an exactness proof.
+//! [`crate::cpu::fuse_voxel`] uses `i64` arithmetic (numerator up to 2³³,
+//! m2 product up to 2⁵⁷). The kernels use the same arithmetic and require the
+//! `SHADER_INT64` adapter feature, checked by
+//! [`GpuContext::new`](device::GpuContext::new). Without it, construction
+//! returns [`GpuError::Unavailable`](device::GpuError). This preserves the
+//! CPU's exact integer law without a separate 32-bit limb implementation and
+//! proof. Metal/macOS, most GL/GLES, and older mobile Vulkan adapters lack
+//! native 64-bit integers; the selected Vulkan adapter
+//! supports them. Supporting other adapters requires the limb proof.
 //!
-//! ## Known cubecl-0.10/WGSL defect worked around (regression-pinned)
+//! ## cubecl 0.10 WGSL i64 select defect
 //!
-//! On the 0.10 WGSL path an **`i64`-valued `if`/`else` expression (select) is miscompiled** (the false branch is taken although the same condition, evaluated to a scalar, is true; naga's 64-bit "weird limitations" bitcast workarounds are implicated — cubecl-wgpu-0.10.0 `src/compiler/wgsl/base.rs`). Bare i64 compare/add/sub/mul/div/shift-right/xor/clamp are correct (device-verified). The port therefore never writes an i64-valued select: sign handling in the rounding helper is **branchless** (`m = n >> 63; adj = (d ^ m) - m`), and packing uses multiplication by power-of-two constants instead of unverified left shifts. The gated test `device_i64_conformance` pins exactly this op set against the CPU reference and fails loudly if a runtime upgrade changes semantics.
+//! On a tested Vulkan backend, an i64-valued `if`/`else` expression selects the
+//! false branch even when its condition is true. The issue is observed in
+//! cubecl-wgpu-0.10.0 `src/compiler/wgsl/base.rs`; naga's 64-bit bitcast
+//! limitations may be involved. Device checks confirm bare i64 compare, add,
+//! subtract, multiply, divide, shift-right, xor, and clamp work. Kernels avoid
+//! i64 selects: rounding uses branchless sign handling
+//! (`m = n >> 63; adj = (d ^ m) - m`), and packing multiplies by powers of two
+//! instead of using unverified left shifts. `device_i64_conformance` compares
+//! this operation set with the CPU reference and fails on a mismatch.
 //!
-//! # Autotune and the golden path
+//! # Autotuning
 //!
-//! The direct `#[cube(launch)]` path in cubecl 0.10 does not use autotune.
-//! Autotuning requires an explicitly constructed tunable set; the generated
-//! launch path calls `KernelLauncher::launch` and `ComputeClient::launch`
-//! without a tuner. Kernel selection is therefore static for each source and
-//! does not depend on measured performance or a tuning cache.
+//! The direct `#[cube(launch)]` path in cubecl 0.10 does not autotune. It
+//! calls `KernelLauncher::launch` and `ComputeClient::launch` without a tuner,
+//! so kernel selection is fixed by the source and uses no tuning cache.
 //!
 //! # Structure
 //!
-//! **Parallel over voxels, sequential over observations.** Each device
-//! thread owns one *voxel quad* (4 consecutive x-fastest voxels — the
-//! smallest ownership unit whose bytes tile every field array into whole
-//! `u32` words, see [`layout`]); it alone writes those voxels' words, so
-//! there are **no write collisions and no atomics of any kind on the
-//! result path**. Within one voxel, elements (points/rays) apply
-//! sequentially in buffer index order — the same order the CPU spec
-//! fixes. Across voxels the update is a pure function of
-//! `(centre, observation)` (voxel-centric traversal rules of
-//! [`crate::cpu`]), so thread scheduling cannot affect the result.
+//! **Parallel over voxels, sequential over observations.** Each thread owns
+//! one voxel quad (four x-fastest voxels), the smallest group whose fields
+//! tile whole `u32` words. Only that thread writes its words, so result
+//! writes need no atomics. It applies points and rays in buffer order, matching
+//! the CPU. Each voxel update depends only on `(centre, observation)`, so
+//! scheduling cannot change results ([`crate::cpu`]).
 //!
-//! **Block allocation stays host-side two-phase**: a device mark
-//! kernel computes each element's conservative world AABB into a
-//! fixed-slot device buffer (one slot per element — no atomic append, no
-//! order dependence); the host reads it back, enumerates blocks exactly
-//! like the CPU mark pass (same `f64` floor-to-lattice code shape, same
-//! [`crate::cpu::MAX_MARK_SPAN_BLOCKS`] degeneracy rule), feeds them
-//! through [`BlockAllocator::mark_ids`](crate::alloc::BlockAllocator::mark_ids)
-//! and runs the same
-//! [`BlockAllocator::compact`](crate::alloc::BlockAllocator::compact).
-//! No device-side allocation exists.
-//!
-//! # Visitation semantics
-//!
-//! The CPU update pass visits all marked candidates, including candidates
-//! rejected during compaction, and skips unallocated blocks when
-//! `Map::block_mut` returns `None`. The GPU pass filters its sorted,
-//! deduplicated candidate snapshot with `Map::block(id).is_some()` before
-//! assembling upload buffers. Compaction has already counted bounds
-//! rejections. Both paths therefore leave map state, statistics, and metadata
-//! unchanged for an unallocated candidate.
+//! **Block allocation stays on the host.** A device kernel writes one
+//! conservative world AABB per element to a fixed-slot buffer. The host reads
+//! it back, enumerates blocks with the CPU's `f64` floor-to-lattice rules and
+//! [`crate::cpu::MAX_MARK_SPAN_BLOCKS`], then calls
+//! [`BlockAllocator::mark_ids`](crate::alloc::BlockAllocator::mark_ids) and
+//! [`BlockAllocator::compact`](crate::alloc::BlockAllocator::compact). This
+//! avoids atomic appends and device-side allocation.
 //!
 //! # CPU/GPU parity tolerances
 //!
 //! All *integer* arithmetic (the fixed-point law) is textually identical
 //! and bit-exact. Divergence enters only through geometry: the CPU
-//! computes it in `f64`, the kernel in `f32`. Two classes of result follow. A threshold
-//! decision can flip between the backends, and such a flip changes *which*
+//! computes it in `f64`, the kernel in `f32`. Two classes:
+//!
+//! **Class B: boundary voxels counted separately from numerical error.** Every
+//! acceptance decision — band test `|d| ≤ trunc`, pixel `floor`, `z > 0`,
+//! influence-ball and ray-window tests, mark-AABB block enumeration — is
+//! a threshold on a float; an element/voxel within the f32/f64 gap of a
+//! threshold can deterministically flip. Such flips change *which*
 //! updates a voxel receives; comparing their values numerically is
 //! meaningless. Classifier: a voxel (or block) is Class B iff the two
 //! backends disagree on **existence, `weight` or `sources`** — the
@@ -119,13 +112,13 @@
 //!   `E0`, `e' ≤ (W·e + w·E0)/(W + w) + 1` (the `+1` bounds the rounding
 //!   disagreement of half-away division on numerators differing by less
 //!   than one denominator). Its fixed point at `W = W_max` is
-//!   `e* = E0 + (W_max + w)/w` — [`parity_sdf_tol_lsb`]; for the golden
-//!   configuration (`w = 1`, `W_max = 64`) that is **67 lsb ≈ 0.20 % of
-//!   the truncation band**.
+//!   `e* = E0 + (W_max + w)/w` — [`parity_sdf_tol_lsb`]; for the documented
+//!   reference configuration (`w = 1`, `W_max = 64`) that is **67 lsb ≈
+//!   0.20 % of the truncation band**.
 //! - The m2 increment inherits `|Δ(r0·r1)| ≤ 65534·(2·E0 + e*)`, so per
 //!   update `Δinc ≤ ⌈w·65534·(2E0+e*)·256/32767²⌉ + 1` and after `n`
-//!   updates `Δm2 ≤ n·Δinc` — [`parity_m2_tol_lsb`]; golden
-//!   configuration, `n = 8`: **24 lsb of Q8.8 ≈ 0.094 band²**.
+//!   updates `Δm2 ≤ n·Δinc` — [`parity_m2_tol_lsb`]; documented
+//!   reference configuration, `n = 8`: **24 lsb of Q8.8 ≈ 0.094 band²**.
 //! - `weight` and `sources` must match **exactly** in Class A (they are
 //!   the class membership test), and a voxel whose per-update `d_fixed`
 //!   streams happen to agree exactly is **bit-exact end to end** — the
@@ -162,7 +155,7 @@ pub const ENCODE_DIVERGENCE_LSB: i64 = 2;
 /// `E0 + (w_max + w)/w` (derivation in the [module docs](self)).
 ///
 /// ```
-/// // Golden configuration (w = 1, w_max = 64): 2 + 65 = 67 lsb.
+/// // Documented reference configuration (w = 1, w_max = 64): 2 + 65 = 67 lsb.
 /// assert_eq!(auga_fusion::gpu::parity_sdf_tol_lsb(64, 1), 67);
 /// ```
 #[must_use]
@@ -175,7 +168,7 @@ pub fn parity_sdf_tol_lsb(w_max: u16, w_provider: u16) -> i64 {
 /// updates, in Q8.8 lsb (derivation in the [module docs](self)).
 ///
 /// ```
-/// // Golden configuration, 8 updates per voxel: 3 · 8 = 24 lsb.
+/// // Documented reference configuration, 8 updates per voxel: 3 · 8 = 24 lsb.
 /// assert_eq!(auga_fusion::gpu::parity_m2_tol_lsb(64, 1, 8), 24);
 /// ```
 #[must_use]

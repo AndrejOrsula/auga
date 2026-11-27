@@ -1,33 +1,26 @@
-//! Compare an actual map or its canonical [`MapStateHash`] with an expected
-//! golden and return a structured report. [`compare_maps`] identifies the
-//! differing [`BlockId`]s and the first voxel and field that differ.
-//!
-//! This module has three limits:
-//! - Pinned golden data lives in `tests/golden.rs`.
-//! - It makes no measurement claims. Unit tests exercise comparison logic on
-//!   synthetic in-memory maps.
-//! - It compares the hashed state: SDF, weight, M2, sources, and block
-//!   occupancy. It also excludes fields omitted from the map-state hash, such
-//!   as `rgb` and all of `BlockMeta`.
+//! [`compare_maps`] reports differing blocks and the first voxel and field.
+//! Expected hashes are in `tests/golden.rs`. Unit tests use synthetic maps and
+//! make no measurement claims. The hash covers SDF, weight, M2, sources, and
+//! block occupancy; it omits fields such as `rgb` and `BlockMeta`.
 
 use core::fmt;
 
 use auga_core::map::{Map, MapStateHash, VOXELS_PER_BLOCK, VoxelIndex};
 use auga_core::{BlockId, Voxel};
 
-/// Outcome of comparing an actual map-state hash against an expected one.
+/// Result of comparing the actual map-state hash with the saved expected hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HashComparison {
-    /// The hashes are identical — the golden criterion of tier 1 holds.
+    /// Hashes match; the tier-1 check passes.
     Match {
         /// The agreed hash.
         hash: MapStateHash,
     },
     /// The hashes differ.
     Mismatch {
-        /// The golden (expected) hash.
+        /// Saved expected hash.
         expected: MapStateHash,
-        /// The hash the run actually produced.
+        /// Hash produced by this run.
         actual: MapStateHash,
     },
 }
@@ -43,15 +36,15 @@ impl HashComparison {
 impl fmt::Display for HashComparison {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Match { hash } => write!(f, "golden hash MATCH ({hash})"),
+            Self::Match { hash } => write!(f, "hash MATCH ({hash})"),
             Self::Mismatch { expected, actual } => {
-                write!(f, "golden hash MISMATCH: expected {expected}, got {actual}")
+                write!(f, "hash MISMATCH: expected {expected}, got {actual}")
             }
         }
     }
 }
 
-/// Compares two canonical map-state hashes (loaded golden vs current run).
+/// Compares the saved expected map-state hash with the current run.
 #[must_use]
 pub fn compare_hashes(expected: MapStateHash, actual: MapStateHash) -> HashComparison {
     if expected == actual {
@@ -61,7 +54,7 @@ pub fn compare_hashes(expected: MapStateHash, actual: MapStateHash) -> HashCompa
     }
 }
 
-/// One hashed per-voxel field (the exact field set of the map-state hash).
+/// One per-voxel field included in the map-state hash.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum VoxelField {
     /// Fixed-point signed distance.
@@ -85,7 +78,7 @@ impl fmt::Display for VoxelField {
     }
 }
 
-/// A block present in both maps whose hashed voxel state differs.
+/// A block present in both maps with different hashed voxel state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockDiff {
     /// The block in disagreement.
@@ -108,13 +101,11 @@ impl fmt::Display for BlockDiff {
     }
 }
 
-/// Structured outcome of comparing an actual map against an expected one.
-///
-/// Produced by [`compare_maps`]; rendered by its `Display` impl as the
-/// report a failing golden test prints.
+/// Result of comparing a map with the expected map. [`compare_maps`] produces
+/// this report when a comparison fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MapComparison {
-    /// The canonical-hash verdict (authoritative: the golden criterion).
+    /// Whether the canonical hashes match. This determines the result.
     pub hashes: HashComparison,
     /// Blocks allocated in the expected map but absent from the actual.
     pub missing: Vec<BlockId>,

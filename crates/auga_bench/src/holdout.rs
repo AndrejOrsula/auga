@@ -1,15 +1,10 @@
-//! Validated session-role metadata and a fail-closed ground-truth holdout gate.
+//! Assign session roles and reject evaluation points that leak into map inputs.
 //!
-//! Point source identifiers use `<GT session stream hash>#<point index>`,
-//! where the index is the point's position in [`GroundTruthFile::points`].
-//! A rejected leaked point reports that identifier and its inclusive dwell
-//! interval `[t_start_ns, t_end_ns]`.
-//!
-//! The manifest is a typed Rust value; it has no persisted format. Its
-//! identity is the exact validated manifest value, exposed by reference in
-//! [`ManifestIdentity`]. This gate delegates clean inputs to
-//! [`evaluate_gt_points`] unchanged. Its result is not a terrain-accuracy
-//! result.
+//! Leaked points are identified as `<GT session stream hash>#<point index>`
+//! (`GroundTruthFile::points` index) with their inclusive dwell interval
+//! `[t_start_ns, t_end_ns]`. The manifest exists only as a Rust value;
+//! [`ManifestIdentity`] exposes its validated contents. Valid input goes
+//! unchanged to [`evaluate_gt_points`]. This does not measure terrain accuracy.
 
 use std::fmt::Write as _;
 use std::io::Read;
@@ -70,13 +65,9 @@ impl SessionRoleEntry {
     }
 }
 
-/// A DEM view rebuilt from a persisted map stream and bound to that stream's
-/// verified assembly lineage.
-///
-/// [`BoundDemView::load`] verifies the persisted source against the expected
-/// source, loads the map, and rebuilds the view from that map. Future assembly paths
-/// that feed ground-truth geometry must record those point IDs in lineage
-/// before their views can be used for holdout evaluation.
+/// DEM view rebuilt from a persisted map with verified source lineage.
+/// [`BoundDemView::load`] checks the expected source and rebuilds the view. Future paths must record fed point
+/// IDs before their views can be used for holdout evaluation.
 #[derive(Debug, Clone)]
 pub struct BoundDemView {
     view: DemView,
@@ -84,7 +75,8 @@ pub struct BoundDemView {
 }
 
 impl BoundDemView {
-    /// Loads a persisted map and builds the bound evaluation view from it.
+    /// Loads the map using `expected_source`, rebuilds the DEM view, and copies
+    /// session lineage from the verified source. Future paths must record fed point IDs before holdout evaluation.
     ///
     /// # Errors
     /// [`BoundViewError::Persistence`] when the map stream cannot be loaded,
@@ -251,7 +243,7 @@ impl<'a> ManifestIdentity<'a> {
 pub struct EvaluationOutcome<'a> {
     /// The existing point-accuracy result, unchanged.
     pub accuracy: GtPointAccuracy,
-    /// Exact validated manifest identity used by the gate.
+    /// Exact validated manifest identity checked before evaluation.
     pub manifest_identity: ManifestIdentity<'a>,
 }
 
@@ -266,7 +258,7 @@ pub struct LeakedPoint {
     pub t_end_ns: i64,
 }
 
-/// Manifest construction or holdout-gate refusal.
+/// Manifest construction failure or holdout validation refusal.
 #[derive(Debug, Error, PartialEq)]
 pub enum ManifestError {
     /// Two manifest entries for one stream: their sessions share a stream
@@ -322,7 +314,7 @@ pub enum ManifestError {
     /// Source-id length arithmetic overflowed.
     #[error("ground-truth source id length overflow")]
     SourceIdTooLong,
-    /// Accuracy scoring rejected the artifact after the holdout checks passed.
+    /// Accuracy scoring rejected the ground-truth file after holdout validation passed.
     #[error("ground-truth accuracy evaluation failed: {0}")]
     Accuracy(#[from] AccuracyError),
 }

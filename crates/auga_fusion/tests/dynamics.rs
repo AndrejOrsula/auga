@@ -347,8 +347,6 @@ fn inherited_sigma_figures_re_measured() {
     );
 }
 
-// Exclusion follows `pose_at(t)` per sub-step
-
 #[test]
 fn substep_volumes_contain_the_closed_form_hull_at_every_instant() {
     let (traj, poses) = analytic_sweep();
@@ -765,8 +763,6 @@ fn an_out_of_order_call_does_not_move_the_evaluation_cursor_backwards() {
     assert_eq!(policy.last_evaluated(), Some(ts(100.0)));
 }
 
-// Tracking gaps
-
 /// Two sample clusters 60 ms apart, exceeding the 20 ms extrapolation
 /// limit. This is cause 1 of `PoseError::Gap`.
 fn dropout_buffer() -> (CircleTrajectory, PoseBuffer) {
@@ -1044,22 +1040,11 @@ fn dropout_gap_removes_coverage() {
     );
 }
 
-/// The **mixed sub-step**: one boundary the buffer answers, the other it
-/// refuses. This is the first sub-step of every real dropout, and it is the
-/// branch class the removed gap-inflation arm lived in — so it is the one
-/// place where "build the volume from whichever boundary placed" or
-/// "substitute a stale render on refusal" would look plausible and be
-/// unsound. Every other gap fixture here refuses at *every* boundary and
-/// therefore cannot see it.
-///
-/// `plan(40, 60)` on the dropout fixture, 10 ms sub-steps: 40 ms is an
-/// ingested sample, 50 ms and 60 ms are inside the 60 ms dropout. So
-/// `[40, 50]` is `(Ok, Err)` — mixed — and `[50, 60]` is `(Err, Err)`.
-///
-/// Both sub-steps meet the sample interval 40 -> 100 ms (60 ms > the
-/// 20 ms `max_extrapolation`), so the interval gate refuses both before
-/// either placement is used and the reported reason is the seam's
-/// `Gap(Dropout)`, not the placement's `PoseGap`.
+/// On `plan(40, 60)` with 10 ms steps, 40 ms is a sample; 50 and 60 ms fall
+/// in the dropout. Thus `[40, 50]` has one answered boundary and `[50, 60]`
+/// has none. Both intersect the 40–100 ms sample gap, longer than the 20 ms
+/// `max_extrapolation`, so the rule refuses both before using placements and
+/// reports `Gap(GapReason::Dropout)` rather than `PoseError::Gap`.
 #[test]
 fn a_mixed_substep_emits_no_volume_and_reports_the_loss() {
     let (traj, poses) = dropout_buffer();
@@ -1194,7 +1179,7 @@ fn envelope_falsification_gap_removes_coverage() {
     // degenerate window at its 0 ms sample meets the interval 0 -> 10 ms,
     // whose checks include the triple 0 / 10 / 20 ms, and that triple's
     // velocity change (1 m/s to 100 m/s in 10 ms) falsifies the declared
-    // 5 m/s^2 — so the gate refuses it too. The conformant straight line
+    // 5 m/s^2 — so the check refuses it too. The conformant straight line
     // at 2 m/s has the same 10 ms spacing and the same body height; the
     // degenerate window at its 0 ms sample DOES produce an exclusion that
     // masks the body's own centre.
@@ -1314,29 +1299,10 @@ fn render_union(mask: &HullMask, poses: &PoseBuffer) -> ([f64; 3], [f64; 3]) {
     (lo, hi)
 }
 
-/// The sub-step bound is a bound **only where the declared envelope holds
-/// across the whole sub-step**, so the policy claims it only over a
-/// sub-step the pose seam assesses.
-///
-/// `PoseBuffer::at` checks the declaration on a bracket a query
-/// *interpolates within* (and on the interval an extrapolation continues
-/// from); an exact-sample hit returns the stored sample with no check at
-/// all. Sub-step boundaries normally land on sample instants, so a bracket
-/// lying strictly inside a sub-step whose two boundaries are exact hits is
-/// examined by no placement. `PoseBuffer::assess_interval` examines it.
-///
-/// Three samples 10 ms apart, one 20 ms sub-step, `GapPolicy::DropCoverage`,
-/// `SUPPRESS`: with a 5 m excursion at the 10 ms sample (500 m/s against a
-/// declared 5 m/s) the sub-step emits **no volume** and is reported
-/// `Interval(GapReason::Falsified)`; the conformant twins — the same
-/// instants stationary, and a straight line at 2 m/s — keep their bound.
 #[test]
 fn a_falsified_bracket_inside_a_substep_is_refused_and_reported() {
     let poses = interior_excursion_buffer(&[], 10.0, EXCURSION_M);
 
-    // 1 · The seam answers all three sample instants — the 10 ms excursion
-    //     included — and refuses every interior instant it has to
-    //     interpolate for. No boundary placement sees the falsified bracket.
     for ms in [0.0, 10.0, 20.0] {
         let s = poses
             .at(ROVER, ts(ms))
@@ -1361,9 +1327,6 @@ fn a_falsified_bracket_inside_a_substep_is_refused_and_reported() {
         ENVELOPE[0]
     );
 
-    // 2 · Both boundaries of the single sub-step are exact-sample hits, so
-    //     both place and both render — and the interval gate still refuses
-    //     the sub-step: no volume, one reported window over all of it.
     let hulls = [rover_hull()];
     let mut policy = MocapHull::new(
         &hulls,
@@ -1388,8 +1351,6 @@ fn a_falsified_bracket_inside_a_substep_is_refused_and_reported() {
         UncoveredReason::Interval(GapReason::Falsified)
     );
 
-    // 3 · Nothing masks the entity at its own answered 10 ms sample — the
-    //     residual is unchanged — but it is now inside a reported window.
     let inside = rover_hull()
         .place_at(&poses, ts(10.0))
         .expect("the buffer answers its own sample");
@@ -1413,8 +1374,6 @@ fn a_falsified_bracket_inside_a_substep_is_refused_and_reported() {
          {render_gap_m:.6} m"
     );
 
-    // 4 · Conformant twins keep their bound. The same three instants with
-    //     the 10 ms sample at the origin…
     let twin = interior_excursion_buffer(&[], 10.0, 0.0);
     let twin_mask = MocapHull::new(
         &hulls,
@@ -1463,10 +1422,6 @@ fn a_falsified_bracket_inside_a_substep_is_refused_and_reported() {
     );
     assert_eq!(c_neutral, 0);
 
-    // 5 · The same refusal on this suite's existing cause-2 fixture, with
-    //     no new geometry: `falsified_envelope_buffer` puts a 1.00 m step
-    //     between its 10 ms and 20 ms samples, both boundaries of the single
-    //     sub-step `[10, 20] ms`.
     let cause2 = falsified_envelope_buffer();
     for ms in [12.0, 15.0, 18.0] {
         assert_eq!(
@@ -1518,24 +1473,10 @@ fn a_falsified_bracket_inside_a_substep_is_refused_and_reported() {
     );
 }
 
-/// Why the repair needed an interval question rather than more point
-/// queries, measured rather than argued — and that `plan`, which now asks
-/// it, tells the two worlds apart.
-///
-/// `PoseBuffer` exposes no way to enumerate a body's samples, so a policy
-/// reading only `at` answers cannot know how many brackets a sub-step
-/// spans; the only thing it could do is query more instants. This test
-/// builds, for each of four fixed interior-probe sets, a **pair** of buffers
-/// with identical sample instants that answer every one of those instants —
-/// and both sub-step boundaries — with identical poses, while one of the two
-/// carries a 5 m excursion strictly between two of them. No rule that is a
-/// function of those point answers can tell them apart; that claim is about
-/// probe-based rules on these fixtures and nothing more.
-///
-/// `MocapHull::plan` asks `PoseBuffer::assess_interval` about the whole
-/// sub-step, so it does tell them apart: the falsified world emits
-/// no volume and reports `Interval(GapReason::Falsified)`, the twin keeps
-/// its bound.
+/// Four probe sets compare pose-buffer pairs with identical answers at every
+/// probe and both sub-step boundaries. One buffer has a 5 m excursion between
+/// probes. The falsified case emits no volume and reports
+/// `Interval(GapReason::Falsified)`; its twin keeps the bound.
 #[test]
 fn no_fixed_probe_of_the_pose_seam_sees_the_falsified_bracket() {
     let hulls = [rover_hull()];
@@ -1701,8 +1642,6 @@ fn no_fixed_probe_of_the_pose_seam_sees_the_falsified_bracket() {
          volume and reports the window."
     );
 }
-
-// a hull never becomes static terrain
 
 #[test]
 fn the_mask_can_only_reduce_a_weight() {
@@ -1991,37 +1930,22 @@ fn render_geometry_carries_its_uncertainty_and_uses_max_inflation() {
 
 // Determinism
 
-/// GOLDEN VALUE — the analytic sweep's canonical digest, hex. Produced by
-/// the run itself; do not edit it to make a changed implementation pass.
+/// Reference digest for the analytic sweep. Do not change it to make a
+/// changed implementation pass.
 ///
-/// The serialized fields retain the same order; the coverage provenance field is omitted because it is not part of the encoding.
-///
-/// The encoding below lists its fields one by one (a bounded region: the
-/// body of `digest`).
+/// The encoding lists fields explicitly because `HullExclusion` and
+/// `HullRender` are `#[non_exhaustive]`. Add fields deliberately before
+/// changing this reference digest.
 const PINNED_SWEEP_DIGEST: &str =
     "23f87db0972769d6f8854e0f4c67e9d9eb4f8993b67f109a82a87e851cca267f";
 
 /// Feeds a float to the digest at a fixed, documented resolution instead of
 /// bit-for-bit.
 ///
-/// `to_bits()` made this digest sensitive to the last ULP of every intermediate
-/// value, and last-ULP results are **not portable across hosts**: with the same
-/// rustc 1.98.1 and the same LLVM, two hosts
-/// produced different digests from identical source. The discrepancy
-/// accumulates across the full floating-point computation, not in a single
-/// trigonometric call. A bitwise digest of accumulated floating point is the
-/// wrong instrument for the question being asked.
-///
-/// Nothing this test guards lives in the last bit. Its own failure message says
-/// what it is for — *"if it moves, the swept geometry moved"* — and swept
-/// geometry moves in millimetres. Nine significant digits is about `1e-9`
-/// relative, so on metre-scale coordinates it resolves a **nanometre**: six
-/// orders below the smallest change worth catching, and several above the noise
-/// it must ignore. Scientific notation makes that relative rather than
-/// absolute, so it holds for `sigma_t` and inflations alike whatever their unit.
-///
-/// `+ 0.0` normalises `-0.0` to `0.0`, which would otherwise format differently
-/// and reintroduce a difference that means nothing.
+/// Bitwise float digests vary across hosts. Nine significant digits retain
+/// nanometre-scale sensitivity on metre-scale geometry while ignoring ULP
+/// noise; scientific notation applies relative precision to every field.
+/// `+ 0.0` normalises negative zero.
 fn qf(x: impl Into<f64>) -> String {
     let x: f64 = x.into();
     format!("{:.8e}", x + 0.0)
@@ -2029,9 +1953,7 @@ fn qf(x: impl Into<f64>) -> String {
 
 /// The same, for the `f32` fields (the AABB corners are `f32`).
 ///
-/// Six significant digits, not nine: an `f32` carries about 7.2 decimal digits,
-/// so nine would preserve its noise instead of discarding it. Six is still far
-/// finer than any geometric change this test is meant to notice.
+/// Six significant digits suit the roughly 7.2 decimal digits of an `f32`.
 fn qf32(x: f32) -> String {
     format!("{:.5e}", x + 0.0)
 }
@@ -2243,6 +2165,8 @@ fn lerp(lo: f32, hi: f32, i: u32, n: u32) -> f32 {
     lo + (hi - lo) * frac
 }
 
+// Public API edge cases for planning and interval handling
+
 /// A ball of radius 0.5 m on the body origin: reach = |offset| +
 /// circumradius = 0 + 0.5 = 0.5 m. No margin, no hull error, k = 1.
 fn ball_hull() -> Hull {
@@ -2327,7 +2251,7 @@ fn configured_parameters_read_back_through_their_accessors() {
 
 /// A window wholly before the first sample by more than
 /// `max_extrapolation` (20 ms default) is reported with the interval
-/// gate's own reason, `Interval(GapReason::Unassessable)` — the seam cannot
+/// interval check's reason, `Interval(GapReason::Unassessable)` — the seam cannot
 /// assess any part of a query before its first sample — not folded
 /// into `PoseOther`. Assessment takes precedence over placement refusal.
 #[test]
@@ -2433,9 +2357,8 @@ fn a_full_domain_substep_is_reported_as_a_dropout() {
     );
 }
 
-/// A boundary before the oldest retained sample of a body whose history was
-/// evicted is reported `EvictedHistory`, its own reason — not folded into
-/// `PoseOther`, preserving its distinct reason.
+/// A boundary before the oldest retained sample reports `EvictedHistory`,
+/// rather than `PoseOther`.
 ///
 /// Retention of 2 samples; stationary samples ingested at 0, 10, 20 and
 /// 30 ms, so 20 and 30 ms are retained and the history is marked evicted.

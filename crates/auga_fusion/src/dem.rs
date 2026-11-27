@@ -1,73 +1,53 @@
-//! Incremental DEM view built from observed voxel columns.
-//! [`DemView`] rescans dirty columns, selects their topmost observed
-//! zero-crossing, and reports `Unobserved` when no valid crossing exists.
-//! Candidate discovery visits allocated blocks; voxel scans are limited to
-//! dirty footprints. An unobserved cell has no height, uncertainty, or source.
+//! Extract an incremental DEM from observed voxel columns.
+//! [`DemView::rebuild`] scans all allocated columns; updates rescan only
+//! dirty footprints. [`cell`](DemView::cell) and [`snapshot`](DemView::snapshot)
+//! reclassify stored results at caller-supplied time. Each column reports its
+//! topmost observed crossing or an `Unobserved` reason.
 //!
-//! # The zero-crossing rule, exactly
+//! # Crossing rule
 //!
-//! One DEM cell per voxel column (global voxel (x, y) — [`DemColumn`]).
-//! Each column's voxel stack is scanned **top-down** (descending global
-//! z), in the canonical block/voxel order (sorted [`BlockId`], x-fastest
-//! in-block layout — the column picks its (x, y) lane out of each block).
-//!
-//! A **crossing** is a pair of voxels that are
-//!
-//! 1. **vertically adjacent on the global lattice** (`gz_upper ==
-//!    gz_lower + 1` — a pair bridging an unobserved or unallocated gap is
-//!    *never* interpolated across; the column has no crossing),
-//! 2. **both observed** (`weight > 0` on both), and
-//! 3. sign-changing in stored fixed-point sdf: **`sdf_upper > 0` and
-//!    `sdf_lower <= 0`**. A voxel storing exactly
-//!    `sdf == 0` is therefore reported as the surface via the pair
-//!    *above* it (`t = 1`, height at its centre).
-//!
-//! When several crossings exist in one column (an overhang), the
-//! **topmost** wins — the scan stops at the first crossing from above. A
-//! DEM is what a sensor looking down would see: the overhang, not the
-//! terrain beneath it.
-//!
-//! The surface height interpolates **between the two voxel centres** with
-//! the decoded `f32` sdf values ([`sdf_from_fixed`]):
+//! One cell represents a [`DemColumn`] (global voxel column `(x,y)`). Scan it
+//! top-down in sorted block order and x-fastest voxel order.
+//! A crossing requires vertically adjacent global voxels
+//! (`gz_upper=gz_lower+1`), both observed (`weight>0`), and
+//! `sdf_upper>0`, `sdf_lower≤0`. Gaps are never
+//! bridged. The first crossing wins, so overhangs take precedence over lower
+//! terrain. Interpolate between voxel centres using decoded f32
+//! sdf values [`sdf_from_fixed`]:
 //!
 //! ```text
 //! t = s_u / (s_u − s_l)               // ∈ (0, 1]; s_u > 0, s_l ≤ 0
 //! h = z_u − t·voxel_size              // z_u = (gz_u + 0.5)·voxel_size
 //! ```
 //!
-//! # No gap filling, ever
+//! `sdf_lower=0` is included via the pair above it (`t=1`, height at the
+//! zero voxel's centre). A column with no crossing is
+//! [`Unobserved`](auga_core::DemCell::Unobserved):
+//! [`NeverObserved`](auga_core::UnobservedReason::NeverObserved) if no voxel
+//! was observed, otherwise [`NoCrossing`](auga_core::UnobservedReason::NoCrossing).
+//! Neighbour columns are never borrowed; inpainting would be a separately
+//! labelled view.
 //!
-//! Nothing is borrowed from neighbouring columns and nothing is bridged
-//! across unobserved voxels. A column with no valid crossing is
-//! [`Unobserved`](auga_core::DemCell::Unobserved) with a stated reason
-//! (`NeverObserved` when no voxel in the column was ever observed,
-//! `NoCrossing` otherwise) — never a plausible height. Inpainting, if it
-//! ever exists, is a separate labelled view.
+//! # Representability
 //!
-//! # A crossing still has to survive the report's precision
+//! Height is solved in f64 but reported as f32. Even with a finite positive
+//! [`MapParams`](auga_core::map::MapParams) voxel size,
+//! `(gz+0.5)·voxel_size` can exceed f32 range, making the cell
+//! [`Unobserved`](auga_core::DemCell::Unobserved) with
+//! [`HeightNotRepresentable`](auga_core::UnobservedReason::HeightNotRepresentable),
+//! distinct from `NoCrossing`. Reported σ must also be positive finite
+//! ([`PositiveFinite::new`]); unrepresentable height or σ makes the entire
+//! cell [`Unobserved`](auga_core::DemCell::Unobserved) with
+//! [`HeightNotRepresentable`](auga_core::UnobservedReason::HeightNotRepresentable)
+//! or [`SigmaNotRepresentable`](auga_core::UnobservedReason::SigmaNotRepresentable).
+//! Classification
+//! never panics or returns a partial estimate. `DemView` reports finite
+//! heights; [`SurfaceEstimate`] alone does not enforce that.
 //!
-//! The scan solves height in `f64`, but
-//! [`SurfaceEstimate::height`](auga_core::SurfaceEstimate::height) is `f32`.
-//! The height `(gz + 0.5)·voxel_size` can exceed `f32::MAX` on a large voxel
-//! lattice, even when `voxel_size` satisfies
-//! [`MapParams`](auga_core::map::MapParams)'s finite, positive constraint.
-//! The resulting `±∞ m` is not a measurement, so the cell becomes
-//! [`Unobserved`](auga_core::DemCell::Unobserved) with reason
-//! [`HeightNotRepresentable`](auga_core::UnobservedReason::HeightNotRepresentable).
-//! This is distinct from `NoCrossing`: the crossing exists, but its height
-//! cannot be represented.
+//! # State guarantees in `DemCell`
 //!
-//! The view validates σ with [`PositiveFinite::new`](auga_core::PositiveFinite::new)
-//! and height with `f32::is_finite`. If either value is not representable,
-//! the whole cell becomes `Unobserved` with reason
-//! [`SigmaNotRepresentable`](auga_core::UnobservedReason::SigmaNotRepresentable)
-//! or `HeightNotRepresentable`. No partial estimate is returned, and the
-//! classification does not panic. This check makes heights in `DemView`
-//! output finite. [`SurfaceEstimate`] itself does not enforce that property.
-//!
-//! [`DemCell`] encodes these states in its type: an `Unobserved` cell has no
-//! estimate, and a measured estimate requires validated σ. The examples show
-//! valid matching and the two rejected constructions.
+//! [`DemCell`] carries an estimate only for measured cells, and each estimate
+//! requires validated σ. The examples show valid matching and rejected values.
 //!
 //! ```
 //! use auga_core::{DemCell, NonEmptySourceMask, PositiveFinite, SurfaceEstimate,
@@ -122,76 +102,54 @@
 //! }
 //! ```
 //!
-//! # The five-term σ composition
+//! # Five-term σ composition
 //!
 //! ```text
 //! σ_cell² = σ_voxel² + σ_interp² + σ_pose² + σ_calib² + σ_age²
 //! ```
 //!
-//! The terms use root-sum-square composition. Each models an independent,
-//! zero-mean error in reported height, so the variances add. The extraction
-//! includes all five terms:
+//! Independent zero-mean height errors combine by root-sum-square:
 //!
-//! - σ_voxel: fused-evidence disagreement from `m2` +
-//!   weight. Per bracketing voxel the variance of the
-//!   *stored mean* sdf is `(m2/M2_FIXED_ONE)/W² · trunc²` m² (Welford
-//!   `m2/W` is the sample variance, one more `/W` for the mean; `W` in
-//!   integer weight units is treated as the effective sample count —
-//!   exact for `w_provider = 1`, an approximation otherwise, documented
-//!   not hidden). Both voxels' variances propagate through the lerp
-//!   Jacobian below. The `voxel_size/√12` alternative is **rejected**
-//!   here: it models the surface as uniformly placed within one voxel,
-//!   sub-voxel interpolation removes the uniform-position assumption. The
-//!   discretisation residual is σ_interp.
-//! - σ_interp: fixed-point quantisation of the two sdf
-//!   endpoints propagated through the lerp. Each stored sdf carries a
-//!   uniform quantisation error of variance `lsb²/12`,
-//!   `lsb = trunc/32767` metres ([`SDF_FIXED_ONE`]). With
-//!   `∂h/∂s_u = −v·(−s_l)/(s_u−s_l)²` and `∂h/∂s_l = −v·s_u/(s_u−s_l)²`:
-//!   `σ_interp² = (J_u² + J_l²)·lsb²/12`. Worst case (since
-//!   `s_u² + s_l² ≤ (s_u−s_l)²` for `s_u > 0 ≥ s_l`, and
-//!   `s_u − s_l ≥ lsb`): `σ_interp ≤ voxel_size/√12` — the classic bound
-//!   re-emerges as the *ceiling* of this term, not its value. It is also
-//!   strictly positive, which is what guarantees the composed σ satisfies
-//!   [`PositiveFinite`].
-//! - σ_pose and σ_calib: required inputs ([`DemSigmaInputs`]), the 1-σ
-//!   vertical (z-translation) components of the
-//!   pose-resolution and calibration-residual uncertainties, taken directly
-//!   from a [`FrameTransformUncertainty`]'s covariance diagonals
-//!   ([`DemSigmaInputs::from_frame_uncertainty`]). On analytic data, both
-//!   inputs are exactly zero. - σ_age: `age_std_m_per_s · age` metres, with
-//!   `age = now − last_update` (see below). The term is still computed,
-//!   and a caller-supplied rate contributes to σ.
+//! - **Voxel:** For each bracketing voxel,
+//!   `σ_voxel²=(m2/M2_FIXED_ONE)/W²·trunc²` m². Welford's `m2/W` estimates
+//!   sample variance; another `/W` gives variance of the stored mean.
+//!   Integer weight is treated as effective sample count, exact for
+//!   `w_provider=1`, approximate otherwise. Propagate both endpoints through
+//!   the interpolation Jacobian. The `voxel_size/√12` uniform-position model
+//!   is rejected; discretization error belongs to `σ_interp`.
+//! - **Interpolation:** Endpoint quantization has variance `lsb²/12`, with
+//!   `lsb=trunc/32767` m ([`SDF_FIXED_ONE`]). For
+//!   `J_u=−v·(−s_l)/(s_u−s_l)²` and
+//!   `J_l=−v·s_u/(s_u−s_l)²`, `σ_interp²=(J_u²+J_l²)·lsb²/12`.
+//!   Since `s_u²+s_l²≤(s_u−s_l)²` and `s_u−s_l≥lsb`,
+//!   `σ_interp≤voxel_size/√12`: the classic voxel bound is a ceiling.
+//!   This term is strictly positive, ensuring positive composed σ.
+//! - **Pose and calibration:** Required [`DemSigmaInputs`] are the 1-σ
+//!   vertical translation components from covariance diagonals of
+//!   [`FrameTransformUncertainty`] via
+//!   [`DemSigmaInputs::from_frame_uncertainty`]; both are exactly zero for
+//!   analytic data. Rotation times horizontal lever arm is not included
+//!   because the view lacks the per-column lever arm; account for material
+//!   angular uncertainty upstream.
+//! - **Age:** `age_std_m_per_s·age`; the rate is caller-supplied.
 //!
-//! # Stale classification (a reporting boundary, not decay)
+//! # Freshness and incremental updates
 //!
-//! `age = now − min(last_update of the two blocks holding the bracketing
-//! voxels)` — the *older* block bounds the estimate's freshness
-//! (conservative), and `now` is **caller-supplied session time**. A negative span (caller
-//! passed a `now` before the data's stamp) saturates to zero. A measured
-//! cell with `age > stale_after` is reported
-//! [`Stale`](auga_core::DemCell::Stale) — same estimate, σ including the
-//! age term, **never** promoted to `Observed`; `age ≤ stale_after` is
-//! `Observed`. A
-//! consumer chooses its own freshness policy via the threshold instead of
-//! inheriting one.
+//! Age is `now−min(last_update)` for the two blocks holding the crossing;
+//! the older block sets the conservative bound. `now` is caller-supplied
+//! ([`DemView::set_now`]), never a clock. A negative span saturates to zero.
+//! If `age>stale_after`, report [`Stale`](auga_core::DemCell::Stale) with
+//! the same surface estimate and σ including the age term; otherwise report
+//! [`Observed`](auga_core::DemCell::Observed). This is classification only: it does not
+//! decay map contents. Consumers choose the threshold.
 //!
-//! Staleness of a **clean** (not-dirtied) column is as of that column's
-//! last recomputation inside a returned patch; [`DemView::cell`] and
-//! [`DemView::snapshot`] re-*classify* stored columns against the current
-//! `now` on demand — classification is a timestamp comparison, never a
-//! rescan, so the incremental contract holds.
-//!
-//! # Incrementality and determinism
-//!
-//! [`DemView::update`] recomputes exactly the columns covered by dirty
-//! blocks' (x, y) footprints. A dirty block anywhere in a column's stack
-//! invalidates that whole column because its surface may have moved into or
-//! out of it. Clean footprints are not rescanned. [`DemView::columns_scanned`]
-//! counts recomputations. Iteration is sorted everywhere:
-//! footprints ascending, patch cells in ascending [`DemColumn`] order,
-//! stored state in a `BTreeMap` — no `HashMap` on any result path, no
-//! clock reads, no panics.
+//! A clean column's patch classification reflects its last recomputation.
+//! [`DemView::cell`] and [`DemView::snapshot`] reclassify stored columns
+//! against current `now` without rescanning. [`DemView::update`] recomputes
+//! exactly the columns covered by dirty blocks' (x,y) footprints; any dirty
+//! block in a column invalidates the whole column. [`DemView::columns_scanned`]
+//! counts recomputations. Footprints and patch columns sort ascending; stored
+//! state uses `BTreeMap`. No hash iteration, clock reads, or panics.
 //!
 //! [`DerivedView`]: auga_core::DerivedView
 //! [`DirtySet`]: auga_core::DirtySet
@@ -701,7 +659,7 @@ impl DerivedView for DemView {
     }
 }
 
-/// Scans one column (the `(lx, ly)` lane of a z-ascending block run)
+/// Scans one column at `(lx, ly)` through blocks in ascending z order
 /// top-down and returns its classification-free record — the exact
 /// crossing rule of the [module docs](self).
 fn scan_column(

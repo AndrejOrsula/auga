@@ -237,8 +237,8 @@ fn inclined_plane_parameters_and_heights_match_independent_values() {
 
 // Byte-level determinism per seed.
 
-/// Flattens every numeric field of a [`GeometryObs`] into bytes, so equality
-/// is bit-equality of all payload data, not approximate agreement.
+/// Flattens every numeric [`GeometryObs`] field to bytes for exact payload
+/// comparison.
 fn fingerprint(obs: &GeometryObs) -> Vec<u8> {
     let mut out = Vec::new();
     out.extend_from_slice(&obs.provider.get().to_le_bytes());
@@ -364,10 +364,9 @@ fn different_seed_streams_draw_different_sample_positions() {
     );
 }
 
-// NON-VACUITY: a deliberately broken consumer is CAUGHT by
-// the scene truth. Each broken evaluator below models a real defect class;
-// the oracle is disagreement with the closed-form SDF at generated evidence
-// points (on-surface and ±δ along the true normals).
+// Defect checks: each broken evaluator models a defect.
+// Compare its SDF with the closed-form truth at generated surface points and
+// at offsets of ±δ along their normals.
 
 /// Probe points derived from generated evidence: every surface sample plus
 /// its ±δ offsets along the true normal.
@@ -493,9 +492,8 @@ fn broken_consumers_are_caught_by_the_sphere_on_plane_truth() {
     );
 }
 
-/// The constructors themselves refuse vacuous parameter choices — the
-/// lens-5 counterexample (a symmetric scene a broken consumer also
-/// satisfies) is unrepresentable, not merely discouraged.
+/// Constructors reject parameters that make the lens-5 test vacuous, such as
+/// a symmetric scene that a broken consumer could still satisfy.
 #[test]
 fn vacuous_scene_parameters_are_rejected_at_construction() {
     for bad in [
@@ -515,7 +513,7 @@ fn vacuous_scene_parameters_are_rejected_at_construction() {
     );
 }
 
-// The GeometryProvider seam: first real implementor.
+// First `GeometryProvider` implementation.
 
 fn resolved_view(source: SourceId, stamp_ns: i64, with_intrinsics: bool) -> ResolvedView {
     let sigma = SigmaModel::truth().unwrap();

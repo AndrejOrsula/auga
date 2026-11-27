@@ -9,8 +9,7 @@ use auga_bench::capture::sha256::{hex, sha256};
 use auga_bench::capture::{frame, synthetic};
 
 const LOOPBACK: Ipv4Addr = Ipv4Addr::LOCALHOST;
-/// A test-local multicast group (not the NatNet default 239.255.42.99, to make it
-/// impossible to mistake these tests for live traffic).
+/// Local test multicast group, outside the default NatNet group 239.255.42.99.
 const TEST_GROUP: Ipv4Addr = Ipv4Addr::new(239, 255, 42, 199);
 
 fn bounds(duration_ms: u64, max_packets: usize, max_bytes: usize) -> Bounds {
@@ -21,8 +20,8 @@ fn bounds(duration_ms: u64, max_packets: usize, max_bytes: usize) -> Bounds {
     }
 }
 
-/// The synthetic multicast "server": binds loopback, then sends the given
-/// payloads to the group:port at a small spacing.
+/// Bind a synthetic multicast sender to loopback and send payloads to
+/// `group:port` with short gaps.
 fn spawn_multicast_sender(port: u16, payloads: Vec<Vec<u8>>) -> std::thread::JoinHandle<()> {
     std::thread::spawn(move || {
         // Binding the sender to 127.0.0.1 routes the multicast out of the
@@ -48,8 +47,7 @@ fn synthetic_stream() -> Vec<Vec<u8>> {
     v
 }
 
-/// Distinct port per test: loopback tests must not collide when the
-/// harness runs them in parallel.
+/// Give each test a distinct port so parallel runs do not collide.
 fn multicast_capture(
     port: u16,
     bounds: Bounds,
@@ -69,11 +67,8 @@ fn multicast_capture(
     capture
 }
 
-/// Synchronized synthetic unicast sender for byte-bound controls.
-///
-/// The capture's NAT_CONNECT hello is the readiness handshake. The data
-/// socket uses port zero, so these tests do not rely on a reused fixed port
-/// or an arbitrary sender sleep.
+/// Synchronized synthetic unicast sender for byte-limit tests. The capture
+/// sends a NAT_CONNECT hello when ready; the sender uses an ephemeral port.
 fn unicast_capture_with_payloads(
     payloads: Vec<Vec<u8>>,
     bounds: Bounds,
@@ -117,7 +112,7 @@ fn multicast_loopback_capture_bounds_hashes_and_sanitizes() {
     let n = payloads.len();
     let capture = multicast_capture(42199, bounds(2_000, n, 1 << 20), payloads.clone());
 
-    // Everything arrived, raw and in order, from a loopback source.
+    // All packets arrived raw, in order, from loopback.
     assert_eq!(capture.stop, StopReason::PacketCount);
     assert_eq!(capture.records.len(), n);
     for (r, sent) in capture.records.iter().zip(&payloads) {
@@ -128,7 +123,7 @@ fn multicast_loopback_capture_bounds_hashes_and_sanitizes() {
     for w in capture.records.windows(2) {
         assert!(w[0].recv_mono_ns <= w[1].recv_mono_ns);
     }
-    // Telemetry saw the runt and the size liar without dropping either.
+    // Telemetry counted both malformed-size packets; neither was dropped.
     assert_eq!(capture.telemetry.runts, 1);
     assert_eq!(capture.telemetry.declared_size_mismatches, 1);
 
@@ -146,8 +141,8 @@ fn multicast_loopback_capture_bounds_hashes_and_sanitizes() {
     let s = sanitize(&image, &rule).expect("sanitize");
     verify(&image, &s.subset_container, &s.manifest).expect("subset resolves by hash");
     // 3 frames + the MODELDEF-shaped packet; the runt and liar handling:
-    // The wrong-size packet still peeks as id 7. The rule keeps frames 0, 1, and 2;
-    // the packet arrives after frame 6, past N.
+    // The wrong-size packet still peeks as id 7. Keep frames 0, 1, and 2;
+    // this packet follows frame 6, beyond N.
     assert_eq!(s.manifest.entries.len(), 4);
 }
 
@@ -298,7 +293,7 @@ fn zero_length_datagram_counts_as_packet_without_payload_bytes() {
 
 #[test]
 fn duration_bound_stops_an_idle_capture() {
-    // Nobody sends: the duration bound must stop the capture on its own.
+    // With no sender, the duration limit must stop capture.
     let cfg = CaptureConfig {
         iface: LOOPBACK,
         mode: Mode::Multicast {
@@ -337,8 +332,8 @@ fn refusal_for_each_zero_bound() {
 
 #[test]
 fn unicast_loopback_hello_then_capture() {
-    // Synthetic command "server": expects exactly the NAT_CONNECT hello,
-    // then streams synthetic packets back to the hello's source address.
+    // Synthetic server: expect one NAT_CONNECT hello, then send packets to its
+    // source address.
     let server = UdpSocket::bind(SocketAddrV4::new(LOOPBACK, 0)).expect("server bind");
     let server_addr = match server.local_addr().expect("server addr") {
         std::net::SocketAddr::V4(a) => a,
@@ -358,7 +353,7 @@ fn unicast_loopback_hello_then_capture() {
             .set_read_timeout(Some(Duration::from_secs(5)))
             .expect("timeout");
         let (len, client) = server.recv_from(&mut buf).expect("hello");
-        // The tool's ONLY permitted transmission: the recipe hello bytes.
+        // The tool may send only the configured hello bytes.
         assert_eq!(
             &buf[..len],
             &[0x00, 0x00, 0x05, 0x00, b'P', b'i', b'n', b'g', 0x00]
@@ -367,7 +362,7 @@ fn unicast_loopback_hello_then_capture() {
             server.send_to(p, client).expect("stream");
             std::thread::sleep(Duration::from_millis(2));
         }
-        // The client must send nothing further.
+        // No further client packets are allowed.
         match server.set_read_timeout(Some(Duration::from_millis(150))) {
             Ok(()) => match server.recv_from(&mut buf) {
                 Ok((n, from)) => {
@@ -449,12 +444,10 @@ fn refusal_without_explicit_iface_and_endpoint() {
 
 #[test]
 fn unicast_socket_receives_positive_control_but_not_multicast_decoy() {
-    // The positive control, the multicast decoy and a closing unicast fence
-    // target the exact same local port, in that order, 100 ms apart. The
-    // capture stops on its second packet, so its outcome does not depend on
-    // a fixed window: a capture socket that excludes the decoy holds the
-    // control and the fence; one that receives the decoy holds the control
-    // and the decoy. The duration bound is only a safety cap.
+    // Send a multicast control, a unicast decoy, then a unicast fence to the
+    // same port, 100 ms apart. Capture stops after two packets: a socket that
+    // excludes the decoy receives the control and fence; a wildcard socket
+    // receives the control and decoy. Duration is only a safety cap.
     const PORT: u16 = 42192;
     let server = UdpSocket::bind(SocketAddrV4::new(LOOPBACK, 0)).expect("server bind");
     let server_addr = match server.local_addr().expect("server addr") {
@@ -528,14 +521,11 @@ fn unicast_socket_receives_positive_control_but_not_multicast_decoy() {
 
 #[test]
 fn multicast_socket_receives_group_traffic_but_not_unicast_decoy() {
-    // A multicast socket bound to (group, port) rejects unicast datagrams sent
-    // to the same port on the capture interface.
-    // One sender thread sends a multicast positive control, a unicast decoy
-    // to 127.0.0.1 on the capture port and a closing multicast fence, 100 ms
-    // apart. The capture stops on its second packet: a socket bound to the
-    // group holds the control and the fence; one bound to the wildcard also
-    // receives the decoy, which arrives before the fence. The duration
-    // bound is only a safety cap.
+    // A socket bound to the multicast group rejects unicast packets sent to
+    // the same port. Send a multicast control, a unicast decoy to 127.0.0.1, then
+    // a multicast fence, 100 ms apart. Capture stops after two packets: a
+    // group-bound socket gets the control and fence; a wildcard socket gets
+    // the control and decoy. Duration is only a safety cap.
     const PORT: u16 = 42191;
     let positive = b"multicast-positive-control".to_vec();
     let decoy = b"unicast-negative-control".to_vec();
@@ -587,8 +577,8 @@ fn multicast_socket_receives_group_traffic_but_not_unicast_decoy() {
 
 #[test]
 fn oversized_and_malformed_datagrams_are_stored_raw_without_panic() {
-    // A 9000-byte "jumbo" datagram of garbage, a runt, and a size liar —
-    // all must land in the container verbatim.
+    // Preserve a 9000-byte garbage datagram, a runt, and a wrong-size packet
+    // verbatim in the container.
     let jumbo = vec![0x5Au8; 9000];
     let payloads = vec![
         jumbo.clone(),
@@ -633,7 +623,7 @@ fn committed_fixtures_match_their_generators_exactly() {
         let committed = read_fixture(file);
         let regenerated = encode_container(&records).expect("encode fixture records");
         assert_eq!(committed, regenerated, "{file} drifted from its generator");
-        // The committed sidecar hash matches the bytes.
+        // The sidecar hash matches the fixture bytes.
         let sidecar = read_fixture(&format!("{file}.sha256"));
         let sidecar = String::from_utf8(sidecar).expect("utf8 sidecar");
         let expect = hex(&sha256(&committed));

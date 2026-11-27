@@ -1,20 +1,14 @@
-//! CPU and optional GPU fusion, change detection, dynamic exclusion, and DEM views.
-//! The crate updates the map defined by `auga_core` and derives products from
-//! its measurements. It does not turn missing evidence into geometry.
+//! Fuse observations into an `auga_core` map and derive terrain views.
+//! [`cpu::CpuIntegrator`] and [`cpu::fuse_voxel`] define the deterministic CPU
+//! reference; [`dem::DemView`] extracts observed zero crossings while keeping
+//! stale and unobserved cells distinct.
 //!
-//! - [`cpu`] is the deterministic reference integrator. Its documented update
-//!   rules define the behavior the GPU backend compares against.
-//! - [`dem`] extracts observed zero crossings and preserves `Stale` and
-//!   `Unobserved` states.
-//! - [`response`] and [`change`] handle changing evidence. Change detection
-//!   emits remeasurement hints; it does not write the map.
-//! - [`dynamics`] builds time-indexed exclusions from tracked hulls. Hulls
-//!   suppress static evidence but never create terrain or permanent free space.
-//! - [`gpu`] provides the optional CubeCL backend. CPU-only response curves are not applied on the GPU.
-//!
-//! [`alloc`] keeps block assignment deterministic by sorting marked block IDs
-//! before allocation. `observability`, `rgbd`, and `weights` provide sensor
-//! diagnostics, RGB-D projection, and evidence weighting utilities.
+//! [`response`]
+//! defines those curves, [`change`] emits map-independent change hints, and
+//! [`dynamics`] builds time-bounded hull exclusions without creating terrain
+//! or permanent free-space evidence. [`alloc`] gives block IDs deterministic
+//! slots; [`observability`], [`rgbd`], and [`weights`] provide diagnostics,
+//! projection, and weighting.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

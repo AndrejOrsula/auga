@@ -1,6 +1,5 @@
-//! Define, parse, validate, and serialize settings for bounded live runs,
-//! replay, and export. Before recording, a read-only NatNet handshake fills in
-//! the negotiated server and model identity.
+//! Parse, validate, and serialize settings for runs, replay, and export.
+//! A read-only NatNet handshake fills in server and model identity before recording.
 
 use std::net::{Ipv4Addr, SocketAddrV4};
 
@@ -47,8 +46,8 @@ pub struct DeploymentConfig {
     /// Runtime and serialized-output limits.
     #[param(nested, description = "bounded runtime resources")]
     pub limits: RuntimeLimits,
-    /// Negotiated server and MODELDEF identity. Input fields may be empty;
-    /// the handshake replaces them before recording.
+    /// Negotiated server and MODELDEF identity; the handshake replaces empty
+    /// input fields before recording.
     #[param(nested, description = "negotiated protocol provenance")]
     pub identity: IdentityConfig,
 }
@@ -116,8 +115,8 @@ pub struct ClockConfig {
     /// Number of accepted frames between clock-model snapshots.
     #[param(min = 1, max = 65536, description = "clock-model snapshot cadence")]
     pub epoch_frames: usize,
-    /// Observed tier captured by the facade before the session header is
-    /// written. Zero means an input-only config, never a recorded session.
+    /// Observed tier added before `auga run` writes the session header; zero
+    /// marks input-only config.
     #[param(description = "observed source clock tier")]
     pub observed_tier: u8,
     /// Observed basis, including an explicit fallback reason when no offset
@@ -255,8 +254,8 @@ pub struct HealthConfig {
 /// the session header separately carries any decoded `SensorMount` records.
 #[derive(ConfigSchema, Serialize, Deserialize, Debug, Clone, PartialEq)]
 pub struct CalibrationConfig {
-    /// Artifact reference/path or explicit `none` marker.
-    #[param(description = "calibration artifact reference")]
+    /// Calibration path or reference. Use `none` for no calibration.
+    #[param(description = "calibration path or reference")]
     pub reference: String,
     /// Canonical calibration content or digest.
     #[param(description = "calibration content or digest")]
@@ -456,8 +455,8 @@ impl DeploymentConfig {
         ConfigHash::of(self)
     }
 
-    /// Validates values that the derive schema cannot express (addresses,
-    /// finite arrays, delivery choice and identity coherence).
+    /// Checks addresses, finite arrays, delivery mode, and identity coherence
+    /// that the derive schema cannot express.
     pub fn validate_operational(&self) -> Result<(), TransportError> {
         let interface: Ipv4Addr = self
             .source
@@ -647,9 +646,8 @@ impl DeploymentConfig {
         self
     }
 
-    /// Replaces input-only clock fields with the report observed on the
-    /// first accepted frame. The report remains facade-owned provenance; the
-    /// frozen AUGASES v1 `SessionEvent::Clock` carries only its model.
+    /// Copies the first accepted frame's clock report into the config.
+    /// AUGASES v1 `SessionEvent::Clock` carries only its model.
     #[must_use]
     pub fn with_clock_report(mut self, report: &SourceClockReport) -> Self {
         self.clock.observed_tier = report.tier.number();
@@ -658,8 +656,7 @@ impl DeploymentConfig {
         self
     }
 
-    /// Validates that a replay config carries negotiated identity and matches
-    /// the selected body.
+    /// Checks that replay identity is negotiated and matches the selected body.
     pub fn validate_recorded_identity(&self) -> Result<(), TransportError> {
         self.validate_operational()?;
         if self.clock.stamp_provenance != CORRECTED_STAMP_PROVENANCE {
@@ -714,6 +711,7 @@ impl DeploymentConfig {
         Ok(())
     }
 
+    /// Checks recorded calibration content and hash.
     pub fn validate_recorded_calibration(
         &self,
         calibration_hash: &SessionHash,
@@ -1026,8 +1024,7 @@ mod hull_schema_tests {
     use auga_core::config::{ConfigError, ConfigSchema};
     use auga_fusion::dynamics::HullPolicyParams;
 
-    /// The schema bound and the fusion policy bound are one number: a value
-    /// the config accepts is never refused when the policy is built.
+    /// Config and fusion policy share one bound, so every accepted value builds.
     #[test]
     fn max_substeps_schema_bound_is_the_hull_policy_bound() {
         let schema = HullConfig::schema();

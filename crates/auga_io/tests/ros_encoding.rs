@@ -1,21 +1,9 @@
-//! ROS message encoding tests use a synthetic DEM lattice.
+//! Run with `--nocapture` to print evidence lines.
 //!
-//! Run with `--nocapture` for the evidence lines.
-//!
-//! # Why the sweep is written the way it is
-//!
-//! The claim "unobserved elevation is NaN" is worthless if the patch under
-//! test happens to contain no unobserved cell — and equally worthless if the
-//! predicate that checks it would pass on a message that violated it. So
-//! [`violations`] is a single function that returns every broken invariant
-//! it finds, and it is called three times on the same code path:
-//!
-//! 1. on the real message (must be empty);
-//! 2. on a copy with a NaN-elevation cell's `state` code flipped to
-//!    `Observed` (must fire).
-//!
-//! And the sweep counts each [`CellState`] it saw, asserting every one of
-//! the four is present, so no branch of it is vacuous.
+//! `violations` reports no findings for the original message. It reports a
+//! violation after an unobserved elevation is changed to `0.0`, and another
+//! after a NaN cell is relabelled `Observed`. The sweep also checks all four
+//! [`CellState`] values.
 
 #![cfg(feature = "ros")]
 #![allow(
@@ -66,7 +54,7 @@ fn fixture_map() -> Map {
     let old_id = BlockId::new(0, 0, 0);
     let old_stamp = Timestamp::from_nanos(OLD_NS);
     let block = map.allocate(old_id, old_stamp).expect("allocates");
-    // A crossing in the (4, 4) lane: free above, material below.
+    // A crossing in column (4, 4): free above, material below.
     for (lz, d) in [(3_u8, 0.075_f32), (2, 0.025), (1, -0.025), (0, -0.075)] {
         block.set_voxel(
             VoxelIndex::new(4, 4, lz).expect("in range"),
@@ -78,7 +66,7 @@ fn fixture_map() -> Map {
             },
         );
     }
-    // Observed but all free in the (5, 4) lane: no sign change anywhere.
+    // Observed but all free in column (5, 4): no sign change anywhere.
     for lz in 0..4_u8 {
         block.set_voxel(
             VoxelIndex::new(5, 4, lz).expect("in range"),
@@ -512,7 +500,7 @@ fn finite_ros_inputs_that_overflow_derived_geometry_are_refused() {
 /// silent drift.
 ///
 /// The digest is over a canonical dump written **in this test**, not over
-/// any container format — the same rule the map-state golden follows: a message-representation change must show up here
+/// any container format — the same rule as the reference map-state check: a message-representation change must show up here
 /// deliberately, not be papered over by a serialiser.
 #[test]
 fn the_published_messages_are_deterministic_and_pinned() {

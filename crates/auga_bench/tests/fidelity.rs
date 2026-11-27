@@ -1,6 +1,3 @@
-//! The twin's **rendered** nadir depth of the arena heightfield bed is fused
-//! through `CpuIntegrator` and `DemView`, then scored against the exact analytic DEM.
-
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -13,30 +10,24 @@ use auga_bench::fidelity::{
 };
 use auga_core::{Duration, ProviderId};
 
-/// The quadrature sum of the fixture's error sources stays below 0.5 mm. A convention bug
-/// or systematic bias would add a second error source and exceed the bound.
-/// The bound is 20× tighter than the 1 mm RMS limit.
+/// Upper bound on the fixture's discretization RMS error, in metres. A convention bug or
+/// systematic bias would exceed this bound. The bound is 20× tighter than the 1 mm limit.
 const DISCRETIZATION_RMS_BOUND_M: f64 = 0.5e-3;
 
-/// A systematic bias (rendered surface consistently above/below truth) is the
-/// signature of a twin *defect*, distinct from zero-mean discretization noise.
-/// Bilinear-DEM-vs-triangulated-mesh disagreement is near zero-mean; this
-/// bound rejects a real offset.
+/// Reject a systematic offset between the rendered surface and truth.
+/// Bilinear DEM versus triangulated mesh differences are near-zero-mean noise.
 const BIAS_BOUND_M: f64 = 0.3e-3;
 
-/// GOLDEN — the fused map-state hash of the 10 mm twin-fidelity session (the
-/// determinism pin, fixed-hash test). The whole path (committed rendered depth →
-/// integrator) is a pure function of the fixture; re-rendering the fixture
-/// headless reproduces the depth bytes, and fusion reproduces this hash. DO NOT
-/// edit to make a changed fixture/pipeline pass — re-pin with a change log
-/// entry.
+/// Fixed hash of the 10 mm twin-fidelity map state. The fixture determines
+/// the rendered depth and fused map. Do not change this value to accept a
+/// changed fixture or pipeline; document the change when re-pinning.
 const PINNED_MAP_HASH_10MM: &str =
     "9f681dd7eceb09287137248d26a13d03450cb3d1b01748cb27b50119a2710be9";
 const PINNED_MAP_HASH_5MM: &str =
     "0f0e663189cd91c17dac34a7d2ad560abe58a193819cf66e78072bce420a50aa";
 
-/// Checks that fusing rendered depth matches analytic-depth fusion within the
-/// rendering-discretization bound.
+/// Check that fusion of rendered depth matches analytic-depth fusion within
+/// the rendering-discretization limit.
 #[test]
 fn twin_rendered_depth_reproduces_analytic_a2a() {
     let session = FidelitySession::load_committed().expect("fidelity fixture loads");
@@ -70,10 +61,10 @@ fn twin_rendered_depth_reproduces_analytic_a2a() {
             .errors
             .expect("the twin-fusion DEM must actually observe cells");
 
-        // (1) The 1 mm RMS limit itself — the acceptance threshold.
+        // (1) The 1 mm RMS limit.
         assert!(
             errors.rms_m <= A2A_GATE_RMS_M,
-            "`{}`: twin-fusion RMS {:.4} mm > {:.0} mm 1 mm RMS limit — TWIN DEFECT, report loudly",
+            "`{}`: twin DEM RMS {:.4} mm exceeds the {:.0} mm limit; check the twin",
             report.name,
             errors.rms_m * 1e3,
             A2A_GATE_RMS_M * 1e3,
@@ -130,7 +121,7 @@ fn twin_rendered_depth_reproduces_analytic_a2a() {
         assert_eq!(
             report.map_hash.to_string(),
             pin,
-            "GOLDEN FAILURE for `{}` (do not re-pin without a change log entry)",
+            "Map hash differs from pinned value for `{}` (do not re-pin without a change log entry)",
             report.name,
         );
     }

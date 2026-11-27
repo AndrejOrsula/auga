@@ -1,21 +1,15 @@
-//! The golden is a MINIATURE deterministic session on the tier-1 CPU
-//! path: exact analytic evidence (one depth map + oriented points +
-//! free-space rays, all seeds derived from a fixed run-identity hash)
-//! fused by the hand-written `CpuIntegrator`, judged by the real
-//! `DemView`. The artifacts it produces are pinned.
+//! The miniature session fuses analytic depth, oriented points and free-space
+//! rays with `CpuIntegrator`, then evaluates the DEM with `DemView`. Seeds
+//! derive from a fixed run-identity hash.
 //!
-//! Any change to the update law, traversal rules, encode, DEM extraction
-//! or hash layout fails these tests LOUDLY. Do not edit the pinned values
-//! to make a changed implementation pass — a legitimate spec change needs
-//! a change log entry first.
+//! Changes to the update law, traversal, encoding, DEM extraction or hash
+//! layout can change the pinned values. Do not update them without a
+//! change log entry.
 //!
-//! Environment claim: bit-identical in the pinned
-//! CPU-golden environment (CI's linux/x86_64 toolchain per
-//! `rust-toolchain.toml`). The arithmetic below deliberately avoids every
-//! platform-varying operation: camera rotations are exact rational
-//! quaternions (no libm trigonometry) and all float work is IEEE-exact
-//! (+, −, ×, /, √), so the same values are expected — though not claimed
-//! — on other IEEE-754 hosts.
+//! The pinned environment is CI's linux/x86_64 toolchain in
+//! `rust-toolchain.toml`. Camera rotations use exact rational quaternions, and
+//! float operations (+, −, ×, /, √) are IEEE-exact on this path; other
+//! IEEE-754 hosts are expected to match, but are not covered by this claim.
 
 #![cfg(feature = "golden")]
 #![allow(
@@ -34,14 +28,14 @@ use auga_bench::golden::compare_hashes;
 use auga_core::map::MapStateHash;
 use auga_core::{DemCell, DemColumn, Duration, ProviderId, SourceId, Timestamp, seed_for};
 
-/// The fixed run-identity hash every golden seed derives from.
+/// Fixed run-identity hash used to derive each test seed.
 const HASH: [u8; 32] = [0xA8; 32];
 
-/// GOLDEN VALUE — the miniature session's canonical map-state hash, hex.
-/// DO NOT EDIT to make a changed implementation pass (module docs).
+/// Pinned hex map-state hash for the miniature session. Do not change it to
+/// make a modified implementation pass (see module docs).
 const PINNED_MAP_HASH: &str = "4241917885cc3ebbbb3d08f0c256a904b7ceec74c5fd8f8d46e32aa3158e5c93";
 
-/// GOLDEN VALUES — the session's pinned accuracy numbers (metres).
+/// Pinned accuracy values for the session, in metres.
 /// Exact f64 equality: every operation on the path is IEEE-exact
 /// (verified identical between dev and release profiles at pin time).
 /// The 22 `Unobserved` cells are the depth view's coverage edge and part of
@@ -60,8 +54,8 @@ const PINNED_OBSERVED_DUMP_SHA256: &str =
     "c0beb2a4649d869d1a347aebcf94554344993ead4c5c6932aeb0cc6a490dcb77";
 const PINNED_MAX_M: f64 = 5.473523400723879e-4;
 
-/// The committed miniature session, exactly (any edit changes the golden
-/// and must re-pin only after documenting the change).
+/// Exact committed miniature session. Any edit changes the pinned values
+/// and requires a change log entry.
 fn mini_session() -> (
     auga_core::map::Map,
     auga_fusion::dem::DemView,
@@ -134,7 +128,7 @@ fn mini_session() -> (
     .expect("session integrates");
     assert!(
         output.stats.fused_updates > 0,
-        "the golden must fuse something"
+        "the session must produce at least one fused update"
     );
 
     let view = extract_dem(
@@ -148,6 +142,7 @@ fn mini_session() -> (
     (output.map, view, eval, accuracy)
 }
 
+/// Require the map-state hash to match the pinned hex.
 #[test]
 fn golden_map_state_hash_is_pinned() {
     let (map, _, _, _) = mini_session();
@@ -159,7 +154,7 @@ fn golden_map_state_hash_is_pinned() {
     let comparison = compare_hashes(MapStateHash::from_bytes(expected_bytes), map.state_hash());
     assert!(
         comparison.is_match(),
-        "GOLDEN FAILURE (do not re-pin without a change log entry): {comparison}"
+        "Map hash differs from pinned value (do not re-pin without a change log entry): {comparison}"
     );
 }
 
@@ -186,7 +181,7 @@ fn golden_accuracy_numbers_are_pinned() {
     ] {
         assert!(
             measured == pinned,
-            "GOLDEN FAILURE on {name}: measured {measured:.17e} != pinned {pinned:.17e} \
+            "{name} differs from pinned value: measured {measured:.17e}, expected {pinned:.17e} \
              (do not re-pin without a change log entry)"
         );
     }
@@ -251,9 +246,7 @@ fn golden_percentiles_match_independent_observed_cell_oracle() {
     assert_eq!(sha256::hex(&dump_hash), PINNED_OBSERVED_DUMP_SHA256);
 }
 
-/// Determinism, proven not assumed: two from-scratch runs of the session
-/// are bit-identical in both the map-state hash and every accuracy
-/// number.
+/// Two fresh runs must match in map-state hash and every accuracy value.
 #[test]
 fn golden_session_is_deterministic_across_two_runs() {
     let (map_a, _, _, acc_a) = mini_session();

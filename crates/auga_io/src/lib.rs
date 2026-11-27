@@ -1,23 +1,16 @@
-//! I/O adapters for `auga`: NatNet pose ingest, clock estimation, command
-//! planning, synthetic sources, external depth and change payloads, ROS output,
-//! and session recording and replay. Camera image decoding is not implemented.
-//! The pose buffer lives in `auga_core::seam::pose`.
+//! Adapters for NatNet poses, source clocks, synthetic data, external frames,
+//! ROS output, and session recording/replay. Camera image decoding is not
+//! implemented; the pose buffer is in `auga_core::seam::pose`.
 //!
-//! The NatNet adapter converts Motive Y-up poses to the core `World` frame. [`clock`] estimates source timing. [`synthetic`] exercises the same
-//! encoder and decoder path with scheduled dropouts and clock offsets. The
-//! send-free [`command`] API structures Tier-1 writes and refuses Tier-2.
+//! NatNet converts Motive Y-up poses to `World`. [`mocap::health`]
+//! reports tracking evidence; [`mocap::contact`] prevents marker centroids
+//! from becoming terrain geometry. [`session`] records raw inputs,
+//! calibration and config for deterministic replay. The send-free
+//! [`command`] API structures Tier-1 writes and refuses Tier-2.
 //!
-//! [`session`] stores raw observations, clock models, calibration and config
-//! in a versioned canonical byte format; replay recomputes derived products.
-//! [`mocap::health`] reports tracking evidence. [`mocap::contact`] prevents
-//! optical marker centroids from becoming terrain
-//! [`GeometryObs`](auga_core::GeometryObs) values. With the `ros` feature,
-//! map, cloud and diagnostic products use independent per-sink rates. Emission
-//! adds no wait, though Zenoh may wait ([`ros::sink`]); drops are counted.
-//! Unobserved elevation is NaN, requires a `state` layer and contributes no
-//! cloud point.
-//!
-//! Peers must use `rmw_zenoh`.
+//! With `ros`, each sink has an independent rate limit. Emission does not
+//! wait, though Zenoh may ([`ros::sink`]); refusals are counted. Unobserved DEM
+//! cells encode as NaN, require a `state` layer and produce no cloud point.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

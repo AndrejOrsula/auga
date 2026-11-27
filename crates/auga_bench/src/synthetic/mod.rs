@@ -1,14 +1,9 @@
-//! Pure-Rust replay of the committed Blender render fixture.
-//!
-//! The offline render stores RGB, planar metric depth, normals, world
-//! positions, and exact analytic DEM data in `fixtures/synthetic_session/`.
-//! This module emits RGB and depth through `StreamSource`. The build does not
-//! require Blender or native dependencies.
-//!
-//! Reprojection is checked against the rendered Position pass. Background
-//! pixels are invalid; they are not zero-range measurements. The fixture has
-//! no sensor-noise model, so its exact truth does not establish real-world
-//! accuracy. A fixture and seed produce byte-identical observations.
+//! Pure-Rust replay of the committed Blender fixture, emitting RGB
+//! and planar metric depth through [`StreamSource`]. The build needs no
+//! Blender or native dependencies. Reprojection is checked against Position;
+//! background pixels are invalid, not zero-range measurements. The fixture
+//! has no sensor-noise model, so it establishes no real-world accuracy.
+//! Replays of the same fixture and seed are byte-identical.
 
 use std::collections::HashSet;
 use std::io::Read;
@@ -86,13 +81,10 @@ impl From<auga_core::Error> for SyntheticError {
     }
 }
 
-/// The exact analytic DEM (metres) sampled directly from
-/// `heightfield.dem_from_heightmap` — the ground-truth heightfield the bed was
-/// displaced from.
+/// Exact analytic DEM in metres, sampled from `heightfield.dem_from_heightmap`.
 ///
-/// Row-major `rows × cols`; row `0` is world `y = −arena_y/2`, column `0` is
-/// world `x = −arena_x/2` (the authoring UV convention of
-/// `author_arena.py`). Heights are bed-surface elevations in metres.
+/// Stored row-major (`rows × cols`): row 0 is world `y = −arena_y/2`, column
+/// 0 is `x = −arena_x/2`. Heights are bed-surface elevations in metres.
 #[derive(Debug, Clone)]
 pub struct Dem {
     rows: usize,
@@ -266,7 +258,7 @@ impl FrameData {
     }
 }
 
-/// A loaded synthetic session: every rendered frame plus the exact DEM.
+/// Loaded synthetic session: rendered frames and exact DEM.
 #[derive(Debug, Clone)]
 pub struct SessionFixture {
     /// Image resolution `(width, height)`.
@@ -360,7 +352,7 @@ impl SessionFixture {
     }
 }
 
-/// Session timing/identity parameters — every value stated, none defaulted.
+/// Explicit session timing and identity parameters.
 #[derive(Debug, Clone, Copy)]
 pub struct SessionParams {
     /// The source's session identity.
@@ -389,10 +381,10 @@ impl SessionParams {
 
 /// A pure-Rust [`StreamSource`] replaying a [`SessionFixture`].
 ///
-/// Each frame emits two observations under one monotone `seq` counter: the
-/// RGB image ([`Payload::Image`]) then the metric depth ([`Payload::Depth`]),
-/// sharing the frame's mid-exposure [`Timestamp`]. When the session is
-/// exhausted, [`poll`](StreamSource::poll) returns [`Poll::Pending`].
+/// Each frame emits RGB ([`Payload::Image`]) then metric depth
+/// ([`Payload::Depth`]) with one increasing `seq` and the shared mid-exposure
+/// [`Timestamp`]. At finite replay end, [`poll`](StreamSource::poll) returns
+/// [`Poll::Pending`].
 #[derive(Debug)]
 pub struct SyntheticSource {
     fixture: SessionFixture,
@@ -552,11 +544,13 @@ impl StreamSource for SyntheticSource {
     }
 }
 
-/// The digest absorbs, per emitted observation in order: source id, seq,
-/// stamp, a payload-kind tag, and the payload's own bytes (dimensions +
-/// pixels for an image; dimensions + `f32` depth bits + validity words for
-/// depth). Nothing reads a clock; the stream is a pure function of the
-/// fixture and [`SessionParams`].
+/// Canonical SHA-256 of a full [`SyntheticSource`] replay. Identical streams
+/// produce identical digests.
+///
+/// In observation order, the digest includes source id, `seq`, stamp, payload
+/// kind and payload bytes: image dimensions and pixels, or depth dimensions,
+/// `f32` bits and validity words. It reads no clock; output depends only on
+/// the fixture and [`SessionParams`].
 ///
 /// # Errors
 ///
@@ -703,16 +697,13 @@ pub(crate) fn parse_at<T: core::str::FromStr>(tok: &[&str], i: usize) -> Result<
         .map_err(|_| SyntheticError::Parse(format!("unparseable token at index {i}")))
 }
 
-/// Largest `session.manifest` or `dem.meta` the fixture loaders read. The
-/// committed fixtures' text files are under 1 KiB.
+/// Maximum accepted size of `session.manifest` or `dem.meta` (loader reads at most one extra byte).
 pub(crate) const MAX_FIXTURE_TEXT_BYTES: usize = 1 << 20;
 
-/// Most frames a fixture manifest may declare or list. The committed
-/// fixtures hold 3.
+/// Maximum frames a fixture manifest may declare or list.
 pub(crate) const MAX_FIXTURE_FRAMES: usize = 4096;
 
-/// Most whitespace-separated tokens a manifest or metadata line may hold;
-/// a committed frame line holds 26.
+/// Maximum whitespace-separated tokens per manifest or metadata line.
 pub(crate) const MAX_LINE_TOKENS: usize = 64;
 
 /// The whitespace-separated tokens of one fixture text line, refused past

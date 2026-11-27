@@ -12,7 +12,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-# Reuse render configuration, compositor and EXR decoding.
+# Reuse render settings and EXR helpers.
 import render_synthetic_session as rss  # noqa: E402
 
 
@@ -115,12 +115,12 @@ def main():
         passes = rss.load_multilayer(hits[0])
         depth = passes["depth"][:, :, 0]
 
-        # Mask background/sky, where Cycles writes a very large Z value.
+        # Exclude background and sky, where Cycles writes a very large Z value.
         valid = np.isfinite(depth) & (depth > 0.0) & (depth < 1.0e6)
         depth_out = np.where(valid, depth, 0.0).astype("<f4")
         valid_out = valid.astype(np.uint8)
 
-        # Store only depth and validity; other passes remain in the EXR.
+        # Store depth and validity; other passes remain in the EXR.
         rss.write_bin(
             os.path.join(opts["fixture"], f"frame_{fi}.depth_f32"), depth_out)
         rss.write_bin(
@@ -142,8 +142,8 @@ def main():
 
     with open(os.path.join(opts["fixture"], "session.manifest"), "w") as f:
         f.write("\n".join(manifest) + "\n")
-    print(f"[fidelity] wrote fixture -> {opts['fixture']}")
-    print(f"[fidelity] large EXRs -> {exr_dir}")
+    print(f"[fidelity] fixture written: {opts['fixture']}")
+    print(f"[fidelity] EXR files: {exr_dir}")
 
 
 if __name__ == "__main__":

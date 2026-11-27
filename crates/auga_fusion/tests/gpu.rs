@@ -1,6 +1,6 @@
-//! Gated (`--features gpu` + runtime device probe): the i64 op-set
-//! conformance kernel, CPU↔GPU parity on committed analytic scenes for
-//! all three evidence kinds, and same-machine GPU determinism.
+//! With `--features gpu`, a usable
+//! device enables i64 conformance, CPU/GPU parity for three evidence kinds,
+//! and same-device determinism.
 
 use auga_core::map::{VOXELS_PER_BLOCK, Voxel, VoxelBlock, VoxelIndex};
 use auga_fusion::gpu::{geom, layout, parity_m2_tol_lsb, parity_sdf_tol_lsb};
@@ -95,7 +95,7 @@ fn pack_reuses_the_caller_buffer() {
     assert_eq!(words[0], first);
 }
 
-#[allow(clippy::items_after_test_module)] // cfg-gated device suite below
+#[allow(clippy::items_after_test_module)] // device tests below require the gpu feature
 #[cfg(feature = "gpu")]
 #[allow(clippy::unwrap_used, reason = "test fixtures may panic")]
 mod device_suite {
@@ -933,7 +933,7 @@ mod device_suite {
         let mask = dynamics_mask(0, 1_000_000, 1, true);
         let face = mask.exclusions()[0].volume.volume.max()[0];
         // Exact representable translation and zero sensor x: depth hit x
-        // equals face on both backends. Zero gate tolerance, no epsilon.
+        // equals face on both backends. Zero containment tolerance, no epsilon.
         // Adjacent representable inputs pin closed containment on each side.
         for (x, excluded) in [(face.next_down(), 1), (face, 1), (face.next_up(), 0)] {
             let mut fixtures = mask_observations();

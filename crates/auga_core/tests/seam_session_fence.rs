@@ -1,32 +1,28 @@
-//! Standing guard for the session seam's `compile_fail` pair.
+//! Check the session interface's `compile_fail` pair.
 //!
-//! The pair in [`auga_core::Recorder`]'s documentation is the shipped oracle
-//! for "a caller holding only `&mut dyn Recorder` cannot record a
+//! The pair in [`auga_core::Recorder`]'s documentation checks that "a caller holding only `&mut dyn Recorder` cannot record a
 //! calibration": the fence must fail to compile, and its companion — one
 //! identifier apart — must compile. Between them they detect a `Calibration`
 //! variant in any shape, and a rename or an import that rots.
 //!
-//! What they cannot detect is a typo in the fence's **own** guarded token.
+//! The compiler cannot detect a typo in the guarded token.
 //! `SessionEvent::Calibraton` and `SessionEvent::Calibration` are both absent
 //! from the enum and both raise `E0599`, so the fence stays green on stable,
 //! under `RUSTC_BOOTSTRAP=1` and on nightly — and a fence whose token no
 //! longer names its subject is dead: the real variant can land and it will
 //! say nothing.
 //!
-//! While the variant is absent the typo reads the same to the compiler, which
-//! is the whole window the fence is meant to cover; the two diverge only once
-//! the variant lands, after the event the fence exists to announce. Measured:
+//! While the variant is absent, both names fail the same way. They diverge only
+//! after the variant lands. Measured:
 //! with the token typo'd, and with the fence retargeted to another absent
-//! name, the pair stays green on stable and under `RUSTC_BOOTSTRAP=1`. This
-//! guard catches both by reading the fence as text — deliberately mechanical,
-//! in the same spirit as
+//! name, the pair stays green on stable and under `RUSTC_BOOTSTRAP=1`. A text check catches both cases, like
 //! `hull_code_never_names_a_terrain_or_evidence_type` and
 //! `scripts/check_core_purity.sh`.
 //!
-//! The compile-fail pair also needs the feature matrix: run
+//! Check both feature configurations: run
 //! `cargo test -p auga_core --doc --locked` and
 //! `cargo test -p auga_core --doc --no-default-features --locked`. The latter
-//! catches a `Calibration` variant gated out of the default feature set;
+//! catches a `Calibration` variant disabled when default features are used;
 //! `--all-targets` does not include doctests.
 //!
 //! If this public API changes, update the test in the same change. The

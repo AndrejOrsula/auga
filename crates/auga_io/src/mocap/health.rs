@@ -129,16 +129,11 @@ pub struct HealthPolicy {
 impl HealthPolicy {
     /// Creates a policy from deployment thresholds.
     ///
-    /// Supply `residual_spike_m` from the deployment's residual limit in
-    /// metres, `degraded_gap_frames` as the number of consecutive missing pose
-    /// frames that degrades a source, `down_after` as the staleness duration
-    /// for each claimed evidence kind, and `max_frame_interval` as the largest
-    /// acceptable interval between frames. A residual is a spike only when it
-    /// is strictly greater than `residual_spike_m`; an interval is late only
-    /// when it is strictly greater than `max_frame_interval`. Durations use
-    /// the session timeline. A source is `Down` once all claimed evidence kinds
-    /// have been stale for `down_after`; one stale kind may make it `Degraded`
-    /// while another claimed kind remains fresh.
+    /// Thresholds are residual metres, missing pose frames before degradation,
+    /// staleness per claimed evidence kind, and maximum frame interval.
+    /// Residual/interval limits are strict; durations use session time. The
+    /// source is `Down` when all claimed kinds reach `down_after`, `Degraded`
+    /// when only some do.
     ///
     /// # Errors
     ///
@@ -349,21 +344,9 @@ pub struct FrameContinuity {
     /// Payloads on this source that carry no tracking evidence at all
     /// (an image or depth buffer on a mocap source). Counted, not folded.
     pub foreign_payloads: u64,
-    /// Rigid-body samples naming a body **another sample in the same frame
-    /// already named**.
-    ///
-    /// One frame is one observation of a body, so the repeat does not count
-    /// as a second pose frame — see [`BodyHealth::pose_frames`]. It is
-    /// This records repeated samples in the stream. Samples naming the same
-    /// valid body in one frame contribute one per-body frame tally and are
-    /// counted here.
-    ///
-    /// The earlier sample may be in the same poses payload or in an earlier
-    /// poses payload of the same open frame: a body named once by each of
-    /// two poses payloads sharing a frame number counts one here and one
-    /// pose frame. A poses payload that arrives after a later frame has
-    /// opened is not folded into the body table, and only repeats within
-    /// that one payload count here.
+    /// Repeated body samples within one open frame. A body still contributes
+    /// one pose frame ([`BodyHealth::pose_frames`]); repeats may span poses
+    /// payloads. Payloads for closed frames do not update the body table.
     pub duplicate_bodies: u64,
 }
 
@@ -664,19 +647,12 @@ pub struct SourceMocapHealth {
     /// Tracking validity and residual, one row per body, in ascending [`BodyId`] order.
     /// A body never seen has **no row**.
     pub bodies: Vec<BodyHealth>,
-    /// Core health state and the instant it was entered. `report` returns
-    /// `None` before the first observation. `report_at` evaluates at the
-    /// caller's time, clamped to the latest observation stamp. If silence
-    /// changes the state, `since` is the staleness threshold crossing derived
-    /// from the last observation. With no observations, `report_at` returns
-    /// `Down` with `since` equal to the query time.
-    ///
-    /// The state summarizes latest-frame reasons and query-time staleness
-    /// against [`HealthPolicy`]. It does not apply thresholds to every product.
-    /// For example, a claimed marker source that reports empty frames remains
-    /// `Ok` unless a policy threshold applies; [`markers`](Self::markers)
-    /// retains `Reported { latest: 0, empty_frames: n }` separately from
-    /// `NeverReported`.
+    /// Core health state and entry instant. `report` returns `None` before the
+    /// first observation; [`report_at`](MocapHealthMonitor::report_at) clamps
+    /// its query time to the latest observation and derives silence transitions
+    /// from stale evidence. Empty marker frames alone do not degrade a source:
+    /// [`markers`](Self::markers) distinguishes `Reported { latest: 0,
+    /// empty_frames: n }` from `NeverReported`.
     pub state: Option<SourceHealth>,
     /// Reasons for the state at the report's evaluation instant. See
     /// [`HealthReasons`] for frame-scoped and query-time fields.
@@ -860,12 +836,9 @@ struct BodyAccum {
     malformed_residuals: u64,
     first_valid: Timestamp,
     last_valid: Timestamp,
-    /// The frame number of the latest folded poses payload that named this
-    /// body. A folded poses payload names a frame no earlier than the held
-    /// pose frame (`MocapHealthMonitor::pose_seq`), so a sample whose frame
-    /// number equals this one names a body the **same open frame** already
-    /// named — earlier in the same payload or in an earlier poses payload of
-    /// that frame — and is a duplicate, not a second pose frame.
+    /// Latest folded poses frame naming this body. A sample with the same
+    /// sequence names it again in the open frame, whether in this payload or
+    /// an earlier one, and counts as a duplicate rather than another pose frame.
     named_seq: Option<u64>,
 }
 
@@ -922,23 +895,13 @@ pub struct MocapHealthMonitor {
     bodies: BTreeMap<u32, BodyAccum>,
     pose_frames: u64,
     latest_stamp: Option<Timestamp>,
-    /// The stamp of the **first-arriving** payload of the latest *tracking*
-    /// frame, which is what the interval to the next frame is measured from.
-    ///
-    /// Deliberately not the same quantity as `frame_stamp`, and the asymmetry
-    /// is real: `frame_stamp` is the frame's **minimum**, this is whichever
-    /// payload of the frame arrived first. When the payloads of one frame
-    /// disagree about the instant, `longest_interval`, `late_frames` and
-    /// `reasons.late_frame` therefore depend on arrival order — and since
-    /// `late_frame` is a *reason*, so do the rolled-up state and
-    /// `SourceHealth::since`. That is escape 2 of the three the module docs
-    /// enumerate, and it is exactly why the order-independence property is
-    /// stated for payloads that **share** the frame's stamp, as the payloads
-    /// decoded from one NatNet datagram do. Pinned as a divergence by
+    /// First-arriving stamp of the latest tracking frame; the next interval
+    /// starts here. Unlike [`Self::frame_stamp`], this is not the frame's
+    /// minimum. If payload stamps differ, interval and late-frame reports,
+    /// state, and `since` may depend on arrival order. NatNet payloads from one
+    /// datagram share a stamp, the precondition for the replay guarantee. See
     /// `the_frames_instant_is_the_earliest_of_its_payloads_not_the_latest` and
-    /// by `the_interval_into_a_frame_is_measured_from_its_first_arriving_payload`
-    /// — the latter over three frames, so that the first-arriving *mechanism*
-    /// is pinned and not merely one of its consequences.
+    /// `the_interval_into_a_frame_is_measured_from_its_first_arriving_payload`.
     last_frame_stamp: Option<Timestamp>,
     last_valid_pose: Option<Timestamp>,
     frame_facts: FrameFacts,
@@ -1050,10 +1013,9 @@ impl MocapHealthMonitor {
 
     /// Folds one observation into this source's health report.
     ///
-    /// The monitor uses the observation's source, sequence, stamp, and payload.
-    /// Bodies first appear after a valid pose. A refused observation does not
-    /// change monitor state; body limits are checked against all distinct new
-    /// bodies before folding.
+    /// Uses the observation's source, sequence, stamp and payload. Bodies
+    /// appear after a valid pose. All distinct new bodies are checked against
+    /// the limit before folding; refusal leaves monitor state intact.
     ///
     /// # Errors
     ///
@@ -1216,25 +1178,12 @@ impl MocapHealthMonitor {
         }
     }
 
-    /// Returns a report evaluated at `now` without changing monitor state.
-    /// Staleness may change the returned state and reasons. The observation-
-    /// driven [`report`](Self::report) and [`digest`](Self::digest) are
-    /// unchanged.
-    ///
-    /// - **Evaluation instant.** `now` is raised to the latest observation
-    ///   stamp when it is earlier, so a query can never un-stale evidence the
-    ///   monitor has already judged stale.
-    /// - **`since`.** An unchanged state keeps its observation-driven `since`.
-    ///   For a silence-driven transition, each stale claimed evidence kind
-    ///   with last stamp `L` crossed at `L + down_after`. `Degraded` uses the
-    ///   earliest crossing; `Down` uses the latest, when every claimed kind is
-    ///   stale. The transition stamp is clamped to the latest observation
-    ///   stamp. A transition not explained by a staleness crossing uses that
-    ///   latest observation stamp. Queries during the same silence return the
-    ///   same `since`.
-    /// - **No observations.** The returned state is `Down`, because the
-    ///   monitor has no evidence, and its `since` is `now`: with nothing
-    ///   observed there is no earlier instant to name.
+    /// Evaluates staleness without mutation; [`report`](Self::report) and
+    /// [`digest`](Self::digest) remain observation-driven. Clamp `now` to the
+    /// latest observation. Unchanged state keeps `since`; silence transitions
+    /// use stale-kind crossings `L + down_after` (`Degraded`: earliest,
+    /// `Down`: latest when all are stale), clamped to that observation. Other
+    /// transitions use its stamp. With no observations, `Down` begins at `now`.
     #[must_use]
     pub fn report_at(&self, now: Timestamp) -> SourceMocapHealth {
         let now = self.latest_stamp.map_or(now, |latest| now.max(latest));
@@ -1293,54 +1242,14 @@ impl MocapHealthMonitor {
 
     // -- folding ---------------------------------------------------------
 
-    /// Opens the frame this payload names, if it is not the open one already.
-    ///
-    /// **Every** payload comes through here — poses, markers, and anything
-    /// that is not tracking evidence at all — because the frame a payload
-    /// belongs to is decided by its [`seq`](Observation::seq) and by nothing
-    /// else. The tracking-frame *accounting* is a separate question and stays
-    /// in [`fold_frame`](Self::fold_frame): a foreign payload names a frame
-    /// without being evidence that the frame arrived, so it never advances
-    /// [`FrameContinuity::frames`], `dropped`, `late_frames` or `last_seq`.
-    ///
-    /// Splitting the two is what makes the boundary work happen **once per
-    /// frame, at the frame's first payload of any kind**. Doing it in
-    /// `fold_frame` instead left a foreign payload of frame *N* evaluated
-    /// before frame *N*'s first tracking payload attributed to frame *N−1* —
-    /// and then, at the boundary, committed into `committed_state` as though
-    /// it were the previous frame's own verdict. That broke the baseline the
-    /// whole frame-scoped state machine rests on: `reevaluate` compares
-    /// against the verdict as of the end of the previous frame, which has to
-    /// be a value no payload of the current frame has touched.
-    ///
-    /// A payload whose `seq` is *behind* the open frame does not reopen
-    /// anything: the open frame keeps accumulating, and a tracking payload
-    /// additionally records the reversal in
-    /// [`FrameContinuity::out_of_order`].
-    ///
-    /// The two payload kinds are treated **asymmetrically** in that case, and
-    /// the asymmetry is deliberate rather than overlooked. A *foreign* payload
-    /// naming a closed frame raises no flag on the open one — `observe` guards
-    /// its `frame_facts.foreign` with `frame_seq == Some(obs.seq)`, so a fact
-    /// never lands in a frame the payload is not about. A *tracking* payload
-    /// naming a closed frame does set [`HealthReasons::out_of_order`] on the
-    /// open frame, because what it reports is not a property of the frame it
-    /// names but of the **stream**: frame numbers went backwards, and that is a
-    /// continuity fault of the source, which frame continuity exists to report rather
-    /// than to absorb. Only a stream whose frame numbers go backwards can reach
-    /// either case at all.
-    ///
-    /// Both halves are asserted rather than described.
-    /// `a_foreign_payload_belongs_to_the_frame_its_seq_names_whenever_it_arrives`
-    /// pins the foreign half — its last observation is a foreign payload naming
-    /// a frame that has already closed, and it asserts that the open frame stays
-    /// `Ok` with [`HealthReasons::foreign_payload`] clear. The tracking half is
-    /// pinned by
-    /// `a_frame_number_that_goes_backwards_degrades_the_open_frame_and_clears_with_it`,
-    /// which asserts [`HealthReasons::out_of_order`] itself, the state it rolls
-    /// up into, the instant that state is entered — the **open** frame's, not
-    /// the backwards payload's — and that the flag clears with the frame while
-    /// [`FrameContinuity::out_of_order`] goes on counting.
+    /// Enters the frame named by [`Observation::seq`]. Tracking counts are
+    /// handled by [`fold_frame`](Self::fold_frame); foreign payloads do not
+    /// advance [`FrameContinuity::frames`] or [`FrameContinuity::last_seq`]. A
+    /// lower sequence never reopens a closed frame: tracking flags
+    /// [`HealthReasons::out_of_order`] and [`FrameContinuity::out_of_order`] on
+    /// the open frame, while foreign payloads do not set
+    /// [`HealthReasons::foreign_payload`]. A new sequence commits the previous
+    /// frame and clears its facts. See the frame-order tests below.
     fn enter_frame(&mut self, obs: &Observation) {
         match self.frame_seq {
             Some(open) if obs.seq <= open => {
@@ -1354,13 +1263,9 @@ impl MocapHealthMonitor {
                 }
             }
             _ => {
-                // The previous frame is complete: its verdict becomes the
-                // baseline the new frame's re-evaluations compare against.
-                // Committing here — and nowhere else — is what keeps the state
-                // machine frame-scoped; see `reevaluate`.
+                // Commit the completed frame as the new transition baseline.
                 self.committed_state = self.state;
-                // A new frame begins, so the "what just happened" facts start
-                // over. Everything cumulative lives in `continuity` instead.
+                // Reset frame facts; cumulative counts live in `continuity`.
                 self.frame_facts = FrameFacts::default();
                 self.frame_stamp = Some(obs.stamp);
                 self.frame_seq = Some(obs.seq);
@@ -1589,51 +1494,12 @@ impl MocapHealthMonitor {
         }
     }
 
-    /// Re-derives the reasons and the rolled-up state after one payload.
-    ///
-    /// **The state machine is frame-scoped, exactly like the facts it reads.**
-    /// The verdict itself is recomputed from scratch every payload — it is a
-    /// pure function of the frame's accumulated [`FrameFacts`], the body
-    /// table, and the claimed capabilities — but the *transition* is latched
-    /// against [`Self::committed_state`], the verdict as of the end of the
-    /// **previous** frame, and never against the value latched by an earlier
-    /// payload of the current one. A transition is stamped with
-    /// [`Self::frame_stamp`], the frame's own instant, not with the stamp of
-    /// whichever payload tripped it.
-    ///
-    /// That is what makes a completed frame order-independent **under the
-    /// module's precondition** — every payload of the frame carrying the
-    /// frame's own stamp — and it is not obtainable from order-independent
-    /// facts alone. (Outside the precondition `now` is the arriving payload's
-    /// stamp and staleness reads it, which is escape 3 of the three the module
-    /// docs enumerate.) Suppose a source is
-    /// already `Degraded` and stays `Degraded` through frame *N* because of a
-    /// frame-scoped reason — a residual spike, say. `enter_frame` clears the
-    /// frame's facts when the frame number advances, so at the *first* payload
-    /// of frame *N* the frame-scoped reasons are momentarily clear. Latching
-    /// against the running value, as an observation-scoped machine does, would
-    /// drop the source to `Ok` and re-stamp `since` at *t(N)* if the markers
-    /// payload came first, then re-raise `Degraded` with that new stamp — while
-    /// a poses-first ordering of the very same frame would keep the original
-    /// instant.
-    ///
-    /// Latching against the committed baseline removes the path dependence
-    /// instead of hiding it: within a frame the baseline is a constant, so the
-    /// value after the frame's last payload is `f(committed, verdict, frame
-    /// stamp)` — and all three of those are functions of the frame's *content*
-    /// rather than of the order it arrived in. The intermediate value after a
-    /// *partial* frame reflects only the payloads seen so far. The guarantee
-    /// claimed and tested here applies at frame boundaries.
-    ///
-    /// The baseline is only constant within a frame because **every** payload
-    /// crosses the frame boundary through `enter_frame`, including one that is
-    /// not tracking evidence. A payload evaluated against the *previous*
-    /// frame's facts but at the *new* frame's instant would move `self.state`
-    /// before the commit — through staleness, which reads `now`, quite apart
-    /// from any flag it raises — and the commit would then record a verdict the
-    /// new frame had already perturbed. `a_foreign_payload_arriving_first_
-    /// cannot_stamp_a_transition_with_the_previous_frame` pins that case with a
-    /// reason no foreign payload can raise.
+    /// Recomputes state and reasons from frame facts, body reports and claimed
+    /// capabilities. Transitions compare with the previous frame's committed
+    /// state and use [`Self::frame_stamp`]. Completed frames with one payload
+    /// per kind and a shared stamp are order-independent; partial or mixed-
+    /// stamp frames may differ because staleness uses each payload stamp.
+    /// `enter_frame` runs first for every payload kind.
     fn reevaluate(&mut self, now: Timestamp, transition_stamp: Timestamp) {
         let (verdict, reasons) = self.verdict_at(now);
         self.reasons = reasons;
@@ -1714,14 +1580,10 @@ impl MocapHealthMonitor {
     }
 }
 
-/// Latches `verdict` against `previous`: an unchanged state keeps the instant
-/// it was originally entered, and a changed one is entered at `entered`.
-///
-/// The caller decides that instant. `observe` passes the frame's own instant
-/// (see [`MocapHealthMonitor::reevaluate`]) and compares against the previous
-/// **frame's** verdict, never against a value latched earlier in this frame;
-/// `report_at` passes the instant silence crossed the staleness threshold and
-/// compares against the observation-driven state.
+/// Keeps `since` when `verdict == previous`; otherwise enters at `entered`.
+/// `observe` supplies the frame instant and compares with the previous frame's
+/// verdict, not an intermediate verdict from this frame. `report_at` supplies
+/// the staleness crossing and compares with observation-driven state.
 fn latched(
     previous: Option<SourceHealth>,
     verdict: HealthState,
@@ -1738,32 +1600,11 @@ fn latched(
     }
 }
 
-/// What the **current frame** contributed, so the reported state can describe
-/// now while the counters describe the session.
-///
-/// Frame-scoped rather than observation-scoped on purpose: one NatNet
-/// datagram decodes into a poses observation *and* a markers observation
-/// sharing a frame number, and the canonical replay order within a frame is
-/// decided by record bytes rather than by the order they were produced in.
-/// Every field here is set-only within a frame and cleared only when the frame
-/// number advances, so the facts a **complete** frame carries are the union of
-/// its payloads' facts, in whatever order those arrive.
-///
-/// "The frame" is the frame a payload's own `seq` names, decided in
-/// `MocapHealthMonitor::enter_frame` before the payload's kind is even looked
-/// at — so a payload that is not tracking evidence records its fact against
-/// the frame it names rather than against whichever frame was open when it
-/// happened to be evaluated.
-///
-/// Order-independent facts are necessary but **not sufficient** for a replayed
-/// session to reproduce a live health report: the state machine that reads
-/// them has to be frame-scoped too, or a transition latched from a half-seen
-/// frame re-stamps `SourceHealth::since` on one ordering and not the other.
-/// `MocapHealthMonitor::reevaluate` documents how that is closed, and
-/// `since_survives_a_frame_boundary_whichever_payload_of_the_frame_is_first`
-/// pins it. It is the three together — one frame boundary for every payload
-/// kind, order-independent facts, and a frame-scoped transition — that make a
-/// completed frame's report and digest the same live and replayed.
+/// Tracking facts accumulated for the current frame. Payloads with the same
+/// sequence contribute to one frame; `enter_frame` resets these facts for each
+/// new sequence, including when the payload is not tracking evidence. See
+/// [`MocapHealthMonitor::reevaluate`] for how the frame facts determine state
+/// and the module-level replay-order conditions for the replay guarantee.
 #[derive(Debug, Clone, Copy, Default)]
 struct FrameFacts {
     dropped: u64,
@@ -2260,24 +2101,10 @@ mod tests {
         assert_eq!(r.continuity.drop_fraction(), Some(0.6));
     }
 
-    /// A frame number that goes backwards is a fault of the **stream**, so it
-    /// lands on the frame that is open when it arrives rather than on the frame
-    /// it names, which has already closed.
-    ///
-    /// The counterpart of the test above, which pins the cumulative
-    /// [`FrameContinuity::out_of_order`] counter. This one pins the *reason* and
-    /// what follows from it: [`HealthReasons::out_of_order`] is raised, the
-    /// source rolls up to [`HealthState::Degraded`], and the transition is
-    /// stamped with the **open** frame's instant — 8 ms — rather than with the
-    /// backwards payload's own 9 ms.
-    ///
-    /// Every other reason is asserted absent, so the state that moves is
-    /// attributable to this one and to nothing else: the open frame skipped no
-    /// frame number, its interval is inside the declared bound, the rover is in
-    /// no gap, and both claimed evidence kinds are fresh. And the reason is
-    /// frame-scoped like every other [`FrameFacts`] entry — the next frame
-    /// clears it and the source returns to `Ok`, while the counter keeps its
-    /// count.
+    /// A backwards frame number flags [`HealthReasons::out_of_order`] on the
+    /// open frame, which enters `Degraded` at 8 ms rather than the payload's
+    /// 9 ms. The next frame clears the reason; the cumulative
+    /// [`FrameContinuity::out_of_order`] count remains.
     #[test]
     fn a_frame_number_that_goes_backwards_degrades_the_open_frame_and_clears_with_it() {
         let mut m = tracking();
@@ -2341,16 +2168,9 @@ mod tests {
         );
     }
 
-    /// [`HealthPolicy::new`] declares the bound as *strictly greater*, so both
-    /// sides of it are exercised: an interval of exactly `max_frame_interval` is
-    /// **not** late, and one nanosecond more is.
-    ///
-    /// The strictness is the half that a test asserting only a plainly-late
-    /// 30 ms interval cannot see — the two readings of the comparison agree
-    /// everywhere except at the bound itself, which is why the schedule visits
-    /// it. Each frame carries its markers payload as well as its poses, so the
-    /// source is not degraded by never having reported a marker frame and the
-    /// state below is attributable to lateness alone.
+    /// Pins the strict `>` rule: an interval equal to `max_frame_interval` is
+    /// not late; one nanosecond more is. Both claimed kinds report each frame,
+    /// so lateness alone determines the state.
     #[test]
     fn a_late_interval_is_measured_against_the_declared_bound() {
         let mut m = tracking();
@@ -2573,19 +2393,10 @@ mod tests {
         assert!(HealthPolicy::new(0.0, 1, ns, ns).is_ok());
     }
 
-    /// The reported state after a complete frame must therefore not
-    /// depend on that order — otherwise a replayed session could disagree
-    /// with the live one about whether the source was degraded.
-    ///
-    /// The `Ok -> Degraded` transition alone would **not** be enough: both
-    /// orders stamp a transition at the same instant, so a test built only
-    /// from transitions cannot fail when `since` becomes observation-scoped —
-    /// a test named for a property has to be able to fail when that property
-    /// breaks. Frame 6 therefore holds the state across a frame boundary for a
-    /// frame-scoped reason, which is the shape that can.
-    /// [`since_survives_a_frame_boundary_whichever_payload_of_the_frame_is_first`]
-    /// examines that shape in detail, over five frames and all four boundary
-    /// kinds.
+    /// Holding `Degraded`
+    /// across a frame boundary catches a transition incorrectly latched from
+    /// an intermediate payload; see
+    /// [`since_survives_a_frame_boundary_whichever_payload_of_the_frame_is_first`].
     #[test]
     fn the_state_after_a_frame_does_not_depend_on_payload_order_within_it() {
         let spike = 5.1e-3;
@@ -2659,24 +2470,9 @@ mod tests {
         assert_eq!(poses_first.digest(), markers_first.digest());
     }
 
-    /// The case a transition-only order test cannot reach: a source that is
-    /// **already** in a state across a frame boundary, held there by a
-    /// **frame-scoped** reason.
-    ///
-    /// `enter_frame` clears the frame's facts when the frame number advances,
-    /// so at the first payload of a frame the frame-scoped reasons are
-    /// momentarily clear. A state machine that latched against its own running
-    /// value would therefore drop to `Ok` and re-stamp `since` whenever the
-    /// markers payload of a frame was evaluated first, and re-raise `Degraded`
-    /// with the new instant — while the poses-first ordering of the very same
-    /// frame kept the original one.
-    ///
-    /// The schedule holds the rover's residual above the declared spike
-    /// threshold on frames 1, 2, 4 and 5 and drops it to nominal on frame 3,
-    /// so it exercises all four boundary shapes — `Degraded -> Degraded`
-    /// (1→2 and 4→5, the case that matters), `Degraded -> Ok` (2→3) and
-    /// `Ok -> Degraded` (3→4) — and asserts the full per-frame `since` trace,
-    /// hand-derived, under **both** within-frame orders.
+    /// Runs a five-frame schedule in both payload orders. Frames 1→2 and 4→5
+    /// remain `Degraded`, 2→3 recovers, and 3→4 degrades; the full per-frame
+    /// `since` trace must match.
     #[test]
     fn since_survives_a_frame_boundary_whichever_payload_of_the_frame_is_first() {
         const NOMINAL: f64 = 1e-3;
@@ -2886,20 +2682,9 @@ mod tests {
         assert_eq!(m.report(), observed, "query does not mutate the monitor");
     }
 
-    /// `since` is the instant the state was entered (`SourceHealth::since`),
-    /// so polling one continuous silence must name one instant, whatever the
-    /// query instants are.
-    ///
-    /// Hand derivation, policy `down_after` = 500_000_000 ns, max frame
-    /// interval 25 ms, gap threshold 2. Frame 1 at 0 carries ROVER and a
-    /// marker frame; frame 2 at 20_000_000 carries no pose (ROVER's gap is one
-    /// frame, under the threshold; the 20 ms interval is not late) and a marker
-    /// frame, so the observation-driven state is `Ok` since 0 with the last
-    /// valid pose at 0 and the last marker frame at 20_000_000. Pose evidence
-    /// therefore goes stale at 0 + 500_000_000 = 500_000_000 and marker
-    /// evidence at 20_000_000 + 500_000_000 = 520_000_000: `Degraded` (one of
-    /// two claimed kinds stale) from 500_000_000, `Down` (both) from
-    /// 520_000_000.
+    /// A continuous silence keeps one `since`: pose evidence expires at
+    /// `0 + down_after`, marker evidence at `20_000_000 + down_after`. The
+    /// source becomes `Degraded` at 500 ms and `Down` at 520 ms.
     #[test]
     fn report_at_names_one_since_across_a_continuous_silence() {
         let mut m = tracking();
@@ -2956,17 +2741,10 @@ mod tests {
         assert_eq!(m.report(), observed, "queries do not mutate the monitor");
     }
 
-    /// A query instant earlier than the latest observation is judged at the
-    /// latest observation instead, so it cannot un-stale evidence the monitor
-    /// already judged stale.
-    ///
-    /// Hand derivation, pose-only source, `down_after` 500 ms, max frame
-    /// interval 25 ms: frame 1 at 0 carries ROVER (`Ok` since 0); frame 2 at
-    /// 600_000_000 carries no pose, so the last valid pose (0) is
-    /// 600_000_000 ns old — at least 500_000_000, stale — and the only claimed
-    /// kind being stale makes the source `Down` from frame 2's instant,
-    /// 600_000_000. A query at 100_000_000 is raised to 600_000_000 and
-    /// therefore reproduces that report exactly.
+    /// An earlier query clamps to the latest observation, so it cannot
+    /// un-stale evidence. Here a pose-only source has a 500 ms timeout and a
+    /// pose at 0; the empty frame at 600 ms makes it `Down`. A query at 100 ms
+    /// returns the same report.
     #[test]
     fn report_at_before_the_latest_observation_does_not_unstale_evidence() {
         let mut m = monitor(&[Capability::OpticalTracking, Capability::Pose]);
@@ -2989,14 +2767,8 @@ mod tests {
         assert_eq!(m.report_at(Timestamp::from_nanos(600_000_000)), observed);
     }
 
-    /// The staleness predicate is `>=`: silence of exactly `down_after` is
-    /// stale, one nanosecond less is not.
-    ///
-    /// Hand derivation: both claimed kinds were last seen at 0 and
-    /// `down_after` is 500_000_000 ns. At 500_000_000 each is exactly
-    /// 500_000_000 ns old — stale — so the source is `Down`, entered at
-    /// 0 + 500_000_000. At 499_999_999 neither is, and the state is the
-    /// observation-driven `Ok` since 0.
+    /// Staleness uses `>=`: exactly `down_after` is stale; one nanosecond less
+    /// is not.
     #[test]
     fn silence_of_exactly_down_after_is_stale_and_one_nanosecond_less_is_not() {
         let mut m = tracking();
@@ -3062,15 +2834,9 @@ mod tests {
         assert_eq!(m.report().continuity.observations, 1);
     }
 
-    /// A source that claims markers and reconstructs nothing, forever, is
-    /// reported as reconstructing nothing — and stays `HealthState::Ok`.
-    ///
-    /// This is deliberate and documented on [`SourceMocapHealth::state`]: the
-    /// declared [`HealthPolicy`] carries no threshold for "empty for too
-    /// long", and inventing one here would be inventing a deployment value
-    /// nobody declared. What the product must not do is *hide* it, and it does
-    /// not: `Reported { latest: 0, empty_frames: 20 }` is a different value
-    /// from [`MarkerCount::NeverReported`] and from a healthy count.
+    /// Empty marker frames remain `Ok`: the policy has no empty-too-long
+    /// threshold. `Reported { latest: 0, .. }` stays distinct from
+    /// [`MarkerCount::NeverReported`]; the monitor does not invent evidence.
     #[test]
     fn a_source_reconstructing_no_markers_reports_the_emptiness_and_stays_ok() {
         let mut m = tracking();
@@ -3098,20 +2864,7 @@ mod tests {
         assert_ne!(r.markers.total, MarkerCount::NeverReported);
     }
 
-    /// A foreign payload belongs to the frame **its own `seq` names**, and it
-    /// says so whichever payload of that frame is evaluated first — including
-    /// when it is evaluated *before* the frame's first tracking payload.
-    ///
-    /// The canonical replay order of a
-    /// frame that carries one is therefore `foreign, markers, poses`. A
-    /// monitor that recorded the fact against whichever frame happened to be
-    /// open would file it under frame *N−1*, watch the boundary wipe it, and
-    /// commit a baseline that a payload of the *new* frame had already
-    /// perturbed — so the live and replayed reports would disagree about
-    /// `SourceHealth::since` and about the digest.
-    ///
-    /// The trace is hand-derived and asserted under both orders, and the whole
-    /// report and digest are compared, not only the flag.
+    /// Both payload orders must produce the same full report and digest.
     #[test]
     fn a_foreign_payload_belongs_to_the_frame_its_seq_names_whenever_it_arrives() {
         let foreign = |seq: u64, ns: i64| Observation {
@@ -3313,19 +3066,10 @@ mod tests {
         assert!(after.reasons.pose_evidence_stale);
     }
 
-    /// The frame boundary is the same boundary for *every* payload kind, and
-    /// that is what the fix rests on — not a special case for the
-    /// `foreign_payload` flag.
-    ///
-    /// Here the reason that moves is [`HealthReasons::marker_evidence_stale`],
-    /// which the foreign payload has nothing to do with: the source claims
-    /// markers, delivers one marker frame at *t* = 0 and none afterwards, and
-    /// crosses the declared half-second staleness exactly at frame 6. A
-    /// monitor that let a foreign payload of frame 6 re-evaluate — with frame
-    /// 6's *instant* but frame 5's *facts* — before frame 6 opened would latch
-    /// that transition against frame 5's stamp and then commit it as frame 5's
-    /// verdict. Scoping only the `foreign` fact by `seq` would not close this:
-    /// the transition happens with no foreign fact involved at all.
+    /// Opens frame 6 before reevaluation, even for foreign payloads. The source
+    /// claims markers, sees one marker frame at t=0, then crosses the 500 ms
+    /// stale threshold at frame 6. This pins the boundary when stale marker
+    /// evidence, not [`HealthReasons::foreign_payload`], causes the transition.
     #[test]
     fn a_foreign_payload_arriving_first_cannot_stamp_a_transition_with_the_previous_frame() {
         // A declared policy of this test's own: frames 100 ms apart are not
@@ -3389,32 +3133,11 @@ mod tests {
         assert_eq!(first.digest(), last.digest());
     }
 
-    /// The frame's instant is the **earliest** stamp among its payloads, not
-    /// the latest and not the first-arriving one — which is what makes the
-    /// instant a transition is *stamped with* a function of the frame's
-    /// content rather than of which payload tripped it.
-    ///
-    /// That is a narrower claim than "`SourceHealth::since` is
-    /// order-independent", and deliberately so: outside the precondition
-    /// *whether* a transition happens is itself order-dependent, by escapes 2
-    /// and 3 of the three the module docs enumerate. Here the transition is
-    /// driven by a `residual_spike` — a frame-scoped fact, order-independent by
-    /// construction — precisely so that the only thing under test is the
-    /// instant.
-    ///
-    /// Nothing else pins the `min` in `enter_frame`, and it is load-bearing:
-    /// replacing it with the last-arriving stamp leaves 487 tests green.
-    ///
-    /// This frame's two payloads deliberately carry **different** stamps, one
-    /// millisecond apart, which is outside the precondition the module's
-    /// order-independence property states — and the test shows exactly why the
-    /// precondition is there. The transition's instant is the frame's minimum
-    /// under both orders, but `longest_interval` is **not** order-independent
-    /// here, because `last_frame_stamp` is the first-arriving payload's stamp
-    /// rather than a minimum (documented on the field). In this pipeline the
-    /// two payloads of a frame carry the same datagram's stamp, so the two
-    /// quantities coincide; the asymmetry is pinned here so it cannot be
-    /// forgotten.
+    /// Pins the frame instant to the minimum payload stamp. A 1 ms stamp
+    /// difference is outside the replay precondition, but a frame-scoped
+    /// residual spike gets the same transition stamp in either order. Interval
+    /// accounting still uses the first-arriving stamp; NatNet payloads from one
+    /// datagram share a stamp. See the module-level replay conditions.
     #[test]
     fn the_frames_instant_is_the_earliest_of_its_payloads_not_the_latest() {
         const EARLY: i64 = 8_000_000;
@@ -3460,33 +3183,11 @@ mod tests {
         );
     }
 
-    /// **Escape 2 of the module docs' three, asserted rather than described.**
-    ///
-    /// A frame's *instant* is the minimum of its payloads' stamps, but the
-    /// interval *into* the frame is measured from the **first-arriving**
-    /// payload's stamp (`last_frame_stamp`), which is also the base for the
-    /// *next* frame's interval. Two consequences, and this test pins both as
-    /// divergences so neither can be quietly promoted into a stronger claim:
-    ///
-    /// - frame 2's two payloads straddle the declared 25 ms bound (20 ms and
-    ///   30 ms after frame 1), so the frame is late under one order and not
-    ///   under the other — and because [`HealthReasons::late_frame`] is a
-    ///   reason, the rolled-up [`HealthState`], `since` and the digest go with
-    ///   it. **This escape does not involve `reevaluate`'s `now` at all**, so
-    ///   re-evaluating at the frame's instant instead of the arriving
-    ///   payload's would not close it: `since` genuinely is order-dependent
-    ///   outside the precondition, and no change to that one argument makes
-    ///   the older, stronger wording true;
-    /// - frame 3 is a single-stamp frame 50 ms in — 30 ms after frame 2's
-    ///   markers payload, 20 ms after its poses payload — so it is late under
-    ///   exactly the *opposite* order. That is what pins `last_frame_stamp`'s
-    ///   **mechanism** rather than only its consequence: making it the frame's
-    ///   minimum would make frame 3 late under both orders and leave the
-    ///   poses-first run `Degraded` where it must be `Ok`.
-    ///
-    /// `longest_interval` is deliberately asserted **equal** under both orders
-    /// here (30 ms either way, from whichever frame was the late one), so what
-    /// the test shows moving is the reported state, not an interval statistic.
+    /// Intervals start at the first arrival, not the frame minimum. With a
+    /// 25 ms limit, frame 2's 20/30 ms interval and frame 3 at 50 ms then gets
+    /// the other interval. Payload order swaps which frame is late. Each trace
+    /// has one late frame and a 30 ms maximum, but state differs independently
+    /// of reevaluation time.
     #[test]
     fn the_interval_into_a_frame_is_measured_from_its_first_arriving_payload() {
         type Trace = [(HealthState, i64); 3];
@@ -3560,28 +3261,11 @@ mod tests {
         assert_ne!(markers_first.digest(), poses_first.digest());
     }
 
-    /// **Escape 3 of the module docs' three, asserted rather than described.**
-    ///
-    /// Staleness is judged at the stamp of the payload being folded — `observe`
-    /// passes `obs.stamp` to `reevaluate`, not the frame's instant — so when
-    /// the payloads of one frame disagree about the instant, the
-    /// **last-arriving** one decides whether a staleness reason fires, and that
-    /// reaches `state`, `since` and the digest.
-    ///
-    /// Frame 3 carries its markers payload at 599 ms and its poses payload at
-    /// 601 ms, and the poses payload carries **no body**, so the last valid
-    /// pose stays frame 2's at 100 ms and the declared 500 ms of staleness is
-    /// crossed strictly between the two stamps. The policy declares a whole
-    /// second between frames, so `late_frame` cannot be what moves — asserted,
-    /// not assumed.
-    ///
-    /// Two things do diverge between the two orders here, and only one of them
-    /// is this test's subject. Escape 2 rides along: the interval into frame 3
-    /// is measured from whichever payload arrived first, so `longest_interval`
-    /// is 499 ms one way and 501 ms the other. Both values are asserted below,
-    /// so which assertion carries the claim is not left to be inferred — and a
-    /// digest inequality is deliberately **not** asserted, because with a second
-    /// field moving it would hold whether or not staleness diverged at all.
+    /// Staleness uses each payload stamp: frame 3's markers are at 599 ms,
+    /// its empty poses at 601 ms, and the last valid pose at 100 ms, straddling
+    /// the 500 ms timeout. A 1 s frame limit rules out lateness; because the
+    /// interval also varies (499/501 ms), assert staleness directly rather than
+    /// infer it from digest inequality.
     #[test]
     fn staleness_is_judged_at_the_arriving_payloads_stamp_not_the_frames() {
         let policy = HealthPolicy::new(
@@ -3643,12 +3327,8 @@ mod tests {
             "markers last: the final re-evaluation runs at 599 ms and clears it"
         );
 
-        // The confound, asserted rather than left to be inferred: the interval
-        // into frame 3 is measured from its first-arriving payload, so it
-        // differs by arrival order too. That is escape 2, pinned in its own
-        // right by `the_interval_into_a_frame_is_measured_from_its_first_
-        // arriving_payload`; here it is recorded so that the staleness claim
-        // above is visibly the one this test asserts.
+        // Interval also varies by order because it uses the first payload stamp;
+        // assert it separately from the staleness result.
         assert_eq!(
             a.continuity.longest_interval,
             Some(Duration::from_nanos(499_000_000)),
@@ -3661,14 +3341,9 @@ mod tests {
         );
     }
 
-    /// **Escape 1 of the module docs' three, asserted rather than described.**
-    ///
-    /// Two payloads of one kind in one frame violate the first half of the
-    /// module's precondition, and then everything that kind writes is decided
-    /// by whichever of the two arrived last — not only the "latest" fields but
-    /// the per-body tallies, because a body first named by the *second* poses
-    /// payload was never absent from the first and so is never charged a gap.
-    /// The duplication is visible either way in [`FrameContinuity::repeated`].
+    /// Repeated payloads use the last payload for current values. A body named
+    /// by both poses payloads counts once, not as a gap, and increments
+    /// [`FrameContinuity::repeated`].
     #[test]
     fn two_payloads_of_one_kind_in_one_frame_are_decided_by_the_last_arriving_one() {
         // Three markers sharing one label, against seven with distinct ones, so

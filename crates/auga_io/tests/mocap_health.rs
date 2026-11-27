@@ -948,7 +948,7 @@ fn the_health_gap_and_the_pose_seam_agree_about_the_dropout() {
 
     // Both bounds are **declared**, not inherited from the defaults.
     //
-    // Motion envelope: scripted bodies are static, so any positive
+    // Motion envelope: the scripted bodies are static, so any positive
     // envelope bounds their motion. These conservative test values keep
     // interpolation uncertainty nontrivial; they describe no real rover.
     //

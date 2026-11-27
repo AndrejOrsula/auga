@@ -1,22 +1,13 @@
-//! The harness's own deterministic PRNG: `SplitMix64`.
+//! Seeded `SplitMix64` generator for analytic benchmarks. Each
+//! stream uses [`seed_for(hash, stream)`](auga_core::seed_for); no `rand` crate
+//! or ambient entropy. A seed always produces the same sequence.
 //!
-//! No `rand` crate and no ambient entropy: every stream is seeded from
-//! [`seed_for(hash, stream)`](auga_core::seed_for) and the generator below
-//! is fully specified here, so the same seed draws the same sequence on
-//! every machine, forever.
-//!
-//! # Algorithm
-//!
-//! `SplitMix64` (Steele, Lea & Flood, "Fast splittable pseudorandom number
-//! generators", OOPSLA 2014; Vigna's reference C implementation): a 64-bit
-//! counter advanced by the golden-gamma constant, finalised by the same
-//! two-multiply avalanche mix that `auga_core::seed` already commits to.
-//! Chosen precisely because the workspace already freezes those constants —
-//! this module adds state-advance only, no new primitive.
-//!
-//! Statistical quality is far beyond what analytic *sampling positions*
-//! need (the values drawn here only choose where the closed-form truth is
-//! evaluated; they never enter the truth itself).
+//! SplitMix64 (Steele, Lea & Flood, "Fast splittable pseudorandom number
+//! generators", OOPSLA 2014; Vigna reference C implementation) advances a
+//! 64-bit counter by the published gamma constant, then applies the same
+//! two-multiply mix as `auga_core::seed`. The workspace fixes these constants;
+//! this module adds only state advancement. Its draws select where to evaluate
+//! closed-form truth and never change that truth.
 //!
 //! ```
 //! use auga_bench::analytic::SplitMix64;
@@ -28,8 +19,8 @@
 //! assert_eq!(a, again.next_u64()); // same seed, same draw — always
 //! ```
 
-/// The odd 64-bit fractional part of the golden ratio, `2^64 / φ` — the
-/// same constant `auga_core::seed` commits to.
+/// SplitMix64 gamma increment: the odd 64-bit fractional part of the golden
+/// ratio, `2^64 / φ`, also used by `auga_core::seed`.
 const GOLDEN_GAMMA: u64 = 0x9e37_79b9_7f4a_7c15;
 
 /// The `SplitMix64` finalizer — bitwise identical to the mix inside
@@ -42,9 +33,8 @@ const fn mix(mut z: u64) -> u64 {
 
 /// A `SplitMix64` pseudorandom generator (see the [module docs](self)).
 ///
-/// Deterministic, allocation-free, `Copy`-cheap state. The output sequence
-/// for a given seed is a **frozen commitment**, golden-tested by value
-/// below — changing it silently would reseed every analytic scene.
+/// Allocation-free state. Fixed expected values below catch sequence changes,
+/// which would change samples in every analytic scene.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitMix64 {
     state: u64,
@@ -93,12 +83,11 @@ impl SplitMix64 {
 mod tests {
     use super::SplitMix64;
 
-    /// GOLDEN VALUES — DO NOT EDIT TO MAKE A CHANGED IMPLEMENTATION PASS.
+    /// FIXED EXPECTED VALUES — do not change these to make a different implementation pass.
     ///
-    /// First outputs of the published `SplitMix64` reference sequence
-    /// (Vigna's `splitmix64.c`) for seed `1234567` — an external,
-    /// independently checkable commitment, same discipline as
-    /// `auga_core::seed`'s golden test.
+    /// First outputs from Vigna's published `splitmix64.c` reference sequence
+    /// for seed `1234567`. These values can be checked independently, as can
+    /// the expected values in `auga_core::seed`'s test.
     #[test]
     fn matches_the_published_reference_sequence() {
         let mut rng = SplitMix64::new(1_234_567);

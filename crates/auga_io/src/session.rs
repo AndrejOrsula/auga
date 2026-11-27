@@ -179,12 +179,11 @@ impl SessionHeader {
         self
     }
 
-    /// Encodes calibration mounts in canonical order: ascending
-    /// `(sensor, body)`, then by each record's full encoding. The secondary
-    /// key handles duplicate sensor/body pairs with different transforms or
-    /// covariance, so the same set of mounts produces the same bytes and
-    /// [`calibration_hash`](Self::calibration_hash) regardless of input order.
-    /// Each record is at most 901 bytes.
+    /// Encodes mounts in canonical `(sensor, body, full record bytes)` order.
+    /// The byte tie-breaker makes duplicate pairs with different transforms or
+    /// covariance deterministic, independent of input order. Records are at
+    /// most 901 bytes; the same set yields the same bytes and
+    /// [`calibration_hash`](Self::calibration_hash).
     ///
     /// # Errors
     ///
@@ -252,23 +251,18 @@ impl SessionHeader {
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SessionFormatError {
-    /// A declared count, or the decoded size, exceeds what the reader admits
-    /// for this input (see the module's "Limits" section).
+    /// An input-derived or internal count/size bound was exceeded (see
+    /// module "Limits"). `actual` and `limit` use the unit named by `what`:
     ///
-    /// `actual` and `limit` use the unit named by `what`. The public
-    /// [`SessionReplayer::open`] derives its limits from the input; a
-    /// crate-internal reader can also apply fixed caps. Possible `what` values:
-    ///
-    /// - `"event count"`: `actual` is the count declared in the header.
-    ///   `limit` is the event-section byte length divided by the 26-byte
-    ///   minimum record, or a lower internal cap.
-    /// - `"encoded event bytes"`: `actual` is the event-section length and
-    ///   `limit` is an internal cap. Public `open` does not return this case.
+    /// - `"event count"`: `actual` is the declared header count; `limit` is
+    ///   event-section bytes / 26-byte minimum record, or a lower internal cap.
+    /// - `"encoded event bytes"`: `actual` is event-section length; `limit` is
+    ///   an internal cap. Public [`SessionReplayer::open`] does not return it.
     /// - `"config text"`, `"calibration records"`, `"decoded event bytes"`,
     ///   `"image data"`, `"depth samples"`, `"validity mask"`,
-    ///   `"pose samples"`, `"marker samples"`: `actual` is the cumulative
-    ///   decoded heap requested, including the refused request. `limit` is
-    ///   eight times the input length or a lower internal cap.
+    ///   `"pose samples"`, `"marker samples"`: `actual` is cumulative decoded
+    ///   heap requested, including the refused allocation; `limit` is 8× input
+    ///   length or a lower internal cap.
     #[error("session {what} budget exceeded: {actual} (limit {limit})")]
     BudgetExceeded {
         /// The bounded resource; one of the values listed on the variant.
@@ -454,17 +448,14 @@ impl From<SessionFormatError> for SessionError {
 
 /// Records events in the `AUGASES\0` container.
 ///
-/// Events are buffered until `finish`, then sorted by
-/// `(stamp_ns, source_id, seq, kind)` and full record bytes. This gives the
-/// same byte order for the same events regardless of arrival order. The
-/// recorder's event count and encoded byte buffer are bounded by
-/// [`DEFAULT_MAX_EVENTS`] and [`DEFAULT_MAX_BYTES`] unless callers use
-/// [`with_limits`](Self::with_limits). Exceeding a bound returns
-/// [`SessionError::Storage`]; accepted events are retained. Split longer
-/// sessions into segments.
-///
-/// The record path uses only caller-supplied timestamps and does not draw
-/// random values or iterate hash containers.
+/// Buffers events until `finish`, then sorts by `(stamp_ns, source_id, seq,
+/// kind)` and full record bytes. Identical event sets therefore serialize
+/// identically regardless of arrival order. Event count and encoded bytes are
+/// bounded by [`DEFAULT_MAX_EVENTS`] and [`DEFAULT_MAX_BYTES`] (override with
+/// [`with_limits`](Self::with_limits)); overflow returns
+/// [`SessionError::Storage`] and retains accepted events. Split longer
+/// sessions into segments. Recording uses caller timestamps, no RNG or hash
+/// iteration.
 ///
 /// ```
 /// use auga_core::config::ConfigHash;
@@ -640,25 +631,23 @@ impl SessionRecorder {
         Ok(out)
     }
 
-    /// Writes the finished session directly to `writer`. Output bytes match
-    /// [`finish`](Self::finish), while avoiding a second complete image in
-    /// memory. A write failure can leave a partial image in the destination.
+    /// Writes the same bytes as [`finish`](Self::finish) directly to `writer`,
+    /// avoiding a second complete image in memory. A write failure may leave
+    /// a partial image at the destination.
     ///
     /// # Memory
     ///
-    /// Extra peak memory beyond the recorder's own event buffer is the
-    /// sorting index, `len() × size_of::<(RecordKey, Vec<u8>)>()` bytes
-    /// (`len()` is [`len`](Self::len); `RecordKey` is the private four-field
-    /// ordering key), plus the sort's in-place stack, O(log `len()`). The
-    /// existing encoded event buffers are moved into the index; neither
-    /// payloads nor the complete session image are copied.
+    /// Extra peak memory beyond event buffers is the sorting index,
+    /// `len() × size_of::<(RecordKey, Vec<u8>)>()` bytes (`len()` is
+    /// [`len`](Self::len); `RecordKey` is the four-field key), plus O(log
+    /// `len()`) in-place sort stack. Encoded buffers move into the index;
+    /// payloads and the complete session image are not copied.
     ///
     /// # Errors
     ///
-    /// Returns [`SessionFinishError::Format`] for an allocation, count or
-    /// malformed internal record error. Returns [`SessionFinishError::Io`]
-    /// when a destination write fails; the destination may then contain only
-    /// part of the session.
+    /// Returns [`SessionFinishError::Format`] for allocation, count or
+    /// malformed-record errors; [`SessionFinishError::Io`] for write failure
+    /// (the destination may contain a partial session).
     pub fn finish_to<W: Write>(mut self, mut writer: W) -> Result<(), SessionFinishError> {
         let mut keyed: Vec<(RecordKey, Vec<u8>)> = Vec::new();
         keyed
@@ -770,38 +759,26 @@ impl SessionReplayer {
     /// additional fixed caps.
     const OPEN_CAPS: ReaderCaps = ReaderCaps::NONE;
 
-    /// Parses and validates the complete container image. There are no fixed
-    /// caps on events or encoded bytes. Counts are checked against available
-    /// input before allocation, and decoded heap allocations are limited to
-    /// eight bytes per input byte. The checksum of a stream with valid magic
-    /// is checked before header fields are used. No partial replayer is returned.
+    /// Validates the whole container; no partial replayer is returned. Events
+    /// and encoded bytes have no fixed caps. Counts are checked against input
+    /// before allocation, decoded heap is capped at 8× input bytes, and a
+    /// valid-magic stream's checksum is checked before its header is used.
     ///
     /// # Errors
     ///
-    /// [`SessionFormatError`]:
-    ///
-    /// - `Truncated` when the stream is shorter than its 8-byte magic or ends
-    ///   before a section is complete; `BadMagic` when at least 8 bytes are
-    ///   present but the magic differs; `ChecksumMismatch` when a stream with
-    ///   valid magic has a bad checksum;
-    /// - `UnsupportedVersion` and `ReservedNotZero` for a header this build
-    ///   cannot read; `CountOverflow` for a count, or its byte length, that
-    ///   does not fit this platform's `usize`;
-    /// - `BudgetExceeded` for an event count or decoded-heap total that
-    ///   exceeds the input-derived limit; `AllocationFailed` when memory
-    ///   reservation fails;
-    /// - `ConfigNotUtf8` and `CalibrationHashMismatch` for a corrupt config
-    ///   or calibration section;
-    /// - `NonCanonicalCalibrationOrder`, `NonCanonicalOrder` and
-    ///   `NonCanonicalRecord` for records out of canonical order or encoded
-    ///   differently from what this writer produces;
-    /// - `UnknownRecordKind`, `UnknownPayloadKind`, `UnknownPixelFormat` and
-    ///   `UnknownFlag` for a tag this format version does not define;
-    /// - `DegenerateRotation`, `InvalidPose`, `InvalidProbability`,
-    ///   `InvalidCovariance` and `InvalidBuffer` for a record whose values
-    ///   fail their invariant;
-    /// - `TrailingBytes` for bytes left after a record, a payload or the
-    ///   event section.
+    /// [`SessionFormatError`]: `Truncated` for fewer than 8 magic bytes or an
+    /// incomplete section; `BadMagic` for different magic at 8+ bytes;
+    /// `ChecksumMismatch` for a bad checksum after valid magic;
+    /// `UnsupportedVersion` or `ReservedNotZero` for an unsupported header;
+    /// `CountOverflow` for an unrepresentable count/length; `BudgetExceeded` or
+    /// `AllocationFailed` for input-derived bounds or reservation failure;
+    /// `ConfigNotUtf8` or `CalibrationHashMismatch` for config/calibration;
+    /// `NonCanonicalCalibrationOrder`, `NonCanonicalOrder` or
+    /// `NonCanonicalRecord` for noncanonical encodings; `UnknownRecordKind`,
+    /// `UnknownPayloadKind`, `UnknownPixelFormat` or `UnknownFlag` for unknown
+    /// tags; `DegenerateRotation`, `InvalidPose`, `InvalidProbability`,
+    /// `InvalidCovariance` or `InvalidBuffer` for invalid values; and
+    /// `TrailingBytes` for data after a record, payload or event section.
     pub fn open(bytes: &[u8]) -> Result<Self, SessionFormatError> {
         Self::open_with_limits(bytes, Self::OPEN_CAPS)
     }
@@ -858,9 +835,8 @@ impl SessionReplayer {
                 what: "event record",
             }
         })?;
-        // Every decoded heap allocation is charged here first; see the
-        // module's "Limits" section for why eight bytes per input byte admits
-        // every valid session (the worst element ratio is about 3.4).
+        // Charge allocations first; the 8× input budget covers the worst
+        // valid element ratio (about 3.4; see "Limits").
         let mut decoded_budget = DecodeBudget::new(caps.decoded_limit(bytes.len()));
         decoded_budget.consume(config_len, "config text")?;
         let config_text = core::str::from_utf8(cur.take("config text", config_len)?)
@@ -1076,11 +1052,9 @@ impl Replayer for SessionReplayer {
 
 // The stream hash
 
-/// Returns BLAKE3 over the canonical encoding of events in the supplied order.
-///
-/// The function does not sort its input, so a different event order produces
-/// a different stream hash. It uses the same record encoding as the session
-/// container.
+/// Hashes the canonical encoding of events in supplied order, using the
+/// session container's record format. It does not sort, so reordering input
+/// changes the hash.
 ///
 /// # Errors
 ///
@@ -1328,39 +1302,36 @@ mod tests {
         ));
     }
 
-    /// `auga run` allows `max_events` up to 10,000,000 and
-    /// `max_export_bytes` up to 1 GiB (`crates/auga/src/config.rs`), above the
-    /// recorder defaults. A full-size debug fixture is too slow to build, so
-    /// this checks that input-derived bounds admit sessions beyond those defaults.
+    /// `auga run` permits 10,000,000 events and 1 GiB (`crates/auga/src/config.rs`),
+    /// above recorder defaults. Check larger input-derived limits without a
+    /// full-size debug fixture.
     #[test]
     fn open_applies_no_fixed_cap() {
         let open = SessionReplayer::OPEN_CAPS;
         assert_eq!(open, caps(usize::MAX, usize::MAX, usize::MAX));
 
-        // 10,000,000 minimum records of 26 bytes (25-byte prefix + one
-        // payload byte) are all admitted: more than `DEFAULT_MAX_EVENTS`.
+        // Ten million 26-byte minimum records (25-byte prefix + payload) fit,
+        // exceeding `DEFAULT_MAX_EVENTS`.
         let events = 10_000_000_usize;
         assert!(events > DEFAULT_MAX_EVENTS);
         assert_eq!(open.event_count_limit(events * 26), events);
         assert_eq!(open.event_count_limit(events * 26 - 1), events - 1);
 
-        // The decoded budget keeps growing at eight bytes per input byte past
-        // `DEFAULT_MAX_BYTES`; a 1 GiB + 1 input is not capped at 1 GiB.
+        // Decoded budget stays at 8× input beyond `DEFAULT_MAX_BYTES` (1 GiB + 1).
         let input = DEFAULT_MAX_BYTES + 1;
         assert_eq!(open.decoded_limit(input), input.saturating_mul(8));
         assert!(open.decoded_limit(input) > DEFAULT_MAX_BYTES);
     }
 
-    /// Checks the units of `actual` and `limit` for each `what`. The image
-    /// event is 42 bytes (25-byte prefix + tag + dimensions + format + data
-    /// length + 3 data bytes), enough for one 26-byte minimum record. Config
-    /// text `"[map]\n"` is 6 bytes.
+    /// Checks `actual` and `limit` units. The image event is 42 bytes: a
+    /// 25-byte prefix, tag, dimensions, format, data length and 3 data bytes.
+    /// Config text `"[map]\n"` is 6 bytes.
     #[test]
     fn budget_exceeded_fields_match_their_documented_units() {
         let container = one_image_container_with_config("[map]\n".to_owned());
         assert_eq!(image_event_bytes(&container) - 6, 42);
 
-        // "event count", limited by a fixed cap below the input's count.
+        // Fixed cap 0 rejects the input's one event.
         assert_eq!(
             SessionReplayer::open_with_limits(&container, caps(0, usize::MAX, usize::MAX))
                 .map(|_| ()),
@@ -1370,8 +1341,7 @@ mod tests {
                 limit: 0,
             })
         );
-        // "event count", limited by the bytes: two declared events, room
-        // for one minimum record.
+        // One 26-byte record fits; the declared count is two.
         assert_eq!(
             SessionReplayer::open(&with_event_count(container.clone(), 2)).map(|_| ()),
             Err(SessionFormatError::BudgetExceeded {
@@ -1380,7 +1350,7 @@ mod tests {
                 limit: 1,
             })
         );
-        // "encoded event bytes": the section length against its cap.
+        // Section length is 42 bytes; cap is 41.
         assert_eq!(
             SessionReplayer::open_with_limits(&container, caps(usize::MAX, 41, usize::MAX))
                 .map(|_| ()),
@@ -1390,9 +1360,8 @@ mod tests {
                 limit: 41,
             })
         );
-        // A decoded-heap `what`: cumulative bytes (6 config bytes, no
-        // calibration, then the one-event list) against the decoded cap, so
-        // `actual` counts the config as well as the refused request.
+        // Decoded total includes 6 config bytes, no calibration, and the
+        // refused one-event allocation.
         let cumulative = 6 + core::mem::size_of::<SessionEvent>();
         assert_eq!(
             SessionReplayer::open_with_limits(

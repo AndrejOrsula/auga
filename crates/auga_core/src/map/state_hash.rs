@@ -1,11 +1,10 @@
-//! The canonical map-state hash — the determinism contract's golden
-//! artifact.
+//! The canonical map-state hash — the determinism contract's fixed
+//! reference.
 //!
-//! [`Map::state_hash`] hashes a defined, portable serialisation of the
-//! *logical map state* with BLAKE3. The result is stable across runs,
-//! processes and machines, regardless of allocation order, hash-table state
-//! or session-store format. The serialisation uses only integer and fixed-point values, with no float
-//! formatting or platform-dependent layout.
+//! [`Map::state_hash`] hashes the logical map state with BLAKE3 using a
+//! portable serialization. It is stable across runs and machines, regardless
+//! of allocation order, hash-table state or session format. Integer and
+//! fixed-point fields avoid float formatting and platform-dependent layout.
 //!
 //! # Canonical byte layout (stability commitment)
 //!
@@ -89,13 +88,13 @@ impl MapStateHash {
         &self.0
     }
 
-    /// A hash from raw bytes (e.g. a golden loaded from a fixture).
+    /// A hash from raw bytes, such as a fixture's reference hash.
     #[must_use]
     pub const fn from_bytes(bytes: [u8; 32]) -> Self {
         Self(bytes)
     }
 
-    /// Lowercase hex, 64 characters — the form goldens are pinned in.
+    /// The 64-character lowercase hexadecimal form used for pinned hashes.
     #[must_use]
     pub fn to_hex(&self) -> String {
         blake3::Hash::from_bytes(self.0).to_hex().to_string()
@@ -207,11 +206,10 @@ mod tests {
         map
     }
 
-    /// GOLDEN VALUE — DO NOT EDIT TO MAKE A CHANGED IMPLEMENTATION PASS.
+    /// FIXED REFERENCE HASH — DO NOT CHANGE TO MAKE AN IMPLEMENTATION PASS.
     ///
     /// This hex pins the canonical byte layout of the module docs. If a
-    /// change makes it fail, the change breaks every golden ever recorded
-    /// and changes the map-state identity.
+    /// change makes it fail, the canonical byte layout changed.
     #[test]
     fn fixture_hash_is_pinned() {
         let map = fixture_map(&fixture_ids());

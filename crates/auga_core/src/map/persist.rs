@@ -1,26 +1,15 @@
-//! Map persistence: [`Map::save`] / [`Map::load`] over the
-//! `std::io` [`Write`](io::Write)/[`Read`](io::Read) *traits*.
-//!
-//! Map persistence lets a multi-session campaign resume from a saved map.
-//! This module serialises [`Map`] bytes; the caller chooses their destination.
-//! The API uses `Read` and `Write` only, with no filesystem paths, async
-//! operations, network access or clock. The `persist` feature also excludes
-//! these APIs from `--no-default-features` and wasm32 builds.
+//! Versioned [`Map::save`] and [`Map::load`] streams. They
+//! use caller-provided [`Read`](io::Read) and [`Write`](io::Write), with no
+//! filesystem, network, async or clock access. The `persist` feature is
+//! disabled by `--no-default-features` and on wasm32.
 //!
 //! # Loading a prior
 //!
-//! A load uses the caller's current geometry and expected source provenance.
-//! It checks both before returning the map:
-//!
-//! - **Provenance mismatch rejects.** A stored voxel size, truncation or
-//!   bounds that disagrees with the caller's current [`MapParams`] is an
-//!   error. The map is not resampled or reinterpreted. The stored
-//!   [`MapSourceProvenance`] must also match what the caller expects. It
-//!   identifies the sessions, calibrations and session-time spans that built
-//!   the map.
-//! - **Weights are attenuated.** Every loaded fusion weight is scaled by an
-//!   explicit [`AttenuationFactor`]. There is no default or implicit 1.0,
-//!   so loading at full weight requires a caller decision.
+//! Load requires exact [`MapParams`] geometry and matching
+//! [`MapSourceProvenance`]; it never resamples. An explicit
+//! [`AttenuationFactor`] scales each fusion weight. Returned
+//! [`MapProvenance`] records the factor, pre-attenuation state hash and
+//! verified source.
 //!
 //! # Format v2 (versioned, all multi-byte fields little-endian)
 //!
@@ -28,12 +17,9 @@
 //! Sizes are fixed, so every read is length-checked and truncated input
 //! fails with [`PersistError::TruncatedInput`] — never a partial map.
 //!
-//! Version 2 added the session-span count and records. Apart from
-//! the version field, the first 117 header bytes and the block records are
-//! byte-for-byte those version 1 wrote. A version-1 stream carries no
-//! source provenance, which is required, so it is refused with
-//! [`PersistError::MissingSourceProvenance`] as soon as its version field
-//! is read.
+//! Version 2 records source spans. Version-1 streams lack this
+//! required provenance and are refused with
+//! [`PersistError::MissingSourceProvenance`].
 //!
 //! ## Header (125 bytes)
 //!
@@ -53,11 +39,9 @@
 //!
 //! ## Session-span record (144 bytes each, ascending stream-hash order)
 //!
-//! One record per [`SessionSpan`] of the [`MapSourceProvenance`], in its
-//! canonical order (strictly ascending session stream hash, compared as
-//! bytes — the same order as comparing the lowercase hex). Each
-//! [`SessionIdentity`] hash is stored as the 32 bytes its 64 lowercase hex
-//! characters encode, so a record has exactly one encoding.
+//! One record per [`SessionSpan`], in ascending session stream-hash byte
+//! order. Each [`SessionIdentity`] hash is stored as 32 bytes decoded from
+//! its 64 lowercase hexadecimal characters.
 //!
 //! | Offset | Bytes | Content |
 //! |---|---|---|
@@ -70,7 +54,9 @@
 //!
 //! ## Block record (5144 bytes each, ascending [`BlockId`] order)
 //!
-//! The persisted-only fields follow:
+//! The first 3596 bytes match the canonical state-hash record in
+//! [`state_hash`](super::state_hash) (`id`, `sdf`, `weight`, `m2`, `sources`);
+//! persisted-only fields follow:
 //!
 //! | Offset | Bytes | Content |
 //! |---|---|---|
@@ -90,47 +76,27 @@
 //!
 //! ## Checksum (32 bytes)
 //!
-//! BLAKE3 over every preceding byte of the stream (header, session-span
-//! records and block records). The header's state-hash field is
-//! additionally re-verified against the *reconstructed* map, so a layout
-//! drift between writer and reader cannot pass silently either.
-//! The checksum covers bytes; it does not replace header validation. `load`
-//! validates the magic, version and header fields before reading the records
-//! and checksum trailer, and compares each session-span record with the
-//! expected one as it is read, so an invalid header or a provenance
-//! mismatch returns its specific error even when its changed bytes would
-//! also make the checksum differ. The checksum detects accidental
-//! corruption; it is not an authenticity check.
+//! BLAKE3 over the header and all span and block records. Any changed byte,
+//! including RGB and metadata excluded from the state hash, returns
+//! [`PersistError::ChecksumMismatch`]. The reconstructed state hash is also
+//! checked. Header and provenance validation precede checksum validation, so
+//! their specific errors take precedence. The checksum detects accidental
+//! corruption; it does not authenticate the stream.
 //!
-//! # Loading behavior
+//! # Prior semantics
 //!
-//! - **Only `weight` is attenuated.** `m2` (the Welford spread accumulator)
-//!   is stored and restored verbatim; since per-voxel variance is derived
-//!   as `M2 / W`, attenuating `W` alone *inflates* the prior's variance by
-//!   `1 / factor` — exactly the "less certain than when it was measured"
-//!   semantics a prior should have. Scaling `m2` too would preserve the
-//!   old confidence and defeat the attenuation.
-//! - **Meta does not participate in attenuation.** `last_update` and
-//!   `obs_count` are restored verbatim as the historical record of *how*
-//!   the prior was built; attenuation is expressed solely through weights.
-//!   Note `last_update` is a *previous session's* timeline instant — a
-//!   consumer comparing it against the current session's clock must treat
-//!   it as prior-session provenance, not freshness.
-//! - **Trailing bytes are not read.** `load` consumes exactly the
-//!   `header · records · checksum` bytes and leaves the reader positioned
-//!   after them, so a map may be embedded in a larger stream.
-//! - **The config hash is recorded, not enforced.** [`Map::load`] rejects on
-//!   *geometric* disagreement (voxel size, truncation, bounds — the fields
-//!   that would reinterpret stored bytes). A resumed campaign may
-//!   legitimately run under an updated config; the caller inspects
-//!   [`MapProvenance::config_hash`] and applies its own policy.
-//! - **Source spans are session time.** [`SessionSpan::start`] and
-//!   [`SessionSpan::end`] are instants on that session's own monotonic
-//!   [`Timestamp`] timeline — never wall-clock and never Motive host time. Spans of different sessions are not comparable with each
-//!   other, which is why each span names its session.
-//! - **An empty source provenance is valid.** It states that no recorded
-//!   session contributed (a synthetic or hand-built map); it is still
-//!   saved, checked and returned like any other.
+//! - Loading preserves `m2` and scales the integer `weight`. A positive factor
+//!   rounds the scaled weight to the nearest integer, with a minimum of 1 for
+//!   previously nonzero weights. Variance uses that weight in `M2 / W`. A zero
+//!   factor makes the voxel unobserved.
+//! - `last_update` and `obs_count` retain their historical values.
+//!   `last_update` belongs to the prior session and is not current freshness.
+//! - `load` consumes exactly the header, records and checksum, leaving
+//!   trailing bytes available to an enclosing stream.
+//! - Geometry and source provenance must match. The config hash is recorded
+//!   for caller policy, not compared; a resumed campaign may update config.
+//! - Session spans use each session's monotonic [`Timestamp`] timeline, so spans from different sessions are not comparable.
+//! - Empty source provenance is valid for synthetic or hand-built maps.
 //!
 //! # Example
 //!
@@ -396,9 +362,8 @@ pub enum PersistError {
     },
 }
 
-/// One recorded session's contribution to a map: which session,
-/// the calibration its observations were fused under, and the span of that
-/// session's own time it covered.
+/// A session's contribution to a map: identity, calibration, and covered
+/// session-time span.
 ///
 /// `start` and `end` are monotonic [`Timestamp`]s on the named session's
 /// timeline — never wall-clock and never Motive host time; spans of two
@@ -419,13 +384,10 @@ pub struct SessionSpan {
     pub end: Timestamp,
 }
 
-/// The sessions a map was built from: what [`Map::save`] records,
-/// [`Map::load`] checks against the caller's expectation, and
-/// [`MapProvenance::source`] returns.
-///
-/// Construction validates; an invalid provenance is unrepresentable. The
-/// spans are kept exactly as given, which must already be the canonical
-/// order: strictly ascending session stream hash.
+/// Validated provenance for the sessions and spans that built a map.
+/// Spans remain in their supplied, strictly ascending stream-hash order.
+/// [`Map::save`] records them, [`Map::load`] validates them, and
+/// [`MapProvenance::source`] returns the verified value.
 ///
 /// ```
 /// use auga_core::ground_truth::SessionIdentity;
@@ -460,8 +422,8 @@ pub struct MapSourceProvenance {
 }
 
 impl MapSourceProvenance {
-    /// A validated source provenance. An empty `spans` is valid: no
-    /// recorded session contributed.
+    /// Validates source spans. An empty list means no recorded session
+    /// contributed and is valid.
     ///
     /// # Errors
     ///
@@ -823,12 +785,10 @@ impl Map {
     /// saved**, before attenuation, and its
     /// [`source`](MapProvenance::source) is the verified source provenance.
     ///
-    /// The map uses `expected`, including its `block_capacity` to size the
-    /// pool. It consumes exactly the stream's `header · span records ·
-    /// block records · checksum` bytes,
-    /// consumed; trailing bytes in `r` are left unread. The stored span
-    /// count is compared with `expected_source` before any span is read,
-    /// so nothing is allocated from it.
+    /// Uses `expected`, including its `block_capacity`, to size the pool. It
+    /// consumes exactly the header, span records, block records and checksum;
+    /// trailing bytes remain unread. The span count is compared with
+    /// `expected_source` before reading or allocating span data.
     ///
     /// # Errors
     ///
@@ -1243,7 +1203,7 @@ mod tests {
         let (loaded, prov) =
             Map::load(bytes.as_slice(), &params(), &source(), full()).expect("round trip");
 
-        // The save→load→hash-identity oracle.
+        // Check that saving and loading preserves the map hash.
         assert_eq!(loaded.state_hash(), map.state_hash());
         assert_eq!(prov.state_hash, map.state_hash());
         // Persisted-only fields (excluded from the state hash) round-trip

@@ -1,7 +1,7 @@
-//! The point of this file is that it is *not* a single-family oracle. A σ
-//! fitted to the samples' shape passes a circular-arc sweep and fails on an
-//! accelerating straight line; a σ built on a finite second difference passes
-//! a constant-rate rotation and fails on a rate that varies between samples.
+//! The tests use several motion families because one family can hide errors. A σ
+//! fitted to sample shape passes a circular-arc sweep but fails on an
+//! accelerating straight line. A σ based on a finite second difference passes
+//! constant-rate rotation but fails when the rate varies between samples.
 //! So each family here isolates one assumption the bound is *not* allowed to
 //! make: path shape, traversal timing, rotation-rate uniformity, rotation-axis
 //! constancy, sample-spacing uniformity, and continuity of the track.
@@ -95,7 +95,7 @@ fn norm4(v: [f64; 4]) -> f64 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + v[3] * v[3]).sqrt()
 }
 
-// --- the family harness -----------------------------------------------------
+// --- motion-family helpers --------------------------------------------------
 
 type Truth = Box<dyn Fn(f64) -> ([f64; 3], Rotation)>;
 
@@ -756,8 +756,9 @@ fn the_sigma_formula_is_pinned_term_by_term() {
     }
 }
 
-/// The **reachability arm** is load-bearing: with a wide acceleration
-/// declaration and a narrow speed declaration it is the smaller bound.
+/// The reachability bound is essential: with a wildly wide acceleration
+/// declaration and a narrow speed declaration it is the smaller of the two,
+/// and dropping it would inflate σ by five orders of magnitude.
 #[test]
 fn the_reachability_arm_governs_when_it_is_the_smaller_bound() {
     let (v, w, a, b) = (0.1_f64, 0.1, 1.0e6, 1.0e6);

@@ -1,4 +1,4 @@
-//! The first implementor of the frozen [`GeometryProvider`] seam: an in-process analytic depth source.
+//! First implementation of the fixed [`GeometryProvider`] interface: an in-process analytic depth source.
 //!
 //! [`AnalyticDepthProvider`] renders exact depth maps of a closed-form
 //! scene from the **measured** views handed to it in the
@@ -66,8 +66,7 @@ impl<S: AnalyticScene + Send> GeometryProvider for AnalyticDepthProvider<S> {
     }
 
     fn manifest(&self) -> ProviderManifest {
-        // Name and licence are deployment *values* — nothing
-        // dispatches on them.
+        // Name and licence are deployment values, not dispatch keys.
         ProviderManifest::new(
             "analytic-depth (closed-form bench truth)",
             None,
@@ -77,13 +76,12 @@ impl<S: AnalyticScene + Send> GeometryProvider for AnalyticDepthProvider<S> {
                 version: "1".into(),
             },
         )
-        // Infallible: one evidence kind and non-blank model/version literals.
+        // Static kind and model/version literals satisfy validation.
         .expect("static provider manifest satisfies validation")
     }
 
     fn demand(&self) -> Demand {
-        // Self-paced: the analytic source needs no raw payload, only the
-        // resolved acquisition-time views of its declared source.
+        // Needs only resolved acquisition-time views of its source.
         Demand::new(vec![self.source], None)
     }
 

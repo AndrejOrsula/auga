@@ -1,21 +1,10 @@
-//! Session integration and DEM accuracy evaluation.
+//! Integrates analytic observations, extracts a DEM and scores its `Observed`
+//! cells against analytic truth at each column centre `(gx + ½)·v, (gy + ½)·v`. The end-to-end path uses the real [`CpuIntegrator`], explicit
+//! session parameters and a [`DemView`].
 //!
-//! The harness exposes each stage separately. The golden test composes them
-//! using hand-picked evidence:
-//!
-//! 1. [`crate::analytic::generate`] creates exact analytic observations. The
-//!    depth path renders nadir views with [`NadirCamera`].
-//! 2. [`integrate_session`] runs the real [`CpuIntegrator`] with explicit
-//!    parameters. [`extract_dem`] builds the real [`DemView`] over every
-//!    allocated block.
-//! 3. [`evaluate_dem`] compares `Observed` cells with
-//!    [`AnalyticScene::dem_height`] at each column centre.
-//!
-//! - RMS and percentiles use `Observed` cells only because gaps have no height
-//!   to score. [`DemAccuracy`] also carries and prints the `Unobserved` and
-//!   `Stale` counts and fractions for the evaluated region.
-//! - With no `Observed` cells, the result reports `errors: None`, not zero or
-//!   `NaN`.
+//! RMS and percentiles use `Observed` cells; [`DemAccuracy`] also reports
+//! `Unobserved` and `Stale` counts and fractions. An empty `Observed`
+//! population has no statistic, not zero or `NaN`.
 
 use auga_core::map::{Map, MapParams};
 use auga_core::{
@@ -29,13 +18,11 @@ use auga_fusion::response::ResponseParams;
 use super::AccuracyError;
 use crate::analytic::AnalyticScene;
 
-/// A straight-down (nadir) pinhole camera: the optical frame's `+z`
-/// (forward) maps to world `−z`, `+x` stays world `+x`, `+y` maps to
-/// world `−y`.
+/// A nadir pinhole camera: optical `+z` maps to world `−z`, `+x` to `+x`,
+/// and `+y` to `−y`.
 ///
-/// The exact rational quaternion `(w, x, y, z) = (0, 1, 0, 0)` rotates π about
-/// x. It avoids `Rotation::from_axis_angle`, whose `sin`/`cos` rounding depends
-/// on libm and could vary the tier-1 golden across platforms.
+/// Quaternion `(w, x, y, z) = (0, 1, 0, 0)` is an exact π rotation about x.
+/// It avoids platform-dependent libm rounding from `sin`/`cos`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct NadirCamera {
     /// Image width, pixels.
@@ -144,6 +131,10 @@ fn add_stats(total: &mut IntegrateStats, s: &IntegrateStats) -> Result<(), Accur
     Ok(())
 }
 
+/// Fuses `observations` in caller-supplied replay order into a
+/// fresh map using [`CpuIntegrator`], the neutral response triad, and
+/// the explicitly stated [`SessionParams::carve`] setting.
+///
 /// # Errors
 ///
 /// [`AccuracyError::Map`] on invalid map parameters or pool exhaustion;
@@ -393,8 +384,7 @@ impl DemAccuracy {
 
 /// `part / total`, with `0/0 → 0.0`.
 ///
-/// Shared by cell and point accuracy reports so both use the same fraction
-/// convention.
+/// Shared by cell and point reports.
 pub(super) fn fraction(part: usize, total: usize) -> f64 {
     if total == 0 {
         0.0
@@ -449,11 +439,7 @@ impl core::fmt::Display for DemAccuracy {
 
 /// Nearest-rank percentile of an ascending-sorted slice; `q ∈ (0, 1]`.
 ///
-/// `pub(super)` so [`crate::accuracy::gt_points`] computes its p95 and its
-/// median σ_gt through this one definition. The two harnesses score
-/// **different populations** — cells here, ground-truth points there — but
-/// a percentile must not come to mean two things, so the *convention*
-/// (`index = ceil(q·n) − 1`) is shared even though the statistic is not.
+/// Shared with [`crate::accuracy::gt_points`] for point p95 and median σ_gt. Both use `index = ceil(q·n) − 1` on distinct populations.
 pub(super) fn nearest_rank(sorted: &[f64], q: f64) -> f64 {
     if sorted.is_empty() {
         return 0.0; // unreachable: callers guard observed > 0
@@ -545,15 +531,10 @@ fn root_mean_square(values: &[f64]) -> f64 {
     scale * mean_scaled_squares.sqrt()
 }
 
-/// Scores the view's DEM against closed-form truth over `region`.
-/// The `voxel_size` argument is retained for compatibility; truth lookup
-/// uses the voxel size stored in `region` so indices and coordinates agree.
-///
-/// `DemView` heights come from `classify`, which marks unrepresentable
-/// crossings `Unobserved(HeightNotRepresentable)`. This function reads no
-/// other DEM height source, so another height check would be redundant.
-/// `AnalyticScene::dem_height` has no finiteness contract; a non-finite truth
-/// value can still produce a non-finite statistic.
+/// Scores `Observed` cells against closed-form truth over `region`.
+/// `voxel_size` is retained for compatibility; lookup uses the size stored
+/// in `region`. Unrepresentable DEM crossings are `Unobserved`; non-finite
+/// values returned by `AnalyticScene::dem_height` may produce non-finite stats.
 ///
 /// # Errors
 ///
@@ -650,7 +631,7 @@ pub fn evaluate_dem(
 ///
 /// # Errors
 ///
-/// Any stage's error, propagated — see [`integrate_session`],
+/// Error returned by any stage; see [`integrate_session`],
 /// [`extract_dem`] and the generator docs.
 #[allow(clippy::too_many_arguments)]
 pub fn run_depth_session(

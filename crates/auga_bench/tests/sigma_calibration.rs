@@ -205,9 +205,9 @@ fn gt_points_adapter_keeps_aged_dem_cells_stale() {
     assert_eq!(report.populations[0].stale, 1);
 }
 
-/// A 0.1 m-voxel view with one surface crossing in each of columns (0, 0) and (1, 0),
-/// both from provider 0, and a 1 m vertical pose σ, so both cells predict σ ≈ 1 m. Every
-/// other column of block (0, 0, 0) is in the domain and unobserved.
+/// A 0.1 m voxel view with one surface crossing in columns (0, 0) and (1, 0),
+/// both from provider 0. Vertical pose σ is 1 m, so both cells predict σ ≈ 1 m.
+/// Other columns in block (0, 0, 0) are in-domain and unobserved.
 fn two_cell_view() -> auga_fusion::dem::DemView {
     use auga_core::map::{BlockId, Map, MapParams, SDF_FIXED_ONE, Voxel, VoxelIndex};
     use auga_core::{Duration, Timestamp};
@@ -283,11 +283,11 @@ fn ground_truth_scores_each_dem_cell_once_not_each_point() {
     let view = two_cell_view();
     let (ha, sigma_a) = observed(&view, DemColumn::new(0, 0));
     let (hb, sigma_b) = observed(&view, DemColumn::new(1, 0));
-    // Identical columns predict one σ, dominated by the stated 1 m pose term.
+    // The shared 1 m pose term dominates both σ predictions.
     assert_eq!(sigma_a, sigma_b);
     let sigma = sigma_a;
     assert!((1.0..1.001).contains(&sigma), "fixture σ {sigma}");
-    // 100 exact contacts spread over cell (0, 0) and one 1.4 m miss in cell (1, 0).
+    // 100 exact contacts in cell (0, 0); one 1.4 m miss in cell (1, 0).
     let mut points: Vec<([f64; 3], f64)> = (0..100_u32)
         .map(|k| ([0.001 + 0.0009 * f64::from(k), 0.05, ha], 0.0))
         .collect();
@@ -298,14 +298,11 @@ fn ground_truth_scores_each_dem_cell_once_not_each_point() {
         evaluate_sigma_calibration_from_gt(&file, &view, 0.1, &[0.5, 2.0], 2, "dem-v1", 1.0)
             .unwrap();
 
-    // By hand, per cell: residuals 0 and 1.4 m under one σ, so
-    // RMSE = √((0² + 1.4²)/2) = 1.4/√2 ≈ 0.98995 m and the ratio ≈ 0.990, inside
-    // [0.7, 1.4]: Pass.
+    // Per-cell ratio: 1.4/√2/σ ≈ 0.990, inside [0.7, 1.4].
     let per_cell = 1.4 / 2.0_f64.sqrt() / sigma;
     assert!((per_cell - 0.990).abs() < 0.001, "{per_cell}");
     assert!((SIGMA_RATIO_MIN..=SIGMA_RATIO_MAX).contains(&per_cell));
-    // By hand, per point (the defect): 101 samples, RMSE = √(1.4²/101) = 1.4/√101
-    // ≈ 0.1393 m and the ratio ≈ 0.139, below 0.7: Fail.
+    // Per-point ratio: 1.4/√101/σ ≈ 0.139, below 0.7.
     let per_point = 1.4 / 101.0_f64.sqrt() / sigma;
     assert!((per_point - 0.139).abs() < 0.001, "{per_point}");
     assert!(per_point < SIGMA_RATIO_MIN);
@@ -324,7 +321,7 @@ fn ground_truth_scores_each_dem_cell_once_not_each_point() {
     assert_eq!(bin.verdict, BinVerdict::Pass);
     assert_eq!(report.populations[0].verdict, PopulationVerdict::Pass);
 
-    // The same evidence scored once per point, through the unchanged evaluator, fails.
+    // The unchanged evaluator fails when scoring per point.
     let per_point_input = CalibrationInput {
         samples: (0..101)
             .map(|k| CalibrationSample {
@@ -364,8 +361,7 @@ fn ground_truth_coverage_counts_each_unmeasured_cell_once() {
         "fixture: column (50, 0) is out of the domain"
     );
     let (ha, _) = observed(&view, DemColumn::new(0, 0));
-    // One measured cell, then two points in unobserved column (3, 0) and two in
-    // out-of-domain column (50, 0).
+    // One measured cell; two points each in unobserved (3, 0) and out-of-domain (50, 0).
     let file = gt_file(&[
         ([0.05, 0.05, ha], 0.0),
         ([0.31, 0.05, 0.0], 0.0),
@@ -378,8 +374,7 @@ fn ground_truth_coverage_counts_each_unmeasured_cell_once() {
         evaluate_sigma_calibration_from_gt(&file, &view, 0.1, &[0.5, 2.0], 1, "dem-v1", 1.0)
             .unwrap();
 
-    // Cells, by hand: Observed 1; unobserved 2 (column (3, 0) and out-of-domain column
-    // (50, 0)), of which out of domain 1; observed fraction 1 / (1 + 0 + 2).
+    // Observed fraction: 1 / (1 + 0 + 2); one unobserved cell is out of domain.
     assert_eq!(
         (
             report.coverage.observed,

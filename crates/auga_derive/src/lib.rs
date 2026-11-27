@@ -1,36 +1,33 @@
-//! Add `#[derive(ConfigSchema)]` to a configuration struct. The generated
-//! implementation uses `auga_core::config::ConfigSchema`. Keep the dependency
-//! name `auga_core`, which re-exports both the derive and the trait.
+//! Derives `ConfigSchema` from named fields annotated with `#[param(...)]`.
+//! The trait and derive are re-exported by `auga_core`'s `config` feature.
 //!
 //! # The attribute grammar
 //!
-//! Each field needs `#[param(...)]`. Use each key once, across one or more attributes.
+//! Every field needs `#[param(...)]`. Each key may appear once, across one or
+//! more attributes.
 //!
 //! | Key | Value | Meaning |
 //! |---|---|---|
-//! | `min = EXPR` | comparable expression | inclusive lower bound |
-//! | `max = EXPR` | comparable expression | inclusive upper bound |
-//! | `default = EXPR` | expression | recommended value |
-//! | `unit = "…"` | string literal | physical unit |
-//! | `description = "…"` | string literal | one-line description |
-//! | `nested` | flag | nested `ConfigSchema` section |
+//! | `min = EXPR` | comparable expression | Inclusive lower bound. |
+//! | `max = EXPR` | comparable expression | Inclusive upper bound. |
+//! | `default = EXPR` | expression | Recommended value shown in the schema; it does not fill the field. |
+//! | `unit = "…"` | string literal | Physical unit. |
+//! | `description = "…"` | string literal | One-line description shown in schema output. |
+//! | `nested` | flag | Field is a nested `ConfigSchema`. |
 //!
-//! `auga config schema` lists the description, unit and recommended default.
-//! Every non-`nested` field needs a description. `validate` enforces the
-//! bounds and rejects `NaN` in bounded floats. Deriving the schema neither
-//! implements [`Default`] nor fills missing values. Serde defaults still apply.
-//!
-//! A `nested` field must implement `ConfigSchema` and accepts only an optional
-//! `description` alongside the flag. Schema entries and validation errors use
-//! the full path, such as `map.voxel`.
+//! Every non-nested field needs a description. A nested field must implement
+//! `ConfigSchema`; it may also have a description, but cannot use `min`,
+//! `max`, `default` or `unit`. Bounds are checked by
+//! `ConfigSchema::validate`
+//! with full field paths, such as `map.voxel`; bounded floats reject `NaN`.
+//! Deriving the schema does not implement `Default` or populate missing
+//! values. Serde defaults, when enabled, remain separate.
 //!
 //! # Compile-time errors
 //!
-//! The macro emits a spanned `compile_error!` for unsupported structs, missing
+//! The derive reports errors for enums, unions, tuple or unit structs, missing
 //! metadata or descriptions, unknown or duplicate keys, invalid `nested`
-//! combinations and `#[param = ...]` syntax.
-//!
-//! An enum does not compile:
+//! combinations and `#[param = ...]` syntax. For example, enums are rejected:
 //!
 //! ```compile_fail
 //! #[derive(auga_derive::ConfigSchema)]
@@ -50,9 +47,8 @@
 //! }
 //! ```
 //!
-//! Invalid values, such as an out-of-range field in a parsed config, produce
-//! runtime `Err`s from `ConfigSchema::validate` with the full field path. A
-//! library path must not panic.
+//! Invalid values return `Err` from `ConfigSchema::validate` with the full
+//! field path.
 
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]

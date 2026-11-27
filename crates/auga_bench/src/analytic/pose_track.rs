@@ -170,7 +170,7 @@ fn scale(dt: Duration, i: usize) -> Option<Duration> {
 }
 
 /// A tiny FNV-1a 64-bit hasher — dependency-free, deterministic, and enough
-/// to pin a synthetic stream (the harness already avoids `rand`; here it also
+/// to pin a synthetic stream (the generator already avoids `rand`; here it also
 /// avoids pulling a hashing crate into the pin).
 struct Fnv(u64);
 

@@ -741,8 +741,8 @@ impl ZenohRosPublisher {
         self.shared.accepted.load(Ordering::Acquire)
     }
 
-    /// Whether this publisher can report a congestion drop — **`false`**,
-    /// always, and that is the point of the method.
+    /// Whether this publisher can report Zenoh transport discards. Always
+    /// `false`.
     ///
     /// Queue-full hand-off refusals return [`PublishError::WouldBlock`] and
     /// increment [`SinkStats::dropped`](crate::ros::sink::SinkStats::dropped).
@@ -751,12 +751,9 @@ impl ZenohRosPublisher {
     /// [`sink_status`](crate::ros::diagnostics::sink_status) can expose that
     /// caveat on the health topic as `congestion_drops_uncounted`.
     ///
-    /// It is deliberately an inherent method and **not** a
-    /// [`RosPublisher`] method: lifting it to the seam is what would let a
-    /// *generic* caller — [`sink_status`](crate::ros::diagnostics::sink_status)
-    /// itself — publish the caveat without knowing its publisher's type, and
-    /// that is a seam change and a separate increment. Until then the caveat
-    /// is available only to a caller that knows what it is holding.
+    /// This is an inherent method, not part of [`RosPublisher`]. A generic
+    /// [`sink_status`](crate::ros::diagnostics::sink_status) caller therefore
+    /// cannot publish this caveat without knowing the publisher type.
     #[must_use]
     pub const fn reports_congestion_drops(&self) -> bool {
         false
@@ -1368,30 +1365,13 @@ mod tests {
     /// `**`). These are the *observed* strings; the assertions below are that
     /// [`RosTopic::key_expr`] emits the same thing for the same topic.
     ///
-    /// **What the comparison pins, and what it cannot.** Both sides of it are
-    /// transcriptions of the *same* capture, typed into this file
-    /// twice — once here and once into the three constants above. So it pins
-    /// that the two transcriptions agree and that
-    /// [`RosTopic::key_expr`] assembles the four segments in the right order
-    /// (its control below shows the key moves with type and domain, so it is
-    /// not comparing a string with itself). It does **not** pin either
-    /// transcription against the installed message packages: if an upstream
-    /// `RIHS01_` hash changed, **no test in this crate would fail**: measured
-    /// over the **non-comment lines** of `crates/auga_io/src/ros/` and
-    /// `crates/auga_io/tests/ros_*.rs`, no file there opens a path or embeds
-    /// a file (the four spellings `include_str!`, `File::open`,
-    /// `read_to_string` and `std::fs` — zero hits, against
-    /// `crates/auga_io/tests/replay.rs`, whose two `std::fs::read` **code**
-    /// lines the same search does return). **The line restriction is
-    /// load-bearing, which is why it is in the sentence**: naming the four
-    /// spellings here puts them in the searched files, so a search that reads
-    /// comments returns this comment and the zero becomes unreachable — a
-    /// mention of an instrument is an instance of it. The key would simply
-    /// stop matching, and a subscriber
-    /// whose own hash had moved would receive nothing on the old key. The
-    /// instrument for that half is a live round trip, and it is three runs
-    /// rather than one, because the example publishes one `--kind` per run
-    /// and this array has three keys:
+    /// This compares the observed keys with constants recorded from the same
+    /// capture and checks that [`RosTopic::key_expr`] assembles the
+    /// four segments in order. It does not compare the type hashes with the
+    /// installed message packages; an upstream `RIHS01_` change would not
+    /// fail this test. A live subscriber round trip checks that the peer uses
+    /// the same hashes. The example needs three runs because it publishes one
+    /// `--kind` per run and this array has three keys:
     /// `cargo run --example ros_publish --features ros -- --kind gridmap`,
     /// and the same with `--kind cloud` and `--kind health` — not this test.
     const OBSERVED: [(&str, &str); 3] = [
@@ -1487,11 +1467,11 @@ mod tests {
         assert_eq!(differ, vec![0], "only the low sequence byte moved");
     }
 
-    /// The frozen seam reaches the network only if this bound
+    /// The `Sink` interface reaches the network only if this bound
     /// holds: [`DemRosSink`](crate::ros::sink::DemRosSink) implements
     /// `auga_core::Sink` for `P: RosPublisher + Send`. If
     /// `ZenohRosPublisher` were not `Send`, everything in this module would
-    /// be unreachable through the seam it exists to serve, and no runtime
+    /// be unreachable through this interface, and no runtime
     /// test would say so.
     #[test]
     fn the_publisher_fits_the_frozen_sink_seam() {

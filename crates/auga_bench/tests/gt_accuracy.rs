@@ -1,12 +1,5 @@
-//! Process-level, end to end: analytic scene → real
-//! [`CpuIntegrator`](auga_fusion::cpu::CpuIntegrator) → real
-//! [`DemView`](auga_fusion::dem::DemView) → a ground-truth artifact written
-//! as TOML text, read back through [`auga_bench::ground_truth::load`], and
-//! judged by [`auga_bench::accuracy::evaluate_gt_points`].
-//!
-//! At DEM-column centres, point and cell statistics are bit-identical. Moving
-//! the same points 0.4 cell off centre in the same columns, map, and truth
-//! raises RMS by about five times while leaving noise unchanged.
+//! Point and cell statistics match at column centres. Moving the same points
+//! 0.4 cell off-centre raises RMS about fivefold without changing noise.
 
 #![allow(
     clippy::unwrap_used,
@@ -27,13 +20,13 @@ use auga_core::{DemColumn, Duration, ProviderId, Timestamp};
 use auga_fusion::dem::{DemSigmaInputs, DemView, DemViewParams};
 
 /// Independent fixture for this file, with its own plane, camera, and stamp.
-/// `tests/golden.rs` owns the tier-1 golden session.
+/// `tests/golden.rs` owns the tier-1 determinism session.
 const VOXEL_M: f32 = 0.01;
 const PLANE: (f64, f64, f64) = (0.15, -0.08, 0.20);
 const STAMP_NANOS: i64 = 4_000_000;
 
-/// Evaluation square in metres. It lies inside the nadir footprint near its
-/// edge, so some cells remain unobserved.
+/// Evaluation square in metres, near the nadir footprint edge; some cells
+/// are unobserved.
 const EVAL: (f64, f64) = (-0.15, 0.15);
 
 fn scene() -> InclinedPlane {
@@ -95,10 +88,8 @@ fn truth_point(x: f64, y: f64, sigma_gt_m: f64, stratum: &'static str) -> Point 
     }
 }
 
-/// Renders a complete, valid ground-truth artifact. Floats are written with
-/// `{:?}` — Rust's shortest round-tripping form — so a truth height survives
-/// the text exactly and the comparison below is not a comparison of
-/// serialisation error.
+/// Write a valid ground-truth file. Rust's `{:?}` float format round-trips
+/// heights exactly, so the comparison does not include serialization error.
 fn artifact(points: &[Point], coverage: &[(&str, u32, u32)], unplanned: u32) -> String {
     let mut out = String::new();
     // `points` and `coverage` are required keys of the format: an empty one
@@ -367,11 +358,8 @@ fn off_centre_points_are_a_different_number_on_the_same_map() {
     );
 }
 
-/// A headline figure must include its
-/// observability fraction and its σ_gt. Everything the display owes is
-/// present on a fixture with real numbers in it — including on a
-/// population with **no** gaps, so a fraction line that only appeared when
-/// something was missing would fail here.
+/// Check that a headline includes its observed fraction and σ_gt, including
+/// when the fixture has no gaps.
 #[test]
 fn a_headline_figure_never_prints_without_its_accounting() {
     let view = session(STAMP_NANOS, Duration::from_secs(60));
@@ -440,9 +428,8 @@ fn a_headline_figure_never_prints_without_its_accounting() {
     assert!(shown.contains("σ_gt caveat"), "{shown}");
 }
 
-/// Numeric headline metrics come from this known error population, not just
-/// their labels. Four absolute errors are 1, 2, 3 and 20 mm: MAE is 6.5 mm,
-/// while nearest-rank p95 is 20 mm (the median is 2 mm).
+/// Check metrics against known absolute errors of 1, 2, 3 and 20 mm: MAE is
+/// 6.5 mm, nearest-rank p95 is 20 mm, and median is 2 mm.
 #[test]
 fn headline_mae_and_p95_match_independently_known_point_errors() {
     let view = session(STAMP_NANOS, Duration::from_secs(60));
@@ -480,9 +467,8 @@ fn headline_mae_and_p95_match_independently_known_point_errors() {
     );
 }
 
-/// A voxel size that cannot place a point in a column is refused before
-/// anything is scored — the parameter is not defaulted, and an evaluation
-/// against a nonsense grid is not a small error, it is no measurement.
+/// Reject a voxel size that cannot place points in columns before scoring;
+/// this is no measurement, not a small error.
 #[test]
 fn an_unusable_voxel_size_is_refused_before_anything_is_scored() {
     let view = session(STAMP_NANOS, Duration::from_secs(60));
@@ -555,9 +541,8 @@ fn evaluator_rejects_a_view_that_has_not_been_populated_from_a_map() {
     assert!(error.to_string().contains("None"));
 }
 
-/// Two strata short by the same amount: the worst-shortfall report keeps the
-/// **first** in file order, because a report that reshuffles on a tie is not
-/// deterministic and its doc comment says so.
+/// When two strata have the same shortfall, report the first in file order
+/// for deterministic output.
 #[test]
 fn a_tied_worst_shortfall_keeps_the_first_row_in_file_order() {
     let view = session(STAMP_NANOS, Duration::from_secs(60));
@@ -584,9 +569,8 @@ fn a_tied_worst_shortfall_keeps_the_first_row_in_file_order() {
     );
 }
 
-/// Points that land where the map has no estimate are counted, never
-/// scored, and the refusal is what gets printed — no number is invented
-/// from an empty population.
+/// Count points where the map has no estimate, but do not score them. Print
+/// a refusal instead of inventing a statistic for an empty population.
 #[test]
 fn points_outside_the_map_produce_a_refusal_not_a_number() {
     let view = session(STAMP_NANOS, Duration::from_secs(60));
@@ -673,12 +657,9 @@ fn stale_cells_are_a_separate_population_from_observed_ones() {
     assert!(shown.contains("Stale 3 (100.00%)"), "{shown}");
 }
 
-/// A point that cannot be placed or cannot carry an uncertainty is refused
-/// by index, and **nothing** is scored: a partial figure over a population
-/// nobody chose is worse than no figure. A non-finite position is refused
-/// earlier, when the artifact is parsed, and the refusal names the same
-/// index; a finite but negative σ_gt parses and is refused by the
-/// evaluator.
+/// Reject points with invalid positions or σ_gt by index and score nothing.
+/// Parsing rejects non-finite positions; evaluation rejects finite negative
+/// σ_gt values.
 #[test]
 fn an_unscorable_point_refuses_the_whole_evaluation_by_index() {
     let view = session(STAMP_NANOS, Duration::from_secs(60));
@@ -744,8 +725,8 @@ fn an_unscorable_point_refuses_the_whole_evaluation_by_index() {
     assert_eq!(accuracy.total(), Some(2));
 }
 
-/// A σ_gt of exactly zero is admitted — exact synthetic truth has
-/// no probe and no penetration error — and the caveat does not fire for it.
+/// Accept σ_gt = 0 for exact synthetic truth, which has no probe or
+/// penetration error.
 #[test]
 fn an_exact_truth_with_zero_sigma_is_admitted() {
     let view = session(STAMP_NANOS, Duration::from_secs(60));
@@ -772,8 +753,7 @@ fn an_exact_truth_with_zero_sigma_is_admitted() {
     );
 }
 
-/// The degenerate extreme: an artifact with no point at all. Everything
-/// refuses, the accounting still prints, and no fraction is a `NaN`.
+/// With no points, report the refusal and accounting without a `NaN` fraction.
 #[test]
 fn an_artifact_with_no_point_reports_nothing_rather_than_zero() {
     let view = session(STAMP_NANOS, Duration::from_secs(60));

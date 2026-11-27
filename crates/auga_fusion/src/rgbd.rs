@@ -218,7 +218,7 @@ impl RgbdProvider {
                         "computed depth uncertainty is outside f32 range".to_owned(),
                     ));
                 }
-                #[allow(clippy::cast_possible_truncation)] // f32 is the seam's stored σ type.
+                #[allow(clippy::cast_possible_truncation)] // the interface stores σ as f32.
                 let sigma = sigma as f32;
                 let positive = PositiveFinite::new(sigma).map_err(|error| {
                     ProviderError::Failed(format!("invalid computed depth uncertainty: {error}"))

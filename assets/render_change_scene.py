@@ -14,7 +14,7 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 if _HERE not in sys.path:
     sys.path.insert(0, _HERE)
 
-# Reuse the shared bed model and rendering and camera helpers.
+# Reuse the shared bed model and render and camera helpers.
 import heightfield as hf  # noqa: E402
 import render_synthetic_session as rss  # noqa: E402
 
@@ -36,15 +36,15 @@ CAM_STATION = {
     "rover": (0.00, 0.00),
 }
 
-# Derive the metal mask from `Rover_Mat` (metallic 0.7) on the proxy body and
-# four wheels. Read it from the reference frame's Cycles Material Index pass;
-# the detector sees only the mono plane, so the mask is independent of its input.
+# Build the metal mask from `Rover_Mat` (metallic 0.7) on the body and four
+# wheels. Read the reference frame's Cycles Material Index pass. The detector
+# sees only the mono plane, so its input does not affect the mask.
 SPECULAR_MATERIAL_NAME = "Rover_Mat"
 SPECULAR_MASK_PASS_INDEX = 1
 # Material Index is averaged across samples, so silhouette values can be
-# fractional. This threshold selects pixels predominantly showing the metal.
+# fractional. This threshold selects mostly metal pixels.
 SPECULAR_MASK_COVERAGE = 0.5
-# Empty transform for `specular_pose_*` in the manifest; it has no geometry.
+# `specular_pose_*` manifest entries have an empty transform and no geometry.
 ROVER_POSE_NAME = "Rover_Pose"
 
 # Deformation ground truth (world-frame metres).
@@ -338,7 +338,7 @@ def main():
     rss.configure_exact_render(scene, res_x, res_y)
     exr_dir = os.path.join(opts["artifacts"], "exr")
     os.makedirs(exr_dir, exist_ok=True)
-    # Keep Blender's render-result PNG under the artifacts directory.
+    # Save Blender's render-result PNG under the artifacts directory.
     scene.render.filepath = os.path.join(opts["artifacts"], "render_still", "still_")
     specular = None
     if group == "rover":
@@ -360,8 +360,8 @@ def main():
               f"clip_err={r['clip_err']:.2e} m")
 
     # Masks come from Cycles passes on the reference frame; the detector sees
-    # only mono. `bed` truth is the crater disc from Position. The `rover`
-    # mask covers pixels with `Rover_Mat` from Material Index; that group has no
+    # only mono. `bed` truth is the crater disc from Position. The `rover` mask
+    # covers `Rover_Mat` pixels from Material Index. That group has no
     # deformation, so reported regions are false positives.
     ref = next((r for r in rendered if r["name"] == "reference"), None)
     mask_px = -1
@@ -490,8 +490,8 @@ def main():
 
     with open(os.path.join(opts["fixture"], "session.manifest"), "w") as f:
         f.write("\n".join(lines) + "\n")
-    print(f"[change] wrote fixture -> {opts['fixture']}")
-    print(f"[change] large EXRs -> {exr_dir}")
+    print(f"[change] fixture written: {opts['fixture']}")
+    print(f"[change] EXR files: {exr_dir}")
 
 
 if __name__ == "__main__":
