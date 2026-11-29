@@ -49,7 +49,7 @@ syn = "3"
 toml = "1.2"
 
 # wgpu avoids CubeCL’s CUDA, HIP and MLIR dependencies.
-cubecl = { version = "0.10", default-features = false, features = ["wgpu"] }
+cubecl = { version = "0.11", default-features = false, features = ["wgpu"] }
 # Match cubecl-wgpu 0.10. Call `request_adapter` first because CubeCL can panic without an adapter.
 wgpu = { version = "29", default-features = false }
 
