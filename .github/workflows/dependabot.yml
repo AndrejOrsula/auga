@@ -1,0 +1,44 @@
+name: Dependabot automation
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+jobs:
+  auto-merge:
+    name: Enable auto-merge
+    runs-on: ubuntu-24.04
+    if: |
+      github.event.pull_request.user.login == 'dependabot[bot]' &&
+      github.event.pull_request.head.repo.full_name == github.repository &&
+      !github.event.pull_request.draft
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@25dd0e34f4fe68f24cc83900b1fe3fe149efef98 # v3.1.0
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      # Required CI checks on `main` gate the merge. GPU stack updates are left
+      # for review: they need a CPU-reference comparison on a real GPU.
+      - name: Enable auto-merge for patch and minor updates
+        if: |
+          !contains(steps.metadata.outputs.dependency-names, 'cubecl') &&
+          !contains(steps.metadata.outputs.dependency-names, 'wgpu') &&
+          (contains(fromJSON('["version-update:semver-patch", "version-update:semver-minor"]'), steps.metadata.outputs.update-type) ||
+           steps.metadata.outputs.dependency-group == 'minor-and-patch' ||
+           steps.metadata.outputs.dependency-group == 'github-actions')
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          PR_URL: ${{ github.event.pull_request.html_url }}
+        run: gh pr merge --auto --squash "$PR_URL"
